@@ -465,11 +465,16 @@ fn next_id() -> u64 {
 
 /// Keeps `f` on the main thread as callback `id`; the function returned
 /// runs it there from any thread (here and now on the main thread), unless
-/// it was forgotten ([`Load`]'s drop).
-fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(T) + Send) {
+/// it was forgotten ([`Load`]'s drop). `None` once the thread's locals are
+/// already torn down (for example when `window.destroy()` unmaps a
+/// fractional-scale Wayland surface and rescales mounted images inside
+/// `AppView::stop`).
+fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> Option<(u64, impl FnOnce(T) + Send)> {
     let id = next_id();
     let f: Box<dyn FnOnce(T)> = Box::new(f);
-    WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
+    WAITING
+        .try_with(|w| w.borrow_mut().insert(id, Box::new(f) as Box<dyn Any>))
+        .ok()?;
     let run = move |value: T| {
         crate::surface::run_on_main(move || {
             let f = WAITING
@@ -481,7 +486,7 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
             }
         });
     };
-    (id, run)
+    Some((id, run))
 }
 
 /// A load running for a view: dropping it gives up (and cancels the load
@@ -601,7 +606,7 @@ fn fetch_inner(
     };
     let listener = next_id();
     let progress = progress.map(|p| {
-        PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
+        let _ = PROGRESS.try_with(|m| m.borrow_mut().insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
             crate::surface::run_on_main(move || {
                 if let Ok(Some(p)) = PROGRESS.try_with(|m| m.borrow().get(&listener).cloned()) {
@@ -620,20 +625,26 @@ fn fetch_inner(
         progress,
     };
     if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        forget(&PROGRESS, listener);
         let check = unbundled_check(request, &key);
         done(Ok((decoded.value, lease)));
         return (None, check);
     }
-    let (id, done) = on_main(move |result| {
+    let Some((id, done)) = on_main(move |result| {
         forget(&PROGRESS, listener);
         done(result);
-    });
+    }) else {
+        forget(&PROGRESS, listener);
+        return (None, None);
+    };
     let ticket = images().load_keyed(
         request,
         Box::new(move |result| done(result.map(|(decoded, _, lease)| (decoded.value, lease)))),
     );
-    if !WAITING.with_borrow(|w| w.contains_key(&id)) {
+    if !WAITING
+        .try_with(|w| w.borrow().contains_key(&id))
+        .unwrap_or(false)
+    {
         ticket.detach();
         return (None, None);
     }
@@ -732,7 +743,9 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         report(Err(format!("unsupported image source `{uri}`")));
         return;
     };
-    let (_, report) = on_main(report);
+    let Some((_, report)) = on_main(report) else {
+        return;
+    };
     let decode = Request {
         location: location.clone(),
         context: context.clone(),
@@ -1388,11 +1401,13 @@ fn start_refresh(view: &NshView, generation: u64, request: Request, current_sour
         return;
     }
     let refresh_weak = view.downgrade();
-    let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
+    let Some((refresh_id, run)) = on_main(move |result: (Picture, Lease)| {
         if let Some(view) = refresh_weak.upgrade() {
             refreshed(&view, generation, result);
         }
-    });
+    }) else {
+        return;
+    };
     let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let guard = RefreshGuard {
         id: refresh_id,
@@ -1425,7 +1440,7 @@ fn start_refresh(view: &NshView, generation: u64, request: Request, current_sour
         });
     } else {
         active.store(false, std::sync::atomic::Ordering::Relaxed);
-        WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
+        forget(&WAITING, refresh_id);
     }
 }
 
@@ -3249,6 +3264,28 @@ mod tests {
         })
         .join()
         .expect("thread exited cleanly without TLS drop panic");
+    }
+
+    #[test]
+    fn starting_a_load_as_its_thread_ends_does_not_panic() {
+        struct LateRescale;
+        impl Drop for LateRescale {
+            fn drop(&mut self) {
+                assert!(on_main(|()| {}).is_none());
+            }
+        }
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<LateRescale>> = const { RefCell::new(None) };
+            }
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            // Initialize `WAITING` after `LATE` so it is destroyed before `LateRescale::drop`.
+            let (id, _) = on_main(|()| {}).expect("alive before exit");
+            forget(&WAITING, id);
+            LATE.set(Some(LateRescale));
+        })
+        .join()
+        .expect("thread exited cleanly when rescaling after TLS teardown");
     }
 
     /// The icons of a batch, new ones each time: what the main thread takes

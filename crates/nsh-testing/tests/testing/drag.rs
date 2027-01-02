@@ -105,6 +105,16 @@ fn drag_and_drop_props_drop_refuse_cancel_and_scroll_a_list() {
 }
 
 #[test]
+fn drags_use_the_drawn_centers_of_both_views() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testing/drag-and-drop/Transform.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 6);
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
 fn drops_reach_clipped_destinations_only_where_they_show() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag-and-drop");
     for (file, count) in [("Clipped.test.tsx", 3), ("Moved.test.tsx", 4)] {
@@ -118,5 +128,20 @@ fn drops_reach_clipped_destinations_only_where_they_show() {
                 result.name, result.failure
             );
         }
+    }
+}
+
+#[test]
+fn a_drag_goes_on_when_its_source_leaves_the_tree() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testing/drag-and-drop/Unmounted.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 5);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
     }
 }

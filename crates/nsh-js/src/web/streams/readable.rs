@@ -3246,6 +3246,119 @@ native!(
     }
 );
 
+// --- An async iterable's chunks, for Rust ---------------------------------
+
+/// The iteration [`chunk_puller`]'s function runs.
+struct ChunkPull {
+    iterable: V,
+    /// Undefined until the first result is asked for, and once it is over.
+    iterator: V,
+    next: V,
+    started: bool,
+}
+
+trace!(ChunkPull {
+    iterable,
+    iterator,
+    next
+});
+
+/// `JsHost::chunk_puller`: a function that iterates `iterable`, or `None`
+/// when it is no async iterable.
+pub(crate) fn chunk_puller(cx: Ctx, iterable: Raw) -> R<Option<V>> {
+    if !js::is_object(iterable) {
+        return Ok(None);
+    }
+    let method = js::get_atom(
+        cx,
+        iterable,
+        rquickjs::qjs::JS_ATOM_Symbol_asyncIterator as _,
+    )?;
+    if js::is_nullish(method.raw()) {
+        return Ok(None);
+    }
+    let state = new_internal(
+        cx,
+        ChunkPull {
+            iterable: V::dup(cx, iterable),
+            iterator: V::undefined(),
+            next: V::undefined(),
+            started: false,
+        },
+    )?;
+    js::closure(cx, vec![state], |cx, c, args| {
+        if js::to_bool(cx, args.get(0)) {
+            return end_chunks(cx, c[0].raw());
+        }
+        let started = internal::<ChunkPull>(cx, c[0].raw())?.started;
+        if !started {
+            let iterable = {
+                let mut s = internal::<ChunkPull>(cx, c[0].raw())?;
+                s.started = true;
+                std::mem::take(&mut s.iterable)
+            };
+            let method = js::get_atom(
+                cx,
+                iterable.raw(),
+                rquickjs::qjs::JS_ATOM_Symbol_asyncIterator as _,
+            )?;
+            let iterator = js::call(cx, method.raw(), iterable.raw(), &[])?;
+            if !js::is_object(iterator.raw()) {
+                return Err(js::type_error(cx, "the iterator is not an object"));
+            }
+            let next = js::get(cx, iterator.raw(), "next")?;
+            let mut s = internal::<ChunkPull>(cx, c[0].raw())?;
+            s.iterator = iterator;
+            s.next = next;
+        }
+        let (iterator, next) = {
+            let s = internal::<ChunkPull>(cx, c[0].raw())?;
+            (s.iterator.clone_ref(), s.next.clone_ref())
+        };
+        // An iterator that fails or ends is over: it is not returned from.
+        let result = match js::call(cx, next.raw(), iterator.raw(), &[]) {
+            Ok(result) => js::resolved(cx, result.raw())?,
+            Err(thrown) => {
+                internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+                return Err(thrown);
+            }
+        };
+        let seen = js::closure(cx, vec![c[0].clone_ref()], |cx, c, args| {
+            let result = args.get(0);
+            let done = js::is_object(result) && {
+                let done = js::get(cx, result, "done")?;
+                js::to_bool(cx, done.raw())
+            };
+            if done {
+                internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+            }
+            Ok(V::dup(cx, result))
+        })?;
+        let failed = js::closure(cx, vec![c[0].clone_ref()], |cx, c, args| {
+            internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+            js::rejected(cx, args.get(0))
+        })?;
+        js::then(cx, result.raw(), seen.raw(), failed.raw())
+    })
+    .map(Some)
+}
+
+/// Ends the iteration of `state` if it began and is not over. Why it ends
+/// is what the app is told: what `return()` fails with is dropped, as a
+/// `for await` left by an exception drops it.
+fn end_chunks(cx: Ctx, state: Raw) -> R<V> {
+    let iterator = std::mem::take(&mut internal::<ChunkPull>(cx, state)?.iterator);
+    if iterator.is_undefined() {
+        return Ok(V::undefined());
+    }
+    let returned = js::promise_of(cx, || match js::get_method(cx, iterator.raw(), "return")? {
+        Some(method) => js::call(cx, method.raw(), iterator.raw(), &[]),
+        None => Ok(V::undefined()),
+    })?;
+    js::mark_handled(cx, returned.raw());
+    Ok(V::undefined())
+}
+
 // --- ReadableStream.from --------------------------------------------------
 
 struct FromIter {

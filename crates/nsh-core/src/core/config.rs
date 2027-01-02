@@ -34,6 +34,7 @@ impl<M: TextEngine> Core<M> {
             geometry_engine: None,
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
+            field_sample: None,
             resizing_commit: 0,
             resize_settling: false,
             resized_roots: Vec::new(),
@@ -96,6 +97,7 @@ impl<M: TextEngine> Core<M> {
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
             cull_witness: Default::default(),
+            tab_beside: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
@@ -209,6 +211,7 @@ impl<M: TextEngine> Core<M> {
             focus_chain: Vec::new(),
             focus_scratch: Vec::new(),
             focus_moved: false,
+            replaced_inputs: None,
             blur_held: false,
             disabled_focus: false,
             blur_told: None,
@@ -267,6 +270,7 @@ impl<M: TextEngine> Core<M> {
             audio_players: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             temp_session: None,
+            left_too: None,
         }
     }
 

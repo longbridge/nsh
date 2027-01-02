@@ -1,5 +1,7 @@
 use std::{
     any::Any,
+    cmp::Reverse,
+    collections::BinaryHeap,
     fmt,
     hash::{Hash, Hasher},
     ops::Range,
@@ -1106,6 +1108,9 @@ impl AttributedText {
                 out.push_str("<i>");
             }
         }
+        if range.start >= range.end {
+            return (String::new(), false);
+        }
         let plain = Format {
             href: None,
             bold: false,
@@ -1115,52 +1120,156 @@ impl AttributedText {
         let mut formatted = false;
         let mut current = plain;
         let mut copies = self.copy_texts.iter().peekable();
-        let mut piece = String::new();
+
+        // `each_shown` backs up to the start of a surrogate pair when
+        // `range.start` splits one, so the first yielded offset can be
+        // `range.start - 1`.
+        let min_at = range.start.saturating_sub(1);
+
+        // Only links intersecting the selection need a place in the sweep.
+        // A few are compared one by one.
+        let mut few_links = [0usize; 8];
+        let mut count = 0;
+        if !self.link_hrefs.is_empty() {
+            for (idx, link) in self.links.iter().enumerate() {
+                if link.start < range.end && link.end > min_at && link.start < link.end {
+                    if let Some(slot) = few_links.get_mut(count) {
+                        *slot = idx;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        let few_links = few_links.get(..count);
+        // For more, keep the first href of each, as `link_href` finds it,
+        // and order them by where they start.
+        let mut hrefs = Vec::new();
+        let mut range_links = Vec::new();
+        if few_links.is_none() {
+            hrefs.resize(self.links.len(), None);
+            for entry in &self.link_hrefs {
+                let idx = entry.link as usize;
+                if let Some(link) = self.links.get(idx)
+                    && hrefs[idx].is_none()
+                    && link.start < link.end
+                    && link.end > min_at
+                    && link.start < range.end
+                {
+                    hrefs[idx] = Some(&*entry.href);
+                    range_links.push((link.start, idx));
+                }
+            }
+            range_links.sort_unstable();
+        }
+        let mut upcoming = range_links.into_iter().peekable();
+        // The shortest link wins, with ties in source order. An expired
+        // link only needs removing when it reaches the top of the heap.
+        let mut active = BinaryHeap::<Reverse<(u32, usize)>>::new();
+        let span_limit = self.spans.len().saturating_sub(1);
+        let mut span_idx = self
+            .spans
+            .partition_point(|s| s.end <= min_at)
+            .min(span_limit);
+
+        let write_lines = |out: &mut String, text: &str| {
+            for line in text.split_inclusive('\n') {
+                match line.strip_suffix('\n') {
+                    Some(line) => {
+                        escape_html(out, line);
+                        out.push_str("<br>");
+                    }
+                    None => escape_html(out, line),
+                }
+            }
+        };
+
         self.each_shown(range, |s, mut at| {
-            for c in s.chars() {
-                let format = match self.span_at(at) {
+            let mut rest = s;
+            while !rest.is_empty() {
+                while span_idx < span_limit && self.spans[span_idx].end <= at {
+                    span_idx += 1;
+                }
+                // Next UTF-16 offset where span or active/upcoming link state may change.
+                let mut next_change = u32::MAX;
+                let mut href = None;
+                if let Some(links) = few_links {
+                    let (mut len, mut until) = (u32::MAX, u32::MAX);
+                    for &idx in links {
+                        let (start, end) = (self.links[idx].start, self.links[idx].end);
+                        if start > at {
+                            next_change = next_change.min(start);
+                        } else if end > at
+                            && end - start < len
+                            && let Some(to) = self.link_href(idx)
+                        {
+                            (len, until, href) = (end - start, end, Some(to));
+                        }
+                    }
+                    next_change = next_change.min(until);
+                } else {
+                    while let Some(&Reverse((_, idx))) = active.peek()
+                        && self.links[idx].end <= at
+                    {
+                        active.pop();
+                    }
+                    while let Some((start, idx)) = upcoming.next_if(|&(start, _)| start <= at) {
+                        let end = self.links[idx].end;
+                        if end > at {
+                            active.push(Reverse((end - start, idx)));
+                        }
+                    }
+                    if let Some(&(start, _)) = upcoming.peek() {
+                        next_change = start;
+                    }
+                    if let Some(&Reverse((_, idx))) = active.peek() {
+                        next_change = next_change.min(self.links[idx].end);
+                        href = hrefs[idx];
+                    }
+                }
+                let span = self.spans.get(span_idx);
+                let format = match span {
                     Some(span) => Format {
-                        href: self
-                            .links
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| at >= l.start && at < l.end)
-                            .filter_map(|(n, l)| Some((l.end - l.start, self.link_href(n)?)))
-                            .min_by_key(|&(len, _)| len)
-                            .map(|(_, href)| href),
+                        href,
                         bold: span.style.font_weight >= 600,
                         italic: span.style.italic,
                     },
                     None => plain,
                 };
-                piece.clear();
-                if c == ATTACHMENT_CHAR {
+                if let Some(span) = span
+                    && span.end > at
+                {
+                    next_change = next_change.min(span.end);
+                }
+                let first = rest.chars().next().expect("non-empty");
+                let chunk = if first == ATTACHMENT_CHAR {
                     while copies.next_if(|t| t.index < at).is_some() {}
-                    if let Some(copy) = copies.next_if(|t| t.index == at) {
-                        piece.push_str(&copy.text);
-                    }
+                    let copy = copies.next_if(|t| t.index == at);
+                    rest = &rest[first.len_utf8()..];
+                    at += first.len_utf16() as u32;
+                    let Some(copy) = copy.filter(|t| !t.text.is_empty()) else {
+                        continue;
+                    };
+                    &*copy.text
                 } else {
-                    piece.push(c);
-                }
-                at += c.len_utf16() as u32;
-                if piece.is_empty() {
-                    continue;
-                }
+                    let mut byte_end = 0;
+                    for c in rest.chars() {
+                        if c == ATTACHMENT_CHAR || at >= next_change {
+                            break;
+                        }
+                        byte_end += c.len_utf8();
+                        at += c.len_utf16() as u32;
+                    }
+                    let (chunk, tail) = rest.split_at(byte_end);
+                    rest = tail;
+                    chunk
+                };
                 if format != current {
                     close(&mut out, current);
                     open(&mut out, format);
                     current = format;
                     formatted |= format != plain;
                 }
-                for line in piece.split_inclusive('\n') {
-                    match line.strip_suffix('\n') {
-                        Some(line) => {
-                            escape_html(&mut out, line);
-                            out.push_str("<br>");
-                        }
-                        None => escape_html(&mut out, line),
-                    }
-                }
+                write_lines(&mut out, chunk);
             }
         });
         close(&mut out, current);
@@ -1542,9 +1651,11 @@ impl AttributedText {
     /// layout metrics match when `merge_paint_spans` is `true`
     /// ([`TextEngine::shapes_across_paint_spans`]).
     pub(crate) fn layout_eq_for(&self, other: &Self, merge_paint_spans: bool) -> bool {
-        let spans_eq = if merge_paint_spans {
-            spans_layout_eq(&self.spans, &other.spans)
-        } else {
+        // Compared last: a typed text differs in its string already.
+        let spans_eq = || {
+            if merge_paint_spans {
+                return spans_layout_eq(&self.spans, &other.spans);
+            }
             self.spans.len() == other.spans.len()
                 && self.spans.iter().zip(&other.spans).all(|(a, b)| {
                     a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style)
@@ -1560,7 +1671,7 @@ impl AttributedText {
             && self.no_wrap == other.no_wrap
             && self.text == other.text
             && self.attachments == other.attachments
-            && spans_eq
+            && spans_eq()
     }
 
     /// A 64-bit hash of everything [`AttributedText::layout_eq`] compares.
@@ -4906,6 +5017,13 @@ impl TextGeometry {
         t
     }
 
+    /// The characters laid out, which [`Self::lines`] finds the lines of;
+    /// `None` with placeholders of padding among them, which those leave out.
+    #[doc(hidden)]
+    pub fn text(&self) -> Option<&str> {
+        self.spacers.is_empty().then_some(self.text.text.as_str())
+    }
+
     /// Its lines, in order, with their characters.
     pub fn lines(&self) -> Vec<TextLine> {
         let units: Vec<u16> = self.text.text.encode_utf16().collect();
@@ -5166,5 +5284,244 @@ mod geometry_tests {
             engine.hit_test(&layout, point(px(118.0), px(5.0))).offset,
             5
         );
+    }
+
+    #[test]
+    fn copied_html_skips_expired_links_when_the_shortest_link_ends() {
+        let mut t = AttributedText::default();
+        t.push("abcdefgh", ResolvedTextStyle::default());
+        // The middle link expires while the shorter one still wins.
+        for (start, end, href) in [(0, 8, "outer"), (0, 5, "middle"), (3, 6, "short")] {
+            t.link_hrefs.push(LinkHref::new(t.links.len() as u32, href));
+            t.links.push(TextLink {
+                start,
+                end,
+                node: 0,
+                events: EventMask::default(),
+                focus_stop: false,
+            });
+        }
+        assert_eq!(
+            t.copied_html(0..8).0,
+            r#"<a href="middle">abc</a><a href="short">def</a><a href="outer">gh</a>"#
+        );
+    }
+
+    #[test]
+    fn copied_html_matches_reference_including_surrogate_pair_boundaries() {
+        fn reference_copied_html(t: &AttributedText, range: Range<u32>) -> (String, bool) {
+            #[derive(Clone, Copy, PartialEq)]
+            struct Format<'a> {
+                href: Option<&'a str>,
+                bold: bool,
+                italic: bool,
+            }
+            fn close(out: &mut String, f: Format<'_>) {
+                if f.italic {
+                    out.push_str("</i>");
+                }
+                if f.bold {
+                    out.push_str("</b>");
+                }
+                if f.href.is_some() {
+                    out.push_str("</a>");
+                }
+            }
+            fn open(out: &mut String, f: Format<'_>) {
+                if let Some(href) = f.href {
+                    out.push_str("<a href=\"");
+                    escape_html(out, href);
+                    out.push_str("\">");
+                }
+                if f.bold {
+                    out.push_str("<b>");
+                }
+                if f.italic {
+                    out.push_str("<i>");
+                }
+            }
+            let plain = Format {
+                href: None,
+                bold: false,
+                italic: false,
+            };
+            let mut out = String::new();
+            let mut formatted = false;
+            let mut current = plain;
+            let mut copies = t.copy_texts.iter().peekable();
+            let mut piece = String::new();
+            t.each_shown(range, |s, mut at| {
+                for c in s.chars() {
+                    let format = match t.span_at(at) {
+                        Some(span) => Format {
+                            href: t
+                                .links
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, l)| at >= l.start && at < l.end)
+                                .filter_map(|(n, l)| Some((l.end - l.start, t.link_href(n)?)))
+                                .min_by_key(|&(len, _)| len)
+                                .map(|(_, href)| href),
+                            bold: span.style.font_weight >= 600,
+                            italic: span.style.italic,
+                        },
+                        None => plain,
+                    };
+                    piece.clear();
+                    if c == ATTACHMENT_CHAR {
+                        while copies.next_if(|t| t.index < at).is_some() {}
+                        if let Some(copy) = copies.next_if(|t| t.index == at) {
+                            piece.push_str(&copy.text);
+                        }
+                    } else {
+                        piece.push(c);
+                    }
+                    at += c.len_utf16() as u32;
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if format != current {
+                        close(&mut out, current);
+                        open(&mut out, format);
+                        current = format;
+                        formatted |= format != plain;
+                    }
+                    for line in piece.split_inclusive('\n') {
+                        match line.strip_suffix('\n') {
+                            Some(line) => {
+                                escape_html(&mut out, line);
+                                out.push_str("<br>");
+                            }
+                            None => escape_html(&mut out, line),
+                        }
+                    }
+                }
+            });
+            close(&mut out, current);
+            (out, formatted)
+        }
+
+        // Regression test: link ending inside a surrogate pair when `range.start`
+        // also splits that surrogate pair.
+        let plain = ResolvedTextStyle::default();
+        let mut t = AttributedText::default();
+        t.push("😀a", plain);
+        t.links.push(TextLink {
+            start: 0,
+            end: 1,
+            node: 0,
+            events: EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(TextLink {
+            start: 2,
+            end: 3,
+            node: 0,
+            events: EventMask::default(),
+            focus_stop: false,
+        });
+        t.link_hrefs.push(LinkHref {
+            link: 0,
+            href: "https://surrogate.example".into(),
+        });
+        t.link_hrefs.push(LinkHref {
+            link: 1,
+            href: "https://after.example".into(),
+        });
+        for start in 0..=4u32 {
+            for end in 0..=4u32 {
+                assert_eq!(
+                    t.copied_html(start..end),
+                    reference_copied_html(&t, start..end),
+                    "surrogate range {start}..{end}"
+                );
+            }
+        }
+        assert_eq!(
+            t.copied_html(1..2),
+            (
+                "<a href=\"https://surrogate.example\">😀</a>".to_string(),
+                true
+            )
+        );
+
+        // Deterministic randomized equivalence across spans, links, attachments,
+        // hidden runs, surrogate pairs and arbitrary UTF-16 ranges.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        let alphabet = ["a", "b\n", "<&>", "😀", "🚀x", "\n"];
+        let hrefs = [
+            "https://a.example",
+            "https://b.example?q=1&x=2",
+            "https://c.example",
+        ];
+        for case in 0..500u32 {
+            let mut t = AttributedText::default();
+            let pieces = 1 + (next() % 8);
+            for _ in 0..pieces {
+                let mut style = plain;
+                if next() % 2 == 0 {
+                    style.font_weight = 700;
+                }
+                if next() % 2 == 0 {
+                    style.italic = true;
+                }
+                if next() % 5 == 0 {
+                    style = style.hide();
+                }
+                if next() % 5 == 0 {
+                    let at = t.len_utf16();
+                    let copy_choice = next() % 3;
+                    if copy_choice == 0 {
+                        t.copy_texts.push(AttachmentCopyText::new(at, "<att>\n"));
+                    } else if copy_choice == 1 {
+                        t.copy_texts.push(AttachmentCopyText::new(at, ""));
+                    }
+                    t.push_attachment(size(px(8.0), px(8.0)), style);
+                } else {
+                    let s = alphabet[(next() as usize) % alphabet.len()];
+                    t.push(s, style);
+                }
+            }
+            let len = t.len_utf16();
+            // More than are compared one by one, and fewer.
+            let link_count = next() % if case % 2 == 0 { 8 } else { 24 };
+            for idx in 0..link_count {
+                let a = next() % (len + 2);
+                let b = next() % (len + 2);
+                t.links.push(TextLink {
+                    start: a,
+                    end: b,
+                    node: 0,
+                    events: EventMask::default(),
+                    focus_stop: false,
+                });
+                if next() % 4 != 0 {
+                    t.link_hrefs.push(LinkHref {
+                        link: idx,
+                        href: hrefs[(next() as usize) % hrefs.len()].into(),
+                    });
+                    if next() % 4 == 0 {
+                        // Duplicate href entry: first must win.
+                        t.link_hrefs.push(LinkHref {
+                            link: idx,
+                            href: "https://dup.example".into(),
+                        });
+                    }
+                }
+            }
+            for _ in 0..6 {
+                let start = next() % (len + 2);
+                let end = next() % (len + 2);
+                assert_eq!(
+                    t.copied_html(start..end),
+                    reference_copied_html(&t, start..end),
+                    "case={case} range={start}..{end}"
+                );
+            }
+        }
     }
 }

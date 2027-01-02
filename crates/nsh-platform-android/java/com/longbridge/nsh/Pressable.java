@@ -61,7 +61,8 @@ final class Pressable {
         return mounter.handlesPress(id);
     }
 
-    private boolean wants(int kind) {
+    /** Whether what the touch is on listens to {@code kind}. */
+    boolean wants(int kind) {
         if (feedbackOnly) return false;
         return span ? (nodeEvents & (1L << kind)) != 0 : mounter.wants(id, kind);
     }
@@ -86,7 +87,9 @@ final class Pressable {
         }
         if (!feedbackOnly) at.track(e);
         // An input's touches are its field's: no view around hears them.
-        if (!feedbackOnly && !span && !field) longOnly.forward(e, mounter.handlesTap(id), mounter);
+        if (!feedbackOnly && !span && !field) {
+            longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), false, mounter);
+        }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downX = e.getX();

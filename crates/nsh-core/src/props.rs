@@ -354,9 +354,8 @@ pub struct Accessibility {
     /// [`Accessibility::description`], so a platform without such a
     /// relation reads it all the same.
     pub described_by: Option<crate::NodeId>,
-    /// The list's orientation (ARIA's `aria-orientation`, reported on the
-    /// web): `"horizontal"` or `"vertical"`, for a tab list or toolbar laid
-    /// out along that axis; `None` has none.
+    /// `accessibilityOrientation`: the axis a slider, a splitter, a tab list
+    /// or a toolbar runs along (ARIA's `aria-orientation`); `None` has none.
     pub orientation: Option<crate::geometry::Axis>,
 }
 
@@ -469,8 +468,13 @@ pub enum AccessibilityProp {
     /// rendered element with text.
     #[prop(js = "accessibilityDescribedBy", with = crate::js::host_values::accessibility_described_by, reset = AccessibilityProp::DescribedBy(None), ts = "ViewRef | null")]
     DescribedBy(Option<crate::element::ElementTarget>),
-    /// `aria-orientation` (web): set by a component from its own
-    /// orientation (a `Tabs`'s), never from JS.
+    /// `accessibilityOrientation`: the axis the element runs along (ARIA's
+    /// `aria-orientation`): a slider's (`role="adjustable"`), a splitter's,
+    /// a tab list's, a toolbar's. Android keeps the system's back gesture
+    /// off an enabled slider that is `"horizontal"` and off a splitter that
+    /// is `"vertical"`, so that they can be dragged from the edge of the
+    /// screen.
+    #[prop(js = "accessibilityOrientation", ts = "\"horizontal\" | \"vertical\"")]
     Orientation(Option<crate::geometry::Axis>),
 }
 
@@ -568,7 +572,8 @@ pub struct ViewProps {
     #[doc(hidden)]
     pub sheet_scroll_handoff: bool,
     /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
-    /// which takes the context menu of a link inside it on the web.
+    /// which takes the context menu of a link inside it on the web, and the
+    /// held finger from the link around it on iOS.
     #[doc(hidden)]
     pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`

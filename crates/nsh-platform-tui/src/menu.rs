@@ -583,8 +583,8 @@ impl Menus {
         // The terminal's aliases: Ctrl+N / Ctrl+P down and up, Ctrl+F /
         // Ctrl+B right and left, Ctrl+G as Escape.
         let alias = match key_scheme::terminal(stroke) {
-            Some(Action::Next) => Some(Key::Down),
-            Some(Action::Previous) => Some(Key::Up),
+            Some(Action::Next) if stroke.modifiers.ctrl => Some(Key::Down),
+            Some(Action::Previous) if stroke.modifiers.ctrl => Some(Key::Up),
             Some(Action::Right) if stroke.modifiers.ctrl => Some(Key::Right),
             Some(Action::Left) if stroke.modifiers.ctrl => Some(Key::Left),
             Some(Action::Back) => Some(Key::Escape),
@@ -1280,5 +1280,87 @@ mod tests {
         let bottom = rows.iter().rposition(|r| r.contains('╰')).unwrap();
         assert_eq!(bottom, 11, "{rows:#?}");
         assert!(rows[bottom].ends_with('╯'), "{rows:#?}");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_across_the_menu_bar_while_ctrl_n_and_p_stay_down_and_up() {
+        use super::Modifiers;
+
+        let submenu = |label: &str, items: Vec<MenuItem>| MenuItem::Submenu {
+            label: label.into(),
+            enabled: true,
+            items,
+            icon: None,
+            symbol: None,
+            subtitle: None,
+            inline: false,
+        };
+        let app_menu = vec![
+            submenu(
+                "File",
+                vec![action(1, "New", true), action(2, "Open", true)],
+            ),
+            submenu("Edit", vec![action(3, "Cut", true)]),
+            submenu("View", vec![action(4, "Zoom", true)]),
+        ];
+        let mut menus = Menus::default();
+        menus.set_application_menu(Some(&app_menu));
+        assert!(menus.toggle_bar().is_some());
+        assert_eq!(menus.bar.active, Some(0));
+        assert!(menus.levels.is_empty());
+
+        // Tab and Shift+Tab move across menu bar titles instead of acting as Down/Up.
+        menus.key("tab", Modifiers::default());
+        assert_eq!(menus.bar.active, Some(1));
+        assert!(menus.levels.is_empty());
+
+        menus.key(
+            "tab",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(menus.bar.active, Some(0));
+        assert!(menus.levels.is_empty());
+
+        // Ctrl+N still aliases Down and opens the active menu bar dropdown.
+        menus.key(
+            "n",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(menus.levels.len(), 1);
+        assert_eq!(menus.levels[0].focused, Some(0));
+
+        // Inside an open menu, Tab / Shift+Tab and Ctrl+N / Ctrl+P move through items.
+        menus.key("tab", Modifiers::default());
+        assert_eq!(menus.levels[0].focused, Some(1));
+        menus.key(
+            "tab",
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(menus.levels[0].focused, Some(0));
+        menus.key(
+            "n",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(menus.levels[0].focused, Some(1));
+        menus.key(
+            "p",
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(menus.levels[0].focused, Some(0));
     }
 }

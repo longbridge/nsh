@@ -586,7 +586,7 @@ before the quit mode acts; JS listeners run in a later commit, after the decisio
 A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
-The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing
+The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q on macOS, Ctrl+Q on Linux) quit at once while nothing
 listens to `quitRequest`. An app that asks first (unsaved changes, a running upload) listens to it with
 `Application.on("quitRequest", listener)` (Rust: `on_quit_request`), as AppKit's `applicationShouldTerminate:`: the
 Quit item, the quit key, the Dock's Quit and choosing "Install and Relaunch" in
@@ -741,7 +741,7 @@ NSH takes opened files only for an app that declares file types.
 
 On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
 names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
-share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+share), and they reach the running app. The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
@@ -1318,7 +1318,7 @@ Roles:
 
 On macOS, the first top-level menu holding a window role is the app's Window menu: macOS adds "Bring All to Front" and the open windows (by title) at its end, and keeps them up to date. The default menu bar's Window menu does the same. Other platforms have no such list.
 
-A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`).
+A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`). A `quit` item has Cmd+Q on macOS, Ctrl+Q on Linux (unless another item of the menu has that key) and no shortcut on Windows. On Windows and Linux, Alt+F4 is the system's key: it closes the window it is pressed in, and the app quits when that was the last one ([Quitting](#quitting)).
 
 Menu shortcuts come first, as in native apps: a key an item takes never reaches the focused text field or NSH's own keys. Only a binding of [`keymap`](./nsh.md#keymap) of the same keystroke comes before them, and the keys a focused `Editor`, `RichEditor` or `Terminal` uses itself (`mod+b` for bold). So give the editing shortcuts (`mod+c`, `mod+v`, `mod+x`, `mod+a`, `mod+z`) only to the edit roles, which pass them to the text field, and avoid keys without a modifier (`escape`, the arrows, letters), which would take them from text fields and from back navigation. On the GPUI backend, `when: "auto"` lets an item share a key with text fields: `delete` or `mod+z` choose the item while no field has the focus and edit the text while one has it.
 

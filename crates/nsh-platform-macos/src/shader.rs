@@ -372,6 +372,21 @@ fn host(surface: &Surface, view: &NshView, role: ShaderRole) -> NshView {
     }
 }
 
+/// The layer of the top view of what shows in `view`'s window, which its
+/// backdrop is a picture of: the host of the panel it shows in
+/// ([`crate::popup`]: an overlay's views are their root view's, but their
+/// layers are not in its tree), else its root view.
+fn backdrop_root(
+    surface: &Surface,
+    view: &NshView,
+    window: &objc2_app_kit::NSWindow,
+) -> Option<Retained<CALayer>> {
+    if let Some(host) = crate::popup::host_in(window) {
+        return host.layer();
+    }
+    crate::window::root_containing(surface, view)?.ns().layer()
+}
+
 /// Hides `host`'s children while a shader drawing them hides them
 /// ([`ShaderState::masked`]): its own, or any of the surface's screen
 /// effects and transitions, which share the root's.
@@ -557,8 +572,17 @@ pub(crate) fn hide_masked(
 
 /// The core says what `view`'s shader reads changed
 /// ([`nsh_core::MountItem::ShaderInput`]): its pictures are taken again on
-/// the next display frame.
-pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
+/// the next display frame. A backdrop in an overlay's panel holds only what
+/// shows there, which the batch leaves as it is unless the overlay is one of
+/// `changed_panels`.
+pub(crate) fn input_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    changed_panels: Option<&[nsh_core::NodeId]>,
+) {
+    let same_backdrop = changed_panels.is_some_and(|changed| {
+        crate::popup::overlay_of(view).is_some_and(|overlay| !changed.contains(&overlay))
+    });
     let marked = view.state_mut().shader.as_mut().is_some_and(|s| {
         let inputs = s
             .view
@@ -566,7 +590,9 @@ pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
             .map(|l| l.shader.inputs())
             .unwrap_or_default();
         s.stale = s.reads_children();
-        s.backdrop_stale = inputs.contains(ShaderInput::Backdrop);
+        // One due already stays so.
+        s.backdrop_stale =
+            inputs.contains(ShaderInput::Backdrop) && (!same_backdrop || s.backdrop_stale);
         s.stale || s.backdrop_stale
     });
     if marked && tick_due(view) {
@@ -901,6 +927,35 @@ fn display_tree(layer: &CALayer) {
     }
 }
 
+/// Has `layer`'s tree draw y down, as its views do, until it drops. AppKit
+/// flips a window's layers only as it first shows them: in a picture taken
+/// before (a popover's, as it opens), images would be upside down, and stay
+/// so until something else in it changed.
+struct Upright<'a>(Option<&'a CALayer>);
+
+impl<'a> Upright<'a> {
+    fn new(layer: &'a CALayer) -> Self {
+        let upright = layer.contentsAreFlipped();
+        let turned = (!upright).then_some(layer);
+        if let Some(layer) = turned {
+            Self::turn(layer);
+        }
+        Self(turned)
+    }
+
+    fn turn(layer: &CALayer) {
+        crate::surface::quiet(|| layer.setGeometryFlipped(!layer.isGeometryFlipped()));
+    }
+}
+
+impl Drop for Upright<'_> {
+    fn drop(&mut self) {
+        if let Some(layer) = self.0 {
+            Self::turn(layer);
+        }
+    }
+}
+
 /// A picture's pixels: premultiplied RGBA, its width, height and stride.
 type Pixels<'a> = (&'a [u8], u32, u32, u32);
 
@@ -926,6 +981,7 @@ fn backdrop_picture<'a>(
         over.clear();
         return None;
     }
+    let _upright = Upright::new(root);
     let at = reader.convertRect_toLayer(reader.bounds(), Some(root));
     let area = grow(at, overflow as CGFloat);
     // The layers it lists are left out anyway; [`cull`] adds after them.
@@ -1067,19 +1123,26 @@ thread_local! {
 /// what it holds or what draws over it), and what its tree draws, clipped
 /// by its ancestors that clip (a scroll view), meets the reader's box
 /// grown by `overflow` points. Unsure (no layer, no tree in common, a
-/// filter, a tree too large to look through): yes.
+/// filter, a tree too large to look through): yes. Nothing is behind what
+/// shows in another window, an overlay's panel ([`crate::popup`]) too.
 fn behind(changed: &NshView, reader: &NshView, overflow: f32) -> bool {
-    match (changed.ns().layer(), reader.ns().layer()) {
-        (Some(changed), Some(reader)) => layer_behind(&changed, &reader, overflow),
+    let layers = (changed.ns().layer(), reader.ns().layer());
+    if let (Some(changed), Some(reader)) = layers
+        && let Some(behind) = layer_behind(&changed, &reader, overflow)
+    {
+        return behind;
+    }
+    match (changed.shown_in(), reader.shown_in()) {
+        (Some(changed), Some(reader)) => changed == reader,
         _ => true,
     }
 }
 
-/// [`behind`] for the views' layers.
-fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
+/// [`behind`] for the views' layers; `None`: they have no tree in common.
+fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> Option<bool> {
     WAYS.with(|ways| {
         let Ok(mut ways) = ways.try_borrow_mut() else {
-            return true;
+            return Some(true);
         };
         let (from, to) = &mut *ways;
         way_up(changed, from);
@@ -1090,9 +1153,9 @@ fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
             |a, b| same(a, b),
             |p, a, b| stacks_before(p, a, b),
         ) {
-            None => true,
-            Some(false) => false,
-            Some(true) => meets_reader(&from[..], reader, overflow),
+            None => None,
+            Some(false) => Some(false),
+            Some(true) => Some(meets_reader(&from[..], reader, overflow)),
         };
         from.clear();
         to.clear();
@@ -1295,6 +1358,7 @@ impl Canvas {
         origin: (f64, f64),
         draw: impl FnOnce(&objc2_core_graphics::CGContext),
     ) -> Pixels<'_> {
+        let _upright = Upright::new(layer);
         display_tree(layer);
         self.draw(origin, draw)
     }
@@ -1363,9 +1427,9 @@ fn take_pictures(surface: &Surface, view: &NshView, renderer: &Renderer, now: In
         return;
     }
     let host = host(surface, view, role);
-    if host.ns().window().is_none() {
+    let Some(window) = host.ns().window() else {
         return;
-    }
+    };
     let scale = crate::view::backing_scale_of(host.ns());
     let size = host.state().frame.size;
     // The canvases leave the state while they draw (rendering lays out
@@ -1394,8 +1458,8 @@ fn take_pictures(surface: &Surface, view: &NshView, renderer: &Renderer, now: In
         pictures.push((input, p));
     }
     if backdrop
-        && let Some(root) = crate::window::root_containing(surface, view)
-        && let (Some(root), Some(layer)) = (root.ns().layer(), view.ns().layer())
+        && let (Some(root), Some(layer)) =
+            (backdrop_root(surface, view, &window), view.ns().layer())
         && let Some(picture) = picture_size(size, overflow, scale)
         && let Some(backdrop) = Canvas::of(&mut backdrop_canvas, picture)
         && let Some(pixels) = backdrop_picture(backdrop, &root, &layer, overflow, &mut over)
@@ -1491,14 +1555,12 @@ fn share_backdrops(
             }
             (shader.view.overflow().0, state.frame.size)
         };
-        if view.ns().window().is_none() {
-            continue;
-        }
-        let scale = crate::view::backing_scale_of(view.ns());
-        let Some(root) = crate::window::root_containing(surface, view) else {
+        let Some(window) = view.ns().window() else {
             continue;
         };
-        let (Some(root), Some(layer)) = (root.ns().layer(), view.ns().layer()) else {
+        let scale = crate::view::backing_scale_of(view.ns());
+        let (Some(root), Some(layer)) = (backdrop_root(surface, view, &window), view.ns().layer())
+        else {
             continue;
         };
         // A picture the renderer's limit scales down is taken on its own.
@@ -1508,10 +1570,8 @@ fn share_backdrops(
         if s != scale {
             continue;
         }
-        let area = grow(
-            layer.convertRect_toLayer(layer.bounds(), Some(&root)),
-            overflow as CGFloat,
-        );
+        let at = layer.convertRect_toLayer(layer.bounds(), Some(&root));
+        let area = grow(at, overflow as CGFloat);
         if !finite(area) {
             continue;
         }
@@ -1587,6 +1647,7 @@ fn shared_picture<'a>(
     union: CGRect,
     hide: &mut Layers,
 ) -> Pixels<'a> {
+    let _upright = Upright::new(root);
     let listed = hide.len();
     cull(root, union, hide, listed);
     let pixels = canvas.draw((union.origin.x, union.origin.y), |context| {
@@ -2143,6 +2204,7 @@ fn frame(surface: &Rc<Surface>) {
     }
     // Before anything is borrowed, as AppKit calls views back.
     draw_editors(surface);
+    display_new_panels(surface);
     let Ok(mounter) = surface.mounter.try_borrow() else {
         return;
     };
@@ -2191,6 +2253,45 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Displays the overlays' panels ([`crate::popup`]) whose layers do not hold
+/// a reader due its backdrop yet. AppKit puts a new view's layer in its
+/// window's as it displays the window, and a panel that just opened can get
+/// its first pass before that: its picture would be empty, and stay so.
+fn display_new_panels(surface: &Surface) {
+    if !crate::popup::any_open() {
+        return;
+    }
+    let due = |view: &&NshView| {
+        let state = view.state();
+        state.shader.as_ref().is_some_and(|s| s.backdrop_stale)
+    };
+    // AppKit calls views back.
+    let due: Vec<NshView> = (surface.shaders.views.borrow().iter())
+        .filter(due)
+        .cloned()
+        .collect();
+    for view in due {
+        if let Some(window) = view.ns().window()
+            && let Some(host) = crate::popup::host_in(&window)
+            && !(host.layer()).is_some_and(|root| holds(&root, &view))
+        {
+            window.displayIfNeeded();
+        }
+    }
+}
+
+/// Whether `view`'s layer is in `root`'s tree.
+fn holds(root: &CALayer, view: &NshView) -> bool {
+    let mut at = view.ns().layer();
+    while let Some(layer) = at {
+        if same(&layer, root) {
+            return true;
+        }
+        at = layer.superlayer();
+    }
+    false
 }
 
 /// Whether screen shader `view` is due a picture of a root whose new
@@ -2990,6 +3091,11 @@ mod tests {
         layer
     }
 
+    /// Whether `changed` may be behind `reader`; unsure: yes.
+    fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
+        super::layer_behind(changed, reader, overflow).unwrap_or(true)
+    }
+
     #[test]
     fn a_backdrop_is_marked_only_by_what_draws_under_it_where_it_reads() {
         crate::surface::quiet(|| {
@@ -3532,6 +3638,51 @@ mod tests {
             .0
             .to_vec();
         assert_eq!(pixels[..4], [255, 0, 0, 255], "the frame is in the picture");
+    }
+
+    /// AppKit flips the tree of a window's layers as it first shows it, and
+    /// a picture may be taken before (a popover's, as it opens).
+    #[test]
+    fn a_picture_draws_an_image_upright_before_appkit_flips_the_tree() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let (red, blue) = (RED.repeat(10), BLUE.repeat(10));
+        let rows = (0..10).map(|y| if y < 5 { &red[..] } else { &blue[..] });
+        let image = rgba_image(10, 10, rows).unwrap();
+        let size = nsh_core::Size::new(nsh_core::Points(10.0), nsh_core::Points(10.0));
+        for flipped in [false, true] {
+            let window = sublayer(None, (0.0, 0.0, 10.0, 10.0));
+            window.setGeometryFlipped(flipped);
+            let root = sublayer(Some(&window), (0.0, 0.0, 10.0, 10.0));
+            let shown = sublayer(Some(&root), (0.0, 0.0, 10.0, 10.0));
+            // SAFETY: a CGImage is a valid `contents` object.
+            unsafe { shown.setContents(Some(&crate::decor::image_object(&image))) };
+            let reader = sublayer(Some(&root), (0.0, 5.0, 10.0, 5.0));
+            let ends = |(pixels, ..): Pixels| -> [[u8; 4]; 2] {
+                [
+                    pixels[..4].try_into().unwrap(),
+                    pixels[pixels.len() - 4..].try_into().unwrap(),
+                ]
+            };
+            let picture = picture_size(size, 0.0, 1.0).unwrap();
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture).unwrap();
+            let content = canvas.render(&root, (0.0, 0.0), |context| root.renderInContext(context));
+            assert_eq!(ends(content), [RED, BLUE], "content, flipped {flipped}");
+            // The reader is over the lower half.
+            let half = nsh_core::Size::new(nsh_core::Points(10.0), nsh_core::Points(5.0));
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(half, 0.0, 1.0).unwrap()).unwrap();
+            let backdrop = backdrop_picture(canvas, &root, &reader, 0.0, &mut Vec::new()).unwrap();
+            assert_eq!(ends(backdrop), [BLUE, BLUE], "backdrop, flipped {flipped}");
+            // And as readers that share a picture take it.
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(half, 0.0, 1.0).unwrap()).unwrap();
+            let lower = CGRect::new(CGPoint::new(0.0, 5.0), CGSize::new(10.0, 5.0));
+            let shared = shared_picture(canvas, &root, lower, &mut vec![reader.clone()]);
+            assert_eq!(ends(shared), [BLUE, BLUE], "shared, flipped {flipped}");
+            assert_eq!(root.contentsAreFlipped(), flipped, "as it was");
+        }
     }
 
     #[test]

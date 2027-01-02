@@ -85,8 +85,10 @@
   (each line's characters spread evenly over its width). The headless engine hit-tests whole characters, 0.55 em
   each (and each attachment's own width), on its one line. CoreText retains original offsets for the visible suffix of head / middle
   truncations and omits the ellipsis from range boxes; mixed-direction ranges split by visual run on both Apple
-  backends. Web hit testing measures cluster rectangles in the complete drawn DOM run on first use, keeps both
-  edges at bidi boundaries and caches them with the layout. Linux selection drawing reuses its rectangle buffer.
+  backends. There, selections, backgrounds, decoration lines and focus rings all go from caret to caret, so the space
+  CoreText adds beside CJK is inside them. Web hit testing measures cluster rectangles in the complete drawn DOM run
+  on first use, keeps both edges at bidi boundaries and caches them with the layout. Linux selection drawing reuses
+  its rectangle buffer.
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
@@ -281,7 +283,9 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). In a link with a menu a held finger selects
+  nothing (`Mounter.inLinkMenu`): the text hands its touch to the closest view around it that listens to presses, which
+  is the link or a view that the app draws in it. The items' Ctrl+C and Ctrl+A work for
   areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
   key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
   toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
@@ -348,7 +352,11 @@
   link a hyperlink take it: the web draws the link's characters as an `a` (`docs/dev/web.md` "Links of text").
   iOS finds the link a finger holds by it, for the menu of a `TextView`'s links (`linkMenus`): one interaction on the
   root view opens the menu of a link that listens to `EventKind::Menu`, and `ContextMenu`'s native component, made while
-  the link is held, has the items.
+  the link is held, has the items. Something in the link, closer to the finger, can have the hold instead (an app's
+  view of `renderImage`): a view that listens to long presses, or a `ContextMenu`. UIKit asks at once, so the press
+  recognizer of the view knows of the finger it waits for (a pointer's secondary click is none), and a menu the app
+  draws marks its trigger there (`ViewProps::context_menu_trigger`). Either way a finger held in such a link selects no
+  text (`in_link_menu`).
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.

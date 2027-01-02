@@ -7,7 +7,10 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
+use nsh_base::rich_editor::{
+    extensions::suggestion::{SUGGESTION_KEY, SuggestionOptions, set_suggestion_open, suggestion},
+    state::{TextSelection, TransactionOrigin},
+};
 
 use super::*;
 
@@ -15,15 +18,15 @@ fn tree(s: &str) -> String {
     format!("Tree {s}")
 }
 
-fn text_doc(content: Value) -> Value {
+pub(super) fn text_doc(content: Value) -> Value {
     json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]})
 }
 
-fn bold(t: &str) -> Value {
+pub(super) fn bold(t: &str) -> Value {
     json!({"type": "text", "text": t, "marks": [{"type": "bold"}]})
 }
 
-fn plain(t: &str) -> Value {
+pub(super) fn plain(t: &str) -> Value {
     json!({"type": "text", "text": t})
 }
 
@@ -533,6 +536,8 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
         let caret = app.screen().layout("id:rich-editor-caret").unwrap();
         caret.expect("a caret").bounds.origin
     };
+    // Inside the editor, where the others stand across their letter's edge:
+    // up to half a caret (a point here) further right.
     let start = caret_x(&mut app, "the caret at the second line's start", |x| {
         x < px(100.0)
     });
@@ -541,7 +546,7 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
     compose(&mut app, true, "i");
     see(&mut app, &format!("{}iW", "a".repeat(26)));
     caret_x(&mut app, "the caret after the composed i", |x| {
-        (x - start - px(27.0 * 20.0)).0.abs() < 0.5
+        (x - start - px(27.0 * 20.0)).0.abs() < 1.5
     });
     assert_eq!(caret(&app).y, second_line - px(20.0));
 
@@ -549,7 +554,7 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
     compose(&mut app, true, "iiiii");
     see(&mut app, &format!("{}iiiiiW", "a".repeat(26)));
     caret_x(&mut app, "the caret after the wrapped composition", |x| {
-        (x - start - px(20.0)).0.abs() < 0.5
+        (x - start - px(20.0)).0.abs() < 1.5
     });
     assert_eq!(caret(&app).y, second_line);
 
@@ -1531,6 +1536,69 @@ fn a_code_blocks_text_is_typed_as_is() {
     assert_eq!(asks(&mut app, &seen), (true, AutoCapitalize::Sentences));
 }
 
+/// [`Corrected`] of `session` on iOS with the focus in it, and whether a press
+/// has its last word corrected first, once the editor has settled.
+fn start_pressed(session: &EditorSession) -> (Headless, impl Fn(&mut Headless) -> bool + use<>) {
+    let shown = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Corrected>(move || {
+            CorrectedProps {
+                session: Some(shown.clone()),
+                auto_correct: Some(true),
+                auto_capitalize: None,
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let corrects = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = corrects.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Input { config, .. } = item {
+                *seen.lock().unwrap() = Some(config.correct_on_press);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    focus(&mut app);
+    (app, move |app| {
+        app.wait(Duration::from_millis(50)).unwrap();
+        corrects.lock().unwrap().expect("the sink is configured")
+    })
+}
+
+/// While the app's list for a suggestion shows, a press has no word corrected
+/// first: it may choose from the list, which the corrected word would filter.
+#[test]
+fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
+    let session = session(text_doc(json!([plain("Hi ")])));
+    let (mut app, corrects) = start_pressed(&session);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert!(corrects(&mut app));
+    // The plugin comes to an editor that shows already.
+    let mut plugins = session.state().plugins().to_vec();
+    plugins.push(suggestion(SuggestionOptions::default()));
+    session.update_state(session.state().reconfigure(plugins).unwrap());
+    sink_text(&mut app, "Hi @an");
+    see(&mut app, "Sel 7-7");
+    assert!(!corrects(&mut app));
+    // The app has nothing to show for it.
+    assert!(session.run(&set_suggestion_open(SUGGESTION_KEY, false)));
+    assert!(corrects(&mut app));
+    sink_text(&mut app, "Hi @ann");
+    see(&mut app, "Sel 8-8");
+    assert!(!corrects(&mut app));
+    // The editor shows in another view with the list open.
+    let (mut again, corrects_again) = start_pressed(&session);
+    assert!(!corrects_again(&mut again));
+    sink_text(&mut app, "Hi @ann ");
+    see(&mut app, "Sel 9-9");
+    assert!(corrects(&mut app), "the suggestion ended");
+}
+
 /// A word the keyboard corrects whole keeps its marks: a bold word stays
 /// bold, after other text and at its textblock's start. Replayed as
 /// Backspaces and typing, the correction would take the marks of the text
@@ -1553,6 +1621,20 @@ fn a_corrected_word_keeps_its_marks() {
     see(&mut app, &tree(r#"doc(paragraph("x ", bold("the")))"#));
     see(&mut app, "Sel 6-6");
 
+    // The new word ends with the whole old one.
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("ello")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 7-7");
+    sink_correct(&mut app, 2, 6, "hello", "x hello");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("hello")))"#));
+    see(&mut app, "Sel 8-8");
+
     let (mut app, _) = start_corrected(text_doc(json!([bold("i")])), Os::Ios, Some(true), None);
     focus(&mut app);
     keys(&mut app, &["end"]);
@@ -1560,6 +1642,78 @@ fn a_corrected_word_keeps_its_marks() {
     sink_correct(&mut app, 0, 1, "I", "I");
     see(&mut app, &tree(r#"doc(paragraph(bold("I")))"#));
     see(&mut app, "Sel 2-2");
+}
+
+/// A correction further back than the caret leaves what stands between the
+/// two as it is, with its marks, and the caret where it was. UIKit makes one
+/// as a tap moves the caret along the line, in the text the sink is set to
+/// for the new caret. Only UIKit says what it replaces.
+#[test]
+fn a_correction_keeps_the_marks_after_the_word() {
+    for os in [Os::Ios, Os::Android] {
+        let (mut app, _) = start_corrected(
+            text_doc(json!([plain("x helllo "), bold("now"), plain(" and")])),
+            os,
+            Some(true),
+            None,
+        );
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 17-17");
+        assert_eq!(sink(&app).as_deref(), Some("x helllo now and"), "{os:?}");
+        if os == Os::Ios {
+            sink_replacing(&mut app, 2, 8, "hello");
+        }
+        sink_text(&mut app, "x hello now and");
+        see(
+            &mut app,
+            &tree(r#"doc(paragraph("x hello ", bold("now"), " and"))"#),
+        );
+        see(&mut app, "Sel 16-16");
+    }
+}
+
+/// A letter a correction adds at a word's end has the word's marks, not
+/// those of what stands after the word, and a mention there stays one.
+#[test]
+fn a_letter_a_correction_adds_has_the_words_marks() {
+    let mention = json!({"type": "mention", "attrs": {"id": "a", "label": "Ann"}});
+    let content = json!([bold("wil"), plain(" now "), bold("yo"), mention]);
+    for os in [Os::Ios, Os::Android] {
+        let (mut app, _) = start_corrected(text_doc(content.clone()), os, Some(true), None);
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 12-12");
+        assert_eq!(sink(&app).as_deref(), Some("wil now yo\u{fffc}"), "{os:?}");
+        let mut correct = |range: (u32, u32), word, text| {
+            if os == Os::Ios {
+                sink_replacing(&mut app, range.0, range.1, word);
+            }
+            sink_text(&mut app, text);
+        };
+        correct((8, 10), "you", "wil now you\u{fffc}");
+        correct((0, 3), "will", "will now you\u{fffc}");
+        see(
+            &mut app,
+            &tree(r#"doc(paragraph(bold("will"), " now ", bold("you"), mention))"#),
+        );
+        see(&mut app, "Sel 14-14");
+    }
+}
+
+/// The period two spaces make after a list's number is typed, not a letter
+/// of the word before: with the space it makes the list.
+#[test]
+fn two_spaces_after_a_number_make_a_list() {
+    let (mut app, _) = start_corrected(paragraphs(&["1 "]), Os::Ios, Some(true), None);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    sink_correct(&mut app, 1, 2, ". ", "1. ");
+    see(
+        &mut app,
+        &tree("doc(orderedList(listItem(paragraph)), paragraph)"),
+    );
 }
 
 /// A textblock's first word corrected whole ("hte" to "the") is replaced,

@@ -513,6 +513,28 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+test("a field takes the number of each value it applies, and drops one from before an edit", () => {
+  const { player } = fakePlayer();
+  const field = { _count: 2, value: "one", removeAttribute() {} };
+  player.view = () => ({ _field: field, _id: 1, _events: new Set() });
+  globalThis.document = { activeElement: null };
+  try {
+    const value = (serial, edits) => (serial << 24) | edits;
+    player.op_iv(["iv", 1, "", value(1, 2)]);
+    assert.deepEqual([field.value, field._count], ["", value(1, 2)]);
+    // One it shows already as well.
+    player.op_iv(["iv", 1, "", value(2, 2)]);
+    assert.equal(field._count, value(2, 2));
+    // The user typed: a value from before that is stale, whatever its number.
+    field.value = "t";
+    field._count++;
+    player.op_iv(["iv", 1, "x", value(3, 2)]);
+    assert.deepEqual([field.value, field._count], ["t", value(2, 3)]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("an app replacing a field's text keeps the caret where the user types", () => {
   const { player, sent } = fakePlayer();
   const ranges = [];
@@ -1819,6 +1841,158 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   player.op_gpu(["gpu", 2, false]);
   assert.equal(removed, 2);
   assert.equal(disconnected, 4);
+});
+
+test("stopping the app pauses videos, clears progress timers, and drops leftPlaying", (t) => {
+  const { document, setInterval, clearInterval, cancelAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, setInterval, clearInterval, cancelAnimationFrame }));
+  globalThis.cancelAnimationFrame = () => {};
+  const intervals = new Set();
+  let nextInterval = 1;
+  globalThis.setInterval = () => {
+    const id = nextInterval++;
+    intervals.add(id);
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  let paused = 0, loaded = 0;
+  globalThis.document = {
+    createElement: (tag) => {
+      const el = fakeElement(tag);
+      if (tag === "video") {
+        el.pause = () => { paused++; };
+        el.load = () => { loaded++; };
+      }
+      return el;
+    },
+  };
+  const { player, sent } = fakePlayer();
+  player.views = new Map();
+  player.op_c(["c", 2, "video"]);
+  const el = player.views.get(2);
+  const video = el._video;
+  el._events.add("onProgress");
+  el._paused = false;
+  video.isConnected = false;
+  video.setAttribute("src", "https://example.com/clip.mp4");
+  el._progressTimer = globalThis.setInterval(() => {}, 250);
+  (player.leftPlaying ??= new Set()).add(el);
+  assert.equal(intervals.size, 1);
+  assert.equal(player.videoViews?.has(el), true);
+
+  player.stop();
+  assert.equal(intervals.size, 0, "progress interval cleared on stop");
+  assert.equal(el._progressTimer, 0);
+  assert.equal(el._video, null);
+  assert.equal(paused, 1, "video paused on stop");
+  assert.equal(video.getAttribute("src"), null, "video src attribute removed on stop");
+  assert.equal(loaded, 1, "video load() called to release media buffer");
+  assert.equal(player.videoViews?.size, 0);
+  assert.equal(player.leftPlaying?.size, 0);
+
+  // A queued async `pause` / `playing` event firing after stop() must not emit
+  // stale events, restart intervals, or re-add the dropped video to leftPlaying.
+  for (const [type, fn] of video.listeners) {
+    if (type === "pause" || type === "playing") fn();
+  }
+  assert.equal(events(sent).length, 0);
+  assert.equal(intervals.size, 0);
+  assert.equal(player.leftPlaying?.size, 0);
+
+  // Calling stop() twice is idempotent.
+  player.stop();
+  assert.equal(paused, 1);
+});
+
+test("stop() disposes audio players, audio context, and page-leave listeners, and closed players ignore late playing events", (t) => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const intervals = new Map();
+  let nextInterval = 1;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextInterval++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  const winListeners = [];
+  let ctxClosed = 0;
+  class FakeAudioContext {
+    constructor() {
+      this.state = "suspended";
+      this.listeners = [];
+    }
+    addEventListener(type, fn) { this.listeners.push([type, fn]); }
+    close() { ctxClosed += 1; this.state = "closed"; return Promise.resolve(); }
+  }
+  globalThis.window = {
+    AudioContext: FakeAudioContext,
+    addEventListener(type, fn, opts) { winListeners.push([type, fn, Boolean(opts?.capture)]); },
+    removeEventListener(type, fn, opts) {
+      const idx = winListeners.findIndex(([t2, f2, c2]) => t2 === type && f2 === fn && c2 === Boolean(opts?.capture));
+      if (idx >= 0) winListeners.splice(idx, 1);
+    },
+  };
+  let audioEl = null;
+  let paused = 0;
+  let loaded = 0;
+  globalThis.Audio = class FakeAudio {
+    constructor() {
+      this.listeners = [];
+      this.attrs = new Map();
+      this.currentTime = 0;
+      this.duration = 10;
+      this.ended = false;
+      this.paused = false;
+      audioEl = this;
+    }
+    set src(v) { this.attrs.set("src", v); }
+    get src() { return this.attrs.get("src") ?? ""; }
+    getAttribute(name) { return this.attrs.get(name) ?? null; }
+    removeAttribute(name) { this.attrs.delete(name); }
+    addEventListener(type, fn) { this.listeners.push([type, fn]); }
+    pause() { paused += 1; this.paused = true; }
+    load() { loaded += 1; }
+  };
+  t.after(() => {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+  });
+
+  const { player, sent } = fakePlayer();
+  player.audioContext();
+  player.askBeforeLeaving(true);
+  player.watchPageEnd(true);
+  player.playerOpen(1, "https://example.com/song.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerPreload(1);
+  // Start progress timer via playing event.
+  for (const [type, fn] of audioEl.listeners) if (type === "playing") fn();
+  assert.equal(intervals.size, 1);
+  assert.equal(winListeners.some(([type]) => type === "beforeunload"), true);
+  assert.equal(winListeners.some(([type]) => type === "pagehide"), true);
+
+  player.stop();
+  assert.equal(intervals.size, 0, "audio progress interval cleared on stop");
+  assert.equal(paused, 1, "HTMLAudio paused on stop");
+  assert.equal(loaded, 1, "HTMLAudio load() called on stop");
+  assert.equal(audioEl.getAttribute("src"), null);
+  assert.equal(ctxClosed, 1, "AudioContext closed on stop");
+  assert.equal(player.audio, null);
+  assert.equal(winListeners.length, 0, "beforeunload, pagehide, and audio-unlock listeners removed on stop");
+
+  // Queued async `playing` event firing after close/stop must not leak a new interval or emit events.
+  const sentBefore = events(sent).length;
+  for (const [type, fn] of audioEl.listeners) if (type === "playing" || type === "pause" || type === "ended") fn();
+  assert.equal(intervals.size, 0, "closed player must not restart progress interval on late playing");
+  assert.equal(events(sent).length, sentBefore);
 });
 
 test("events sent after the app stopped wait for the next app", () => {
@@ -5276,7 +5450,7 @@ test("one failed GPU load notifies the runtime once and a replacement renderer c
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
   player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
   let failures = 0;
-  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  player.wasm = { memory: {}, nsh_gpu_load_failed() { failures++; } };
   const canvas = {};
   player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
   player.op_gpu(["gpu", 2, true]);
@@ -5655,6 +5829,70 @@ test("a page's or a dialog's shader deletes its pictures' textures when its chan
   assert.deepEqual(overlay._shader.textures, [null, null, null, null]);
 });
 
+test("stopping the player tears down active screen and nav shaders and cancels their timers", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player, el } = shaderPlayer();
+  const deleted = [];
+  let removedCanvas = false;
+  let observerDisconnected = 0;
+  let stillDropped = false;
+  player._shaderGl = { deleteTexture: (tex) => deleted.push(tex) };
+  player.dropStillPictures = () => { stillDropped = true; };
+
+  withCanvases(() => player.op_sh(["sh", 2, shaderLayer(3)]));
+  assert.equal(player.screenShader, el);
+  assert.ok(player.root.classList.contains("nsh-fx"));
+  el._shader.textures = ["screen-tex", null, null, null];
+  el._shaderCanvas = { remove: () => { removedCanvas = true; } };
+  el._shaderObserver = { disconnect: () => { observerDisconnected++; } };
+  el._contentObserver = { disconnect: () => { observerDisconnected++; } };
+  el._contentMark = () => {};
+  const removedListeners = [];
+  player.root.removeEventListener = (type, fn, capture) => removedListeners.push([type, fn, capture]);
+  player.stillPicturesTimer = setTimeout(() => player.dropStillPictures(), 500);
+  player.shaderFrameQueued = true;
+
+  let navDoneCalled = false;
+  let navRemoved = false;
+  const navRunning = { done: () => { navDoneCalled = true; } };
+  const navOverlay = {
+    parentNode: player.root,
+    remove: () => { navRemoved = true; },
+    _shader: {
+      nav: true,
+      running: navRunning,
+      textures: [null, null, "nav-from", "nav-to"],
+      timer: 0,
+    },
+  };
+  navOverlay._shader.timer = setTimeout(() => {
+    if (navOverlay._shader?.running === navRunning) player.endTransition(navOverlay);
+  }, 400);
+  player.root._navOverlay = navOverlay;
+  player.shaderViews.add(navOverlay);
+
+  player.stop();
+
+  assert.equal(player.shaderViews.size, 0);
+  assert.equal(player.screenShader, null);
+  assert.ok(!player.root.classList.contains("nsh-fx"));
+  assert.equal(removedCanvas, true);
+  assert.equal(observerDisconnected, 2);
+  assert.equal(el._shader, null);
+  assert.equal(el._contentMark, null);
+  assert.equal(removedListeners.length, 2);
+  assert.equal(navRemoved, true);
+  assert.equal(navOverlay._shader, null);
+  assert.equal(player.root._navOverlay, null);
+  assert.equal(player.shaderFrameQueued, false);
+  assert.equal(player.stillPicturesTimer, null);
+  assert.deepEqual(deleted, ["screen-tex", "nav-from", "nav-to"]);
+
+  t.mock.timers.tick(1000);
+  assert.equal(navDoneCalled, false, "cancelled nav shader timer does not fire after stop");
+  assert.equal(stillDropped, false, "cancelled still-pictures timer does not fire after stop");
+});
+
 test("a transition deletes its from and to textures when it ends, and keeps its others", () => {
   const { player, el } = shaderPlayer();
   const deleted = [];
@@ -5817,6 +6055,58 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
     assert.deepEqual(names(), ["onShow"]);
     timers();
     assert.deepEqual(names(), ["onShow", "onDismiss"]);
+  });
+});
+
+test("re-presenting a leaving dialog cancels its pending dismiss timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // Dismiss, then present again before the 350ms dismiss timer fires.
+    player.dismiss(dialog);
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.equal(removed, 0, "stale dismiss timer does not remove the re-presented dialog");
+    assert.deepEqual(names(), ["onShow", "onShow"], "stale dismiss timer does not emit onDismiss");
+  });
+});
+
+test("a second dismissal after re-presenting does not finish early on the first timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // First dismissal (e.g. hideHosted with reported = true) schedules a timer.
+    player.dismiss(dialog, true);
+    const firstDismissTimer = dialog._dismissTimer;
+    assert.ok(firstDismissTimer, "first dismiss scheduled a timer");
+
+    // Host returns and re-presents the modal, cancelling the first dismiss timer.
+    player.present(dialog);
+    assert.equal(dialog._dismissTimer, 0, "re-presenting cleared the first dismiss timer");
+    frame();
+    frame();
+
+    // Dismiss again: only the new timer runs, removing once and emitting one onDismiss.
+    player.dismiss(dialog);
+    assert.ok(dialog._dismissTimer && dialog._dismissTimer !== firstDismissTimer);
+    assert.equal(removed, 0);
+    timers();
+    assert.equal(removed, 1);
+    assert.deepEqual(names(), ["onShow", "onShow", "onDismiss"]);
   });
 });
 

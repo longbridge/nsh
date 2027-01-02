@@ -19,16 +19,20 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
-        clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
-        ends_paragraph, fallback_system_font, fallback_ui_font, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, line_ends_at_break, line_ends_paragraph, line_metrics,
+        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, RunSpans, TruncationGrowthCache,
+        background_boxes, background_key, clamped_last_line, decoration_key, ellipsis_key,
+        ellipsis_reaching_past, ellipsis_token, ends_paragraph, fallback_system_font,
+        fallback_ui_font, fixed_line_tops, flush_factor, is_near_natural_line_height,
+        left_to_right_extent, line_ends_at_break, line_ends_paragraph, line_metrics,
         line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
-        run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
-        stroke_decoration, stroke_underline, strut_baseline, styled_face, trailing_whitespace,
-        trimmed_line_width, truncated_line_growth, truncated_rest, underline_key,
+        run_visual_span, segment_content_end, slant_fallbacks, space_before_run, starts_rtl,
+        strikethrough_key, stroke_decoration, stroke_underline, strut_baseline, styled_face,
+        trailing_whitespace, trimmed_line_width, truncated_line_growth, truncated_rest,
+        underline_key,
     },
     generations::Generations,
+    long_line::LongLine,
+    text_shadow::{glyph_clip, glyph_rise, in_text_space, shadowed_box},
 };
 use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_app_kit::{
@@ -38,7 +42,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{
     CFArray, CFAttributedString, CFBoolean, CFDictionary, CFIndex, CFMutableAttributedString,
-    CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint, CGRect, CGSize,
+    CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGAffineTransform, CGFloat, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{
@@ -55,6 +60,7 @@ use objc2_core_text::{
 use objc2_quartz_core::CAShapeLayer;
 
 mod ascii;
+mod blur;
 mod raster;
 
 #[cfg(test)]
@@ -461,7 +467,9 @@ pub(super) struct CorePrepared {
     /// Held while the framesetter works: the engine may measure a text at
     /// a new width while the main thread lays it out at the old one
     /// ([`CoreTextLayout`]), and a framesetter is not documented safe for
-    /// that. Uncontended but for that text, for the time of one layout.
+    /// that. Uncontended but for that text, for the time of one layout. A
+    /// long line goes on using its typesetter ([`LongLine`]), under this as
+    /// well for as long as the text is kept.
     /// It keeps the frame the last measure typeset, which laying the text
     /// out in the box it measured takes instead of typesetting it again,
     /// along with any cached truncation growth.
@@ -591,6 +599,8 @@ pub(crate) struct LaidLine {
     pub(crate) break_len: CFIndex,
     /// End of the source a truncated line can display, including its suffix.
     hit_end: CFIndex,
+    /// Answers for `line` where its carets are when it is long.
+    long: Option<LongLine<Typesetting>>,
 }
 
 /// A text's final layout, made when first read: drawing it, or anything
@@ -603,8 +613,9 @@ pub(crate) struct CoreTextLayout {
     /// What typesets the lines, until they are made: the framesetter,
     /// string and measuring frame it shares with the core's [`Prepared`].
     /// Taken then, so that a layout the core and views keep holds only its
-    /// lines: the core releases its [`Prepared`] once a text is laid out,
-    /// which frees the typesetting only once this lets it go too.
+    /// lines (and what typeset a single long one): the core releases its
+    /// [`Prepared`] once a text is laid out, which frees the typesetting only
+    /// once this lets it go too.
     source: std::sync::Mutex<Option<Prepared>>,
     line_height: CGFloat,
     size: Size<Points>,
@@ -1771,10 +1782,7 @@ fn paragraph_start_x(line: &CTLine, paragraph: Range<CFIndex>, rtl: bool) -> Opt
         let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
         // SAFETY: a valid run.
         let (range, glyphs) = unsafe { (run.string_range(), run.glyph_count()) };
-        if glyphs <= 0
-            || range.location >= paragraph.end
-            || range.location + range.length <= paragraph.start
-        {
+        if glyphs <= 0 {
             continue;
         }
         let mut origin = CGPoint::new(0.0, 0.0);
@@ -1795,7 +1803,12 @@ fn paragraph_start_x(line: &CTLine, paragraph: Range<CFIndex>, rtl: bool) -> Opt
                 std::ptr::null_mut(),
             )
         };
-        let (left, right) = (origin.x, origin.x + width);
+        if range.location >= paragraph.end || range.location + range.length <= paragraph.start {
+            continue;
+        }
+        // SAFETY: a run of the line's, which has a glyph.
+        let left = origin.x - unsafe { space_before_run(&runs, i, origin.x, width) };
+        let right = left + width;
         edges = Some(edges.map_or((left, right), |(l, r)| (l.min(left), r.max(right))));
     }
     edges.map(|(left, right)| if rtl { right } else { left })
@@ -2289,7 +2302,12 @@ impl TextEngine for CoreTextEngine {
         {
             return size.width;
         }
-        Points(prepared.as_core().advance_width() as f32)
+        let prepared = prepared.as_core();
+        let _typesetting = prepared
+            .typesetting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Points(prepared.advance_width() as f32)
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -2632,6 +2650,13 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
                     range,
                     break_len: break_len(attributed, range),
                     hit_end: range.location + range.length,
+                    long: LongLine::new(
+                        attributed,
+                        || prepared.typesetter(),
+                        &prepared.typesetting,
+                        range,
+                        prepared.writing_direction,
+                    ),
                 }
             })
             .collect::<Vec<_>>()
@@ -2681,6 +2706,7 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
             }
             placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
+            last.long = None;
             last.hit_end = prepared.length;
             last.break_len = 0;
         }
@@ -3049,13 +3075,19 @@ pub(crate) fn damage(
     let Some(laid) = layout.downcast::<CoreTextLayout>() else {
         return Damage::All;
     };
-    recolored_damage(
-        &drawn.text,
-        text,
-        laid,
-        content,
-        view.view_frame().size.width,
-    )
+    let size = view.view_frame().size;
+    let mut damage = recolored_damage(&drawn.text, text, laid, content, size.width);
+    // A shadow falls past the view's sides.
+    if text.shadow.is_some()
+        && let Damage::Rect(rect) = &mut damage
+    {
+        let clips = state.clips();
+        let plain = plain_size(drawn, size, clips);
+        let all = drawn_box(text, layout, content, plain, clips);
+        rect.origin.x = Points(all.origin.x as f32);
+        rect.size.width = Points(all.size.width as f32);
+    }
+    damage
 }
 
 /// The lines `new` draws otherwise than `old` in `layout` ([`damage`]),
@@ -3155,9 +3187,12 @@ pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
     const AA: f32 = 2.0;
     let mut max_font = 0.0_f32;
     let mut below = AA;
+    // How far glyphs stand past a line shorter than their font.
+    let mut rise = 0.0_f32;
     for span in &text.spans {
         let style = &span.style;
         max_font = max_font.max(style.font_size.0);
+        rise = rise.max(glyph_rise(style));
         if style.decoration.underline || style.decoration.line_through {
             let thickness = style
                 .decoration_thickness
@@ -3172,6 +3207,9 @@ pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
         let blur = shadow.radius.0.max(0.0) * 3.0;
         right += blur + shadow.offset_x.0.max(0.0);
         below += blur + shadow.offset_y.0.max(0.0);
+        // No less than its layer has room for (`shadowed_box`).
+        let radius = shadow.radius.0.max(0.0) + 1.0;
+        below = below.max(rise + radius + shadow.offset_y.0.max(0.0));
     }
     (right as CGFloat, below as CGFloat)
 }
@@ -3201,7 +3239,13 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
-    drawn.cut.set(cut(drawn.content, layer.bounds().size));
+    let cut = if drawn.text.shadow.is_none() {
+        cut(drawn.content, layer.bounds().size)
+    } else {
+        // Found as it was painted: this runs for each text that changes.
+        raster.cuts()
+    };
+    drawn.cut.set(cut);
     true
 }
 
@@ -3243,17 +3287,25 @@ pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;
-/// the context is y down). `layer` is that layer's size, which says whether
-/// the picture holds all of the text; the context's clip does not, as a
-/// redraw of a few recolored lines ([`damage`]) clips to them.
-pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) {
+/// the context is y down). `layer` is how far that layer reaches from the
+/// view's top left, which says whether the picture holds all of the text;
+/// the context's clip does not, as a redraw of a few recolored lines
+/// ([`damage`]) clips to them. `view` is the view's size, and `base` takes
+/// the view's space to the context's base space ([`paint_in`]).
+pub(crate) fn draw(
+    cx: &CGContext,
+    state: &crate::view::ViewState,
+    layer: CGSize,
+    view: CGSize,
+    base: CGAffineTransform,
+) {
     #[cfg(test)]
     DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(drawn) = &state.text else { return };
     let Some(text) = drawn.layout.downcast::<CoreTextLayout>() else {
         return;
     };
-    drawn.cut.set(cut(drawn.content, layer));
+    drawn.cut.set(cuts(drawn, layer, view, state.clips()));
     // An animated color, or a transition of the text's color.
     let color = state
         .anim()
@@ -3278,7 +3330,26 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
             size,
         );
     }
-    paint(cx, &drawn.text, text, drawn.content, selected, color);
+    let plain = if drawn.text.shadow.is_some() {
+        plain_size(drawn, view, state.clips())
+    } else {
+        layer
+    };
+    let content = drawn.content;
+    let base = Some(base);
+    paint_in(cx, &drawn.text, text, content, selected, color, base, plain);
+}
+
+/// The size of the layer `drawn` draws in without its shadow, in a view of
+/// `size` that clips or not.
+pub(crate) fn plain_size(drawn: &DrawnText, size: CGSize, clips: bool) -> CGSize {
+    // Underlines can reach under the box.
+    let below = if clips {
+        0.0
+    } else {
+        underline_overflow(&drawn.layout)
+    };
+    CGSize::new(drawn_width(drawn, size.width, clips), size.height + below)
 }
 
 /// `backgroundClip: "text"`: paints the view's background (a box of
@@ -3557,6 +3628,46 @@ pub(crate) fn overflow_width(
     width.max(reach.ceil())
 }
 
+/// The bounds, in the view's space, of the layer a text draws in: `size`,
+/// its layer without a shadow, and past it what its shadow reaches, unless
+/// the view clips.
+pub(crate) fn drawn_box(
+    text: &AttributedText,
+    layout: &TextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    size: CGSize,
+    clips: bool,
+) -> CGRect {
+    if text.shadow.is_none() || clips {
+        return CGRect::new(CGPoint::ZERO, size);
+    }
+    let ink = layout
+        .downcast::<CoreTextLayout>()
+        .and_then(CoreTextLayout::tight_size);
+    // `size` reaches as low as they do then.
+    let underlines = if underline_overflow(layout) > 0.0 {
+        size.height
+    } else {
+        0.0
+    };
+    shadowed_box(text, content, ink, underlines, size)
+}
+
+/// How far from the view's top left a text's content `layer` reaches: its
+/// size, less what a shadow takes past the top left.
+pub(crate) fn reach(layer: &objc2_quartz_core::CALayer) -> CGSize {
+    let b = layer.bounds();
+    CGSize::new(b.origin.x + b.size.width, b.origin.y + b.size.height)
+}
+
+/// [`cut`] for `drawn` in a view of `view`'s size that clips or not. What
+/// passes the layer it has without its shadow is clipped out of its picture
+/// ([`glyph_clip`]), which then misses it too.
+fn cuts(drawn: &DrawnText, layer: CGSize, view: CGSize, clips: bool) -> bool {
+    cut(drawn.content, layer)
+        || (drawn.text.shadow.is_some() && cut(drawn.content, plain_size(drawn, view, clips)))
+}
+
 /// Whether a picture drawn in a layer of `layer`'s size misses some of a
 /// text whose box is `content`. A layer on its way to the box's size (a
 /// `LayoutAnimation`'s frames) counts as smaller even where its picture,
@@ -3570,8 +3681,11 @@ fn cut(content: nsh_core::Bounds<nsh_core::Points>, layer: CGSize) -> bool {
 /// Paints `text` laid out as `layout` in its box `content` (the context is
 /// y down, in points): its span backgrounds, the `selected` characters'
 /// highlight and the glyphs, in `color` over the spans' own when one is
-/// given. Main-thread state stays out of it, so a text can be painted off
-/// the main thread ([`raster`]).
+/// given. `base` takes the context's space to its base space, in which Core
+/// Graphics takes the shadow's offset and blur (no transform reaches them).
+/// Main-thread state stays out of it, so a text can be painted off the main
+/// thread ([`raster`]).
+#[cfg(test)]
 fn paint(
     cx: &CGContext,
     attributed: &AttributedText,
@@ -3579,12 +3693,41 @@ fn paint(
     content: nsh_core::Bounds<nsh_core::Points>,
     selected: Option<(u32, u32)>,
     color: Option<Color>,
+    base: CGAffineTransform,
 ) {
-    use objc2_core_foundation::CGAffineTransform;
+    let (base, all) = (
+        Some(base),
+        CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    );
+    paint_in(cx, attributed, text, content, selected, color, base, all);
+}
+
+/// [`paint`], in a layer that is `plain` large without the text's shadow:
+/// only the shadow shows past it. Without `base`, the glyphs alone: what is
+/// under them (the span backgrounds and the shadow) goes there later
+/// ([`raster`]).
+#[allow(clippy::too_many_arguments)]
+fn paint_in(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    selected: Option<(u32, u32)>,
+    color: Option<Color>,
+    base: Option<CGAffineTransform>,
+    plain: CGSize,
+) {
     let c = Some(cx);
     CGContext::save_g_state(c);
-    if attributed.has_backgrounds() {
-        draw_backgrounds(cx, attributed, text, content);
+    let clip = attributed
+        .shadow
+        .and_then(|_| clip_of(content, text, plain));
+    if let Some(clip) = clip {
+        CGContext::save_g_state(c);
+        CGContext::clip_to_rect(c, clip);
+    }
+    if base.is_some() && attributed.has_backgrounds() {
+        draw_backgrounds(cx, attributed, text, content, false);
     }
     if let Some(range) = selected {
         CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
@@ -3594,6 +3737,9 @@ fn paint(
                 CGContext::fill_rect(c, rect);
             }
         }
+    }
+    if clip.is_some() {
+        CGContext::restore_g_state(c);
     }
     // CoreText draws in a y-up space with the origin at the bottom of the
     // box.
@@ -3614,23 +3760,32 @@ fn paint(
         (content.origin.y.0 + content.size.height.0) as CGFloat,
     );
     CGContext::scale_ctm(c, 1.0, -1.0);
-    if let Some(shadow) = attributed.shadow {
-        // Shadow offsets are in the layer's base space, which is y up under
-        // AppKit's flipped context: a positive offset must still go down.
+    let shadow = attributed.shadow.zip(base);
+    if let Some((shadow, base)) = shadow {
+        // `base` scales and flips, never turns.
         CGContext::set_shadow_with_color(
             c,
-            CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
-            shadow.radius.0 as CGFloat,
+            CGSize::new(
+                base.a * shadow.offset_x.0 as CGFloat,
+                base.d * shadow.offset_y.0 as CGFloat,
+            ),
+            base.a * shadow.radius.0 as CGFloat,
             Some(&cg_color(shadow.color)),
         );
     }
     // An animated color, or a transition of the text's color: the text
     // (decorations too) drawn as is into a layer, then painted over in the
     // color where it drew, so its antialiasing stays; the layer casts the
-    // shadow.
-    if color.is_some() {
+    // shadow. So does one around clipped glyphs, which the clip inside it
+    // leaves whole.
+    let layered = color.is_some() || (clip.is_some() && shadow.is_some());
+    if layered {
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
+    }
+    if let Some(clip) = clip {
+        CGContext::save_g_state(c);
+        CGContext::clip_to_rect(c, in_text_space(clip, content));
     }
     let mut stretches = Stretches::new(attributed);
     for line in &text.lines {
@@ -3645,108 +3800,82 @@ fn paint(
         // Wherever the text drew (glyphs may reach past the box); the clip
         // bounds the rest.
         CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
+    }
+    if clip.is_some() {
+        CGContext::restore_g_state(c);
+    }
+    if layered {
         CGContext::end_transparency_layer(c);
     }
     CGContext::restore_g_state(c);
+}
+
+/// Where the glyphs of a text with a shadow may show in a layer that is
+/// `plain` large without it ([`glyph_clip`]).
+fn clip_of(
+    content: nsh_core::Bounds<nsh_core::Points>,
+    text: &CoreTextLayout,
+    plain: CGSize,
+) -> Option<CGRect> {
+    glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain)
 }
 
 /// Fills the span backgrounds of `layout` (view coordinates, y down),
 /// behind the selection and the glyphs: per line, its runs (CoreText
 /// splits them where a background starts or ends) joined by
 /// [`nsh_core::BackgroundBox::join`], as tall as their fonts.
+/// Lines shorter than their font overlap, the later one on top: painted under
+/// what is there, they go `last_first`.
 fn draw_backgrounds(
     cx: &CGContext,
     text: &AttributedText,
     layout: &CoreTextLayout,
     content: nsh_core::Bounds<nsh_core::Points>,
+    last_first: bool,
 ) {
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
-    let mut pieces = Vec::new();
-    for line in &layout.lines {
-        pieces.clear();
-        // SAFETY: the line's own run array (of CTRuns), valid out pointers
-        // and a one-glyph range inside each non-empty run.
-        let (width, trailing) = unsafe {
-            let runs = line.line.glyph_runs();
-            for i in 0..runs.count() {
-                let run = &*runs.value_at_index(i).cast::<CTRun>();
-                if run.glyph_count() == 0 {
-                    continue;
-                }
-                let mut first = CGPoint::new(0.0, 0.0);
-                run.positions(
-                    CFRange {
-                        location: 0,
-                        length: 1,
-                    },
-                    NonNull::from(&mut first),
-                );
-                let (mut ascent, mut descent) = (0.0, 0.0);
-                let width =
-                    run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
-                let index = run.string_range().location.max(0) as u32;
-                // An attachment's placeholder is as tall as it: the text
-                // around it sets the box.
-                if text.attachments.iter().any(|a| a.index == index) {
-                    (ascent, descent) = (0.0, 0.0);
-                } else {
-                    // A shifted run's glyphs (`kCTBaselineOffsetAttributeName`)
-                    // stand above the baseline by their position: its box
-                    // goes with them.
-                    (ascent, descent) = (ascent + first.y, descent - first.y);
-                }
-                pieces.push(nsh_core::LinePiece {
-                    x: Points((line.origin.x + first.x) as f32),
-                    width: Points(width as f32),
-                    background: text.background_at(index),
-                    ascent: Points(ascent as f32),
-                    descent: Points(descent as f32),
-                });
-            }
-            (
-                line.line.typographic_bounds(
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ),
-                line.line.trailing_whitespace_width(),
-            )
-        };
-        pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
-        // Whitespace hanging past the line's end: on its left right to left.
-        let x = line.origin.x as f32;
-        let (left, right) = if text.rtl {
-            (x + trailing as f32, x + width as f32)
-        } else {
-            (x, x + (width - trailing) as f32)
-        };
-        let baseline = bottom - line.origin.y;
-        nsh_core::BackgroundBox::join(pieces.iter().copied(), (Points(left), Points(right)), |b| {
-            let rect = CGRect::new(
-                CGPoint::new(
-                    content.origin.x.0 as CGFloat + b.x.0 as CGFloat,
-                    baseline - b.ascent.0 as CGFloat,
-                ),
-                CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
-            );
-            let path = crate::decor::rounded(rect, nsh_core::CornerRadii::all(b.radius()));
+    // The color the context fills with, once a box has set it. It holds from
+    // line to line: nothing else in here sets one, or restores the context.
+    let mut filled = None;
+    let count = layout.lines.len();
+    let lines = (0..count).map(|i| {
+        let line = &layout.lines[if last_first { count - 1 - i } else { i }];
+        (&*line.line, line.origin)
+    });
+    background_boxes(text, lines, |y, b| {
+        let rect = CGRect::new(
+            CGPoint::new(
+                content.origin.x.0 as CGFloat + b.x.0 as CGFloat,
+                bottom - y - b.ascent.0 as CGFloat,
+            ),
+            CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
+        );
+        if filled.replace(b.background.color) != Some(b.background.color) {
             CGContext::set_fill_color_with_color(c, Some(&cg_color(b.background.color)));
-            CGContext::add_path(c, Some(&path));
-            CGContext::fill_path(c);
-        });
-    }
+        }
+        // A path costs more to make than a rectangle to fill.
+        if b.radius() <= Points::ZERO {
+            CGContext::fill_rect(c, rect);
+            return;
+        }
+        crate::decor::add_rounded_to(cx, rect, nsh_core::CornerRadii::all(b.radius()));
+        CGContext::fill_path(c);
+    });
 }
 
 /// A laid out line in the content box (y down, points: the box
 /// [`CoreTextLayout::lines`] are reported in).
 struct LineBox<'a> {
     line: &'a CTLine,
+    long: Option<&'a LongLine<Typesetting>>,
     /// Its characters.
     start: CFIndex,
     end: CFIndex,
     /// `end` without a hard break's characters: the last caret position.
     content_end: CFIndex,
+    /// Whether it was cut short: only then can it have an ellipsis.
+    cut: bool,
     /// The x of its origin.
     x: CGFloat,
     top: CGFloat,
@@ -3764,9 +3893,11 @@ impl<'a> LineBox<'a> {
         let end = l.hit_end.max(start);
         LineBox {
             line: &l.line,
+            long: l.long.as_ref(),
             start,
             end,
             content_end: end.saturating_sub(l.break_len).max(start),
+            cut: l.hit_end > l.range.location + l.range.length,
             x: l.origin.x,
             // As `TextEngine::lines` places it.
             top: layout.height - (l.origin.y + extent.ascent),
@@ -3799,21 +3930,26 @@ impl<'a> LineBox<'a> {
 
     /// The x of the caret before character `index`.
     fn x_of(&self, index: CFIndex) -> CGFloat {
-        // SAFETY: a valid line; no secondary offset wanted.
-        self.x
-            + unsafe {
-                self.line
-                    .offset_for_string_index(index, std::ptr::null_mut())
-            }
+        self.x + self.carets(index).0
+    }
+
+    /// The x of the primary and of the secondary caret at `index`, from the
+    /// line's origin.
+    fn carets(&self, index: CFIndex) -> (CGFloat, CGFloat) {
+        if let Some(carets) = self.long.and_then(|l| l.carets(self.line, index)) {
+            return carets;
+        }
+        let mut secondary = CGFloat::NAN;
+        // SAFETY: a valid line and out pointer.
+        let primary = unsafe { self.line.offset_for_string_index(index, &mut secondary) };
+        (primary, secondary)
     }
 
     /// The x of the caret at `index`: where the characters before it end
     /// (`upstream`) or the ones after it start, which differ where
     /// bidirectional text meets.
     fn caret_x(&self, index: CFIndex, upstream: bool) -> CGFloat {
-        let mut secondary = CGFloat::NAN;
-        // SAFETY: a valid line and out pointer.
-        let primary = unsafe { self.line.offset_for_string_index(index, &mut secondary) };
+        let (primary, secondary) = self.carets(index);
         // CoreText may leave the secondary offset alone where there is none.
         self.x
             + if upstream && secondary.is_finite() {
@@ -3825,11 +3961,12 @@ impl<'a> LineBox<'a> {
 
     /// The caret index nearest to `x`.
     fn caret_at(&self, x: CGFloat) -> CFIndex {
+        let x = x - self.x;
+        let index = self.long.and_then(|l| l.index_at(self.line, x));
         // SAFETY: a valid line.
-        let index = unsafe {
-            self.line
-                .string_index_for_position(CGPoint::new(x - self.x, 0.0))
-        };
+        let index = index.unwrap_or_else(|| unsafe {
+            self.line.string_index_for_position(CGPoint::new(x, 0.0))
+        });
         index.clamp(self.start, self.end)
     }
 
@@ -3889,6 +4026,10 @@ impl<'a> LineBox<'a> {
         spans.clear();
         let past = b > self.end;
         let (a, b) = (a.max(self.start), b.min(self.end));
+        if let Some(extent) = left_to_right_extent(self.line, self.x, (a, b), self.cut) {
+            spans.push(extent);
+            return;
+        }
         let (mut text_left, mut text_right) = (CGFloat::INFINITY, CGFloat::NEG_INFINITY);
         let (mut first_rtl, mut last_rtl, mut any_rtl) = (false, false, false);
         // SAFETY: the line's own run array (of CTRuns).
@@ -3903,10 +4044,10 @@ impl<'a> LineBox<'a> {
                     run.string_range(),
                     run.status(),
                     run.glyph_count(),
-                    run.attributes().contains_ptr_key(key.cast()),
+                    self.cut && run.attributes().contains_ptr_key(key.cast()),
                 )
             };
-            if token || glyphs <= 0 {
+            if glyphs <= 0 {
                 continue;
             }
             let mut origin = CGPoint::new(0.0, 0.0);
@@ -3927,7 +4068,13 @@ impl<'a> LineBox<'a> {
                     std::ptr::null_mut(),
                 )
             };
-            let (left, right) = (self.x + origin.x, self.x + origin.x + width);
+            if token {
+                continue;
+            }
+            // SAFETY: a run of the line's, which has a glyph.
+            let space = unsafe { space_before_run(&runs, i, origin.x, width) };
+            let left = self.x + origin.x - space;
+            let right = left + width;
             let rtl = status.contains(CTRunStatus::RightToLeft);
             any_rtl |= rtl;
             text_left = text_left.min(left);
@@ -5401,6 +5548,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
     unsafe {
         let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
+        let mut spans = RunSpans::new(&runs);
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
@@ -5441,21 +5589,33 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 .and_then(|n| n.as_cgfloat())
                 .unwrap_or(0.0);
             let mut positions = Vec::new();
+            let whole = match under {
+                Some(u) => (u.width > 0.0).then_some((u.left, u.width, u.space)),
+                None => spans.whole(i),
+            };
+            let space = whole.map_or(0.0, |(.., space)| space);
             // The run's right edge: the stretch that ends there draws its
             // underline on to the next run's (`RunUnderline::extend`).
-            let whole = CFRange {
-                location: 0,
-                length: 0,
-            };
             let right = under
                 .filter(|u| u.extend > 0.0)
-                .and_then(|_| run_visual_span(run, whole, &mut positions))
-                .map_or(CGFloat::MAX, |(left, width)| left + width);
+                .and(whole)
+                .map_or(CGFloat::MAX, |(left, width, _)| left + width);
+            let glyphs = run.glyph_count();
             stretches.each(run, |range, span| {
                 if span.hidden {
                     return;
                 }
-                let Some((left, width)) = run_visual_span(run, range, &mut positions) else {
+                // Most stretches are a whole run, measured already.
+                let span_of = if range.length == glyphs {
+                    whole.map(|(left, width, _)| (left, width))
+                } else {
+                    // The space is before the run, not before a glyph inside
+                    // it.
+                    let space = if range.location == 0 { space } else { 0.0 };
+                    run_visual_span(run, range, &mut positions)
+                        .map(|(left, width)| (left - space, width))
+                };
+                let Some((left, width)) = span_of else {
                     return;
                 };
                 let mut piece = DecorationPiece {
@@ -6499,13 +6659,19 @@ mod tests {
     /// `underline_overflow` more, top down, row by row; and the box's
     /// bottom (pixels).
     fn painted(text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
+        painted_with(text, text)
+    }
+
+    /// [`painted`] with the layout of `typeset`, which differs from `text`
+    /// only in its colors.
+    fn painted_with(typeset: &AttributedText, text: &AttributedText) -> (Vec<Vec<u8>>, usize) {
         use objc2_core_foundation::{CGAffineTransform, CGFloat};
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
             CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
         };
         let engine = CoreTextEngine::default();
-        let prepared = engine.prepare(text);
+        let prepared = engine.prepare(typeset);
         let size = engine.measure(&prepared, None);
         let layout = engine.layout(&prepared, size);
         let below = super::underline_overflow(&layout);
@@ -6549,7 +6715,15 @@ mod tests {
             },
         );
         let content = nsh_core::Bounds::new(nsh_core::Point::default(), size);
-        super::paint(&cx, text, laid, content, None, None);
+        super::paint(
+            &cx,
+            text,
+            laid,
+            content,
+            None,
+            None,
+            super::raster::pixel_space(scale),
+        );
         let stride = CGBitmapContextGetBytesPerRow(c);
         // SAFETY: the context's `stride * ph` bytes, which it keeps.
         let pixels = unsafe {
@@ -6625,6 +6799,311 @@ mod tests {
         let gaps: Vec<usize> = (first..=last).filter(|&x| !inked(x)).collect();
         assert!(gaps.is_empty(), "gaps at {gaps:?}");
         assert!(last - first > rows[0].len() * 9 / 10, "{first}..{last}");
+    }
+
+    /// `中`, `hz` and `中` in 32 points, each in its own style and a color
+    /// of its own, and the x of the caret before `hz` and after it.
+    fn hz_between_cjk(
+        style: impl Fn(usize) -> ResolvedTextStyle,
+        color: impl Fn(usize) -> u32,
+    ) -> (AttributedText, f64, f64) {
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        for (i, word) in ["中", "hz", "中"].into_iter().enumerate() {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    color: nsh_core::Color(color(i)),
+                    ..style(i)
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = nsh_core::TextPosition::new(offset, Default::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        let (from, to) = (caret(1), caret(3));
+        let mut alone = AttributedText::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(32.0),
+            ..Default::default()
+        };
+        alone.push("hz", style);
+        let alone = engine.measure(&engine.prepare(&alone), None).width.0;
+        assert!(to - from - f64::from(alone) > 3.0, "no space beside CJK");
+        (text, from, to)
+    }
+
+    /// From where to where (points) `row`, at 2x, is inked.
+    fn inked(row: &[u8]) -> (f64, f64) {
+        let at = |x: Option<usize>| x.expect("inked") as f64;
+        let ink = |&a: &u8| a > 60;
+        let from = at(row.iter().position(ink));
+        (from / 2.0, (at(row.iter().rposition(ink)) + 1.0) / 2.0)
+    }
+
+    fn half_black(node: u32) -> Option<nsh_core::TextBackground> {
+        Some(nsh_core::TextBackground {
+            color: nsh_core::Color(0x0000_0080),
+            radius: Points(0.0),
+            node,
+            top: Points(0.0),
+            bottom: Points(0.0),
+        })
+    }
+
+    /// A word's background, underline and strikethrough between CJK
+    /// characters go from caret to caret, with the space on both sides.
+    #[test]
+    fn a_word_between_cjk_is_decorated_from_caret_to_caret() {
+        let near = |what: &str, got: (f64, f64), from: f64, to: f64| {
+            assert!(
+                (got.0 - from).abs() <= 0.75 && (got.1 - to).abs() <= 0.75,
+                "{what}: {got:?}, not {from}..{to}"
+            );
+        };
+        let (text, from, to) = hz_between_cjk(
+            |i| ResolvedTextStyle {
+                background: (i == 1).then(|| half_black(1)).flatten(),
+                ..Default::default()
+            },
+            |_| 0,
+        );
+        let (rows, box_bottom) = painted(&text);
+        near("background", inked(&rows[box_bottom / 2]), from, to);
+        for underline in [true, false] {
+            let (text, from, to) = hz_between_cjk(
+                |i| ResolvedTextStyle {
+                    decoration: nsh_core::TextDecoration {
+                        underline: underline && i == 1,
+                        line_through: !underline && i == 1,
+                    },
+                    ..Default::default()
+                },
+                |i| if i == 1 { 0x0000_00ff } else { 0 },
+            );
+            let (rows, _) = painted(&text);
+            // The row with the longest line.
+            let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
+            let row = rows.iter().max_by_key(count).expect("rows");
+            near(
+                if underline {
+                    "underline"
+                } else {
+                    "strikethrough"
+                },
+                inked(row),
+                from,
+                to,
+            );
+        }
+    }
+
+    /// The space before a word is before its first character only: the line
+    /// of the first part of the word, in a color of its own, starts at the
+    /// caret, and that of a later part stays under it.
+    #[test]
+    fn a_part_of_a_word_after_cjk_is_underlined_at_its_place() {
+        let text = |parts: &[(&str, u32)]| {
+            let mut text = AttributedText {
+                locale: nsh_core::platform::Locale::parse("yue"),
+                ..Default::default()
+            };
+            for &(part, color) in parts {
+                let style = ResolvedTextStyle {
+                    font_size: Points(32.0),
+                    color: nsh_core::Color(color),
+                    decoration: nsh_core::TextDecoration {
+                        underline: part != "中",
+                        line_through: false,
+                    },
+                    ..Default::default()
+                };
+                text.push(part, style);
+            }
+            text
+        };
+        let typeset = text(&[("中", 0), ("hz", 0xff)]);
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&typeset);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = nsh_core::TextPosition::new(offset, Default::default());
+            f64::from(engine.caret_rect(&layout, position).unwrap().origin.x.0)
+        };
+        for (at, h, z) in [(1, 0xff, 0), (2, 0, 0xff)] {
+            let (start, end) = (caret(at), caret(at + 1));
+            let (rows, _) = painted_with(&typeset, &text(&[("中", 0), ("h", h), ("z", z)]));
+            let count = |row: &&Vec<u8>| row.iter().filter(|&&a| a > 128).count();
+            let (from, to) = inked(rows.iter().max_by_key(count).expect("rows"));
+            assert!(
+                (from - start).abs() <= 0.75 && (to - end).abs() <= 0.75,
+                "{from}..{to}, not {start}..{end}"
+            );
+        }
+    }
+
+    /// A justified run can be wider than its advances, start apart from the
+    /// width of the run before it, and still have no space: it starts where
+    /// that run's last glyph ends.
+    #[test]
+    fn a_justified_run_that_touches_the_glyphs_before_it_has_no_space() {
+        use super::{CFRange, CGPoint, CTRun, CoreTextLayout, NonNull, WHOLE, space_before_run};
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            align: nsh_core::TextAlign::Justify,
+            writing_direction: Some(true),
+            ..Default::default()
+        };
+        for (word, font_weight) in [
+            ("😀\u{202e}ab中\u{202c}", 400),
+            ("\u{202e}ab中\u{202c}😀", 800),
+            ("）", 400),
+        ] {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    font_weight,
+                    ..Default::default()
+                },
+            );
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, Size::new(Points(104.0), Points(100.0)));
+        let layout = layout
+            .downcast::<CoreTextLayout>()
+            .expect("a CoreText layout");
+        // SAFETY: the line's own run array (of CTRuns).
+        let runs = unsafe { layout.lines[0].line.glyph_runs() };
+        let mut found = false;
+        for i in 0..runs.count() {
+            // SAFETY: a run of the line, which has a glyph, one position into
+            // a one-point buffer, and null out pointers, which are allowed.
+            let (at, space) = unsafe {
+                let run = &*runs.value_at_index(i).cast::<CTRun>();
+                let mut first = CGPoint::new(0.0, 0.0);
+                let one = CFRange {
+                    location: 0,
+                    length: 1,
+                };
+                run.positions(one, NonNull::from(&mut first));
+                let null = std::ptr::null_mut;
+                let width = run.typographic_bounds(WHOLE, null(), null(), null());
+                let space = space_before_run(&runs, i, first.x, width);
+                (run.string_range().location, space)
+            };
+            if at == 2 {
+                found = true;
+                assert_eq!(space, 0.0);
+            }
+        }
+        assert!(found, "no run at the second character");
+    }
+
+    /// One background across CJK and Latin runs has no gap, and those of
+    /// neighboring spans meet: no gap, and no overlap, which would be darker.
+    #[test]
+    fn backgrounds_meet_beside_cjk() {
+        for spans in [[1, 1, 1], [1, 2, 3]] {
+            let (text, ..) = hz_between_cjk(
+                |i| ResolvedTextStyle {
+                    background: half_black(spans[i]),
+                    ..Default::default()
+                },
+                |_| 0,
+            );
+            let (rows, box_bottom) = painted(&text);
+            let row = &rows[box_bottom / 2];
+            // Where two meet inside a pixel, each covers a part of it.
+            let least = if spans[1] == 1 { 127 } else { 110 };
+            let inner = &row[1..row.len() - 3];
+            assert!(
+                inner.iter().all(|a| (least..=129).contains(a)),
+                "{spans:?}: {inner:?}"
+            );
+        }
+    }
+
+    /// A background with a radius has round corners, and one without has
+    /// square ones, which are filled another way.
+    #[test]
+    fn a_background_is_round_only_with_a_radius() {
+        for radius in [0.0, 10.0] {
+            let mut text = AttributedText::default();
+            let style = ResolvedTextStyle {
+                font_size: Points(32.0),
+                color: nsh_core::Color(0),
+                background: Some(nsh_core::TextBackground {
+                    color: nsh_core::Color(0x0000_00ff),
+                    radius: Points(radius),
+                    node: 1,
+                    top: Points(0.0),
+                    bottom: Points(0.0),
+                }),
+                ..Default::default()
+            };
+            text.push("hzhz", style);
+            let (rows, _) = painted(&text);
+            let solid = |a: &u8| *a == 255;
+            let row = &rows[rows.len() / 2];
+            let left = row.iter().position(solid).expect("filled");
+            let right = row.iter().rposition(solid).expect("filled");
+            let column: Vec<u8> = rows.iter().map(|row| row[row.len() / 2]).collect();
+            let top = column.iter().position(solid).expect("filled");
+            let bottom = column.iter().rposition(solid).expect("filled");
+            let corners = [(top, left), (top, right), (bottom, left), (bottom, right)];
+            let corner = if radius > 0.0 { 0 } else { 255 };
+            assert_eq!(
+                corners.map(|(y, x)| rows[y][x]),
+                [corner; 4],
+                "a radius of {radius}"
+            );
+        }
+    }
+
+    /// Each background has its own color, also after one of another color, and
+    /// on a line that begins with the color the line before ended with.
+    #[test]
+    fn a_background_has_its_own_color_whatever_was_filled_before() {
+        const LINES: [[u8; 4]; 2] = [[255, 255, 128, 255], [255, 64, 64, 128]];
+        for radius in [0.0, 6.0] {
+            let mut text = AttributedText::default();
+            let mut node = 0;
+            for (i, line) in LINES.iter().enumerate() {
+                for (k, &alpha) in line.iter().enumerate() {
+                    node += 1;
+                    let style = ResolvedTextStyle {
+                        font_size: Points(32.0),
+                        color: nsh_core::Color(0),
+                        background: Some(nsh_core::TextBackground {
+                            color: nsh_core::Color(0x3366_9900 | u32::from(alpha)),
+                            radius: Points(radius),
+                            node,
+                            top: Points(0.0),
+                            bottom: Points(0.0),
+                        }),
+                        ..Default::default()
+                    };
+                    text.push(if i == 0 && k == 3 { "nn\n" } else { "nn" }, style);
+                }
+            }
+            let (rows, _) = painted(&text);
+            let found = [0, 1].map(|line| {
+                // In the room above the letters.
+                let row = &rows[rows.len() / 2 * line + 8];
+                [0, 1, 2, 3].map(|word| row[row.len() * (2 * word + 1) / 8])
+            });
+            assert_eq!(found, LINES, "a radius of {radius}");
+        }
     }
 
     /// A layout typeset for one text draws another that differs only in
@@ -7011,7 +7490,17 @@ mod tests {
                 .flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]))
                 .collect()
         };
-        let glyphs = alpha(&|cx| super::paint(cx, &text, layout, content, None, None));
+        let glyphs = alpha(&|cx| {
+            super::paint(
+                cx,
+                &text,
+                layout,
+                content,
+                None,
+                None,
+                super::raster::pixel_space(1.0),
+            )
+        });
         let clipped = alpha(&|cx| {
             let size = CGSize::new(w as CGFloat, h as CGFloat);
             super::paint_clipped_background(cx, &text, layout, content, RED, &[], size);
@@ -7438,7 +7927,13 @@ mod tests {
                 let part = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as CGFloat, dirty));
                 CGContext::clip_to_rect(Some(&cx), part);
             }
-            super::draw(&cx, &state, CGSize::new(w as CGFloat, h as CGFloat));
+            super::draw(
+                &cx,
+                &state,
+                CGSize::new(w as CGFloat, h as CGFloat),
+                CGSize::new(w as CGFloat, h as CGFloat),
+                super::raster::pixel_space(1.0),
+            );
             state.text.as_ref().unwrap().cut.get()
         };
 
@@ -9191,6 +9686,32 @@ mod cut_lines {
         }
     }
 
+    /// Its start is the caret's, not past it by the space CoreText adds
+    /// between `中` and `hz`.
+    #[test]
+    fn a_cut_right_to_left_line_that_starts_with_cjk_starts_at_its_edge() {
+        let width = 160.0;
+        let text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("yue"),
+            writing_direction: Some(true),
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Clip,
+            ..Default::default()
+        };
+        let (engine, laid) = lay(text, "中hz برنامج المساء التجريبي الطويل", width);
+        let line = &engine.lines(&laid)[0];
+        assert!(line.width.0 > width, "the line overflows");
+        // The caret after `中hz`, the first word, is on the right of it.
+        let mut rects = Vec::new();
+        engine.range_rects(&laid, 0..3, &mut rects);
+        let right = rects[0].origin.x.0 + rects[0].size.width.0;
+        assert!((right - width).abs() < 0.05, "it starts at {right}");
+        assert!(
+            (line.x.0 + line.width.0 - width).abs() < 0.05,
+            "{line:?} ends at the edge"
+        );
+    }
+
     #[test]
     fn a_clipped_line_of_two_paragraphs_keeps_the_first_in_view() {
         // Clipped at a hard break, only the first paragraph draws on the
@@ -10003,6 +10524,148 @@ mod cjk_locale_shaping {
             // A box as narrow as the text measured holds it in one line.
             let again = engine.measure(&prepared, Some(size.width));
             assert_eq!(again.height, size.height, "{locale}");
+        }
+    }
+
+    /// In a line with right-to-left text too, whose runs are taken one by
+    /// one.
+    #[test]
+    fn a_selection_beside_right_to_left_text_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            // Its text has the space whatever the user's languages are.
+            locale: nsh_core::platform::Locale::parse("yue"),
+            ..Default::default()
+        };
+        text.push(
+            "中hz中 שלום",
+            ResolvedTextStyle {
+                font_size: Points(32.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let caret = |offset| {
+            let position = TextPosition::new(offset, Default::default());
+            engine.caret_rect(&layout, position).unwrap().origin.x.0
+        };
+        for (a, b) in [(0, 1), (1, 3), (0, 3), (3, 4), (0, 4)] {
+            let mut rects = Vec::new();
+            engine.range_rects(&layout, a..b, &mut rects);
+            assert_eq!(rects.len(), 1, "{a}..{b}");
+            let (left, width) = (rects[0].origin.x.0, rects[0].size.width.0);
+            let (from, to) = (caret(a), caret(b));
+            assert!(
+                (left - from).abs() < 0.05 && (left + width - to).abs() < 0.05,
+                "{a}..{b}: {left} and {width} wide, not {from}..{to}"
+            );
+        }
+    }
+
+    /// A right-to-left run can have the space with no origin that says so.
+    #[test]
+    fn a_right_to_left_run_is_selected_from_its_caret() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            writing_direction: Some(true),
+            ..Default::default()
+        };
+        for (word, letter_spacing) in [("）", 0.0), ("👩‍👩‍👧", 2.0), ("مرحبا", 0.0)]
+        {
+            text.push(
+                word,
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    letter_spacing: Points(letter_spacing),
+                    ..Default::default()
+                },
+            );
+        }
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let (start, end) = (1, 9);
+        let mut rects = Vec::new();
+        engine.range_rects(&layout, start..end, &mut rects);
+        assert_eq!(rects.len(), 1);
+        let left = rects[0].origin.x.0;
+        // The text goes on to the left of it.
+        let position = TextPosition::new(end, Default::default());
+        let caret = engine.caret_rect(&layout, position).unwrap().origin.x.0;
+        assert!((left - caret).abs() < 0.05, "{left}, not {caret}");
+    }
+
+    /// Any part of a line is selected from the caret before it to the one
+    /// after it, beside a CJK character too, where CoreText adds a space.
+    #[test]
+    fn a_selection_goes_from_caret_to_caret() {
+        let engine = CoreTextEngine::default();
+        for locale in ["en", "yue", "ja"] {
+            for (align, spacing) in [
+                (TextAlign::Left, 0.0),
+                (TextAlign::Center, 0.0),
+                (TextAlign::Right, 0.0),
+                (TextAlign::Justify, 0.0),
+                (TextAlign::Left, 2.0),
+            ] {
+                for words in ["中hz中", "hz中hz", "你可以复测120hz的 AVATAR效果（b）"]
+                {
+                    let mut text = AttributedText {
+                        locale: nsh_core::platform::Locale::parse(locale),
+                        align,
+                        ..Default::default()
+                    };
+                    text.push(
+                        words,
+                        ResolvedTextStyle {
+                            font_size: Points(14.0),
+                            letter_spacing: Points(spacing),
+                            ..Default::default()
+                        },
+                    );
+                    let length = text.spans.last().unwrap().end;
+                    let prepared = engine.prepare(&text);
+                    let size = engine.measure(&prepared, None);
+                    let size = Size::new(size.width + Points(40.0), size.height);
+                    let layout = engine.layout(&prepared, size);
+                    let caret = |offset| {
+                        let position = TextPosition::new(offset, Default::default());
+                        engine.caret_rect(&layout, position).unwrap().origin.x.0
+                    };
+                    let mut rects = Vec::new();
+                    for a in 0..length {
+                        for b in a + 1..=length {
+                            rects.clear();
+                            engine.range_rects(&layout, a..b, &mut rects);
+                            let what = format!("{words:?} {locale} {align:?} {spacing}, {a}..{b}");
+                            assert_eq!(rects.len(), 1, "{what}");
+                            let (left, right) = (
+                                rects[0].origin.x.0,
+                                rects[0].origin.x.0 + rects[0].size.width.0,
+                            );
+                            let (from, to) = (caret(a), caret(b));
+                            if spacing > 0.0 {
+                                // CoreText's caret is in the middle of the
+                                // letter spacing: the parts meet instead.
+                                if b < length {
+                                    engine.range_rects(&layout, b..length, &mut rects);
+                                    let next = rects[1].origin.x.0;
+                                    assert!((right - next).abs() < 0.05, "{what}: {right}, {next}");
+                                } else {
+                                    let line = engine.lines(&layout)[0].width.0;
+                                    assert!(right <= line + 0.05, "{what}: {right} of {line}");
+                                }
+                                continue;
+                            }
+                            assert!(
+                                (left - from).abs() < 0.05 && (right - to).abs() < 0.05,
+                                "{what}: {left}..{right}, not {from}..{to}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -11179,11 +11842,11 @@ mod selection_layer_tests {
         ResolvedTextStyle, Size, TextBackground, TextEngine, ViewKind, ViewStyle,
     };
     use nsh_engine::Environment;
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
-        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGImageAlphaInfo,
-        CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
+        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGContext,
+        CGImageAlphaInfo, CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
     };
     use objc2_quartz_core::CALayer;
 
@@ -11230,10 +11893,15 @@ mod selection_layer_tests {
     }
 
     fn render_bgra(layer: &CALayer) -> (usize, usize, Vec<u8>) {
+        render_bgra_at(layer, 1.0)
+    }
+
+    /// [`render_bgra`] with `scale` pixels to a point.
+    fn render_bgra_at(layer: &CALayer, scale: CGFloat) -> (usize, usize, Vec<u8>) {
         let size = layer.bounds().size;
         let (w, h) = (
-            size.width.ceil().max(1.0) as usize,
-            size.height.ceil().max(1.0) as usize,
+            (size.width * scale).ceil().max(1.0) as usize,
+            (size.height * scale).ceil().max(1.0) as usize,
         );
         // SAFETY: CoreGraphics constant and owned bitmap context.
         let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
@@ -11249,6 +11917,7 @@ mod selection_layer_tests {
             )
         }
         .expect("bitmap context");
+        CGContext::scale_ctm(Some(&cx), scale, scale);
         layer.renderInContext(&cx);
         let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
         let width = CGBitmapContextGetWidth(Some(&cx));
@@ -11502,6 +12171,417 @@ mod selection_layer_tests {
             blue,
             "selection tint must paint over inline span background"
         );
+    }
+
+    /// `textShadow` falls below the glyphs in the picture a text is mounted
+    /// with (painted off the main thread) and in the one Core Animation
+    /// draws after a change, by the same offset.
+    #[test]
+    fn a_shadow_stays_in_place_when_the_text_draws_again() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        // Red glyphs in the middle of the view, a blue shadow 24 points under
+        // them.
+        let mut text = AttributedText {
+            shadow: Some(nsh_core::TextShadow {
+                color: Color::rgba(0, 0, 255, 255),
+                offset_x: Points(0.0),
+                offset_y: Points(24.0),
+                radius: Points(0.0),
+            }),
+            ..AttributedText::default()
+        };
+        text.push(
+            "MMMMM",
+            ResolvedTextStyle {
+                font_size: Points(20.0),
+                line_height: Points(28.0),
+                color: Color::rgba(255, 0, 0, 255),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(200.0)));
+        let layout = engine.layout(&prepared, size);
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Text,
+                },
+                frame_item(10, 0.0, 0.0, 200.0, 80.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Text {
+                    id: 10,
+                    text,
+                    layout,
+                    content: Bounds::new(Point::new(Points(0.0), Points(24.0)), size),
+                },
+            ],
+        };
+        submit(&surface, &batch, &mut raster::State::default());
+        let view = surface.mounter.borrow().views.get(&10).unwrap().clone();
+        let layer = view.shown_layer().expect("a content layer");
+
+        // The mean y of the glyphs and of the shadow (the picture's first row
+        // is the layer's bottom).
+        let places = || {
+            let (w, h, bgra) = render_bgra(&layer);
+            let mean = |channel: usize| {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for (i, px) in bgra.as_chunks::<4>().0.iter().enumerate() {
+                    if px[channel] > 200 {
+                        sum += (h - 1 - i / w) as f64;
+                        n += 1.0;
+                    }
+                }
+                assert!(n > 0.0, "nothing of channel {channel}");
+                sum / n
+            };
+            (mean(2), mean(0))
+        };
+        assert_ne!(layer.contentsRect(), UNIT_RECT, "painted off-thread");
+        let (glyphs, shadow) = places();
+        assert!(
+            (shadow - glyphs - 24.0).abs() < 1.0,
+            "off-thread: {glyphs} {shadow}"
+        );
+
+        layer.setNeedsDisplay();
+        layer.displayIfNeeded();
+        assert_eq!(layer.contentsRect(), UNIT_RECT, "drawn by Core Animation");
+        let (glyphs, shadow) = places();
+        assert!(
+            (shadow - glyphs - 24.0).abs() < 1.0,
+            "redrawn: {glyphs} {shadow}"
+        );
+    }
+
+    /// What a surface shows of one text, mounted in steps: `(x, y, w, h)` is
+    /// its view and `at` its content's top left in it, both in points.
+    struct Shown {
+        surface: Rc<crate::surface::Surface>,
+        state: raster::State,
+    }
+
+    impl Shown {
+        const SIDE: f32 = 200.0;
+        /// Pixels to a point of [`Shown::pixels`]: the layers' own. At fewer,
+        /// Core Graphics scales the same picture a little differently in a
+        /// layer of another size.
+        const SCALE: f32 = 2.0;
+
+        fn new() -> Self {
+            Self {
+                surface: mounted_surface(Self::SIDE, Self::SIDE),
+                state: raster::State::default(),
+            }
+        }
+
+        fn view(&self) -> crate::view::NshView {
+            self.surface.mounter.borrow().views[&10].clone()
+        }
+
+        /// Mounts `text`; `leaf` or in a view of its own.
+        fn mount(&mut self, frame: (f32, f32, f32, f32), leaf: bool, item: MountItem) {
+            let (x, y, w, h) = frame;
+            let mut items = vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Text,
+                },
+                frame_item(10, x, y, w, h),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                item,
+            ];
+            if !leaf {
+                let mut events = nsh_core::EventMask::default();
+                events.set(nsh_core::EventKind::Press, true);
+                items.push(MountItem::Events { id: 10, events });
+            }
+            self.submit(items);
+            assert_eq!(self.view().is_leaf_layer(), leaf);
+        }
+
+        fn submit(&mut self, items: Vec<MountItem>) {
+            submit(&self.surface, &MountBatch { items }, &mut self.state);
+        }
+
+        /// The surface's pixels (BGRA), its first row the top.
+        fn pixels(&self) -> Vec<[u8; 4]> {
+            fn display(layer: &CALayer) {
+                layer.displayIfNeeded();
+                // SAFETY: reading the layer tree.
+                for sub in unsafe { layer.sublayers() }.iter().flatten() {
+                    display(&sub);
+                }
+            }
+            let root = self.surface.root.shown_layer().expect("the root's layer");
+            // AppKit puts a subview's layer in its superview's once they are
+            // in a window, which these are not. Until then each is flipped
+            // on its own, as the top of its tree.
+            let layer = self.view().shown_layer().expect("the text's layer");
+            if layer.superlayer().is_none() {
+                layer.setGeometryFlipped(false);
+                root.addSublayer(&layer);
+            }
+            display(&root);
+            let (w, _, bgra) = render_bgra_at(&root, Self::SCALE.into());
+            let mut rows: Vec<&[[u8; 4]]> = bgra.as_chunks::<4>().0.chunks(w).collect();
+            rows.reverse();
+            rows.concat()
+        }
+    }
+
+    /// Red `words` with a blue `(x, y, radius)` shadow, its box at `at` in
+    /// its view, and the box's size.
+    fn shadowed(
+        words: &str,
+        shadow: Option<(f32, f32, f32)>,
+        at: (f32, f32),
+    ) -> (MountItem, Size<Points>) {
+        let mut text = AttributedText {
+            shadow: shadow.map(|(x, y, radius)| nsh_core::TextShadow {
+                color: Color::rgba(0, 0, 255, 255),
+                offset_x: Points(x),
+                offset_y: Points(y),
+                radius: Points(radius),
+            }),
+            ..AttributedText::default()
+        };
+        text.push(
+            words,
+            ResolvedTextStyle {
+                font_size: Points(15.0),
+                line_height: Points(21.0),
+                color: Color::rgba(255, 0, 0, 255),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let engine = CoreTextEngine::default();
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let size = Size::new(Points(size.width.0.ceil()), Points(size.height.0.ceil()));
+        let layout = engine.layout(&prepared, size);
+        let item = MountItem::Text {
+            id: 10,
+            text,
+            layout,
+            content: Bounds::new(Point::new(Points(at.0), Points(at.1)), size),
+        };
+        (item, size)
+    }
+
+    /// The first pixel two pictures differ in by more than rounding.
+    fn difference(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<String> {
+        let w = (Shown::SIDE * Shown::SCALE) as usize;
+        let far = |(a, b): (&[u8; 4], &[u8; 4])| (0..4).any(|c| a[c].abs_diff(b[c]) > 2);
+        let count = a.iter().zip(b).filter(|&p| far(p)).count();
+        let at = a.iter().zip(b).position(far)?;
+        let (x, y) = (at % w, at / w);
+        Some(format!(
+            "{count} pixels, first {x}, {y}: {:?} {:?}",
+            a[at], b[at]
+        ))
+    }
+
+    /// Where a text's box is on the surface, and the view around it that has
+    /// room for all of its shadow.
+    const AT: (f32, f32) = (70.0, 80.0);
+
+    /// The picture painted off the main thread has all of the shadow of lines
+    /// shorter than their font, as the one Core Animation draws.
+    #[test]
+    fn a_shadow_of_tight_lines_is_whole_when_mounted() {
+        let _lock = lock_detached();
+        for (line_height, y, radius) in [(32.0, 30.0, 0.0), (32.0, 2.0, 1.0), (40.0, 4.0, 0.0)] {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color::rgba(0, 0, 255, 255),
+                    offset_x: Points(0.0),
+                    offset_y: Points(y),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            text.push(
+                "Mg\nMg",
+                ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    line_height: Points(line_height),
+                    color: Color::rgba(255, 0, 0, 255),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let engine = CoreTextEngine::default();
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let size = Size::new(Points(size.width.0.ceil()), Points(size.height.0.ceil()));
+            let layout = engine.layout(&prepared, size);
+            let mut shown = Shown::new();
+            let item = MountItem::Text {
+                id: 10,
+                text,
+                layout,
+                content: Bounds::new(Point::default(), size),
+            };
+            shown.mount((AT.0, AT.1, size.width.0, size.height.0), true, item);
+            // The last row with blue in it.
+            let lowest = |shown: &Shown| {
+                let pixels = shown.pixels();
+                let blue = pixels
+                    .iter()
+                    .rposition(|px| px[0] > px[1].saturating_add(24));
+                blue.expect("a shadow") / (Shown::SIDE * Shown::SCALE) as usize
+            };
+            let mounted = lowest(&shown);
+            shown.view().redraw();
+            let redrawn = lowest(&shown);
+            assert_eq!(mounted, redrawn, "{line_height}, {y}, {radius}");
+        }
+    }
+
+    /// A text's shadow fades out past every side of a view as large as the
+    /// text, as in a larger one, whoever draws it, unless the view clips.
+    #[test]
+    fn a_shadow_shows_past_its_view() {
+        let _lock = lock_detached();
+        let whole = (0.0, 0.0, Shown::SIDE, Shown::SIDE);
+        for shadow in [
+            (0.0, 4.0, 8.0),
+            (-20.0, -30.0, 0.0),
+            (18.0, 26.0, 3.0),
+            (0.0, 0.0, 24.0),
+        ] {
+            let mut roomy = Shown::new();
+            roomy.mount(whole, true, shadowed("MgM", Some(shadow), AT).0);
+            let expected = roomy.pixels();
+            // Core Animation smooths the glyphs otherwise than the picture
+            // painted off the main thread.
+            roomy.view().redraw();
+            let redrawn = roomy.pixels();
+            for leaf in [true, false] {
+                let (item, size) = shadowed("MgM", Some(shadow), (0.0, 0.0));
+                let (w, h) = (size.width.0, size.height.0);
+                let frame = (AT.0, AT.1, w, h);
+                let mut tight = Shown::new();
+                tight.mount(frame, leaf, item);
+                let wrong = difference(&tight.pixels(), &expected);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, off-thread");
+                tight.view().redraw();
+                let wrong = difference(&tight.pixels(), &redrawn);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, redrawn");
+
+                // It clips, then no longer.
+                let clip = |overflow_hidden| MountItem::ViewStyle {
+                    id: 10,
+                    style: Box::new(ViewStyle {
+                        overflow_hidden,
+                        ..ViewStyle::default()
+                    }),
+                };
+                tight.submit(vec![clip(true)]);
+                let clipped = tight.pixels();
+                let inside = |i: usize| {
+                    let side = (Shown::SIDE * Shown::SCALE) as usize;
+                    let at = |pixel: usize| pixel as f32 / Shown::SCALE;
+                    let (x, y) = (at(i % side), at(i / side));
+                    (AT.0..AT.0 + w).contains(&x) && (AT.1..AT.1 + h).contains(&y)
+                };
+                let outside = (0..clipped.len()).find(|&i| !inside(i) && clipped[i][3] > 0);
+                assert_eq!(outside, None, "{shadow:?}, leaf {leaf}, clipped");
+                let glyphs = clipped.iter().any(|px| px[2] > 128);
+                assert!(glyphs, "{shadow:?}, leaf {leaf}, clipped");
+                tight.submit(vec![clip(false)]);
+                let wrong = difference(&tight.pixels(), &redrawn);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, clips no more");
+
+                // Without its shadow nothing of it stays.
+                tight.submit(vec![shadowed("MgM", None, (0.0, 0.0)).0]);
+                let mut plain = Shown::new();
+                plain.mount(frame, leaf, shadowed("MgM", None, (0.0, 0.0)).0);
+                let wrong = difference(&tight.pixels(), &plain.pixels());
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, taken away");
+            }
+        }
+    }
+
+    /// A view that grows past the size its layer has room for a shadow in
+    /// keeps its glyphs where they are, and back.
+    #[test]
+    fn a_kept_picture_stays_in_place() {
+        let _lock = lock_detached();
+        let mut shown = Shown::new();
+        let item = || shadowed("MgM", Some((0.0, 4.0, 8.0)), (0.0, 0.0)).0;
+        let height = shadowed("MgM", None, (0.0, 0.0)).1.height.0;
+        shown.mount((AT.0, AT.1, 2000.0, height), true, item());
+        let glyphs = |shown: &Shown| {
+            let red = |px: &[u8; 4]| px[2] > 128;
+            shown.pixels().iter().map(red).collect::<Vec<_>>()
+        };
+        // By Core Animation, as it is once the size changes.
+        shown.view().redraw();
+        let before = glyphs(&shown);
+        for width in [2045.0, 2000.0] {
+            shown.submit(vec![frame_item(10, AT.0, AT.1, width, height)]);
+            assert!(before == glyphs(&shown), "{width} points wide");
+        }
+    }
+
+    /// A text just out of sight still shows the part of its shadow that is
+    /// in sight.
+    #[test]
+    fn a_text_out_of_sight_shows_its_shadow() {
+        let _lock = lock_detached();
+        for (down, shows) in [(40.0, true), (4.0, false)] {
+            let (item, size) = shadowed("MgM", Some((0.0, down, 0.0)), (0.0, 0.0));
+            let mut shown = Shown::new();
+            let frame = (AT.0, -30.0, size.width.0, size.height.0);
+            shown.mount(frame, true, item);
+            let blue = shown.pixels().iter().any(|px| px[0] > 128);
+            assert_eq!(blue, shows, "{down} points down");
+            assert_eq!(shown.view().is_stale(), !shows, "{down} points down");
+        }
+    }
+
+    /// Glyphs a view is too short for stay cut at its box with a shadow, and
+    /// cast none.
+    #[test]
+    fn a_cut_line_casts_no_shadow() {
+        let _lock = lock_detached();
+        let (item, size) = shadowed("MgM", Some((0.0, 30.0, 0.0)), (0.0, 0.0));
+        let frame = (AT.0, AT.1, size.width.0, 10.0);
+        let mut shown = Shown::new();
+        shown.mount(frame, true, item);
+        for drawn in ["off-thread", "redrawn"] {
+            let pixels = shown.pixels();
+            let rows = |channel: usize| {
+                let side = (Shown::SIDE * Shown::SCALE) as usize;
+                let of = pixels.iter().enumerate();
+                let rows: Vec<usize> = of
+                    .filter(|(_, px)| px[channel] > 128)
+                    .map(|(i, _)| i / side)
+                    .collect();
+                (*rows.iter().min().unwrap(), *rows.iter().max().unwrap())
+            };
+            let (glyphs, shadow) = (rows(2), rows(0));
+            assert_eq!(glyphs.1, 2 * 90 - 1, "{drawn}: cut at the box");
+            let below = (glyphs.0 + 2 * 30, glyphs.1 + 2 * 30);
+            assert_eq!(shadow, below, "{drawn}: its shadow with it");
+            shown.view().redraw();
+        }
     }
 
     /// The ring around a link goes around its words: not the space a line
