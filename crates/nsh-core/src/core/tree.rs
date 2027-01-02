@@ -618,7 +618,7 @@ impl<M: TextEngine> Core<M> {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
-        self.drag_inserted(parent, child, from);
+        self.drag_inserted(parent, child, old_parent);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
