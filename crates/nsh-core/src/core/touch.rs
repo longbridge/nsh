@@ -14,12 +14,13 @@
 
 use super::Core;
 use crate::{
-    Command, EventKind, EventPayload, MountItem, NodeId, ROOT_ID, TextEngine, TouchEvent,
-    TouchPhase, TouchPoint,
+    Command, EventKind, EventPayload, MountItem, NodeId, Point, Points, ROOT_ID, TextEngine,
+    TouchEvent, TouchPhase, TouchPoint,
     element::{
         ClaimRequest, Listener, PanGesture, ResponderEvent,
         responder::{ClaimPhase, ResponderEl},
     },
+    input::within_press_slop,
 };
 
 /// Whose responder blocks native scroll views.
@@ -72,6 +73,12 @@ pub(crate) struct TouchState {
     /// ([`Command::CancelPress`]): its release reports nothing, and it
     /// shows no `active:` styles, until the next press begins.
     pub(super) cancelled: Option<NodeId>,
+    /// Where the first finger went down.
+    began: Point<Points>,
+    /// The held finger has lifted ([`crate::element::ElementRef::take_hold`]).
+    /// Its hold ends with the next display frame: the platform reports the
+    /// release of a press after the touch's.
+    pub(super) hold_ends: bool,
     /// The views that reported a press going in, or a gesture beginning
     /// (the event), and not its end yet.
     down: Vec<(NodeId, EventKind)>,
@@ -123,11 +130,29 @@ impl<M: TextEngine> Core<M> {
             .filter(|p| !lifted || !p.changed)
             .count();
         let state = &mut self.components.touch;
+        let hold = &self.components.executor.hold;
         match phase {
             // The gesture starts with the first finger.
-            TouchPhase::Start if down == 1 => state.gesture = PanGesture::begin(touch),
-            TouchPhase::Start | TouchPhase::Move => state.gesture.update(touch),
-            TouchPhase::End | TouchPhase::Cancel => {}
+            TouchPhase::Start if down == 1 => {
+                state.gesture = PanGesture::begin(touch);
+                state.began = state.gesture.position;
+                state.hold_ends = false;
+                hold.set(None);
+            }
+            TouchPhase::Start | TouchPhase::Move => {
+                state.gesture.update(touch);
+                // Until what it is held for has come, a finger that moves away
+                // or is joined by another is held for nothing.
+                if hold.get().is_some() && hold.get() != state.cancelled {
+                    let moved = !within_press_slop(state.began, state.gesture.position);
+                    if down != 1 || moved {
+                        hold.set(None);
+                    }
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => {
+                state.hold_ends = down == 0 && hold.get().is_some();
+            }
         }
         let Some(about) = touch.points.iter().find(|p| p.changed) else {
             return;
@@ -439,15 +464,19 @@ impl<T: TextEngine> Core<T> {
     /// The press going on in view `id` or inside it ends without its
     /// release ([`Command::CancelPress`]): what the platform reports of
     /// its release is dropped until the next press begins, and the views
-    /// pressed there lose their `active:` styles.
+    /// pressed there lose their `active:` styles. While the finger is held
+    /// for the view ([`crate::element::ElementRef::take_hold`]), so do the
+    /// views around it, which hear their `onPressUp` but no `onPress`.
     pub(super) fn cancel_press(&mut self, id: NodeId) {
-        let Ok(outer) = self.key(id) else { return };
+        if self.key(id).is_err() {
+            return;
+        }
         self.components.touch.cancelled = Some(id);
         let cancelled: Vec<super::Key> = self
             .pressed_impulses
             .iter()
             .map(|&(k, _, _)| k)
-            .filter(|&k| self.is_within(k, outer))
+            .filter(|&k| self.press_cancelled(k))
             .collect();
         self.pressed_impulses
             .retain(|&(k, _, _)| !cancelled.contains(&k));
@@ -456,7 +485,7 @@ impl<T: TextEngine> Core<T> {
         let pressed: Vec<super::Key> = (self.nodes.iter())
             .filter(|(_, node)| node.states & crate::tailwind::state::PRESSED != 0)
             .map(|(key, _)| key as super::Key)
-            .filter(|&key| self.is_within(key, outer))
+            .filter(|&key| self.press_cancelled(key))
             .collect();
         for key in pressed {
             self.nodes[key as usize].states &= !crate::tailwind::state::PRESSED;
@@ -614,8 +643,14 @@ impl<T: TextEngine> Core<T> {
         }
     }
 
-    /// Whether view `key` is inside the view whose press was cancelled.
+    /// Whether a press of view `key` is the one that was cancelled.
     pub(super) fn press_cancelled(&self, key: super::Key) -> bool {
+        let held = self.components.executor.hold.get();
+        self.in_cancelled(key) || self.components.touch.cancelled == held && self.held_inside(key)
+    }
+
+    /// Whether view `key` is inside the view whose press was cancelled.
+    fn in_cancelled(&self, key: super::Key) -> bool {
         self.components
             .touch
             .cancelled
@@ -623,15 +658,27 @@ impl<T: TextEngine> Core<T> {
             .is_some_and(|outer| self.is_within(key, outer))
     }
 
-    /// Drops the press events of a cancelled press (true), and forgets the
-    /// cancel as the next press begins: a finger going down, a press going
-    /// in. A press's `onPress` is its last event.
+    /// Whether the finger is held for a view inside view `key`
+    /// ([`crate::element::ElementRef::take_hold`]).
+    fn held_inside(&self, key: super::Key) -> bool {
+        let held = self.components.executor.hold.get();
+        held.and_then(|id| self.key(id).ok())
+            .is_some_and(|by| by != key && self.is_within(by, key))
+    }
+
+    /// Drops the press events of a cancelled press and the long press of a
+    /// finger held for a view inside (true), and forgets the cancel as the
+    /// next press begins: a finger going down, a press going in. A press's
+    /// `onPress` is its last event.
     pub(super) fn drop_cancelled_press(
         &mut self,
         id: NodeId,
         kind: EventKind,
         payload: &EventPayload,
     ) -> bool {
+        if kind == EventKind::LongPress {
+            return self.key(id).is_ok_and(|key| self.held_inside(key));
+        }
         if self.components.touch.cancelled.is_none() {
             return false;
         }
@@ -649,15 +696,15 @@ impl<T: TextEngine> Core<T> {
                 self.components.touch.cancelled = None;
                 false
             }
-            EventKind::Press | EventKind::PressUp => {
-                let Ok(key) = self.key(id) else { return false };
-                if !self.press_cancelled(key) {
-                    return false;
-                }
-                if kind == EventKind::Press {
+            // The views around the one the finger is held for heard the press
+            // go in: they hear it go out.
+            EventKind::PressUp => self.key(id).is_ok_and(|key| self.in_cancelled(key)),
+            EventKind::Press => {
+                let cancelled = self.key(id).is_ok_and(|key| self.press_cancelled(key));
+                if cancelled {
                     self.components.touch.cancelled = None;
                 }
-                true
+                cancelled
             }
             _ => false,
         }

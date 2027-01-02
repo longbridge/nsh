@@ -296,6 +296,88 @@ fn a_capturing_claim_takes_the_touches_over_unless_they_are_kept() {
     assert_eq!(commands(&batch), [(ROOT_ID, Command::ClearJsResponder)]);
 }
 
+/// View 3 in view 2, and view 4.
+fn trigger_in_card() -> Core<FakeEngine> {
+    let mut c = core();
+    for id in [2, 4] {
+        view_with_classes(&mut c, id, "bg-white active:bg-zinc-200");
+    }
+    let insert = Op::Insert {
+        parent: 2,
+        child: 3,
+        before: None,
+    };
+    let create = Op::Create {
+        id: 3,
+        tag: Tag::View,
+    };
+    apply(&mut c, vec![create, insert]);
+    c
+}
+
+/// A finger on view 3 of [`trigger_in_card`], `x` points from where it went
+/// down after as many milliseconds.
+fn touched(c: &mut Core<FakeEngine>, phase: TouchPhase, x: f32) {
+    let touch = touch(phase, &[3, 2], x, f64::from(x));
+    c.component_event(ROOT_ID, EventKind::Touch, &touch);
+}
+
+/// Whether the core drops a press's event.
+fn drops(c: &mut Core<FakeEngine>, id: NodeId, kind: EventKind) -> bool {
+    c.component_event(id, kind, &EventPayload::None)
+}
+
+#[test]
+fn a_finger_held_for_a_view_presses_nothing_around_it() {
+    for next_frame in [false, true] {
+        let mut c = trigger_in_card();
+        touched(&mut c, TouchPhase::Start, 0.0);
+        c.components.executor.hold.set(Some(3));
+        c.set_states(2, crate::tailwind::state::PRESSED);
+        c.commit().unwrap();
+        assert!(drops(&mut c, 2, EventKind::LongPress));
+        assert!(!drops(&mut c, 3, EventKind::LongPress));
+        let command = Command::CancelPress;
+        apply(&mut c, vec![Op::Command { id: 3, command }]);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            view_style_of(&batch, 2).unwrap().background_color,
+            Color(0xffff_ffff)
+        );
+        // The platform reports the release after the touch's: the card hears
+        // that its press ended.
+        touched(&mut c, TouchPhase::End, 0.0);
+        assert!(drops(&mut c, 3, EventKind::PressUp));
+        assert!(!drops(&mut c, 2, EventKind::PressUp));
+        assert!(!drops(&mut c, 4, EventKind::Press));
+        // What comes after the next frame is another press.
+        assert!(c.wants_frame());
+        if next_frame {
+            c.run_frame(crate::time::now());
+            assert!(!c.wants_frame());
+        }
+        assert_eq!(drops(&mut c, 2, EventKind::Press), !next_frame);
+    }
+}
+
+#[test]
+fn a_finger_that_moves_away_is_held_for_nothing() {
+    // Before what it was held for, or after.
+    for came in [false, true] {
+        let mut c = trigger_in_card();
+        touched(&mut c, TouchPhase::Start, 0.0);
+        c.components.executor.hold.set(Some(3));
+        if came {
+            let command = Command::CancelPress;
+            apply(&mut c, vec![Op::Command { id: 3, command }]);
+        }
+        touched(&mut c, TouchPhase::Move, 9.0);
+        assert!(drops(&mut c, 2, EventKind::LongPress));
+        touched(&mut c, TouchPhase::Move, 12.0);
+        assert_eq!(drops(&mut c, 2, EventKind::LongPress), came);
+    }
+}
+
 #[test]
 fn js_and_component_responders_share_the_native_block() {
     use crate::tailwind::state;

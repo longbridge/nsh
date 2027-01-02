@@ -594,6 +594,20 @@ impl ElementRef {
         self.send(Command::CancelPress);
     }
 
+    /// Called as the one finger down starts its touch: holding it is for
+    /// the element, unless an element inside it has the hold already (the
+    /// touch reaches the innermost one first). Whether the element has it.
+    /// The views around the one that has it hear no long press of the
+    /// finger, and after [`Self::cancel_press`] no `onPress` either, only
+    /// that the press ended (`nsh-base`'s context menu, which a held finger
+    /// opens). Until then the hold ends as the finger moves away
+    /// ([`crate::input::PRESS_SLOP`]) or another one goes down.
+    #[doc(hidden)]
+    pub fn take_hold(&self) -> bool {
+        self.reach(|node, executor| executor.hold.replace(executor.hold.get().or(Some(node))))
+            .is_some_and(|before| before.is_none())
+    }
+
     /// Unfocuses an input, or takes the keyboard focus off a view that
     /// takes presses.
     pub fn blur(&self) {

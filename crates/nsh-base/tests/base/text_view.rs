@@ -5946,6 +5946,29 @@ fn link_menus_open_on_linked_images() {
     }
 }
 
+/// A linked image the app draws with a context menu of its own.
+#[component]
+fn MenuInLinkedImage() -> impl IntoElement {
+    use nsh_base::{context_menu, menu_item};
+    text_view()
+        .markdown("[![logo](https://example.com/a.png)](https://example.com/a)")
+        .render_image(|_| {
+            context_menu()
+                .trigger(view().test_id("logo").w(px(200.0)).h(px(100.0)))
+                .child(menu_item().child(text("Save image")))
+        })
+}
+
+#[test]
+fn a_context_menu_in_a_linked_image_opens_without_the_links() {
+    let mut app = phone::<MenuInLinkedImage>(Os::Android);
+    app.app.wait_for("id:logo").unwrap();
+    let held = DragOptions::default().hold(std::time::Duration::from_millis(900));
+    app.app.drag("id:logo", Point::default(), held).unwrap();
+    app.app.wait_for("Save image").unwrap();
+    assert!(app.menus().is_empty(), "the menu of the link");
+}
+
 /// A context menu in a linked image that the app draws, and one beside the
 /// text.
 #[component]

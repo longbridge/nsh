@@ -654,6 +654,9 @@ pub(crate) struct Executor {
     timers: Arc<Timers>,
     /// Slots delivered at the last display frame, in request order.
     last_frame: RefCell<VecDeque<AnswerSlot<Instant>>>,
+    /// The view that has the hold of the finger down
+    /// ([`super::ElementRef::take_hold`]).
+    pub(crate) hold: Cell<Option<NodeId>>,
     /// What waits for the app to answer the events emitted before it
     /// ([`super::after_answer`]).
     answers: RefCell<Answers>,
