@@ -376,7 +376,7 @@ mod tests {
             for &(at, mark) in places.iter().rev() {
                 every.insert(at, mark);
             }
-            let (some, _, _) = beside_cjk_text(text, false, &github().constructs);
+            let (some, _, _) = beside_cjk_text(text, &[], false, &github().constructs);
             assert_eq!(read(&some), read(&every), "{text:?}");
             some.len() < every.len()
         };

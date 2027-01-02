@@ -4,7 +4,7 @@
 //! without the characters inserted, its positions offsets in that text. So
 //! nothing inserted shows to plugins, which slice the source by positions.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use markdown::{
     Constructs,
@@ -23,15 +23,17 @@ const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
 
 /// Markdown `text` as the parser is given it with `constructs`, with what makes
 /// it read text beside CJK characters as this module says: marks beside emphasis
-/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
-/// the parser need not look for in it.
+/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`), but not in
+/// the blocks `verbatim` (`verbatim.rs`). And what the parser need not look for
+/// in it.
 pub(super) fn beside_cjk_text<'t>(
     text: &'t str,
+    verbatim: &[Range<usize>],
     urls: bool,
     constructs: &Constructs,
 ) -> (Cow<'t, str>, Inserted, Found) {
     let mut inserted = Inserted::default();
-    let (places, found) = walk(text, urls, constructs);
+    let (places, found) = walk(text, verbatim, urls, constructs);
     if places.is_empty() {
         return (Cow::Borrowed(text), inserted, found);
     }
@@ -151,7 +153,7 @@ pub(super) fn strip_tree(root: &mut Node) {
 }
 
 /// Calls `f` with `root` and each node under it.
-fn each_node(root: &mut Node, mut f: impl FnMut(&mut Node)) {
+pub(super) fn each_node(root: &mut Node, mut f: impl FnMut(&mut Node)) {
     // A stack, not recursion: the tree may be as deep as the input nests.
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -168,82 +170,86 @@ fn strip(text: &mut String) {
     }
 }
 
-fn strip_option(text: &mut Option<String>) {
-    if let Some(text) = text {
-        strip(text);
-    }
-}
-
-/// Node `node` without the characters inserted, in its text, URL, title,
-/// label and attributes (not its children's). One the text given holds is
+/// Node `node` without the characters inserted. One the text given holds is
 /// removed too: both are characters text does not use.
 fn strip_node(node: &mut Node) {
+    each_string(node, &mut strip);
+}
+
+/// Calls `f` with the text, URL, title, label and attributes of `node` (not its
+/// children's).
+pub(super) fn each_string(node: &mut Node, f: &mut impl FnMut(&mut String)) {
+    let option = |f: &mut dyn FnMut(&mut String), text: &mut Option<String>| {
+        if let Some(text) = text {
+            f(text);
+        }
+    };
     match node {
-        Node::Text(n) => strip(&mut n.value),
-        Node::InlineCode(n) => strip(&mut n.value),
-        Node::InlineMath(n) => strip(&mut n.value),
-        Node::Html(n) => strip(&mut n.value),
-        Node::Yaml(n) => strip(&mut n.value),
-        Node::Toml(n) => strip(&mut n.value),
-        Node::MdxjsEsm(n) => strip(&mut n.value),
-        Node::MdxTextExpression(n) => strip(&mut n.value),
-        Node::MdxFlowExpression(n) => strip(&mut n.value),
+        Node::Text(n) => f(&mut n.value),
+        Node::InlineCode(n) => f(&mut n.value),
+        Node::InlineMath(n) => f(&mut n.value),
+        Node::Html(n) => f(&mut n.value),
+        Node::Yaml(n) => f(&mut n.value),
+        Node::Toml(n) => f(&mut n.value),
+        Node::MdxjsEsm(n) => f(&mut n.value),
+        Node::MdxTextExpression(n) => f(&mut n.value),
+        Node::MdxFlowExpression(n) => f(&mut n.value),
         Node::Code(n) => {
-            strip(&mut n.value);
-            strip_option(&mut n.lang);
-            strip_option(&mut n.meta);
+            f(&mut n.value);
+            option(f, &mut n.lang);
+            option(f, &mut n.meta);
         }
         Node::Math(n) => {
-            strip(&mut n.value);
-            strip_option(&mut n.meta);
+            f(&mut n.value);
+            option(f, &mut n.meta);
         }
         Node::Link(n) => {
-            strip(&mut n.url);
-            strip_option(&mut n.title);
+            f(&mut n.url);
+            option(f, &mut n.title);
         }
         Node::Image(n) => {
-            strip(&mut n.url);
-            strip(&mut n.alt);
-            strip_option(&mut n.title);
+            f(&mut n.url);
+            f(&mut n.alt);
+            option(f, &mut n.title);
         }
         Node::Definition(n) => {
-            strip(&mut n.url);
-            strip_option(&mut n.title);
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.url);
+            option(f, &mut n.title);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::LinkReference(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::ImageReference(n) => {
-            strip(&mut n.alt);
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.alt);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::FootnoteDefinition(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::FootnoteReference(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
-        Node::MdxJsxFlowElement(n) => strip_attributes(&mut n.attributes),
-        Node::MdxJsxTextElement(n) => strip_attributes(&mut n.attributes),
+        Node::MdxJsxFlowElement(n) => each_attribute(&mut n.attributes, f),
+        Node::MdxJsxTextElement(n) => each_attribute(&mut n.attributes, f),
         _ => {}
     }
 }
 
-fn strip_attributes(attributes: &mut [AttributeContent]) {
+fn each_attribute(attributes: &mut [AttributeContent], f: &mut impl FnMut(&mut String)) {
     for attribute in attributes {
         match attribute {
             AttributeContent::Property(property) => match &mut property.value {
-                Some(AttributeValue::Literal(value)) => strip(value),
-                Some(AttributeValue::Expression(expression)) => strip(&mut expression.value),
+                Some(AttributeValue::Literal(value)) => f(value),
+                Some(AttributeValue::Expression(expression)) => f(&mut expression.value),
                 None => {}
             },
-            AttributeContent::Expression(expression) => strip(&mut expression.value),
+            AttributeContent::Expression(expression) => f(&mut expression.value),
         }
     }
 }
@@ -256,7 +262,7 @@ pub(super) mod tests {
     /// `expected`, and that these come out of the text again.
     #[track_caller]
     pub(in super::super) fn check_inserted(input: &str, expected: &str, inserted: char) {
-        let (text, places, _) = beside_cjk_text(input, true, &github().constructs);
+        let (text, places, _) = beside_cjk_text(input, &[], true, &github().constructs);
         assert_eq!(
             text,
             expected.replace('|', inserted.encode_utf8(&mut [0; 4]))

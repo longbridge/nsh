@@ -4,10 +4,13 @@ use std::time::Instant;
 
 use markdown::{Constructs, ParseOptions};
 
-use super::super::{
-    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline, ListItem,
-    MarkdownExtension, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, Table, TableCell,
-    mdast,
+use super::{
+    super::{
+        Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
+        ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, Table,
+        TableCell, mdast,
+    },
+    PARSED_BYTES, PROSE_PARSED, tree,
 };
 
 fn md(source: &str) -> Document {
@@ -2232,6 +2235,326 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
             a("After.", ColumnAlign::None),
         ]
     );
+}
+
+#[test]
+fn dollars_of_shell_variables_are_prose() {
+    for source in [
+        "Compare \"$FOO\" with \"$BAR\" here.",
+        "It goes to $HOME/$USER/bin.",
+        "Run $(pwd)/$(date) now.",
+        "Run $(pwd)$(date) now.",
+        "Copy ${SRC}/a:${DST} there.",
+        "Prefix $x${y} too.",
+        "Set $HOME/bin:$PATH first.",
+        "Both '$FOO','$BAR' and `$BAZ`.",
+        "Named $FOO_$BAR or $FOO-$BAR.",
+        "Joined $FOO$BAR here.",
+        "Mail $user@$host now.",
+        "Copy $name.$ext there.",
+        "Price $5 to $6 ok.",
+        "Set $FOO to 5% and {$BAR} of it.",
+    ] {
+        let shown = source.replace('`', "");
+        assert_eq!(p_text(&blocks(source)), (shown, 0), "{source}");
+    }
+    // The other dollars of the text still hold formulas.
+    assert_eq!(
+        blocks("In \"$HOME\"/\"$USER\", $x$ is it."),
+        vec![p(vec![
+            t("In \"$HOME\"/\"$USER\", "),
+            Inline::Math { tex: "x".into() },
+            t(" is it."),
+        ])]
+    );
+}
+
+#[test]
+fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
+    for (source, tex) in [
+        ("The $n$th item.", "n"),
+        ("The $(n+1)$th item.", "(n+1)"),
+        ("The $f'$s slope.", "f'"),
+        ("An $x_{i}$s sum.", "x_{i}"),
+        ("Of $n!$ways.", "n!"),
+        ("A $C^*$algebra.", "C^*"),
+        ("The $H^+$ion.", "H^+"),
+        ("The $\\alpha$helix.", "\\alpha"),
+        ("The $AB$s.", "AB"),
+        ("Value $f$(x) here.", "f"),
+        ("Value $p$(see below).", "p"),
+        ("Norm $|x|$of it.", "|x|"),
+        ("The $=$sign.", "="),
+        ("Set $:=$by it.", ":="),
+        ("A $p-$adic one.", "p-"),
+        ("The $\\sigma-$algebra.", "\\sigma-"),
+        ("A $Na+$channel.", "Na+"),
+        ("At $(x,y)$(see it).", "(x,y)"),
+        ("Of $(a+b)^2$(expanded).", "(a+b)^2"),
+        ("In $(n)$(see it).", "(n)"),
+        ("Set $\\#$P here.", "\\#"),
+        ("So $x=1.$Then it is.", "x=1."),
+        ("\u{5176}\u{4e2d}$x$\u{662f}\u{6570}", "x"),
+        ("Ends $x=1.$", "x=1."),
+        ("In ($a$, $b$)", "a"),
+        ("Runs at $100$MHz.", "100"),
+        ("A $3D$CNN.", "3D"),
+        ("See $(10)$(below).", "(10)"),
+        ("Up to $n.$Then it is.", "n."),
+        ("The $]a,b[$is open.", "]a,b["),
+        ("The $n${}$ th item.", "n"),
+    ] {
+        let blocks = blocks(source);
+        let Block::Paragraph { content, .. } = &blocks[0] else {
+            panic!("{source}: {blocks:?}");
+        };
+        let math = content.iter().find_map(|i| match i {
+            Inline::Math { tex } => Some(tex.to_string()),
+            _ => None,
+        });
+        assert_eq!(math.as_deref(), Some(tex), "{source}");
+    }
+}
+
+/// The tree of a text with stand-ins for its prose `$` is the one of a text
+/// parsed again with them escaped, positions included.
+#[test]
+fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
+    let parts = [
+        "$FOO",
+        "$",
+        "$x$",
+        "\"$BAR\"",
+        "/",
+        " ",
+        " and ",
+        "$5",
+        "$(pwd)",
+        "${A}",
+        "a",
+        "\n",
+        "*b*",
+        "**",
+        "`$c`",
+        "\\",
+        "_",
+        "[$d](e)",
+        "https://a.b/",
+        "www.",
+        "&amp;",
+        "~",
+        "\u{4e2d}",
+        "@h.io",
+        "\n> ",
+        "\n\n- ",
+        "| ",
+        "$$",
+        "<b>",
+        "  \n",
+        "**$7**",
+        "%",
+        "}",
+        "\nb",
+        "\n    b",
+        " https://a.b/$c ",
+        "\n\n[a]: /$b",
+        "[$a]: ",
+        "<!-- $a -->",
+        "<a href=\"$b\">",
+        "\n- ",
+        "\n```\n",
+        "\n<div>\n",
+        "$$d$$",
+        "<a, ](/u>",
+        "<a b=\"\" c=\"",
+        "<a/$b | c> ",
+        "https://$h/",
+        "http://$h:$p/x ",
+        "https://${h}",
+        "http://a_b/$c ",
+        "<in $A >",
+    ];
+    let mut parser = Parser::default();
+    let read = |parser: &Parser, text: &str, parsed: bool| {
+        PROSE_PARSED.with(|p| p.set(parsed));
+        PARSED_BYTES.with(|b| b.set(0));
+        let root = tree(parser, text, true).root;
+        PROSE_PARSED.with(|p| p.set(false));
+        (
+            format!("{:?}", *root),
+            PARSED_BYTES.with(std::cell::Cell::get),
+        )
+    };
+    let mut state = 17_990_u64;
+    let mut pick = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    let mut saved = 0;
+    for round in 0..20_000 {
+        // Half of them of the first parts only, which are all prose.
+        let parts = &parts[..if round % 2 == 0 { 12 } else { parts.len() }];
+        let text: String = (0..3 + pick(8)).map(|_| parts[pick(parts.len())]).collect();
+        let (found, once) = read(&parser, &text, false);
+        let (parsed, again) = read(&parser, &text, true);
+        // Parsing again may take the escaped one for the end of a formula, and
+        // may leave empty texts beside CJK characters.
+        if text.contains("\\$$") || parsed.contains("value: \"\"") {
+            continue;
+        }
+        assert_eq!(found, parsed, "{text:?}");
+        saved += usize::from(once < again);
+    }
+    assert!(saved > 3_000, "{saved}");
+    // What takes a `$` that the text around it does not show.
+    for text in [
+        "Mail <$USER@example.com> or use $HOME.",
+        "Mail <'$USER@example.com> or use $HOME.",
+        "Mail <1$a@b.c> and $HOME, or <$5 and $6.",
+        "[http://a.b]( $5 \"$6\")",
+        "![http://a.b/x.png]( /$5.png \"$6\")",
+        "[http://a.b](/b \"c$\") y$x$ $5 and $6",
+        "z <!-- 5 -> 6 $a=1 --> f$x$ $5 $6",
+        "[a `x\n# y` b]: $dest\n\n$5 and $10",
+        "[a <b\n# c=d> e]: $A/$B\nfoo $5 and $10",
+        "> z <a\n> href=\"$x\"> a$ or $ b",
+        "z <?php a> b$c ?> y$x$ $5 and $6",
+        "z <![CDATA[ a> b$c ]]> y$x$ $5 and $6",
+    ] {
+        let read = |parsed| read(&parser, text, parsed).0;
+        assert_eq!(read(false), read(true), "{text:?}");
+    }
+    parser.options.mdx = true;
+    let text = "<Foo\n\n$a=\"x\" $b=\"y\" />";
+    let read = |parsed| read(&parser, text, parsed).0;
+    assert_eq!(read(false), read(true), "{text:?}");
+}
+
+/// Text with shell variables or prices is parsed once, whatever stands between
+/// them.
+#[test]
+fn prose_dollars_cost_no_further_parse() {
+    for text in [
+        "Set \"$FOO\" *then* \"$BAR\" or `$A` and **$HOME/$USER** now.",
+        "Set \"$FOO\" by [a *b*](https://a.dev/x) or <b>\"$BAR\"</b> now.",
+        "Set \"$FOO\" from https://a.dev/x to 5% of $HOME/$USER now.",
+        "From **$5** *up* to **$10**, `a$b` or 20% with $x$.",
+        "| $a$ | $5 | `x` $6 |\n| - | - | - |\n| $x$ | *$1* | $2 |",
+        "Wrapped `a\nb` and $FOO.\n\nThen \"$FOO\" *or* \"$BAR\".",
+        "Set \"$FOO\" with \"$BAR\", $HOME/$USER and $(pwd)/$(date).",
+        "It costs $5 and $10 now, $20 later, or $30 with $x$ and $y$.",
+        "Wrapped $HOME/bin\nand $MY_VAR/$OTHER_VAR of it.",
+        "- Wrapped $HOME/bin\n  and $MY_VAR/$OTHER_VAR of it.",
+        // One definition has the whole text read at once.
+        "Set \"$FOO\" *to* \"$BAR\" as [a] says.\n\n[a]: /u\n\nIt costs $5 or $10.",
+        "Python has `if a[b]:` but \"$FOO\" *or* \"$BAR\" not.",
+        "So $$x$$ is \"$FOO\" *or* \"$BAR\" now.",
+        "Wrapped `a\nb` and \"$FOO\" *or* \"$BAR\" now.",
+        "> Wrapped `a\n> b` and \"$FOO\" *or* \"$BAR\" now.",
+        "- Wrapped $a +\n  b$ and \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://a.dev/$ID with \"$FOO\" *or* \"$BAR\" now.",
+        "Get [x](/a/$ID) with \"$FOO\" *or* \"$BAR\" now.",
+        "Get <!-- $ID --> or <a href=\"/$ID\">x</a> with \"$FOO\" *or* \"$BAR\" now.",
+        // No tags, and no URLs.
+        "Get <path/to/file>, <key=value>, <a | b> or A<b[]> with \"$FOO\" *or* \"$BAR\" now.",
+        "Run sort <in $A >out with \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://$HOST/a, http://my_host/$ID or http://$HOST:$PORT/${ID} with \"$FOO\" *or* \"$BAR\" now.",
+        "1. Run:\n\n   ~~~sh\n   echo $HOME `$USER\n   ~~~\n\n2. Set \"$FOO\" *or* \"$BAR\" now.",
+        // Nothing to guess about what is next to them.
+        "[$a] and [x][$a] with \"$FOO\" *or* \"$BAR\" now.\n\n[$a]: /u",
+        "See [a [b](/$x) c](/$y) with \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://a.dev/x[$I] with \"$FOO\" *or* \"$BAR\" now.",
+        "Say `a|$b` with \"$FOO\" *or* \"$BAR\" now.\n\n| a |\n| - |",
+        "Say `a\n# b` with \"$FOO\" *or* \"$BAR\" now.",
+    ] {
+        PARSED_BYTES.with(|b| b.set(0));
+        blocks(text);
+        assert_eq!(
+            PARSED_BYTES.with(std::cell::Cell::get),
+            text.len(),
+            "{text}"
+        );
+    }
+}
+
+/// What looks like a link and is none has the text parsed again for it, and not
+/// once for each `$` behind it.
+#[test]
+fn a_wrong_guess_costs_one_parse() {
+    let set = "Set \"$FOO\" *to* \"$BAR\" and $x$, ".repeat(20);
+    let text = format!("See a](/b/$ID) or [a [b](/$x) c](/d/$y). {set}");
+    PARSED_BYTES.with(|b| b.set(0));
+    let found = format!("{:?}", *tree(&Parser::default(), &text, true).root);
+    let parsed = PARSED_BYTES.with(std::cell::Cell::get);
+    assert!(parsed <= 3 * text.len(), "{parsed}, {}", text.len());
+    assert_eq!(found.matches("InlineMath").count(), 20, "{found}");
+}
+
+/// A `$` in the label of a definition is the one of its references, whatever is
+/// beside them.
+#[test]
+fn references_with_a_dollar_find_their_definition() {
+    let count = |text: &str| {
+        let shown = format!("{:?}", *tree(&Parser::default(), text, true).root);
+        let count = |name: &str| shown.matches(name).count();
+        (count("Reference {"), count("InlineMath"), count("Link {"))
+    };
+    let set = "\"$FOO\" *or* \"$BAR\"";
+    for (text, expected) in [
+        ("[$a], [x][$a], [$a][] and ![$a]", (4, 0, 0)),
+        ("[x][$a]$x$", (1, 1, 0)),
+        // A formula goes before the text of a link.
+        ("[$a] $b$", (1, 1, 0)),
+        ("[$a$]", (0, 1, 0)),
+        ("[$b]", (0, 0, 0)),
+        ("`[$a]` and [x](/$a)", (0, 0, 1)),
+    ] {
+        let text = format!("{text} {set}\n\n[$a]: /u\n");
+        assert_eq!(count(&text), expected, "{text}");
+    }
+    // No definition, as it is in a paragraph.
+    assert_eq!(count(&format!("a\n[$a]: /u\n{set}")), (0, 0, 0));
+    // The text of an image may have a link.
+    assert_eq!(count("![a [b](/$x) c](/$y)"), (0, 0, 0));
+}
+
+/// What the parser is given for prose `$` is nowhere in the tree.
+#[test]
+fn stand_ins_are_taken_out_of_all_values() {
+    let source = "# $FOO/$BAR **$5** and $6 `$C`\n\n\
+        [$FOO/$BAR](u) ![$FOO/$BAR](u) [a](u \"$t\")\n\n\
+        | $5 *a* | $FOO/$BAR |\n| - | - |\n\n\
+        <div>$FOO/$BAR</div>\n\n\
+        ```sh $FOO/$BAR\n$FOO/$BAR\n```\n\n    $FOO/$BAR\n\n\
+        $$\n$FOO/$BAR x\n$$\n";
+    for source in [source.to_owned(), format!("{source}\n%")] {
+        let shown = format!("{:?}", *tree(&Parser::default(), &source, true).root);
+        assert!(
+            !shown.contains(['\u{1a}']) && !shown.contains("u{1a}"),
+            "{shown}"
+        );
+        assert_eq!(shown.contains('%'), source.contains('%'), "{shown}");
+        assert!(!shown.contains("}5"), "{shown}");
+        assert_eq!(shown.matches("$FOO/$BAR").count(), 9, "{shown}");
+    }
+}
+
+/// The text of the paragraphs in `blocks`, and how many formulas they hold.
+fn p_text(blocks: &[Block]) -> (String, usize) {
+    let mut formulas = 0;
+    let mut out = String::new();
+    for block in blocks {
+        if let Block::Paragraph { content, .. } = block {
+            formulas += content
+                .iter()
+                .filter(|i| matches!(i, Inline::Math { .. }))
+                .count();
+        }
+        out.push_str(&block.plain_text());
+    }
+    (out, formulas)
 }
 
 /// Text `markdown-rs` panics on is shown as it is.

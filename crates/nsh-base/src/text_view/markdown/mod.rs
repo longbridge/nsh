@@ -24,21 +24,28 @@ pub(crate) mod container;
 mod incremental;
 mod latex;
 mod offsets;
+mod prose_math;
 mod streaming;
 #[cfg(test)]
 mod tests;
+mod verbatim;
 mod walk;
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use markdown::{
-    ParseOptions,
+    Constructs, ParseOptions,
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
     unist::{Point, Position},
 };
 
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, walk::Found};
+use self::{
+    container::Segment,
+    prose_math::{Put, StandIns, prose_math, reads},
+    verbatim::verbatim,
+    walk::Found,
+};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -182,18 +189,83 @@ fn parse_trees<'s>(
 }
 
 /// Markdown `text` parsed (`first`: the document's start). What is inserted
-/// before parsing (ends of bare URLs, marks beside emphasis, escapes of
-/// prose `$`) is taken out
-/// of the tree again (`offsets.rs`): its positions are offsets in `text`.
+/// before parsing (ends of bare URLs, marks beside emphasis, escapes of prose
+/// `$`) is taken out of the tree again (`offsets.rs`), and the `$` that others
+/// stand in for ([`StandIns`]) are put back: its positions are offsets in
+/// `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     let mdx = parser.options.mdx;
     let constructs = options(parser, first, mdx).constructs;
+    let mut wrong: Vec<Range<usize>> = Vec::new();
+    for _ in 0..4 {
+        let (root, missed) = read(parser, text, first, &constructs, Some(&wrong));
+        if missed.is_empty() {
+            return whole_tree(parser, text, root);
+        }
+        if missed.iter().any(|missed| wrong.contains(missed)) {
+            break;
+        }
+        // Behind one that is wrong, the others in its paragraph may be right.
+        let mut end = None;
+        for missed in missed {
+            let between = end.map(|end| text.get(end..missed.start).unwrap_or_default());
+            if between.is_none_or(|between| between.contains("\n\n")) {
+                end = Some(missed.end);
+                wrong.push(missed);
+            } else {
+                end = Some(missed.start);
+            }
+        }
+        wrong.sort_unstable_by_key(|wrong| wrong.start);
+    }
+    let (root, _) = read(parser, text, first, &constructs, None);
+    whole_tree(parser, text, root)
+}
+
+/// The tree `root` of `text`, with its closing tags apart
+/// ([`split_closing_tags`]).
+fn whole_tree<'s>(parser: &Parser, text: &'s str, mut root: Mdast) -> Tree<'s> {
+    if parser.options.html && text.contains('<') {
+        split_closing_tags(parser, text, &mut root);
+    }
+    Tree { source: text, root }
+}
+
+/// The tree of [`tree`], parsed with `constructs`. And what the stand-ins for
+/// prose `$` take for granted and it does not read so, in order, which is nothing
+/// without `guesses`, those that are known to be wrong.
+fn read(
+    parser: &Parser,
+    text: &str,
+    first: bool,
+    constructs: &Constructs,
+    guesses: Option<&[Range<usize>]>,
+) -> (Mdast, Vec<Range<usize>>) {
+    let mdx = parser.options.mdx;
+    let verbatim = verbatim(text, constructs);
+    let put = if !parser.options.math {
+        Put::default()
+    } else if parses_prose_again() {
+        Put {
+            prose_left: true,
+            ..Put::default()
+        }
+    } else {
+        StandIns::put(text, &verbatim, constructs, mdx, guesses)
+    };
+    let (given, stand_ins) = match put.text {
+        Some((text, stand_ins)) => (Cow::Owned(text), Some(stand_ins)),
+        None => (Cow::Borrowed(text), None),
+    };
     // MDX has no autolink literals.
-    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !mdx, &constructs);
+    let (mut source, mut inserted, found) =
+        offsets::beside_cjk_text(&given, &verbatim, !mdx, constructs);
+    // Before the parser takes its memory.
+    drop(verbatim);
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first, found));
-    if parser.options.math {
-        // Pairs of `$` that are prose: their opening `$` escaped, the text
+    if put.prose_left {
+        // The other pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
         // closing `$` may pair with a later one, so again until none is.
         // Defer escape validation until no prose `$` remains: intermediate
@@ -242,10 +314,28 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
-    if parser.options.html && text.contains('<') {
-        split_closing_tags(parser, text, &mut root);
+    if let Some(stand_ins) = stand_ins {
+        stand_ins.take(&mut root);
     }
-    Tree { source: text, root }
+    let mut wrong = put.taken;
+    if !wrong.is_empty() {
+        let mut read = reads(&mut root, &wrong).into_iter();
+        wrong.retain(|_| !read.next().unwrap_or_default());
+    }
+    // Those known to be wrong, and right in this tree.
+    let text = guesses.unwrap_or_default();
+    if !text.is_empty() && reads(&mut root, text).contains(&true) {
+        wrong.extend_from_slice(text);
+    }
+    (root, wrong)
+}
+
+/// Whether a test wants all prose `$` found in the tree.
+fn parses_prose_again() -> bool {
+    #[cfg(test)]
+    return PROSE_PARSED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// Splits each block of HTML under `root` that starts with closing tags into
@@ -396,7 +486,14 @@ fn closing_tag<'h>(parser: &Parser, html: &'h str) -> Option<&'h str> {
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
     let mut options = github();
-    let (source, inserted, found) = offsets::beside_cjk_text(text, true, &options.constructs);
+    let (source, inserted, found) = {
+        let verbatim = if text.contains('\r') {
+            Vec::new()
+        } else {
+            verbatim(text, &options.constructs)
+        };
+        offsets::beside_cjk_text(text, &verbatim, true, &options.constructs)
+    };
     found.limit(&mut options.constructs);
     let mut root = Mdast(to_mdast(&source, options)?);
     if !inserted.is_empty() {
@@ -414,7 +511,7 @@ fn github() -> ParseOptions {
 }
 
 /// The ranges of the Markdown parts of `segments`, in order.
-fn markdown_ranges(segments: &[Segment], out: &mut Vec<std::ops::Range<usize>>) {
+fn markdown_ranges(segments: &[Segment], out: &mut Vec<Range<usize>>) {
     for segment in segments {
         match segment {
             Segment::Markdown(range) => out.push(range.clone()),
@@ -451,6 +548,8 @@ thread_local! {
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many bytes `markdown-rs` parses read on this thread, in all.
     static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// All prose `$` are found in the tree, and none before parsing.
+    static PROSE_PARSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many texts were shown as their source ([`source_tree`]) on this
     /// thread.
     static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -550,48 +649,6 @@ fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
         c.mdx_jsx_text = true;
     }
     options
-}
-
-/// Formulas that are prose: `markdown-rs` pairs any two `$`, so "costs $5
-/// and $10" holds a formula `5 and `. As Pandoc decides, a single `$`
-/// opens a formula only before a non-space and closes one only after a
-/// non-space not followed by a digit: the offsets of the opening `$` of
-/// the other pairs go into `opens`, in order.
-fn prose_math(node: &Node, source: &str, opens: &mut Vec<usize>) {
-    prose_math_at(node, source, opens, 0);
-}
-
-fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize) {
-    if depth >= MAX_DEPTH * 2 {
-        return;
-    }
-    if let Node::InlineMath(math) = node
-        && let Some(position) = &math.position
-        && is_prose(source, position.start.offset, position.end.offset)
-    {
-        opens.push(position.start.offset);
-        return;
-    }
-    for child in node.children().into_iter().flatten() {
-        prose_math_at(child, source, opens, depth + 1);
-    }
-}
-
-fn is_prose(source: &str, start: usize, end: usize) -> bool {
-    let Some(literal) = source.get(start..end) else {
-        return false;
-    };
-    if literal.starts_with("$$") {
-        return false;
-    }
-    // Check raw source rather than `math.value`, which has surrounding spaces
-    // stripped by `markdown-rs` (so `$ 5 and $` would otherwise look non-prose).
-    let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
-        return false;
-    };
-    raw.starts_with(char::is_whitespace)
-        || raw.ends_with(char::is_whitespace)
-        || source[end..].starts_with(|c: char| c.is_ascii_digit())
 }
 
 fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {

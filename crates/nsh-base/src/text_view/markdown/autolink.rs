@@ -66,9 +66,7 @@ pub(super) fn url_end(
             }
             '*' | '~' if !has_run => {
                 has_run = true;
-                // `www.` is part of the domain.
-                let domain = if prefix == WWW.len() { at } else { start };
-                if !has_domain(&bytes[domain..end]) {
+                if !has_domain(&bytes[at..end], prefix) {
                     return Some((start - 1, Some(MARK)));
                 }
             }
@@ -140,7 +138,7 @@ const WWW: &str = "www.";
 
 /// Whether the parser starts a bare URL with a prefix of `prefix` bytes after
 /// `before`: a protocol not after a letter, `www.` at the start of a word.
-fn may_start(before: &[u8], prefix: usize) -> bool {
+pub(super) fn may_start(before: &[u8], prefix: usize) -> bool {
     match before.last() {
         Some(b) if prefix == WWW.len() => matches!(
             b,
@@ -151,9 +149,11 @@ fn may_start(before: &[u8], prefix: usize) -> bool {
     }
 }
 
-/// Whether the parser takes the start of `url` for a domain: it has a letter or a
-/// digit, and no `_` in its last two parts.
-fn has_domain(url: &[u8]) -> bool {
+/// Whether the parser takes what comes behind the prefix of `url`, `prefix` bytes,
+/// for a domain: it has a letter or a digit, and no `_` in its last two parts.
+pub(super) fn has_domain(url: &[u8], prefix: usize) -> bool {
+    // `www.` is part of it.
+    let url = &url[if prefix == WWW.len() { 0 } else { prefix }..];
     let is_mark = |b: &u8| matches!(b, b'-' | b'.' | b'_');
     let ends = |b: &u8| b.is_ascii_punctuation() && !is_mark(b);
     let domain = url.split(ends).next().unwrap_or_default();
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn urls_end_with_their_table_cell() {
         let constructs = github().constructs;
-        let prepared = |text: &str| beside_cjk_text(text, true, &constructs).0.into_owned();
+        let prepared = |text: &str| beside_cjk_text(text, &[], true, &constructs).0.into_owned();
         for text in [
             "|https://a.dev@|重点，|\n|---|---|",
             "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev@|重点，|",
