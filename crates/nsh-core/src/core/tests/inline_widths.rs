@@ -1,10 +1,12 @@
 //! Views in a line of text that take another width later: the text is as wide,
 //! and they wrap, as if they had been so from the start.
 
-use super::inline_margins::{
-    LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+use super::{
+    inline_margins::{
+        LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+    },
+    *,
 };
-use super::*;
 
 const LABEL_TEXT: NodeId = 12;
 const LABELS: [&str; 6] = [
@@ -783,6 +785,221 @@ fn a_label_between_auto_margins_sizes_the_text() {
     }
 }
 
+/// A view that changes together with the maximum and the padding of its text is
+/// cut by what these leave it now, also where the one beside it needs more. And
+/// both take their own widths again once the text has no maximum any longer.
+#[test]
+fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
+    struct Step {
+        text: &'static str,
+        view: &'static str,
+    }
+    let class = |text: &str| format!("text-[10px] {text}");
+    let shown = |around: &str, step: &Step, label: &str, beside: (&str, &str)| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, &class(step.text)));
+        ops.extend(labelled(20, label));
+        ops.extend([raw(50, " after"), insert(TEXT, 50)]);
+        ops.extend(labelled(30, beside.1));
+        ops.extend([class_op(20, step.view), class_op(30, beside.0)]);
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let step = |text, view| Step { text, view };
+    for (around, was, now, label, beside) in [
+        (
+            "items-center w-[110px]",
+            step("px-2", "my-1"),
+            step("max-w-full", "mx-2"),
+            "a label on several lines",
+            ("max-w-[80px]", "hello"),
+        ),
+        (
+            "items-start w-[130px]",
+            step("px-2", "mr-3 -ml-1"),
+            step("absolute max-w-full", "px-2"),
+            LABELS[4],
+            ("mx-2", "hello world"),
+        ),
+        (
+            "items-center w-[110px]",
+            step("", "my-1"),
+            step("max-w-full", "mx-2"),
+            "a label on several lines",
+            ("max-w-[80px]", "hello"),
+        ),
+        // Padding in percent is of the box it is laid out in.
+        (
+            "flex-row w-[200px]",
+            step("max-w-full mx-2", "px-2"),
+            step("max-w-full px-[10%]", "px-3"),
+            LABELS[4],
+            ("mx-2", "hi"),
+        ),
+        // As wide as the box without the maximum too.
+        (
+            "self-start w-[60px]",
+            step("line-clamp-1", "mx-2"),
+            step("truncate max-w-full", "mx-1"),
+            "hello world and more",
+            ("items-end p-1", "a label on several lines"),
+        ),
+    ] {
+        let (mut c, mut sent) = shown(around, &was, label, beside);
+        for now in [&now, &was, &now, &was] {
+            let ops = vec![class_op(TEXT, &class(now.text)), class_op(20, now.view)];
+            apply(&mut c, ops);
+            sent.items.extend(settled(&mut c).items);
+            let (_, fresh) = shown(around, now, label, beside);
+            for id in [TEXT, 20, 22, 30, 32] {
+                let what = format!("{around:?} {:?} {:?} {id}", now.text, now.view);
+                assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+            }
+        }
+    }
+}
+
+/// A view whose width gets a percentage of the text's takes it of the width that
+/// the text has with the view beside it, which changes in the same commit.
+#[test]
+fn a_percentage_beside_a_view_that_widens_its_text_is_of_the_wider_text() {
+    // The classes of the text and of both views.
+    type Step = [&'static str; 3];
+    let shown = |around: &str, step: &Step, labels: [&str; 2]| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, ""));
+        ops.extend(labelled(20, labels[0]));
+        ops.extend([raw(50, " after"), insert(TEXT, 50)]);
+        ops.extend(labelled(30, labels[1]));
+        ops.extend(classes(step));
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        // What keeps a text in a row from all of its maximum.
+        ops.extend(create(1001, Tag::View, "w-[60px] shrink-0"));
+        if around.starts_with("flex-row") {
+            ops.push(insert(1000, 1001));
+        }
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    fn classes(step: &Step) -> [Op; 3] {
+        let text = format!("text-[10px] {}", step[0]);
+        [
+            class_op(TEXT, &text),
+            class_op(20, step[1]),
+            class_op(30, step[2]),
+        ]
+    }
+    let several = "a label on several lines";
+    for (around, was, now, labels) in [
+        // One is cut: it is of all that the text may take.
+        (
+            "items-center w-[110px]",
+            ["max-w-full px-[10%]", "", "max-w-full"],
+            ["max-w-full", "px-8 mx-1", "w-1/2"],
+            ["hello world", "hello"],
+        ),
+        (
+            "items-start w-[130px]",
+            ["px-2", "my-1", "my-1"],
+            ["max-w-[90px] px-3", "border-2", "w-1/2"],
+            [several, "hello world"],
+        ),
+        // So it is where the text cannot take its maximum.
+        (
+            "flex-row w-[220px]",
+            ["max-w-full min-w-0 shrink", "max-w-[40px]", ""],
+            ["max-w-full min-w-0 shrink", "", "w-1/2"],
+            [LABELS[4], "hi"],
+        ),
+        (
+            "items-start w-[130px]",
+            ["max-w-[200px]", "max-w-[40px]", ""],
+            ["max-w-[200px]", "", "w-1/2"],
+            [LABELS[4], "hi"],
+        ),
+        // Neither is: it is of what both leave the text.
+        (
+            "items-start w-[130px] border-2",
+            ["max-w-[80px] px-2 box-content", "max-w-[80px]", ""],
+            ["max-w-full border-2", "px-2", "w-1/2"],
+            ["hello world and more", "hello world and more"],
+        ),
+        (
+            "items-start w-[90px] px-2",
+            ["absolute max-w-full px-3", "border-2", ""],
+            ["absolute max-w-full", "mr-3 -ml-1", "w-1/2"],
+            ["hello world", "hi"],
+        ),
+    ] {
+        let (mut c, mut sent) = shown(around, &was, labels);
+        apply(&mut c, classes(&now).into());
+        sent.items.extend(settled(&mut c).items);
+        let (_, fresh) = shown(around, &now, labels);
+        for id in [TEXT, 20, 22, 30, 32] {
+            let what = format!("{around:?} {now:?} {id}");
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+        }
+    }
+}
+
+/// A text that got less room while it was hidden does not lay out its view in
+/// that once it shows without the maximum that was of it.
+#[test]
+fn a_view_that_changes_in_a_hidden_text_is_not_cut_once_it_shows() {
+    let long = LABELS[4];
+    let shown = |text: &str, view: &str, label: &str, both: bool| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, "items-end w-[160px]"));
+        ops.extend(create(TEXT, Tag::Text, &format!("text-[10px] {text}")));
+        ops.extend(labelled(20, label));
+        ops.push(class_op(20, view));
+        if both {
+            ops.extend(labelled(30, "a label on several lines"));
+        }
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let (mut c, mut sent) = shown("absolute max-w-full", "mr-3 -ml-1", "a", true);
+    for ops in [
+        vec![class_op(TEXT, "text-[10px] absolute max-w-full hidden")],
+        vec![class_op(1000, "items-end w-[50px]")],
+        vec![Op::SetText {
+            id: 24,
+            text: long.into(),
+        }],
+        vec![
+            class_op(TEXT, "text-[10px] line-clamp-1 hidden"),
+            Op::Remove {
+                parent: TEXT,
+                child: 30,
+            },
+        ],
+        vec![
+            class_op(TEXT, "text-[10px] line-clamp-1"),
+            class_op(20, "px-8 mx-1"),
+        ],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let (mut fresh, mut want) = shown("line-clamp-1", "px-8 mx-1", long, false);
+    apply(&mut fresh, vec![class_op(1000, "items-end w-[50px]")]);
+    want.items.extend(settled(&mut fresh).items);
+    for id in [TEXT, 20, 22] {
+        assert_eq!(frame(&sent, id), frame(&want, id), "{id}");
+    }
+}
+
 /// A label that grows while the box around its text does is cut by what a view
 /// beside the text leaves it, not by all of that box.
 #[test]
@@ -1431,4 +1648,87 @@ fn a_page_made_in_the_place_of_a_fitted_text_keeps_its_command() {
     assert!(c.item_held(PAGE));
     c.commit();
     assert!(c.item_held(PAGE));
+}
+
+/// A text out of sight is laid out again once it shows, so its views do not keep
+/// the room it had before its maximum went.
+#[test]
+fn a_view_that_changes_in_a_text_out_of_sight_is_not_cut_once_it_shows() {
+    const LIST: u32 = 2000;
+    let long = "a label on several lines";
+    // Beside one wider than the maximum, beside one that fits, and alone.
+    for beside in [Some("hello world"), Some("x"), None] {
+        let shown = |view: &str, label: &str| {
+            let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+            let mut ops = Vec::new();
+            ops.extend(create(LIST, Tag::Scroll, "h-[100px]"));
+            ops.extend(create(1000, Tag::View, "items-start"));
+            ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+            ops.extend(labelled(20, label));
+            if let Some(beside) = beside {
+                ops.extend(labelled(30, beside));
+            }
+            ops.push(class_op(20, view));
+            ops.extend([
+                insert(1000, TEXT),
+                insert(LIST, 1000),
+                insert(ROOT_ID, LIST),
+            ]);
+            for id in LIST + 1..LIST + 61 {
+                ops.extend(create(id, Tag::View, "h-[100px]"));
+                ops.push(insert(LIST, id));
+            }
+            apply(&mut c, ops);
+            while c.commit().is_some() {}
+            c
+        };
+        let scroll = |c: &mut Core<_>, y: f32| {
+            c.set_scroll_offset(LIST, point(Points::ZERO, Points(y)), u32::MAX);
+            while c.commit().is_some() {}
+        };
+        let mut c = shown("px-1", "a");
+        scroll(&mut c, 2000.0);
+        scroll(&mut c, 5000.0);
+        let text = c.key(TEXT).unwrap();
+        assert!(!c.nodes[text as usize].created, "its view is given back");
+        for ops in [
+            vec![
+                class_op(TEXT, "text-[10px] max-w-[50px]"),
+                Op::SetText {
+                    id: 24,
+                    text: long.into(),
+                },
+            ],
+            vec![class_op(TEXT, "text-[10px]"), class_op(20, "px-2")],
+        ] {
+            apply(&mut c, ops);
+            while c.commit().is_some() {}
+        }
+        scroll(&mut c, 0.0);
+        let fresh = shown("px-2", long);
+        let width = |c: &Core<_>, id| c.measure(id).unwrap().frame.size.width;
+        for id in [TEXT, 20] {
+            assert_eq!(width(&c, id), width(&fresh, id), "{id} beside {beside:?}");
+        }
+    }
+}
+
+/// So is the only view of a hidden text, whose maximum goes as it shows.
+#[test]
+fn the_only_view_of_a_hidden_text_is_not_cut_once_it_shows() {
+    let long = "hello world and more";
+    let (mut c, mut sent) = paragraph(LongestLine, "items-start", "max-w-[50px]", "", "", "hi");
+    for ops in [
+        vec![class_op(TEXT, "text-[10px] max-w-[50px] hidden")],
+        vec![Op::SetText {
+            id: LABEL_TEXT,
+            text: long.into(),
+        }],
+        vec![class_op(TEXT, "text-[10px]"), class_op(VIEW, "px-1")],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let (_, fresh) = paragraph(LongestLine, "items-start", "", "", "px-1", long);
+    assert_eq!(frames(&sent), frames(&fresh));
 }
