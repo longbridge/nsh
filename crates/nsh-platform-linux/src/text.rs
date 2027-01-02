@@ -17,9 +17,13 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     ffi::c_void,
+    ops::ControlFlow,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use gtk4::{self as gtk, gio, glib, glib::translate::ToGlibPtr, graphene, gsk, prelude::*};
@@ -508,9 +512,11 @@ struct Line {
     /// Its baseline: where its runs are drawn (`info.ascender` is from its
     /// logical top, which a `lineHeight` moves off the line's top).
     baseline: f32,
-    /// See [`LinuxLayout::edges`]; empty until the first caret or hit test
-    /// on the line.
+    /// See [`LinuxLayout::edges`]; empty until asked for.
     edges: OnceLock<Box<[(f32, u32)]>>,
+    /// How many carets and hit tests its glyphs answered
+    /// ([`LinuxLayout::fold_unkept_edges`]).
+    asked: AtomicU8,
 }
 
 /// A final layout: plain data, drawn on the main thread.
@@ -2390,6 +2396,7 @@ impl TextEngine for PangoTextEngine {
                     runs: first..out.runs.len(),
                     baseline,
                     edges: OnceLock::new(),
+                    asked: AtomicU8::new(0),
                 });
                 top += height;
             }
@@ -2540,6 +2547,7 @@ impl TextEngine for PangoTextEngine {
                 runs: first..out.runs.len(),
                 baseline,
                 edges: OnceLock::new(),
+                asked: AtomicU8::new(0),
             });
         }
         if let Some((strut_up, strut_size)) = prepared.strut {
@@ -4490,6 +4498,32 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
     }
 }
 
+/// The one of a line's `edges` nearest to `x`, the last of equals: how far off
+/// it is, and its offset.
+fn nearest_to_x(edges: &[(f32, u32)], x: f32) -> Option<(f32, u32)> {
+    let mut best: Option<(f32, u32)> = None;
+    for &(edge, offset) in edges {
+        let d = (x - edge).abs();
+        if best.is_none_or(|b| d <= b.0) {
+            best = Some((d, offset));
+        }
+    }
+    best
+}
+
+/// The one of a line's `edges` nearest to `offset`, the first of equals: how
+/// far off it is, and its x.
+fn nearest_to_offset(edges: &[(f32, u32)], offset: u32) -> Option<(u32, f32)> {
+    let mut best: Option<(u32, f32)> = None;
+    for &(edge, at) in edges {
+        let d = at.abs_diff(offset);
+        if best.is_none_or(|b| d < b.0) {
+            best = Some((d, edge));
+        }
+    }
+    best
+}
+
 impl LinuxLayout {
     /// Fills `out` with the clusters of `line` in visual order (left to
     /// right), their `end`s not yet set (see [`Self::set_ends`]).
@@ -4564,8 +4598,15 @@ impl LinuxLayout {
         let mut starts: Vec<u32> = clusters.iter().map(|c| c.start).collect();
         starts.sort_unstable();
         starts.dedup();
+        // Mostly right after the last one in the text, or right before it.
+        let mut at = 0;
         for c in clusters {
-            let next = starts.get(starts.partition_point(|&s| s <= c.start));
+            at = match at {
+                _ if starts.get(at + 1) == Some(&c.start) => at + 1,
+                1.. if starts[at - 1] == c.start => at - 1,
+                _ => starts.partition_point(|&s| s < c.start),
+            };
+            let next = starts.get(at + 1);
             c.end = next.copied().unwrap_or(line.info.end).max(c.start);
         }
     }
@@ -4576,7 +4617,17 @@ impl LinuxLayout {
     /// every caret of a line.
     fn edges<'a>(&self, line: &'a Line) -> &'a [(f32, u32)] {
         line.edges.get_or_init(|| {
-            let mut clusters = Vec::new();
+            if self.in_text_order(line) {
+                let mut edges = Vec::new();
+                self.fold_glyph_edges(line, (), |(), x, at| {
+                    edges.push((x, at));
+                    ControlFlow::Continue(())
+                });
+                return edges.into();
+            }
+            let runs = self.runs.get(line.runs.clone()).unwrap_or_default();
+            let glyphs: usize = runs.iter().map(|run| run.glyphs.len()).sum();
+            let mut clusters = Vec::with_capacity(glyphs + self.attachment_extents.len());
             self.line_clusters(line, &mut clusters);
             Self::set_ends(line, &mut clusters);
             clusters
@@ -4584,6 +4635,83 @@ impl LinuxLayout {
                 .flat_map(|c| [(c.x0, c.left_offset()), (c.x1, c.right_offset())])
                 .collect()
         })
+    }
+
+    /// Whether `line` has nothing but glyphs, in the order of its text.
+    fn in_text_order(&self, line: &Line) -> bool {
+        let mut last = 0;
+        let runs = self.runs.get(line.runs.clone()).unwrap_or_default();
+        self.attachment_extents.is_empty()
+            && runs.iter().all(|run| {
+                let Some((first, end)) = run.glyphs.first().zip(run.glyphs.last()) else {
+                    return true;
+                };
+                let after = first.index >= last;
+                last = end.index;
+                after && !run.rtl && !run.ellipsis
+            })
+    }
+
+    /// Folds `f` over [`Self::edges`] until it breaks, read off the glyphs
+    /// the first few times and not kept: an editor asks each layout of a long
+    /// line for a caret or two, and many of them, one for every edit, can be
+    /// alive. `None` when the kept ones are to be read.
+    fn fold_unkept_edges<S>(
+        &self,
+        line: &Line,
+        init: S,
+        f: impl FnMut(S, f32, u32) -> ControlFlow<S, S>,
+    ) -> Option<S> {
+        const UNKEPT: u8 = 8;
+        if line.edges.get().is_some()
+            || line.asked.load(Ordering::Relaxed) >= UNKEPT
+            || !self.in_text_order(line)
+        {
+            return None;
+        }
+        line.asked.fetch_add(1, Ordering::Relaxed);
+        Some(self.fold_glyph_edges(line, init, f))
+    }
+
+    /// Folds `f` over the edges of the glyphs of a line that is
+    /// [`Self::in_text_order`].
+    fn fold_glyph_edges<S>(
+        &self,
+        line: &Line,
+        mut state: S,
+        mut f: impl FnMut(S, f32, u32) -> ControlFlow<S, S>,
+    ) -> S {
+        // The cluster before: where it starts, and its right edge.
+        let mut before: Option<(u32, f32)> = None;
+        for run in self.runs.get(line.runs.clone()).unwrap_or_default() {
+            let mut x = run.x;
+            for g in &run.glyphs {
+                let right = x + from_pango(g.width);
+                if before.is_none_or(|b| b.0 != g.index) {
+                    // Mostly the edge the two share.
+                    if let Some((_, end)) = before
+                        && end != x
+                    {
+                        match f(state, end, g.index) {
+                            ControlFlow::Continue(s) => state = s,
+                            ControlFlow::Break(s) => return s,
+                        }
+                    }
+                    match f(state, x, g.index) {
+                        ControlFlow::Continue(s) => state = s,
+                        ControlFlow::Break(s) => return s,
+                    }
+                }
+                before = Some((g.index, right));
+                x = right;
+            }
+        }
+        let Some((start, end)) = before else {
+            return state;
+        };
+        match f(state, end, line.info.end.max(start)) {
+            ControlFlow::Continue(s) | ControlFlow::Break(s) => s,
+        }
     }
 
     /// The caret position nearest `(x, y)` in content coordinates: on the
@@ -4606,13 +4734,16 @@ impl LinuxLayout {
         // Distance and offset of the nearest edge; a tie goes to the later
         // edge, so that where a wrapped line's trailing space has no width
         // the caret lands after it.
-        let mut best: Option<(f32, u32)> = None;
-        for &(edge, offset) in self.edges(line) {
-            let d = (x - edge).abs();
-            if best.is_none_or(|b| d <= b.0) {
-                best = Some((d, offset));
-            }
-        }
+        let unkept =
+            self.fold_unkept_edges(line, None, |best: Option<(f32, u32)>, edge, offset| {
+                let d = (x - edge).abs();
+                ControlFlow::Continue(match best {
+                    Some(b) if d <= b.0 => Some((d, offset)),
+                    None => Some((d, offset)),
+                    _ => best,
+                })
+            });
+        let best = unkept.unwrap_or_else(|| nearest_to_x(self.edges(line), x));
         let offset = best.map_or(line.info.start, |b| b.1);
         // A line that goes on in the next without a break between ended by
         // wrapping.
@@ -4639,16 +4770,16 @@ impl LinuxLayout {
     /// offset is not an edge). `None` without lines.
     pub(crate) fn caret_rect(&self, position: TextPosition) -> Option<Bounds<Points>> {
         let line = self.lines.get(self.line_of(position)?)?;
-        let mut best: Option<(u32, f32)> = None;
-        for &(edge, offset) in self.edges(line) {
-            let d = offset.abs_diff(position.offset);
-            if best.is_none_or(|b| d < b.0) {
-                best = Some((d, edge));
-            }
-            if d == 0 {
-                break;
-            }
-        }
+        let unkept =
+            self.fold_unkept_edges(line, None, |best: Option<(u32, f32)>, edge, offset| {
+                let d = offset.abs_diff(position.offset);
+                match best {
+                    _ if d == 0 => ControlFlow::Break(Some((d, edge))),
+                    Some(b) if d >= b.0 => ControlFlow::Continue(best),
+                    _ => ControlFlow::Continue(Some((d, edge))),
+                }
+            });
+        let best = unkept.unwrap_or_else(|| nearest_to_offset(self.edges(line), position.offset));
         let x = best.map_or(line.info.x.0, |b| b.1);
         Some(Bounds::new(
             nsh_core::geometry::point(Points(x), line.info.y),
@@ -6919,6 +7050,102 @@ mod tests {
         let (_, rects) = boxes(Some(w * 0.7));
         assert!(rects.len() >= 2, "{rects:?}");
         assert!(rects[1].1 > rects[0].1);
+    }
+
+    /// The first carets and presses on a line read its edges off the glyphs:
+    /// they are those of its clusters, and none are kept but where the
+    /// glyphs are not in the order of the text. Later ones keep them.
+    #[test]
+    fn edges_read_off_the_glyphs_are_those_of_the_clusters() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let big = ResolvedTextStyle {
+            font_size: Points(23.0),
+            ..style
+        };
+        let sources = [
+            ("", true),
+            ("office affluent fi", true),
+            (
+                "e\u{301}a\u{308}\u{323} x\u{200d}y 👩‍👩‍👧🇨🇳 한국어 हिन्दी ไทยกำ",
+                true,
+            ),
+            ("用户点击「保存」后，应用会写入 JSON（见文档）。\tend", true),
+            ("one\u{2028}two\n\nthree  ", true),
+            ("abc שלום 123 def", false),
+            ("مرحبا 12 34", false),
+        ];
+        for (source, in_order) in sources {
+            for width in [60.0, 150.0, 2000.0] {
+                for lines in [0, 1] {
+                    let mut t = text(&[(source, style), ("fi 用，x", big)]);
+                    t.max_lines = lines;
+                    t.ellipsize = EllipsizeMode::Tail;
+                    let prepared = engine.prepare(&t);
+                    let size = engine.measure(&prepared, Some(Points(width)));
+                    let layout = engine.layout(&prepared, size);
+                    let l = layout.downcast::<LinuxLayout>().unwrap();
+                    let ellipsis = l.runs.iter().any(|run| run.ellipsis);
+                    for (n, line) in l.lines.iter().enumerate() {
+                        let what = format!("{source:?} at {width}, {lines} lines, line {n}");
+                        let mut clusters = Vec::new();
+                        l.line_clusters(line, &mut clusters);
+                        LinuxLayout::set_ends(line, &mut clusters);
+                        for c in &clusters {
+                            let after = clusters.iter().map(|o| o.start).filter(|s| *s > c.start);
+                            assert_eq!(c.end, after.min().unwrap_or(line.info.end).max(c.start));
+                        }
+                        let mut of_clusters: Vec<_> = clusters
+                            .iter()
+                            .flat_map(|c| [(c.x0, c.left_offset()), (c.x1, c.right_offset())])
+                            .collect();
+                        of_clusters.dedup();
+                        // What is asked below, twice: of the glyphs, then of the
+                        // edges kept by then.
+                        let y = line.info.y.0 + line.info.height.0 / 2.0;
+                        let answers = || -> Vec<_> {
+                            let hits = of_clusters.iter().flat_map(|e| {
+                                [e.0 - 0.3, e.0, e.0 + 0.3].map(|x| {
+                                    line.asked.store(0, Ordering::Relaxed);
+                                    l.hit_test(x, y).offset
+                                })
+                            });
+                            let carets = (line.info.start..line.info.end).map(|at| {
+                                line.asked.store(0, Ordering::Relaxed);
+                                let at = TextPosition::new(at, Affinity::Downstream);
+                                l.caret_rect(at).unwrap().origin.x.0.to_bits()
+                            });
+                            hits.chain(carets).collect()
+                        };
+                        let expected: Vec<u32> =
+                            (of_clusters.iter())
+                                .flat_map(|e| [e.0 - 0.3, e.0, e.0 + 0.3])
+                                .map(|x| nearest_to_x(&of_clusters, x).unwrap().1)
+                                .chain((line.info.start..line.info.end).map(|at| {
+                                    nearest_to_offset(&of_clusters, at).unwrap().1.to_bits()
+                                }))
+                                .collect();
+                        assert_eq!(answers(), expected, "{what}");
+                        line.asked.store(0, Ordering::Relaxed);
+                        for time in 1..=10 {
+                            let unkept =
+                                l.fold_unkept_edges(line, Vec::new(), |mut read, x, at| {
+                                    read.push((x, at));
+                                    ControlFlow::Continue(read)
+                                });
+                            let mut read = unkept.unwrap_or_else(|| l.edges(line).to_vec());
+                            read.dedup();
+                            assert_eq!(read, of_clusters, "{what}, time {time}");
+                            let kept = line.edges.get().is_some();
+                            if in_order && !ellipsis {
+                                assert_eq!(kept, time > 8, "{what}, time {time}");
+                            }
+                        }
+                        assert_eq!(answers(), expected, "{what}, kept");
+                    }
+                }
+            }
+        }
     }
 
     /// The text after a tab is drawn at the tab's stop, every 8 spaces, on
