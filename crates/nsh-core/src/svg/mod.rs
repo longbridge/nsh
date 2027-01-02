@@ -446,6 +446,11 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
     }
 }
 
+/// What usvg takes for what a document leaves out: its defaults, made once, as
+/// they allocate.
+static OPTIONS: std::sync::LazyLock<usvg::Options> =
+    std::sync::LazyLock::new(usvg::Options::default);
+
 /// Parses the SVG `checked`, whose text is `text`, loading the system fonts
 /// only when the document actually lays out text.
 fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
@@ -457,7 +462,7 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
     if has_text {
         resolvers.font = &fonts;
     }
-    parse_tree(checked, text, &usvg::Options::default(), &resolvers)
+    parse_tree(checked, text, &OPTIONS, &resolvers)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
@@ -467,7 +472,7 @@ fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> 
     let doc = xml_checked(text)?;
     check_drawn(&doc, css.as_ref())?;
     let checked = Checked { doc, css };
-    parse_tree(checked, text, &usvg::Options::default(), &resolvers())
+    parse_tree(checked, text, &OPTIONS, &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -2301,7 +2306,7 @@ pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
         drop(checked);
         let doc = xml_checked(&root)?;
         let checked = Checked { doc, css: None };
-        let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
+        let tree = parse_tree(checked, &root, &OPTIONS, &resolvers())?;
         Ok(points(tree.size()))
     })
 }

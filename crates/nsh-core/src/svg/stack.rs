@@ -84,11 +84,36 @@ fn render_on(
     })
 }
 
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+crate::pooled_thread_local! {
+    /// The lowest address of this thread's stack, or 0 before the first tree
+    /// that needs it. It stays the same, and asking costs more than reading it.
+    static LOWEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The bytes of stack below the caller's on this thread.
 #[inline(never)]
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn left() -> usize {
     let here = 0u8;
+    let here = &raw const here as usize;
+    LOWEST.with(|known| {
+        if known.get() == 0 {
+            match lowest() {
+                Ok(lowest) => known.set(lowest),
+                Err(left) => return left,
+            }
+        }
+        here.saturating_sub(known.get())
+    })
+}
+
+/// The lowest address of this thread's stack, or the bytes to count on below
+/// the caller's where that is not known.
+#[cold]
+#[inline(never)]
+#[cfg(target_vendor = "apple")]
+fn lowest() -> Result<usize, usize> {
     // SAFETY: both only read what the thread was made with.
     let (top, size) = unsafe {
         let thread = libc::pthread_self();
@@ -97,7 +122,7 @@ fn left() -> usize {
             libc::pthread_get_stacksize_np(thread),
         )
     };
-    (&raw const here as usize).saturating_sub(top.saturating_sub(size))
+    Ok(top.saturating_sub(size))
 }
 
 /// The bytes of stack below the caller's on this thread.
@@ -113,10 +138,12 @@ fn left() -> usize {
     (&raw const here as usize).saturating_sub(low)
 }
 
-/// The bytes of stack below the caller's on this thread.
+/// The lowest address of this thread's stack, or the bytes to count on below
+/// the caller's where that is not known.
+#[cold]
 #[inline(never)]
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn left() -> usize {
+fn lowest() -> Result<usize, usize> {
     use std::{mem::MaybeUninit, ptr};
 
     // SAFETY: each is given what it writes, and the attributes are destroyed
@@ -126,20 +153,20 @@ fn left() -> usize {
         // is reads a file. The half of it has room for what called this.
         if libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) {
             let mut limit = MaybeUninit::<libc::rlimit>::uninit();
-            return match libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) {
+            let left = match libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) {
                 0 => limit.assume_init().rlim_cur.min(8 << 20) as usize / 2,
                 _ => 0,
             };
+            return Err(left);
         }
         let mut attributes = MaybeUninit::<libc::pthread_attr_t>::uninit();
         if libc::pthread_getattr_np(libc::pthread_self(), attributes.as_mut_ptr()) != 0 {
-            return 0;
+            return Err(0);
         }
         let (mut low, mut size) = (ptr::null_mut(), 0);
         libc::pthread_attr_getstack(attributes.as_ptr(), &mut low, &mut size);
         libc::pthread_attr_destroy(attributes.as_mut_ptr());
-        let here = 0u8;
-        (&raw const here as usize).saturating_sub(low as usize)
+        Ok(low as usize)
     }
 }
 
