@@ -356,8 +356,11 @@ struct Graph<'a> {
     copied: HashMap<&'a str, usize, Random>,
     /// The element that has a reference, and the way from it.
     references: Vec<(NodeId, Edge)>,
-    /// The elements with an id, in document order.
-    ids: Vec<NodeId>,
+    /// The elements with an id, in document order: how many, the first of them, and the
+    /// others. Most documents have few, and need no list.
+    id_count: usize,
+    first_ids: [usize; 4],
+    more_ids: Vec<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
     /// See [`Nesting::uses`].
@@ -377,7 +380,9 @@ impl Default for Graph<'_> {
             keys: HashMap::with_hasher(Random::NONE),
             copied: HashMap::with_hasher(Random::NONE),
             references: Vec::new(),
-            ids: Vec::new(),
+            id_count: 0,
+            first_ids: [0; 4],
+            more_ids: Vec::new(),
             context: false,
             uses: false,
             links: 0,
@@ -398,6 +403,15 @@ impl<'a> Graph<'a> {
     fn link(&mut self) -> Option<()> {
         self.links += 1;
         (self.links <= MAX_LINKS).then_some(())
+    }
+
+    /// Adds the element `at` to those with an id. It may have several, of other namespaces.
+    fn add_id(&mut self, at: usize) {
+        match self.first_ids.get_mut(self.id_count) {
+            Some(first) => *first = at,
+            None => self.more_ids.push(at),
+        }
+        self.id_count += 1;
     }
 
     fn add_vertex(&mut self, vertex: Vertex) -> Option<usize> {
@@ -579,9 +593,7 @@ impl<'a> Graph<'a> {
                 match name {
                     // Of any namespace: which one usvg takes depends on their order.
                     "id" => {
-                        if self.ids.last() != Some(&node.id()) {
-                            self.ids.push(node.id());
-                        }
+                        self.add_id(node.id().get_usize());
                         continue;
                     }
                     // A list of numbers that may be long. A class refers to nothing.
@@ -651,8 +663,10 @@ impl<'a> Graph<'a> {
         self.edges
             .reserve(self.references.len() + 2 * self.vertices.len());
         // The next element with an id, or 0, which is the document.
-        let ids = std::mem::take(&mut self.ids);
-        let mut with_id = ids.iter().map(|id| id.get_usize());
+        let first = self.first_ids;
+        let more = std::mem::take(&mut self.more_ids);
+        let few = self.id_count.min(first.len());
+        let mut with_id = first[..few].iter().chain(&more).copied();
         let mut next = with_id.next().unwrap_or_default();
         // Parents come before what is in them.
         for node in doc.descendants() {
@@ -668,7 +682,7 @@ impl<'a> Graph<'a> {
             // Most nodes have no id.
             let has_id = at == next && at > 0;
             if has_id {
-                next = with_id.next().unwrap_or_default();
+                next = with_id.find(|&id| id > at).unwrap_or_default();
             }
             if has_id && !(self.keys.is_empty() && self.copied.is_empty()) {
                 let ids = node.attributes().filter(|a| a.name() == "id");
