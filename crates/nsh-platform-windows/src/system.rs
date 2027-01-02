@@ -39,6 +39,9 @@
 //!   (`WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`);
 //! - reduce motion: Settings > Accessibility > Visual effects > Animation
 //!   effects off (`SPI_GETCLIENTAREAANIMATION`);
+//! - reduced transparency: Settings > Personalization > Colors > Transparency
+//!   effects off (`EnableTransparency == 0`) or High Contrast mode on
+//!   (`SPI_GETHIGHCONTRAST`), cached atomically and refreshed live;
 //! - right to left: the reading direction of the UI language (what the
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
@@ -88,7 +91,10 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use nsh_core::{
@@ -137,6 +143,7 @@ use windows::{
             Threading::GetCurrentProcessId,
         },
         UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::RichEdit::{
                 CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_LCID, CFM_SIZE, CFM_WEIGHT, EM_CANREDO,
                 EM_REDO, PFA_LEFT, PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA,
@@ -149,11 +156,12 @@ use windows::{
             WindowsAndMessaging::{
                 DefWindowProcW, GA_ROOT, GetAncestor, GetForegroundWindow,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-                SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLEAR, WM_CLOSE, WM_IME_COMPOSITION,
-                WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+                SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLEAR, WM_CLOSE,
+                WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+                WM_IME_STARTCOMPOSITION, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEMOVE,
             },
         },
     },
@@ -205,9 +213,20 @@ const MK_CONTROL: usize = 0x0008;
 const DIALOG_FIELD_BITS: u32 =
     TXTBIT_D2DDWRITE | TXTBIT_RICHTEXT | TXTBIT_HIDESELECTION | TXTBIT_DISABLEDRAG;
 
+const REDUCED_TRANSPARENCY_UNSET: u8 = 0;
+const REDUCED_TRANSPARENCY_OFF: u8 = 1;
+const REDUCED_TRANSPARENCY_ON: u8 = 2;
+
+/// Cached Windows reduced-transparency state (lazy-initialized on first read
+/// and refreshed on system setting/theme changes).
+static REDUCED_TRANSPARENCY: AtomicU8 = AtomicU8::new(REDUCED_TRANSPARENCY_UNSET);
+
 thread_local! {
     /// The system appearance a test switched to (`nsh test --target`).
     static SIMULATED: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Per-thread reduced-transparency override for deterministic unit tests.
+    #[cfg(test)]
+    static REDUCED_TRANSPARENCY_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     /// The dialogs of this thread's surfaces.
     static OVERLAYS: RefCell<Vec<Overlay>> = const { RefCell::new(Vec::new()) };
     /// The accent colors of the system's palette (light and dark).
@@ -241,6 +260,108 @@ struct Settings {
 #[cfg(feature = "dev")]
 pub(crate) fn simulate_system_scheme(dark: bool) {
     SIMULATED.with(|s| s.set(Some(dark)));
+}
+
+/// Scoped test guard overriding [`reduced_transparency`] on the current thread
+/// without touching the Windows registry.
+#[cfg(test)]
+pub(crate) struct ReducedTransparencyGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl ReducedTransparencyGuard {
+    /// Updates the active override while this guard is held.
+    pub(crate) fn set(&self, reduced: bool) {
+        REDUCED_TRANSPARENCY_OVERRIDE.with(|cell| cell.set(Some(reduced)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReducedTransparencyGuard {
+    fn drop(&mut self) {
+        REDUCED_TRANSPARENCY_OVERRIDE.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Overrides [`reduced_transparency`] on the current thread until the returned
+/// guard is dropped.
+#[cfg(test)]
+pub(crate) fn set_reduced_transparency_for_test(reduced: bool) -> ReducedTransparencyGuard {
+    let prev = REDUCED_TRANSPARENCY_OVERRIDE.with(|cell| cell.replace(Some(reduced)));
+    ReducedTransparencyGuard { prev }
+}
+
+/// Resolves Windows reduced transparency from High Contrast and
+/// `EnableTransparency` (`None` / missing or unreadable means enabled).
+fn reduced_transparency_of(high_contrast: bool, enable_transparency: Option<u32>) -> bool {
+    high_contrast || enable_transparency == Some(0)
+}
+
+/// True when Windows High Contrast mode is active (`SPI_GETHIGHCONTRAST`).
+fn high_contrast() -> bool {
+    let mut info = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` is set to the struct's size, as `SPI_GETHIGHCONTRAST`
+    // requires; `lpszDefaultScheme` is never dereferenced.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            Some((&mut info as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+fn read_reduced_transparency() -> bool {
+    let enable_transparency = reg_dword(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("EnableTransparency"),
+    );
+    reduced_transparency_of(high_contrast(), enable_transparency)
+}
+
+/// True when Windows transparency effects are off (Settings > Personalization
+/// > Colors > Transparency effects off) or High Contrast mode is on.
+pub(crate) fn reduced_transparency() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = REDUCED_TRANSPARENCY_OVERRIDE.with(Cell::get) {
+        return overridden;
+    }
+    match REDUCED_TRANSPARENCY.load(Ordering::Relaxed) {
+        REDUCED_TRANSPARENCY_OFF => false,
+        REDUCED_TRANSPARENCY_ON => true,
+        _ => {
+            let reduced = read_reduced_transparency();
+            REDUCED_TRANSPARENCY.store(
+                if reduced {
+                    REDUCED_TRANSPARENCY_ON
+                } else {
+                    REDUCED_TRANSPARENCY_OFF
+                },
+                Ordering::Relaxed,
+            );
+            reduced
+        }
+    }
+}
+
+/// Re-reads the Windows transparency and High Contrast settings into the cache;
+/// returns `true` when the cached state changed from its previous value.
+pub(crate) fn refresh_reduced_transparency() -> bool {
+    let next = if read_reduced_transparency() {
+        REDUCED_TRANSPARENCY_ON
+    } else {
+        REDUCED_TRANSPARENCY_OFF
+    };
+    let prev = REDUCED_TRANSPARENCY.swap(next, Ordering::Relaxed);
+    prev != REDUCED_TRANSPARENCY_UNSET && prev != next
 }
 
 /// True when the system's apps use the dark theme (Settings >
@@ -290,6 +411,7 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
 pub(crate) fn watch_environment(surface: &Rc<Surface>) {
     crate::network::watch(surface);
     refresh_accent();
+    refresh_reduced_transparency();
     update(surface, settings());
     environment_applied(surface);
 }
@@ -312,9 +434,20 @@ pub(crate) fn apply_network(network: nsh_core::platform::Network) {
 pub(crate) fn settings_changed(surface: &Rc<Surface>) {
     crate::text::invalidate_rendering_params();
     refresh_accent();
+    let transparency_changed = refresh_reduced_transparency();
     update(surface, settings());
     // The taskbar's colors may have changed: a template tray icon follows.
     crate::tray::refresh(surface.hwnd());
+    if transparency_changed {
+        // Drop cached translating subtrees and redraw every open surface on
+        // this UI thread so backdrop-filtered views switch immediately.
+        crate::render::clear_motion_caches();
+        for open in Surface::all() {
+            if open.key() != surface.key() {
+                open.invalidate();
+            }
+        }
+    }
     // The accent may have changed without the environment.
     surface.invalidate();
 }
@@ -7665,5 +7798,28 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(app.hwnd());
         }
+    }
+
+    #[test]
+    fn reduced_transparency_detection_and_test_guard() {
+        assert!(reduced_transparency_of(true, Some(1)));
+        assert!(reduced_transparency_of(true, Some(0)));
+        assert!(reduced_transparency_of(true, None));
+        assert!(reduced_transparency_of(false, Some(0)));
+        assert!(!reduced_transparency_of(false, Some(1)));
+        assert!(!reduced_transparency_of(false, None));
+
+        {
+            let guard = set_reduced_transparency_for_test(false);
+            assert!(!reduced_transparency());
+            guard.set(true);
+            assert!(reduced_transparency());
+            {
+                let _nested = set_reduced_transparency_for_test(false);
+                assert!(!reduced_transparency());
+            }
+            assert!(reduced_transparency());
+        }
+        assert_eq!(REDUCED_TRANSPARENCY_OVERRIDE.with(Cell::get), None);
     }
 }

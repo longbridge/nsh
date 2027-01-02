@@ -667,6 +667,34 @@ pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     cx.set_transform(world);
 }
 
+/// Minimum 8-bit alpha (`102 / 255 == 0.4` exactly) for a solid
+/// `backgroundColor` to replace a `backdropFilter` when Windows transparency
+/// effects are off.
+const REDUCED_TRANSPARENCY_MIN_ALPHA: u32 = 102;
+
+/// The opaque replacement fill for a backdrop-filtered view when Windows
+/// transparency effects are disabled or High Contrast mode is on.
+///
+/// Mirrors web `#8997`: promotes plain solid fills at or above 40% opacity to
+/// full opacity and disables the backdrop filter; fainter tints (< 40%),
+/// fill-less blurs, gradients (`backgroundImage`), masked blurs (`maskImage`),
+/// and `backgroundClip: "text"` return `None` and keep their blur.
+pub(crate) fn solid_backdrop_fill(state: &ViewState) -> Option<Color> {
+    if !crate::system::reduced_transparency() {
+        return None;
+    }
+    let e = state.style.effects.as_deref()?;
+    if !layer::filters_visible(&e.backdrop_filters)
+        || !e.background_images.is_empty()
+        || !e.mask_images.is_empty()
+        || e.background_clip_text
+    {
+        return None;
+    }
+    let bg = state.background();
+    ((bg.0 & 0xff) >= REDUCED_TRANSPARENCY_MIN_ALPHA).then_some(Color(bg.0 | 0xff))
+}
+
 /// Window-space rectangle read behind a view of size `(w, h)` with a
 /// `backdropFilter` whose blur/outset is `outset` DIPs under `world`, shared
 /// between backdrop capture and partial-damage expansion.
@@ -711,10 +739,15 @@ fn capture_backdrop(
     if !layer::filters_visible(&e.backdrop_filters) {
         return None;
     }
+    if solid_backdrop_fill(state).is_some() {
+        return None;
+    }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
+    #[cfg(test)]
+    probe::count(state.id, |counts| counts.backdrop_captures += 1);
     if cx.records && !cx.filter_readers.iter().any(|v| v == view) {
         cx.filter_readers.push(view.clone());
     }
@@ -840,7 +873,11 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     let bg = if clip_text {
         Color::TRANSPARENT
     } else {
-        state.background()
+        // Only a view with a backdrop filter can have a replacement fill.
+        effects
+            .filter(|e| !e.backdrop_filters.is_empty())
+            .and_then(|_| solid_backdrop_fill(state))
+            .unwrap_or_else(|| state.background())
     };
     let gradients = match effects {
         Some(e) if !clip_text => &e.background_images[..],
@@ -2064,6 +2101,8 @@ pub(crate) mod probe {
     pub(crate) struct Counts {
         /// [`super::draw_backdrop`] calls.
         pub(crate) backdrops: usize,
+        /// Backdrop filter captures executed by [`super::draw_backdrop`].
+        pub(crate) backdrop_captures: usize,
         /// [`super::draw_background`] calls.
         pub(crate) backgrounds: usize,
         /// Outer shadows that reached the bake path.
@@ -2910,5 +2949,424 @@ mod tests {
                 "scale={scale}: expected blurred+multiplied near-right (~81,57,177), got ({nr_r},{nr_g},{nr_b}) vs far-right ({fr_r},{fr_g},{fr_b})"
             );
         }
+    }
+
+    #[test]
+    fn reduced_transparency_solid_backdrop_fill_eligibility() {
+        use std::sync::Arc;
+
+        use nsh_core::{ColorStop, Effects, Filter, ViewKind, geometry::deg};
+
+        use crate::system::set_reduced_transparency_for_test;
+
+        let blur = vec![Filter::Blur(Points(12.0))];
+        let grad = Gradient {
+            kind: GradientKind::Linear { angle: deg(90.0) },
+            stops: vec![
+                ColorStop {
+                    color: Color::rgba(255, 255, 255, 160),
+                    position: None,
+                },
+                ColorStop {
+                    color: Color::rgba(0, 0, 0, 160),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        };
+        let make = |bg: Color, effects: Option<Effects>| {
+            let v = NshView::new(10, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                s.style.background_color = bg;
+                s.style.effects = effects.map(Arc::new);
+            }
+            v
+        };
+
+        let white60 = make(
+            Color::rgba(255, 255, 255, 153),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            }),
+        );
+        let black40 = make(
+            Color::rgba(0, 0, 0, 102),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            }),
+        );
+        let opaque = make(
+            Color::rgba(24, 24, 27, 255),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            }),
+        );
+        let below40 = make(
+            Color::rgba(255, 255, 255, 101),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            }),
+        );
+        let no_fill = make(
+            Color::TRANSPARENT,
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            }),
+        );
+        let with_gradient = make(
+            Color::rgba(255, 255, 255, 153),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                background_images: vec![grad.clone()],
+                ..Effects::default()
+            }),
+        );
+        let with_mask = make(
+            Color::rgba(255, 255, 255, 153),
+            Some(Effects {
+                backdrop_filters: blur.clone(),
+                mask_images: vec![grad],
+                ..Effects::default()
+            }),
+        );
+        let clip_text = make(
+            Color::rgba(255, 255, 255, 153),
+            Some(Effects {
+                backdrop_filters: blur,
+                background_clip_text: true,
+                ..Effects::default()
+            }),
+        );
+        let zero_blur = make(
+            Color::rgba(255, 255, 255, 153),
+            Some(Effects {
+                backdrop_filters: vec![Filter::Blur(Points(0.0))],
+                ..Effects::default()
+            }),
+        );
+        let plain = make(Color::rgba(255, 255, 255, 153), None);
+
+        // With transparency effects enabled, no view is promoted.
+        let guard = set_reduced_transparency_for_test(false);
+        assert_eq!(solid_backdrop_fill(&white60.state()), None);
+        assert_eq!(solid_backdrop_fill(&black40.state()), None);
+        assert_eq!(solid_backdrop_fill(&opaque.state()), None);
+
+        // With transparency effects disabled, only plain >= 40% backdrop views promote.
+        guard.set(true);
+        assert_eq!(
+            solid_backdrop_fill(&white60.state()),
+            Some(Color::rgba(255, 255, 255, 255))
+        );
+        assert_eq!(
+            solid_backdrop_fill(&black40.state()),
+            Some(Color::rgba(0, 0, 0, 255))
+        );
+        assert_eq!(
+            solid_backdrop_fill(&opaque.state()),
+            Some(Color::rgba(24, 24, 27, 255))
+        );
+        assert_eq!(solid_backdrop_fill(&below40.state()), None);
+        assert_eq!(solid_backdrop_fill(&no_fill.state()), None);
+        assert_eq!(solid_backdrop_fill(&with_gradient.state()), None);
+        assert_eq!(solid_backdrop_fill(&with_mask.state()), None);
+        assert_eq!(solid_backdrop_fill(&clip_text.state()), None);
+        assert_eq!(solid_backdrop_fill(&zero_blur.state()), None);
+        assert_eq!(solid_backdrop_fill(&plain.state()), None);
+
+        // Animated background color overrides the static color for promotion.
+        white60.state_mut().anim.background = Some(Color::rgba(16, 32, 48, 128));
+        assert_eq!(
+            solid_backdrop_fill(&white60.state()),
+            Some(Color::rgba(16, 32, 48, 255))
+        );
+        white60.state_mut().anim.background = Some(Color::rgba(16, 32, 48, 50));
+        assert_eq!(solid_backdrop_fill(&white60.state()), None);
+    }
+
+    #[test]
+    fn reduced_transparency_backdrop_pixels_six_cases() {
+        use std::sync::Arc;
+
+        use nsh_core::{ColorStop, Effects, Filter, ViewKind, geometry::deg};
+
+        use crate::{
+            render::TestFrameHarness, surface::Surface, system::set_reduced_transparency_for_test,
+        };
+
+        let size = (120u32, 80u32);
+        let Ok(mut harness) = TestFrameHarness::new(size, 1.0) else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+
+        let rgb_at = |buf: &[u8], x: u32, y: u32| -> (u8, u8, u8) {
+            let idx = ((y * size.0 + x) * 4) as usize;
+            (buf[idx + 2], buf[idx + 1], buf[idx])
+        };
+
+        let mut render_case = |reduced: bool, bg: Color, effects: Effects| -> (Vec<u8>, usize) {
+            let _guard = set_reduced_transparency_for_test(reduced);
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            let root = surface.root.clone();
+
+            // Crisp red/blue vertical split behind the overlay so any blur or
+            // translucency shows visibly across x = 60.
+            let left = NshView::new(2, ViewKind::View);
+            {
+                let mut s = left.state_mut();
+                s.frame = rect(0.0, 0.0, 60.0, 80.0);
+                s.style.background_color = Color::rgba(255, 0, 0, 255);
+            }
+            left.insert_before(&root, None);
+
+            let right = NshView::new(3, ViewKind::View);
+            {
+                let mut s = right.state_mut();
+                s.frame = rect(60.0, 0.0, 60.0, 80.0);
+                s.style.background_color = Color::rgba(0, 0, 255, 255);
+            }
+            right.insert_before(&root, None);
+
+            let overlay = NshView::new(4, ViewKind::View);
+            {
+                let mut s = overlay.state_mut();
+                s.frame = rect(20.0, 10.0, 80.0, 60.0);
+                s.style.background_color = bg;
+                s.style.effects = Some(Arc::new(effects));
+            }
+            overlay.insert_before(&root, None);
+
+            probe::reset();
+            harness.draw_whole(&surface).unwrap();
+            let captures = probe::counts(overlay.id()).backdrop_captures;
+            let pixels = harness.read_all().unwrap();
+            (pixels, captures)
+        };
+
+        let blur = vec![Filter::Blur(Points(12.0))];
+
+        // 1a. >= 40% solid fill (60% white): drops blur and becomes opaque white.
+        let solid60 = Effects {
+            backdrop_filters: blur.clone(),
+            ..Effects::default()
+        };
+        let (off_px, off_cap) =
+            render_case(false, Color::rgba(255, 255, 255, 153), solid60.clone());
+        let (on_px, on_cap) = render_case(true, Color::rgba(255, 255, 255, 153), solid60);
+        assert_eq!(
+            off_cap, 1,
+            "60% white captures backdrop when setting is off"
+        );
+        assert_eq!(
+            on_cap, 0,
+            "60% white skips backdrop capture when setting is on"
+        );
+        assert_ne!(
+            rgb_at(&off_px, 58, 40),
+            (255, 255, 255),
+            "translucent blurred view shows tinted backdrop when setting is off"
+        );
+        assert_eq!(rgb_at(&on_px, 35, 40), (255, 255, 255));
+        assert_eq!(rgb_at(&on_px, 58, 40), (255, 255, 255));
+        assert_eq!(rgb_at(&on_px, 62, 40), (255, 255, 255));
+        assert_eq!(rgb_at(&on_px, 85, 40), (255, 255, 255));
+
+        // 1b. Exact 40% boundary (alpha 102): drops blur and becomes opaque black.
+        let solid40 = Effects {
+            backdrop_filters: blur.clone(),
+            ..Effects::default()
+        };
+        let (off_px, off_cap) = render_case(false, Color::rgba(0, 0, 0, 102), solid40.clone());
+        let (on_px, on_cap) = render_case(true, Color::rgba(0, 0, 0, 102), solid40);
+        assert_eq!(off_cap, 1);
+        assert_eq!(on_cap, 0);
+        assert_ne!(rgb_at(&off_px, 58, 40), (0, 0, 0));
+        assert_eq!(rgb_at(&on_px, 58, 40), (0, 0, 0));
+        assert_eq!(rgb_at(&on_px, 62, 40), (0, 0, 0));
+
+        // 2. < 40% faint tint (alpha 101 and ~12%): keeps blur unchanged.
+        for alpha in [101u8, 31u8] {
+            let fx = Effects {
+                backdrop_filters: blur.clone(),
+                ..Effects::default()
+            };
+            let (off_px, off_cap) =
+                render_case(false, Color::rgba(255, 255, 255, alpha), fx.clone());
+            let (on_px, on_cap) = render_case(true, Color::rgba(255, 255, 255, alpha), fx);
+            assert_eq!(off_cap, 1);
+            assert_eq!(
+                on_cap, 1,
+                "faint tint alpha={alpha} must keep backdrop blur"
+            );
+            assert_eq!(on_px, off_px, "faint tint alpha={alpha} pixels must match");
+        }
+
+        // 3. Transparent / no fill: keeps blur unchanged.
+        let no_fill = Effects {
+            backdrop_filters: blur.clone(),
+            ..Effects::default()
+        };
+        let (off_px, off_cap) = render_case(false, Color::TRANSPARENT, no_fill.clone());
+        let (on_px, on_cap) = render_case(true, Color::TRANSPARENT, no_fill);
+        assert_eq!(off_cap, 1);
+        assert_eq!(on_cap, 1);
+        assert_eq!(on_px, off_px);
+
+        // 4. Gradient `backgroundImage`: keeps blur unchanged.
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: deg(90.0) },
+            stops: vec![
+                ColorStop {
+                    color: Color::rgba(255, 255, 255, 160),
+                    position: None,
+                },
+                ColorStop {
+                    color: Color::rgba(0, 0, 0, 120),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        };
+        let with_grad = Effects {
+            backdrop_filters: blur.clone(),
+            background_images: vec![gradient],
+            ..Effects::default()
+        };
+        let (off_px, off_cap) =
+            render_case(false, Color::rgba(255, 255, 255, 153), with_grad.clone());
+        let (on_px, on_cap) = render_case(true, Color::rgba(255, 255, 255, 153), with_grad);
+        assert_eq!(off_cap, 1);
+        assert_eq!(on_cap, 1);
+        assert_eq!(on_px, off_px);
+
+        // 5. `maskImage` (`ProgressiveBlur`): keeps blur unchanged.
+        let mask = Gradient {
+            kind: GradientKind::Linear { angle: deg(180.0) },
+            stops: vec![
+                ColorStop {
+                    color: Color::rgba(0, 0, 0, 255),
+                    position: None,
+                },
+                ColorStop {
+                    color: Color::rgba(0, 0, 0, 0),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        };
+        let with_mask = Effects {
+            backdrop_filters: blur.clone(),
+            mask_images: vec![mask],
+            ..Effects::default()
+        };
+        let (off_px, off_cap) =
+            render_case(false, Color::rgba(255, 255, 255, 153), with_mask.clone());
+        let (on_px, on_cap) = render_case(true, Color::rgba(255, 255, 255, 153), with_mask);
+        assert_eq!(off_cap, 1);
+        assert_eq!(on_cap, 1);
+        assert_eq!(on_px, off_px);
+
+        // 6. `backgroundClip: "text"`: keeps blur unchanged.
+        let clip_text = Effects {
+            backdrop_filters: blur,
+            background_clip_text: true,
+            ..Effects::default()
+        };
+        let (off_px, off_cap) =
+            render_case(false, Color::rgba(255, 255, 255, 153), clip_text.clone());
+        let (on_px, on_cap) = render_case(true, Color::rgba(255, 255, 255, 153), clip_text);
+        assert_eq!(off_cap, 1);
+        assert_eq!(on_cap, 1);
+        assert_eq!(on_px, off_px);
+    }
+
+    #[test]
+    fn reduced_transparency_live_toggle_updates_rendered_pixels() {
+        use std::sync::Arc;
+
+        use nsh_core::{Effects, Filter, ViewKind};
+
+        use crate::{
+            render::TestFrameHarness, surface::Surface, system::set_reduced_transparency_for_test,
+        };
+
+        let size = (120u32, 80u32);
+        let Ok(mut harness) = TestFrameHarness::new(size, 1.0) else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let root = surface.root.clone();
+
+        let left = NshView::new(2, ViewKind::View);
+        {
+            let mut s = left.state_mut();
+            s.frame = rect(0.0, 0.0, 60.0, 80.0);
+            s.style.background_color = Color::rgba(255, 0, 0, 255);
+        }
+        left.insert_before(&root, None);
+
+        let right = NshView::new(3, ViewKind::View);
+        {
+            let mut s = right.state_mut();
+            s.frame = rect(60.0, 0.0, 60.0, 80.0);
+            s.style.background_color = Color::rgba(0, 0, 255, 255);
+        }
+        right.insert_before(&root, None);
+
+        let overlay = NshView::new(4, ViewKind::View);
+        {
+            let mut s = overlay.state_mut();
+            s.frame = rect(20.0, 10.0, 80.0, 60.0);
+            s.style.background_color = Color::rgba(32, 48, 64, 153);
+            s.style.effects = Some(Arc::new(Effects {
+                backdrop_filters: vec![Filter::Blur(Points(12.0))],
+                ..Effects::default()
+            }));
+        }
+        overlay.insert_before(&root, None);
+
+        let rgb_at = |buf: &[u8], x: u32, y: u32| -> (u8, u8, u8) {
+            let idx = ((y * size.0 + x) * 4) as usize;
+            (buf[idx + 2], buf[idx + 1], buf[idx])
+        };
+
+        let guard = set_reduced_transparency_for_test(false);
+
+        // Initial frame with transparency effects on: backdrop blur runs.
+        probe::reset();
+        harness.draw_whole(&surface).unwrap();
+        assert_eq!(probe::counts(overlay.id()).backdrop_captures, 1);
+        let initial_off = harness.read_all().unwrap();
+        assert_ne!(rgb_at(&initial_off, 58, 40), (32, 48, 64));
+
+        // Live toggle ON + surface invalidation: blur skipped, opaque fill painted.
+        guard.set(true);
+        surface.invalidate();
+        probe::reset();
+        harness.draw_whole(&surface).unwrap();
+        assert_eq!(probe::counts(overlay.id()).backdrop_captures, 0);
+        let toggled_on = harness.read_all().unwrap();
+        assert_eq!(rgb_at(&toggled_on, 58, 40), (32, 48, 64));
+        assert_eq!(rgb_at(&toggled_on, 62, 40), (32, 48, 64));
+
+        // Live toggle back OFF + surface invalidation: blur resumes identically.
+        guard.set(false);
+        surface.invalidate();
+        probe::reset();
+        harness.draw_whole(&surface).unwrap();
+        assert_eq!(probe::counts(overlay.id()).backdrop_captures, 1);
+        let toggled_off = harness.read_all().unwrap();
+        assert_eq!(toggled_off, initial_off);
     }
 }
