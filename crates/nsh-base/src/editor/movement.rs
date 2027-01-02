@@ -315,6 +315,90 @@ impl<'a> WholeRun<'a> {
         beside
     }
 
+    /// The start of the first (or last) whole `run` in `range` of `text`.
+    pub(crate) fn find(
+        &self,
+        text: &str,
+        range: Range<usize>,
+        run: &str,
+        forward: bool,
+    ) -> Option<usize> {
+        /// How many places are looked at together.
+        const PLACES: usize = 32;
+        let whole = |&at: &usize| self.is_at(text, at..at + run.len());
+        let part = &text[range.clone()];
+        let near = if forward {
+            part.find(run)
+        } else {
+            part.rfind(run)
+        };
+        let near = range.start + near?;
+        if whole(&near) {
+            return Some(near);
+        }
+        if !matches!(self.class, Class::Word) {
+            return if forward {
+                let after = part.match_indices(run).map(|(i, _)| range.start + i);
+                after.skip(1).find(whole)
+            } else {
+                let before = part.rmatch_indices(run).map(|(i, _)| range.start + i);
+                before.skip(1).find(whole)
+            };
+        }
+
+        // The word is part of others here, maybe of most: the letters beside
+        // a match are looked at with it, many places at once.
+        let (bytes, run_bytes) = (text.as_bytes(), run.as_bytes());
+        let (first, last) = (*run_bytes.first()?, *run_bytes.last()?);
+        let chunk = |at: usize| bytes.get(at..)?.first_chunk::<PLACES>();
+        let joins = |b: u8| {
+            ((b | 0x20).wrapping_sub(b'a') < 26) | (b.wrapping_sub(b'0') < 10) | (b == b'_')
+        };
+        let may_start_in = |at: usize| {
+            let (Some(before), Some(starts), Some(ends), Some(after)) = (
+                at.checked_sub(1).and_then(chunk),
+                chunk(at),
+                chunk(at + run.len() - 1),
+                chunk(at + run.len()),
+            ) else {
+                return true;
+            };
+            (0..PLACES).fold(false, |any, i| {
+                any | ((starts[i] == first)
+                    & (ends[i] == last)
+                    & !joins(before[i])
+                    & !joins(after[i]))
+            })
+        };
+        let is_run = |at: &usize| bytes[*at..].starts_with(run_bytes) && whole(at);
+        let mut rest = if forward {
+            near + 1..range.end + 1 - run.len()
+        } else {
+            range.start..near
+        };
+        while !rest.is_empty() {
+            let mut places = rest.clone();
+            if forward {
+                places.end = places.end.min(places.start + PLACES);
+                rest.start = places.end;
+            } else {
+                places.start = places.start.max(places.end.saturating_sub(PLACES));
+                rest.end = places.start;
+            }
+            if may_start_in(places.start) {
+                let found = if forward {
+                    places.find(is_run)
+                } else {
+                    places.rfind(is_run)
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        None
+    }
+
     /// Whether the match `range` of `text`, the whole text, is a whole run.
     #[inline(always)]
     pub(crate) fn is_at(&self, text: &str, range: Range<usize>) -> bool {
@@ -736,6 +820,39 @@ mod tests {
     use super::*;
 
     const W: &str = "";
+
+    #[test]
+    fn a_whole_run_is_found_as_by_looking_at_each_match() {
+        let parts = [
+            "i", "d", "id", "a", "_", " ", ".", "(", "\u{5b57}", "\u{3002}", "\u{e9}", "\n",
+        ];
+        let mut seed = 7_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..20_000 {
+            let text: String = (0..round % 150).map(|_| parts[next(parts.len())]).collect();
+            let run = ["i", "id", "aid", "_", "(", "\u{5b57}", "\u{e9}"][next(7)];
+            let word = WholeRun::new(run, ["", "-", "."][next(3)]);
+            let mut ends = [next(text.len() + 1), next(text.len() + 1)];
+            ends.sort();
+            let [start, end] = ends.map(|at| text.floor_char_boundary(at));
+            let mut whole = text[start..end]
+                .match_indices(run)
+                .map(|(i, _)| start + i)
+                .filter(|&at| word.is_at(&text, at..at + run.len()));
+            let found = [true, false].map(|forward| word.find(&text, start..end, run, forward));
+            let first = whole.next();
+            assert_eq!(
+                found,
+                [first, whole.last().or(first)],
+                "{run:?} in {text:?}, {start}..{end}"
+            );
+        }
+    }
 
     #[test]
     fn a_whole_run_ends_where_word_range_ends_it() {

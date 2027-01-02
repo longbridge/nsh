@@ -34,9 +34,11 @@ impl Editing<'_> {
         // A text is found inside words too, a caret's word only whole.
         let words = self.selections.are_words();
         let word = words.then(|| WholeRun::new(needle, self.language.word_chars));
-        let fits = |&at: &usize| {
-            let range = at..at + needle.len();
-            word.as_ref().is_none_or(|word| word.is_at(&text, range))
+        let text = &*text;
+        let find = |gap: Range<usize>| match (&word, forward) {
+            (Some(word), _) => word.find(text, gap, needle, forward),
+            (None, true) => text[gap.clone()].find(needle).map(|i| gap.start + i),
+            (None, false) => text[gap.clone()].rfind(needle).map(|i| gap.start + i),
         };
         let all = self.selections.all();
         let index = self.selections.primary_index();
@@ -52,14 +54,13 @@ impl Editing<'_> {
                     .iter()
                     .find(|s| !s.is_empty())
                     .map_or(text.len(), Selection::start);
-                (start, &text[start..end])
+                start..end
             })
-            .filter(|(_, gap)| gap.len() >= needle.len());
+            .filter(|gap| gap.len() >= needle.len());
         let found = if forward {
-            gaps.find_map(|(at, gap)| gap.match_indices(needle).map(|(i, _)| at + i).find(fits))
+            gaps.find_map(find)
         } else {
-            gaps.rev()
-                .find_map(|(at, gap)| gap.rmatch_indices(needle).map(|(i, _)| at + i).find(fits))
+            gaps.rev().find_map(find)
         };
         let Some(found) = found else {
             return Outcome::Nothing;
