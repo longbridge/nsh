@@ -33,7 +33,10 @@ use super::{
     CloseStatus, ConnectOptions, Data, busy, check_protocol, closed, denied, exceeded, slot,
     timed_out, too_long,
 };
-use crate::element::{Held, JsError, Later, Spawned, System, io_code, spawn};
+use crate::{
+    element::{Held, JsError, Later, Spawned, System, io_code, spawn},
+    runtime::tcp,
+};
 
 /// The largest message one write sends or one read returns.
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -311,33 +314,24 @@ async fn open(
                 ))
                 .with_code("ENOTFOUND")
             })?;
-    let mut connected = None;
-    let mut last_error = None;
-    for address in addresses {
-        match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                connected = Some(stream);
-                break;
-            }
-            Ok(Err(error)) => last_error = Some(error),
-            Err(_) => {
-                return Err(timed_out(&format!(
-                    "WebSocket connection failed: connecting to {operation}"
-                )));
-            }
-        }
-    }
-    let stream = connected.ok_or_else(|| {
-        let message = format!(
-            "WebSocket connection failed: connecting to {operation} failed: {}",
-            last_error
-                .as_ref()
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "host resolved to no addresses".into())
-        );
-        let code = last_error.as_ref().and_then(io_code).unwrap_or("ENOTFOUND");
-        JsError::Error(message).with_code(code)
-    })?;
+    let stream = tokio::time::timeout_at(deadline, tcp::connect(addresses))
+        .await
+        .map_err(|_| {
+            timed_out(&format!(
+                "WebSocket connection failed: connecting to {operation}"
+            ))
+        })?
+        .map_err(|last_error| {
+            let message = format!(
+                "WebSocket connection failed: connecting to {operation} failed: {}",
+                last_error
+                    .as_ref()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "host resolved to no addresses".into())
+            );
+            let code = last_error.as_ref().and_then(io_code).unwrap_or("ENOTFOUND");
+            JsError::Error(message).with_code(code)
+        })?;
     let connector = if url.scheme() == "wss" {
         Some(tokio_tungstenite::Connector::Rustls(
             Arc::new(tls_config()?),

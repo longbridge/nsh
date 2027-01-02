@@ -273,15 +273,14 @@ impl<M: TextEngine> Core<M> {
             // that stays (a box of a fixed width), which `set_frame` leaves,
             // and a box that rounds to the same frame can have room for all
             // of it now.
+            let mut cut = false;
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
-                let cut = cx.cut != Cut::Around;
+                // What cuts one that is back is found once the text is laid out.
+                cut = !matches!(cx.cut, Cut::Around | Cut::Back);
                 if cx.content_box != content_box(&l)
                     || cx.whole_again(|| content_box(&unrounded).size.width.0)
                 {
                     self.queue_text(key);
-                }
-                if cut {
-                    self.queue_widened(key, layout);
                 }
             }
             let rare = self.nodes[key as usize].rare();
@@ -294,6 +293,10 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::ViewProps { id, props });
             }
             if attached {
+                // One that has none any longer is asked once one is back.
+                if cut {
+                    self.queue_widened(key, layout);
+                }
                 self.emit_attached_frames(key, false);
             }
         }

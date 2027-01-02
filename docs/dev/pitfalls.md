@@ -897,6 +897,11 @@ Things that were found the hard way. Read the section of the area you change bef
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
   plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
+- **Android, a list's rows as the keyboard opens**: the core leads them by what it scrolls the list
+  (`core/list_motion.rs`), but the scroll view, at its old height until the animation shrinks it, cannot scroll that far
+  yet. The rows stood lower by the whole keyboard first. `Mounter.startShort` takes what was missed back from where they
+  start to slide, and they rise as `ScrollBox.payOwed` pays it. What was missed is net of what the view paid of an older
+  debt in the same batch, as longer content lets it. `tests/keyboard-list/run.py` checks each frame (#9772).
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -1678,6 +1683,14 @@ Things that were found the hard way. Read the section of the area you change bef
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
   own, which AppKit leaves alone.
+- **Core Graphics takes a shadow's offset and blur in the context's base space**, which no transform reaches: points, y down,
+  in the context of a layer with flipped contents (a view's) and in UIKit's; points, y up, in another layer's; pixels, y up, in a
+  bitmap context. A fixed sign or scale is wrong in one of them: pass the transform to the base space along with the context
+  (`text::paint`, `canvas.rs`), and compare the pictures of each.
+- **Apple, a text layer's space is its view's, and its origin may be negative**: a text with a shadow draws in a layer
+  larger than its view (`text_shadow.rs`), whose `bounds.origin` is then negative. On macOS its anchor point keeps its
+  `position` at the view's origin. Use its `bounds`, never `0..size`, and draw it again when that origin moves: a kept
+  picture is pinned to the layer's top left.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window

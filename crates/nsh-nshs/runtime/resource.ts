@@ -179,7 +179,10 @@ export function resource(a: any, b?: any, c?: any): any {
     track(loader.trigger);
     const s = read();
     if (s === undefined || s === null || s === false) {
-      if (loader.value.value === undefined) write(loader.state, "unresolved");
+      batch((): void => {
+        write(loader.error, undefined);
+        write(loader.state, loader.value.value === undefined ? "unresolved" : "ready");
+      });
       loader.release();
       return;
     }

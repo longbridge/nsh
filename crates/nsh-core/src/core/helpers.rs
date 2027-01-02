@@ -525,12 +525,19 @@ pub(super) fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> b
 
 /// The empty text every text leaf starts with, shared: a nested run of
 /// text is a text leaf that never gets content of its own, and an empty
-/// text per leaf would stay allocated for each.
-pub(super) fn empty_text() -> Arc<AttributedText> {
+/// text per leaf would stay allocated for each. Its layout hash, without
+/// and with `merge_paint_spans`, is kept beside it: no leaf hashes it again.
+fn empty_context<P>(merge_paint_spans: bool) -> TextContext<P> {
     crate::pooled_thread_local! {
-        static EMPTY: Arc<AttributedText> = Arc::default();
+        static EMPTY: (Arc<AttributedText>, [u64; 2]) = {
+            let text = Arc::<AttributedText>::default();
+            let hashes = [false, true].map(|merge| text.layout_hash_for(merge));
+            (text, hashes)
+        };
     }
-    EMPTY.with(Arc::clone)
+    EMPTY.with(|(text, hashes)| {
+        TextContext::with_hash(Arc::clone(text), hashes[usize::from(merge_paint_spans)])
+    })
 }
 
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
@@ -538,8 +545,7 @@ pub(super) fn empty_text() -> Arc<AttributedText> {
 /// text, images their image, native components the size they report.
 pub(super) fn leaf_context<P>(kind: Kind, merge_paint_spans: bool) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new_for(
-            empty_text(),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(empty_context(
             merge_paint_spans,
         )))),
         Kind::Image => Some(LeafContext::Image(None)),
@@ -655,11 +661,13 @@ pub(super) struct LaidOut {
     pub(super) takes_share: bool,
     /// The margins its style sets are others than its last layout had.
     pub(super) margins_changed: bool,
-    /// The width its content gives its box where there is room for it, without
-    /// its margins; 0 where its content gives it none.
-    pub(super) natural_width: f32,
-    /// [`Self::natural_width`] where it is cut and that says all there is to
-    /// know of it, as it has no margins and no maximum; else `NAN`.
+    /// It is narrower in the width it was laid out in than its content makes it:
+    /// a text that wraps is as wide as its longest line, so it need not fill
+    /// that width.
+    pub(super) squeezed: bool,
+    /// The width its content gives it ([`FittedBox::natural_width`]) where it is
+    /// cut and that says all there is to know of it, as it has no margins and no
+    /// maximum; else `NAN`.
     pub(super) cut_from: f32,
     /// The width of its text from which on it is as it was laid out now, its
     /// margins included: that of its content. Infinite where it is cut, or
@@ -679,9 +687,11 @@ pub(super) struct FittedBox {
     pub(super) max_w: Option<f32>,
     /// What it shows has a maximum of 100% or less.
     pub(super) held: bool,
-    /// [`LaidOut::natural_width`]. Before that what it had, `NAN` if that is not
-    /// known ([`LaidOut::cut_from`]): where it is still cut it is not laid out
-    /// at the width of its content to learn that.
+    /// The width its content gives its box where there is room for it, without
+    /// its margins; 0 where its content gives it none.
+    /// Before that what it had, `NAN` if that is not known
+    /// ([`LaidOut::cut_from`]): where it is still cut it is not laid out at the
+    /// width of its content to learn that.
     pub(super) natural_width: f32,
     /// Its content is no wider than the text's width it was to fit in.
     pub(super) whole: bool,
@@ -689,7 +699,7 @@ pub(super) struct FittedBox {
     pub(super) grown: Option<Option<f32>>,
 }
 
-/// How an attachment stands in its line ([`Core::attachments_in_line`]).
+/// How an attachment stands in its line ([`Core::stand_in_line`]).
 pub(super) struct InLine {
     pub(super) key: Key,
     /// The view it shows, if it only wraps one

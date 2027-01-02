@@ -1496,7 +1496,7 @@ impl<M: TextEngine> Core<M> {
     /// not add its ancestors': modals, input accessories and the header
     /// items a native header places. A screen's drawn `header` slot (no
     /// native header, as on desktop) is a view in its screen.
-    fn own_root_view(&self, key: Key) -> bool {
+    pub(super) fn own_root_view(&self, key: Key) -> bool {
         self.is_own_root_view(&self.nodes[key as usize])
     }
 
@@ -2410,7 +2410,7 @@ mod tests {
         use StyleValue::Str;
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
         const LAST: NodeId = 41;
-        let moved = |id: NodeId| id % 7 == 0;
+        let moved = |id: NodeId| id.is_multiple_of(7);
         for id in 2..=LAST {
             let tag = if id == 20 { Tag::Scroll } else { Tag::View };
             c.apply(Op::Create { id, tag }).unwrap();

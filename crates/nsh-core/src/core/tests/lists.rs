@@ -2602,6 +2602,102 @@ fn follow_end_keeps_its_place_for_main_axis_reveals_in_rows_and_footer() {
     }
 }
 
+/// The keyboard opens under a list at its end: the rows are led by the whole
+/// scroll before it, then slide back to their places. Android takes back from
+/// the rows what the list, at its old height until the animation shrinks it,
+/// cannot scroll yet (#9772, `Mounter.startShort`), so it counts on that order.
+#[test]
+fn a_list_that_shrinks_with_the_keyboard_leads_its_rows_by_the_scroll() {
+    // Rows that just fit, and more than a screen of them.
+    for count in [9, 14] {
+        let mut c = core();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let mut ops = tagged(
+            5,
+            ROOT_ID,
+            Tag::View,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                (
+                    "paddingBottom",
+                    StyleValue::Str("env(keyboard-inset-height)"),
+                ),
+            ],
+        );
+        ops.extend(tagged(
+            2,
+            5,
+            Tag::List,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                ("flexBasis", StyleValue::Number(0.0)),
+            ],
+        ));
+        for prop in [
+            Prop::EstimatedItemSize(px(50.0)),
+            Prop::FollowEnd(Some(px(80.0)), false),
+            Prop::Count(count),
+        ] {
+            ops.push(Op::SetProp { id: 2, prop });
+        }
+        apply(&mut c, ops);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Command {
+                id: 2,
+                command: Command::ScrollToEnd { animated: false },
+            }],
+        );
+        c.commit();
+        for _ in 0..4 {
+            render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+            c.commit();
+        }
+        let end = (count as f32 * 50.0 - 480.0).max(0.0);
+        c.set_scroll_offset(2, point(px(0.0), px(end)), u32::MAX);
+        c.commit();
+
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(200.0, 250.0));
+        let batch = c.commit().unwrap();
+        let scrolled = count as f32 * 50.0 - 280.0 - end;
+        let (mut animated, mut by) = (false, None);
+        let (mut led, mut slid) = (Vec::new(), Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                MountItem::ScrollBy { id: 2, dy, .. } => by = Some(dy.0),
+                MountItem::Frame { id, frame } if cells.contains(id) => {
+                    assert_eq!(animated, by.is_some(), "row {id}: {:?}", batch.items);
+                    let rows = if animated { &mut slid } else { &mut led };
+                    rows.push((*id, frame.origin.y.0));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(by, Some(scrolled));
+        assert_eq!(slid.len(), count as usize);
+        let back: Vec<_> = led.iter().map(|&(id, y)| (id, y - scrolled)).collect();
+        assert_eq!(back, slid);
+
+        // It closes: the list grows over its rows, which stay as they are.
+        c.set_scroll_offset(2, point(px(0.0), px(end + scrolled)), u32::MAX);
+        c.commit();
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let batch = c.commit().unwrap();
+        assert!(!(batch.items.iter()).any(|item| match item {
+            MountItem::ScrollBy { .. } => true,
+            MountItem::Frame { id, .. } => cells.contains(id),
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn follow_end_keeps_its_place_while_the_last_row_reveals() {
     // #2218: a scroll to the new end lands at once while the row slides
@@ -8070,6 +8166,302 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
     assert_eq!(
         after_idle, after_scroll,
         "idle standalone commit must not re-arm sight_until"
+    );
+}
+
+#[test]
+fn active_sticky_matches_the_linear_search() {
+    let ref_active = |l: &ListState, sticky_offset: f32| -> Option<u32> {
+        if !l.sticky_enabled() {
+            return None;
+        }
+        let at = l.offset + sticky_offset;
+        let mut active = None;
+        for &s in &l.sticky {
+            if s >= l.count || l.item_at(s) > at {
+                break;
+            }
+            active = Some(s);
+        }
+        active
+    };
+
+    let mut l = ListState::new();
+    l.set_estimated(50.0);
+    l.viewport = 400.0;
+    l.set_count(20);
+    l.sticky = vec![0, 3, 7, 15, 20, 25];
+    for sticky_offset in [0.0f32, 20.0, 50.0] {
+        l.set_sticky_offset(sticky_offset);
+        for off in [
+            -10.0f32,
+            0.0,
+            1.0,
+            149.9,
+            150.0,
+            150.1,
+            350.0,
+            749.9,
+            750.0,
+            999.0,
+            2000.0,
+            f32::NAN,
+        ] {
+            l.offset = off;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, sticky_offset),
+                "sticky_offset={sticky_offset}, off={off}"
+            );
+        }
+    }
+
+    // Power-of-two lengths and boundaries around exponential steps (1, 2, 4, ...).
+    l.set_sticky_offset(0.0);
+    for len in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+        l.set_count(len.saturating_mul(2).max(1));
+        l.sticky = (0..len).map(|i| i * 2).collect();
+        for probe in 0..=len + 1 {
+            l.offset = (probe as f32) * 100.0 - 0.5;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (just before)"
+            );
+            l.offset = (probe as f32) * 100.0;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (exact)"
+            );
+        }
+    }
+    l.sticky = vec![5, 10];
+    l.set_count(20);
+    l.offset = 0.0;
+    assert_eq!(l.active_sticky(), None);
+    l.sticky = vec![20, 25];
+    l.offset = 10_000.0;
+    assert_eq!(l.active_sticky(), None);
+    l.sticky.clear();
+    assert_eq!(l.active_sticky(), None);
+
+    // Measured heights span multiple blocks of the sparse row index.
+    // Adjacent zero-height rows can share the same start.
+    l.set_count(256);
+    l.set_sticky((0..256).collect());
+    for i in 0..256 {
+        l.measured(i, [0.0, 0.0, 21.5, 79.0][i as usize % 4]);
+    }
+    for i in 0..256 {
+        let start = l.item_at(i);
+        for off in [start - 0.25, start, start + 0.25] {
+            l.offset = off;
+            assert_eq!(l.active_sticky(), ref_active(&l, 0.0), "row={i} off={off}");
+        }
+    }
+}
+
+type StickyGroup = (NodeId, Vec<NodeId>);
+
+fn sticky_scrollers(count: usize, per_view: usize) -> (Core<FakeEngine>, Vec<StickyGroup>) {
+    let mut c = core();
+    let mut ops = Vec::new();
+    let mut id = 2u32;
+    let mut scrollers = Vec::new();
+    for _ in 0..count {
+        let s = id;
+        id += 1;
+        ops.push(Op::Create {
+            id: s,
+            tag: Tag::Scroll,
+        });
+        ops.push(style_op(
+            s,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(120.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: s,
+            before: None,
+        });
+        let mut children = Vec::new();
+        for _ in 0..per_view {
+            let h = id;
+            id += 1;
+            children.push(h);
+            ops.push(Op::Create {
+                id: h,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                h,
+                &[
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: s,
+                child: h,
+                before: None,
+            });
+        }
+        scrollers.push((s, children));
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    (c, scrollers)
+}
+
+#[test]
+fn sticky_views_follow_their_scroller_when_moved_or_removed() {
+    let (mut c, mut groups) = sticky_scrollers(4, 3);
+    let check = |c: &Core<FakeEngine>, groups: &[StickyGroup]| {
+        for (view, children) in groups {
+            let key = c.key(*view).unwrap();
+            let scroll = c.nodes[key as usize].scroll.as_ref().unwrap();
+            let cells: Vec<_> = scroll.view_sticky.iter().map(|r| r.cell).collect();
+            assert_eq!(&cells, children, "scroller {view}");
+            assert_eq!(c.sticky_scrollers.contains(&key), !children.is_empty());
+        }
+    };
+    check(&c, &groups);
+
+    // Re-running with unchanged layout keeps `sticky_views` empty.
+    c.sticky_views.clear();
+    c.update_sticky_views(true);
+    assert!(c.sticky_views.is_empty());
+
+    // Append a lower id to a later scroller. Its ranges stay in cell order.
+    let child = groups[0].1.pop().unwrap();
+    groups[2].1.insert(0, child);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: groups[2].0,
+            child,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    check(&c, &groups);
+    for (view, children) in [&groups[0], &groups[2]] {
+        let sent = sticky_of(&batch, *view).unwrap();
+        assert!(sent.iter().map(|r| r.0).eq(children.iter().copied()));
+    }
+
+    // The emptied scroller must receive a clear without disturbing its neighbors.
+    let (parent, children) = &mut groups[1];
+    apply(
+        &mut c,
+        children
+            .drain(..)
+            .map(|child| Op::Remove {
+                parent: *parent,
+                child,
+            })
+            .collect(),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(sticky_of(&batch, *parent), Some(Vec::new()));
+    check(&c, &groups);
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_sticky_active_and_views() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut l = ListState::new();
+    l.set_estimated(20.0);
+    l.viewport = 600.0;
+    l.set_count(20_000);
+    l.sticky = (0..20_000u32).collect();
+    let t0 = Instant::now();
+    let mut sum = 0u64;
+    for i in 0..20_000u32 {
+        l.offset = (i as f32) * 20.0;
+        sum = sum.wrapping_add(l.active_sticky().unwrap_or(0) as u64);
+    }
+    let active_us = t0.elapsed().as_secs_f64() * 1e6;
+    black_box(sum);
+
+    // Near-top vs end scroll steps with 2,000 headers.
+    let mut l_every20 = ListState::new();
+    l_every20.set_estimated(20.0);
+    l_every20.viewport = 600.0;
+    l_every20.set_count(40_000);
+    l_every20.sticky = (0..2_000u32).map(|i| i * 20).collect();
+    let mut binds = Vec::new();
+    l_every20.offset = 0.0;
+    l_every20.update_window(&mut binds);
+    let t_top20 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every20.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every20.update_window(&mut binds));
+    }
+    let top20_us = t_top20.elapsed().as_secs_f64() * 1e6;
+
+    let mut l_every1 = ListState::new();
+    l_every1.set_estimated(20.0);
+    l_every1.viewport = 600.0;
+    l_every1.set_count(2_000);
+    l_every1.sticky = (0..2_000u32).collect();
+    l_every1.offset = 0.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_top1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let top1_us = t_top1.elapsed().as_secs_f64() * 1e6;
+
+    l_every1.offset = 39_000.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_end1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let end1_us = t_end1.elapsed().as_secs_f64() * 1e6;
+
+    for i in 0..2_000 {
+        l_every1.measured(i, if i % 2 == 0 { 12.0 } else { 28.0 });
+    }
+    let t_mixed = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let mixed_us = t_mixed.elapsed().as_secs_f64() * 1e6;
+
+    let measure_views = |count, iterations| {
+        let (mut c, _) = sticky_scrollers(count, 4);
+        assert_eq!(c.sticky_scrollers.len(), count);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            c.update_sticky_views(true);
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        black_box(c.sticky_scrollers.len());
+        us
+    };
+    let single_us = measure_views(1, 20_000);
+    let views_us = measure_views(300, 20);
+
+    eprintln!(
+        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us top_every20_x20k={top20_us:.1}us top_every1_x20k={top1_us:.1}us end_every1_x20k={end1_us:.1}us mixed_end_x20k={mixed_us:.1}us update_sticky_views_1x4_x20k={single_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
     );
 }
 
