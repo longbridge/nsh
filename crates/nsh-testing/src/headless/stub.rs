@@ -210,6 +210,27 @@ impl Drop for Held {
     }
 }
 
+/// A response or part waiting for the clock: counted until the clock
+/// reaches it, or its request is cancelled or dropped.
+struct OnClock(Arc<Awaited>);
+
+impl OnClock {
+    fn new(awaited: &Arc<Awaited>) -> Self {
+        awaited
+            .on_clock
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(awaited.clone())
+    }
+}
+
+impl Drop for OnClock {
+    fn drop(&mut self) {
+        self.0
+            .on_clock
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Where a request's answer goes, shared by its task and what answers it:
 /// emptied when the answer ends, or when the request is cancelled or
 /// dropped.
@@ -217,6 +238,8 @@ impl Drop for Held {
 struct Answer {
     /// Out of it while they are called ([`report`]).
     events: Option<FetchEvents>,
+    /// While a response or part waits for the clock.
+    waiting: Option<OnClock>,
     /// While the response is held open.
     held: Option<Held>,
     /// The request was cancelled or dropped: events out of it while that
@@ -250,6 +273,27 @@ fn end(answer: &Shared, event: FetchEvent) {
     if let Some(mut events) = events {
         events(event);
     }
+}
+
+/// Marks `answer` as waiting on the clock, unless the request was
+/// cancelled or dropped.
+fn arm_clock(answer: &Shared, awaited: &Arc<Awaited>) -> bool {
+    let mut slot = answer.lock().expect("answer");
+    if slot.closed {
+        return false;
+    }
+    slot.waiting = Some(OnClock::new(awaited));
+    true
+}
+
+/// Takes `answer`'s clock waiter when its alarm fires, or `None` if the
+/// request was cancelled or dropped first.
+fn take_clock(answer: &Shared) -> Option<OnClock> {
+    let mut slot = answer.lock().expect("answer");
+    if slot.closed {
+        return None;
+    }
+    slot.waiting.take()
 }
 
 impl StubNetwork {
@@ -402,7 +446,6 @@ fn deliver(
     clock: &Clock,
     awaited: &Arc<Awaited>,
 ) {
-    use std::sync::atomic::Ordering;
     // A duration the test validated fits the clock in practice; if a clock
     // already moved beyond what the platform can add it to, the response can
     // have no representable due time and never comes.
@@ -413,13 +456,17 @@ fn deliver(
         respond(answer, url, response, at, clock, awaited);
         return;
     }
+    if !arm_clock(answer, awaited) {
+        return;
+    }
     let answer = answer.clone();
     let later = clock.clone();
     let awaited = awaited.clone();
-    awaited.on_clock.fetch_add(1, Ordering::SeqCst);
     clock.at(at, move || {
+        let Some(_waiting) = take_clock(&answer) else {
+            return;
+        };
         respond(&answer, url, response, at, &later, &awaited);
-        awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -470,22 +517,25 @@ fn send_parts(
     clock: &Clock,
     awaited: &Arc<Awaited>,
 ) {
-    use std::sync::atomic::Ordering;
     while let Some((after, bytes)) = parts.next() {
         let Some(at) = from.checked_add(after) else {
             return;
         };
         // Later on the clock: sent when it gets there, the rest after it.
         if at > clock.now() {
+            if !arm_clock(answer, awaited) {
+                return;
+            }
             let answer = answer.clone();
             let later = clock.clone();
             let awaited = awaited.clone();
-            awaited.on_clock.fetch_add(1, Ordering::SeqCst);
             clock.at(at, move || {
+                let Some(_waiting) = take_clock(&answer) else {
+                    return;
+                };
                 if send_part(&answer, bytes) {
                     send_parts(&answer, parts, at, open, &later, &awaited);
                 }
-                awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
             });
             return;
         }
@@ -540,14 +590,14 @@ impl FetchTask for StubTask {
 }
 
 impl Drop for StubTask {
-    /// Cancelled, or dropped with its app: nothing more is reported, and a
-    /// response held open closes.
+    /// Cancelled, or dropped with its app: nothing more is reported, a
+    /// response held open closes, and any clock wait ends.
     fn drop(&mut self) {
         // Dropped once the lock is let go: they may hold what drops more.
         let _gone = {
             let mut slot = self.answer.lock().expect("answer");
             slot.closed = true;
-            (slot.events.take(), slot.held.take())
+            (slot.events.take(), slot.held.take(), slot.waiting.take())
         };
     }
 }
@@ -926,5 +976,81 @@ mod tests {
         assert_eq!(ended, ["failing", "handled", "parts", "slow"]);
         mover.join().unwrap();
         assert!(kept.iter().all(|task| task.lock().unwrap().is_none()));
+    }
+
+    #[test]
+    fn cancelling_a_delayed_response_releases_its_clock_waiter() {
+        use std::sync::atomic::Ordering;
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = parted(&clock, false);
+        let awaited = &network.awaited;
+
+        for drop_directly in [false, true] {
+            let (task, rx) = start(&network, "https://api.test/feed");
+            assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 1);
+            assert!(awaited.none_in_real_time());
+            if drop_directly {
+                drop(task);
+            } else {
+                task.cancel();
+            }
+            assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+            assert!(!awaited.none_in_real_time());
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            clock.advance_to(clock.now() + ms(1000));
+            assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_parted_response_mid_stream_releases_its_clock_waiter() {
+        use std::sync::atomic::Ordering;
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = parted(&clock, false);
+        let awaited = &network.awaited;
+        let (task, rx) = start(&network, "https://api.test/feed");
+        clock.advance_to(clock.now() + ms(10));
+        assert_eq!(came(&rx).len(), 2);
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 1);
+        assert!(awaited.none_in_real_time());
+        task.cancel();
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        assert!(!awaited.none_in_real_time());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        clock.advance_to(clock.now() + ms(1000));
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        assert!(!awaited.none_in_real_time());
+    }
+
+    #[test]
+    fn delayed_handler_reply_after_cancel_does_not_arm_a_clock_waiter() {
+        use std::sync::atomic::Ordering;
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let saved: Arc<Mutex<Option<StubReply>>> = Arc::default();
+        let sink = saved.clone();
+        let handler: StubHandler = Arc::new(move |_, reply| *sink.lock().unwrap() = Some(reply));
+        let network = StubNetwork::new([(
+            "GET https://api.test/late".to_owned(),
+            StubRoute::Handler(handler),
+        )])
+        .with_clock(clock.clone());
+        let awaited = &network.awaited;
+        let (task, rx) = start(&network, "https://api.test/late");
+        assert!(awaited.elsewhere());
+        task.cancel();
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        assert!(!awaited.none_in_real_time());
+        saved.lock().unwrap().take().unwrap().send(StubResponse {
+            status: 200,
+            body: b"late".to_vec(),
+            delay: ms(100),
+            ..StubResponse::default()
+        });
+        assert!(!awaited.elsewhere());
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        assert!(!awaited.none_in_real_time());
+        clock.advance_to(clock.now() + ms(1000));
+        assert_eq!(awaited.on_clock.load(Ordering::SeqCst), 0);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     }
 }
