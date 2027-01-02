@@ -51,9 +51,10 @@ colored with the theme's tokens; the app restyles each part over it.
   Moving the current match updates the affected spans directly, without marking the notes again. Their
   texts remain available to `revealRange` even far outside the scroll's viewport.
 - **Built on `Text`** (`text.md`): every paragraph, heading, table cell and code block is one native text
-  block, so wrapping, font scale, selection, span backgrounds (inline code), pressable
+  block, so wrapping, font scale, selection, span backgrounds (inline code and keycaps), pressable
   spans (links) and inline attachments (images, inline custom nodes, the caret) are the text element's, with nothing of
   `TextView`'s own; the website page links to the Text page for them rather than describing them again.
+  Search matches in inline code or a keycap split the text inside its span, keeping the `code` or `keyboard` style.
 - **Each block is made with primitives** (`Cx::block`): a paragraph or heading is one `text` whose children are spans
   (`Inline` → nested texts, inline images, slots), lists are rows of a marker text and a column, code blocks a column
   with floating actions and a horizontal `scroll`, tables one grid in a horizontal `scroll` (below), disclosures a
