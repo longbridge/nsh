@@ -154,7 +154,7 @@ impl<M: TextEngine> Core<M> {
             cell,
             anchor,
             id: self.nodes[anchor as usize].id,
-            at: self.laid_out_y(cell, anchor)?,
+            at: self.laid_out_y(cell, anchor)?.0,
         })
     }
 
@@ -182,10 +182,6 @@ impl<M: TextEngine> Core<M> {
         let Some(index) = slot.and_then(|slot| list.item_to_measure(slot)) else {
             return 0.0;
         };
-        let Some(layout) = self.nodes.get(cell as usize).and_then(|node| node.layout) else {
-            return 0.0;
-        };
-        let height = self.rounded_layout(layout).size.height;
         // Waiting for its render, the cell is not measured in this round.
         if self.awaiting_renders.binary_search(&cell).is_ok() {
             return 0.0;
@@ -194,7 +190,7 @@ impl<M: TextEngine> Core<M> {
         let y = (self.nodes.get(anchor as usize))
             .filter(|node| node.id == id && !self.displays_none(anchor))
             .and_then(|_| self.laid_out_y(cell, anchor));
-        let Some(y) = y else {
+        let Some((y, height)) = y else {
             self.row_anchors[i].cell = NO_KEY;
             return 0.0;
         };
@@ -204,19 +200,25 @@ impl<M: TextEngine> Core<M> {
         list.measured_cut(index, height, y - at)
     }
 
-    /// Where the last layout put view `key` in `cell`, if it is still inside.
-    /// A list measures its cells before their views get their frames.
-    fn laid_out_y(&self, cell: Key, mut key: Key) -> Option<f32> {
-        let mut y = 0.0;
-        while key != cell {
-            let node = self.nodes.get(key as usize)?;
-            if node.parent == NO_KEY {
-                return None;
-            }
-            y += self.rounded_layout(node.layout?).location.y;
-            key = node.parent;
+    /// Where the last layout put view `key` in `cell`, if it is still inside,
+    /// and how high the cell is: a list measures its cells before their views
+    /// get their frames. From the pixels the two boxes' edges are on, which is
+    /// what the frames between them add up to, without rounding each of those.
+    pub(super) fn laid_out_y(&self, cell: Key, key: Key) -> Option<(f32, f32)> {
+        let mut at = key;
+        while at != cell {
+            at = self.nodes.get(at as usize)?.parent;
         }
-        Some(y)
+        let ratio = self.frame_ratio().height;
+        let edges_of = |key: Key| {
+            let layout = self.nodes.get(key as usize)?.layout?;
+            let l = self.layout.unrounded_layout(layout);
+            let y = self.layout_origin(layout).y + l.location.y;
+            Some(edges(y, l.size.height, ratio))
+        };
+        let ((start, end), (y, _)) = (edges_of(cell)?, edges_of(key)?);
+        let points = |pixels: f64| (pixels / f64::from(ratio)) as f32;
+        Some((points(y - start), points(end - start)))
     }
 
     /// Whether an earlier round of this commit sent the view an app's scroll:

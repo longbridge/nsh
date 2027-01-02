@@ -8149,6 +8149,45 @@ fn virtual_list_item_type_can_appear_change_and_go_away_between_renders() {
     );
 }
 
+/// Where a view is in a list's cell, from the pixels of the two boxes alone,
+/// is what the rounded frames between them add up to, also with edges between
+/// pixels and boxes under a pixel thick.
+#[test]
+fn a_view_in_a_cell_is_where_the_frames_between_add_up_to() {
+    for ratio in [1.0, 1.1, 1.5, 2.625] {
+        let mut c = core();
+        views_in(
+            &mut c,
+            &[
+                (10, 1, "pt-[3.3px] border-t-[0.4px]"),
+                (11, 10, "h-[0.3px]"),
+                (12, 10, "pt-[7.45px]"),
+                (13, 12, "h-[5.5px]"),
+                (14, 12, "relative pt-[0.55px]"),
+                (15, 14, "absolute top-[2.7px] h-[9px]"),
+                (16, 14, "h-[0.45px] pt-[0.2px]"),
+                (17, 16, "h-[11.15px]"),
+            ],
+        );
+        c.pixel_ratio_changed(ratio);
+        c.commit();
+        let cell = c.key(10).unwrap();
+        let rounded = |key: u32| c.rounded_layout(c.nodes[key as usize].layout.unwrap());
+        for id in 11..=17 {
+            let key = c.key(id).unwrap();
+            let (mut sum, mut at) = (0.0, key);
+            while at != cell {
+                sum += rounded(at).location.y;
+                at = c.nodes[at as usize].parent;
+            }
+            let (y, height) = c.laid_out_y(cell, key).unwrap();
+            assert!((y - sum).abs() < 1e-3, "view {id} at {ratio}: {y} or {sum}");
+            assert_eq!(height, rounded(cell).size.height, "at {ratio}");
+        }
+        assert_eq!(c.laid_out_y(c.key(13).unwrap(), c.key(17).unwrap()), None);
+    }
+}
+
 /// A row taller than the viewport keeps the paragraph at the top of the
 /// viewport in place through a resize, as a scroll view does: while far
 /// paragraphs wait with their old height, when they catch up, and for one
