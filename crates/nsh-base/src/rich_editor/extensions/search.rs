@@ -293,9 +293,24 @@ fn unquote(text: &str) -> String {
     out
 }
 
+#[derive(PartialEq)]
 enum Part {
     Text(String),
     Group(usize),
+}
+
+/// Try the first recurrence of the opening part. If the whole template
+/// repeats, e.g. `-$&-$&-$&`, only one copy needs expanding per match.
+fn repeating_parts(parts: &[Part]) -> (&[Part], usize) {
+    if let Some((first, rest)) = parts.split_first()
+        && let Some(i) = rest.iter().position(|part| part == first)
+    {
+        let n = i + 1;
+        if parts.len().is_multiple_of(n) && parts[n..] == parts[..parts.len() - n] {
+            return (&parts[..n], parts.len() / n);
+        }
+    }
+    (parts, 1)
 }
 
 /// As in `prosemirror-search`'s `parseReplacement`, a group number takes
@@ -914,11 +929,56 @@ impl ReplaceMatch {
         }
         let range = &self.groups[n - 1];
         let group = &self.text[range.clone()];
+        // Only ASCII has as many UTF-16 units as UTF-8 bytes.
+        if self.text.len() == self.to - self.from {
+            return (group, range.clone());
+        }
         let offset = utf16_len(&self.text[..range.start]);
         (group, offset..offset + utf16_len(group))
     }
 
-    fn insert(&self, tr: &mut Transaction, parts: &[Part]) -> bool {
+    /// What a reference to group `n` copies from `parent`, in which the
+    /// match starts at `offset`. Matches never leave their textblock.
+    fn copy<'a>(&'a self, n: usize, parent: &'a Fragment, offset: usize) -> GroupCopy<'a> {
+        let (group, range) = self.group(n);
+        if group.is_empty() {
+            return GroupCopy::default();
+        }
+        let from = offset + range.start;
+        let to = offset + range.end;
+        let children = parent.children();
+        let (mut first, offset) = parent.find_index(from, -1);
+        let end = offset + children[first].node_size();
+        if from == offset && to == end {
+            return GroupCopy {
+                nodes: &children[first..=first],
+                ..GroupCopy::default()
+            };
+        }
+        if to <= end {
+            return GroupCopy {
+                head: (group, children[first].marks()),
+                ..GroupCopy::default()
+            };
+        }
+        let cut = |index: usize, from, to| {
+            let text = children[index].text().unwrap_or_default();
+            (utf16_slice(text, from, to), children[index].marks())
+        };
+        let mut copy = GroupCopy::default();
+        if offset < from {
+            copy.head = cut(first, from - offset, end - offset);
+            first += 1;
+        }
+        let (last, offset) = parent.find_index(to, -1);
+        copy.nodes = &children[first..last];
+        if offset < to {
+            copy.tail = cut(last, 0, to - offset);
+        }
+        copy
+    }
+
+    fn insert(&self, tr: &mut Transaction, parts: &[Part], repeats: usize) -> bool {
         if let [Part::Text(text)] = parts {
             tr.insert_text(text, Some(self.from), Some(self.to));
             return true;
@@ -939,48 +999,33 @@ impl ReplaceMatch {
         let marks = tr.replacement_marks(&start, &end);
         let parent = start.parent().content();
         let mut pieces = Pieces::new(tr.schema(), &marks);
-        // What `$&` copies, with text before and after it.
+        // Allow for the matched nodes and one text per template part.
         let copied = end.index(end.depth) - start.index(start.depth) + 1;
-        pieces.nodes.reserve(copied + 2);
+        pieces.nodes.reserve(copied + parts.len() * repeats);
+        // A group is looked up once, however often the replacement names it.
+        let mut copies = [None; 10];
         for part in parts {
-            let (group, range) = match part {
-                Part::Text(literal) => {
-                    pieces.push(literal, &marks);
-                    continue;
+            match part {
+                Part::Text(literal) => pieces.push(literal, &marks),
+                Part::Group(n) => {
+                    let copy = copies[*n]
+                        .get_or_insert_with(|| self.copy(*n, parent, start.parent_offset));
+                    pieces.push_copy(copy);
                 }
-                Part::Group(n) => self.group(*n),
-            };
-            if group.is_empty() {
-                continue;
-            }
-            // Matches never leave their textblock.
-            let from = start.parent_offset + range.start;
-            let to = start.parent_offset + range.end;
-            let children = parent.children();
-            let (mut first, offset) = parent.find_index(from, -1);
-            let end = offset + children[first].node_size();
-            if to <= end && (offset < from || to < end) {
-                pieces.push(group, children[first].marks());
-                continue;
-            }
-            let cut = |index: usize, from, to| {
-                let text = children[index].text().unwrap_or_default();
-                utf16_slice(text, from, to)
-            };
-            if offset < from {
-                let text = cut(first, from - offset, end - offset);
-                pieces.push(text, children[first].marks());
-                first += 1;
-            }
-            let (last, offset) = parent.find_index(to, -1);
-            pieces.push_nodes(&children[first..last]);
-            if offset < to {
-                pieces.push(cut(last, 0, to - offset), children[last].marks());
             }
         }
-        tr.insert_inline(&start, &end, pieces.finish());
+        tr.insert_inline(&start, &end, pieces.finish(repeats));
         true
     }
+}
+
+/// The content of a group: whole nodes, with the end of the node before them
+/// and the start of the one after.
+#[derive(Clone, Copy, Default)]
+struct GroupCopy<'a> {
+    head: (&'a str, &'a [Mark]),
+    nodes: &'a [Node],
+    tail: (&'a str, &'a [Mark]),
 }
 
 /// The text nodes of a replacement: one for each stretch of equal marks.
@@ -1020,6 +1065,12 @@ impl<'a> Pieces<'a> {
         self.text.push_str(text);
     }
 
+    fn push_copy(&mut self, copy: &GroupCopy<'a>) {
+        self.push(copy.head.0, copy.head.1);
+        self.push_nodes(copy.nodes);
+        self.push(copy.tail.0, copy.tail.1);
+    }
+
     /// Adds neighbors of the document, so no two of them join.
     fn push_nodes(&mut self, nodes: &'a [Node]) {
         let Some((first, rest)) = nodes.split_first() else {
@@ -1041,8 +1092,10 @@ impl<'a> Pieces<'a> {
 
     /// Ends the stretch when `marks` are others.
     fn start(&mut self, marks: &'a [Mark]) {
-        if self.marks != marks {
-            self.end();
+        if !std::ptr::eq(self.marks, marks) {
+            if self.marks != marks {
+                self.end();
+            }
             self.marks = marks;
         }
     }
@@ -1051,15 +1104,42 @@ impl<'a> Pieces<'a> {
         if let Some(node) = self.node.take() {
             self.nodes.push(node.clone());
         } else if !self.text.is_empty() {
-            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
-            let node = self.schema.text(&self.text, self.marks.to_vec());
+            let sorted = self.marks.is_sorted_by_key(|mark| mark.ty.rank());
+            self.reordered |= !sorted;
+            // A reference named again often makes the same text again.
+            let mut recent = self.nodes.iter().rev().skip(1).take(3);
+            let made = recent.find(|node| {
+                sorted && node.text() == Some(&self.text) && node.marks() == self.marks
+            });
+            let node = match made {
+                Some(node) => node.clone(),
+                None => self.schema.text(&self.text, self.marks.to_vec()),
+            };
             self.nodes.push(node);
             self.text.clear();
         }
     }
 
-    fn finish(mut self) -> Fragment {
+    fn finish(mut self, repeats: usize) -> Fragment {
+        if repeats > 1 && self.nodes.is_empty() {
+            // A single run stays one run, however many copies there are.
+            let text = self.node.and_then(Node::text).unwrap_or(&self.text);
+            let node = self.schema.text(&text.repeat(repeats), self.marks.to_vec());
+            self.nodes.push(node);
+            return Fragment::from_joined(self.nodes);
+        }
         self.end();
+        if repeats > 1 {
+            let count = self.nodes.len();
+            let join = self.nodes[0].same_markup(&self.nodes[count - 1]);
+            self.nodes.reserve(count * (repeats - 1));
+            for _ in 1..repeats {
+                self.nodes.extend_from_within(..count);
+            }
+            if join {
+                return Fragment::from(self.nodes);
+            }
+        }
         if self.reordered {
             Fragment::from(self.nodes)
         } else {
@@ -1131,7 +1211,8 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
             .then(|| adjacent_match(state, &search, (from, to), true, wrap))
             .flatten();
         let mut tr = state.tr();
-        if !found.insert(&mut tr, &parts) {
+        let (parts, repeats) = repeating_parts(&parts);
+        if !found.insert(&mut tr, parts, repeats) {
             return false;
         }
         let (anchor, head) = match after {
@@ -1197,9 +1278,10 @@ pub fn replace_all() -> BoxCommand {
         if let Some(dispatch) = dispatch {
             let mut tr = state.tr();
             let parts = search.query.replacement_parts(first.groups.len() + 1);
+            let (parts, repeats) = repeating_parts(&parts);
             // From the end, so earlier positions stay valid.
             for m in matches.iter().rev() {
-                if !m.insert(&mut tr, &parts) {
+                if !m.insert(&mut tr, parts, repeats) {
                     return false;
                 }
             }
@@ -1604,6 +1686,73 @@ mod tests {
         assert_eq!(s.doc().text_content(), "bar");
         assert!(run(&mut s, &undo));
         assert_eq!(s.doc().text_content(), "foo bar");
+    }
+
+    #[test]
+    fn repeated_copies_share_nodes_within_each_match_and_keep_its_link() {
+        let mut s = state(&["yz", "yz"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let mut tr = s.tr();
+        let links = ["one", "two"].map(|href| {
+            let attrs = [("href".into(), json!(href))].into();
+            schema.mark("link", Some(attrs)).unwrap()
+        });
+        tr.add_mark(2, 3, links[0].clone()).unwrap();
+        tr.add_mark(6, 7, links[1].clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        set(
+            &mut s,
+            SearchQuery::new("yz").replace("-$&".repeat(16)),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        for (i, link) in links.into_iter().enumerate() {
+            let nodes = s.doc().child(i).content().children();
+            assert_eq!(nodes.len(), 32);
+            assert_eq!(nodes[0], schema.text("-y", vec![]));
+            assert_eq!(nodes[1], schema.text("z", vec![link]));
+            for pair in nodes.as_chunks::<2>().0 {
+                assert!(pair[0].ptr_eq(&nodes[0]));
+                assert!(pair[1].ptr_eq(&nodes[1]));
+            }
+        }
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc(), &original);
+    }
+
+    #[test]
+    fn repeating_a_reference_joins_matching_marks_at_each_seam() {
+        let mut s = state(&["a😀b"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 4, bold.clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let query = SearchQuery::new("a(😀)b").regexp(true);
+        set(&mut s, query.clone().replace("$1$1$1"), None);
+        assert!(run(&mut s, &*find_next()));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(selected(&s), (1, 7));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[schema.text("😀😀😀", vec![bold.clone()])]
+        );
+        assert!(run(&mut s, &undo));
+        set(&mut s, query.replace("-$&-$&"), None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("-a", vec![]),
+                schema.text("😀", vec![bold.clone()]),
+                schema.text("b-a", vec![]),
+                schema.text("😀", vec![bold]),
+                schema.text("b", vec![]),
+            ]
+        );
     }
 
     #[test]
