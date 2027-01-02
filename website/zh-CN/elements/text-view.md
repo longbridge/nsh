@@ -260,6 +260,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式和图片中的范围计入偏移量但不会绘制。自定义节点按内容显示时，其中的范围照常绘制；设置了 `renderCustom` 或 Markdown 插件时，节点可能以别的样子显示，其中的范围只计入偏移量。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
 
+`TextView.plainText(document)` 把脚注文字放在正文之后。脚注中的匹配项和正文中的一样，可以高亮，也可以用 `revealRange` 滚动到该处。
+
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
 const matches = () => rangesOf(text, query()); // [{ start, end }, …]
