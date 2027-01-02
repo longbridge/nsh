@@ -1597,18 +1597,18 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector, Ends::new)?
+            .view_style_with_shadows(selector, |_| Ends::new())?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
-    /// The values animated values end at (`ends`) win over the style's;
-    /// they are asked for only where the view or one around it is bound.
+    /// The values animated values end at win over the style's: `ends` gives
+    /// them for the view and those around it that are bound, if any is.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
-        ends: impl FnOnce() -> Ends,
+        ends: impl FnOnce(&[NodeId]) -> Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1617,11 +1617,14 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        let parent = |v: &&View| v.parent.and_then(|p| self.nodes.get(&p));
-        let bound = if std::iter::successors(view, parent).any(|v| v.bound) {
-            ends()
-        } else {
+        let parent = |id: &NodeId| self.nodes.get(id).and_then(|v| v.parent);
+        let views: Vec<NodeId> = std::iter::successors(Some(id), parent)
+            .filter(|id| self.nodes.get(id).is_some_and(|v| v.bound))
+            .collect();
+        let bound = if views.is_empty() {
             Ends::new()
+        } else {
+            ends(&views)
         };
         let opacity_of = |id: NodeId, v: &View| {
             let animated = bound.get(&id).and_then(|b| b.opacity);

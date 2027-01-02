@@ -1280,7 +1280,7 @@ impl Scene for Model {
         let state = self.lock();
         Ok(state
             .screen
-            .view_style_with_shadows(selector, || state.animations.ends())?
+            .view_style_with_shadows(selector, |views| state.animations.ends(views))?
             .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {

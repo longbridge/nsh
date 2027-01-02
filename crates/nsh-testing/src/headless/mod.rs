@@ -1371,10 +1371,10 @@ impl Headless {
         &self.screen
     }
 
-    /// The values the app's animations leave on the views they are bound to.
+    /// The values the app's animations leave on `views`.
     #[cfg(feature = "js")]
-    pub(crate) fn animated_ends(&self) -> crate::bound::Ends {
-        self.animator.ends()
+    pub(crate) fn animated_ends(&self, views: &[NodeId]) -> crate::bound::Ends {
+        self.animator.ends(views)
     }
 
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),

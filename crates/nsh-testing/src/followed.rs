@@ -1,8 +1,10 @@
 //! An app's animation graph followed from its batches, for the agent: a
 //! platform's own graph runs on its UI thread, where tests do not see it.
 
+use std::collections::HashSet;
+
 use nsh_core::{
-    MountBatch, MountItem,
+    MountBatch, MountItem, NodeId,
     animation::{AnimationOp, Animator},
     time::{Clock, Instant},
 };
@@ -29,6 +31,8 @@ pub(crate) struct Followed {
     starting: bool,
     /// Whether the values of what runs depend on the steps ([`ordered`]).
     ordered: bool,
+    /// The views values are, or were, bound to.
+    bound: HashSet<NodeId>,
 }
 
 impl Followed {
@@ -42,6 +46,17 @@ impl Followed {
         // The graph is stepped once for a batch, however many it starts.
         let mut stepped = false;
         for item in &batch.items {
+            match item {
+                MountItem::Animation(_) => {}
+                MountItem::AnimationBindings { id, bindings } => {
+                    if !bindings.is_empty() {
+                        self.bound.insert(*id);
+                    }
+                }
+                MountItem::Delete { id } if !self.bound.is_empty() && self.bound.remove(id) => {}
+                // Nothing it ends at follows from the rest.
+                _ => continue,
+            }
             if let MountItem::Animation(op) = item
                 && !matches!(
                     op,
@@ -93,9 +108,9 @@ impl Followed {
         self.at = now;
     }
 
-    /// The values it ends at ([`ends`]).
-    pub(crate) fn ends(&self) -> Ends {
-        ends(&self.graph, self.at, self.ordered)
+    /// The values `views` end at ([`ends`]).
+    pub(crate) fn ends(&self, views: &[NodeId]) -> Ends {
+        ends(&self.graph, views, self.at, self.ordered)
     }
 }
 
@@ -103,10 +118,7 @@ impl Followed {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use nsh_core::{
-        NodeId,
-        animation::{AnimationProp, Composite, Driver, Easing},
-    };
+    use nsh_core::animation::{AnimationProp, Composite, Driver, Easing};
 
     use super::*;
 
@@ -152,8 +164,13 @@ mod tests {
         })
     }
 
+    /// Where views 1 to `last` end.
+    fn all(bound: &Followed, last: NodeId) -> Ends {
+        bound.ends(&(1..=last).collect::<Vec<_>>())
+    }
+
     fn opacity(bound: &Followed, id: NodeId) -> f32 {
-        bound.ends()[&id].opacity.unwrap()
+        bound.ends(&[id])[&id].opacity.unwrap()
     }
 
     #[test]
@@ -166,7 +183,7 @@ mod tests {
                 [value, binding, fade(id)]
             }),
         );
-        let ends = bound.ends();
+        let ends = all(&bound, 1_000);
         assert_eq!(ends.len(), 1_000);
         assert!(ends.values().all(|v| v.opacity == Some(0.0)));
     }
@@ -211,7 +228,7 @@ mod tests {
                 ]
             }),
         );
-        let ends = bound.ends();
+        let ends = all(&bound, 3_000);
         assert_eq!(ends.len(), 3_000);
         assert!(ends.values().all(|v| v.opacity == Some(0.0)));
     }
@@ -253,7 +270,7 @@ mod tests {
                 })
             }),
         );
-        assert!(bound.ends().values().all(|v| v.opacity == Some(0.25)));
+        assert!(all(&bound, 3_000).values().all(|v| v.opacity == Some(0.25)));
     }
 
     /// `node` moving to `to` in `duration_ms`, a step of a composite.

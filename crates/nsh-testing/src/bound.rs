@@ -21,12 +21,12 @@ const STEPS: usize = 10_000;
 #[cfg(any(test, feature = "agent", feature = "js"))]
 const EXACT: usize = 32;
 
-/// The bound values of every view once the animations of `graph`, last
+/// The bound values of `views` once the animations of `graph`, last
 /// stepped `at`, have ended. One that repeats forever gives the values of a
 /// moment on its way.
 #[cfg(any(test, feature = "agent", feature = "js"))]
-pub(crate) fn ends(graph: &Animator, at: f64, ordered: bool) -> Ends {
-    let mut graph = graph.clone();
+pub(crate) fn ends(graph: &Animator, views: &[NodeId], at: f64, ordered: bool) -> Ends {
+    let mut graph = graph.part(views);
     run(&mut graph, at, f64::INFINITY, ordered);
     let mut ends = Ends::new();
     graph.write(Some, |id, values, _| {
