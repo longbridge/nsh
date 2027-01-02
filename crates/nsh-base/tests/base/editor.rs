@@ -4740,6 +4740,7 @@ fn wheels_over_an_editor_move_both_axes_and_pass_on_to_the_page() {
 /// until the reader scrolls or the app edits the text.
 #[test]
 fn a_scroll_or_an_edit_lets_the_top_line_go() {
+    let mut held_top = None;
     for then in [0, 1, 2, 3, 4, 5, 7] {
         let mut app = start_sized::<Stays>(StaysProps { then }, 400.0, 500.0);
         app.wait_until("line 150 at the top", Duration::from_secs(5), |s| {
@@ -4749,8 +4750,17 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
         let before = offset_now(&mut app);
         match then {
             1 => app.press("id:to-top").unwrap(),
-            2 => app.press("id:edit").unwrap(),
-            3 => app.press("id:reveal").unwrap(),
+            2 => {
+                app.press("id:edit").unwrap();
+                // Sub-threshold drift does not release `Owed::Top` on its own
+                // (case 7), so keeping the drift across narrow proves the edit
+                // released the held top line rather than snapping line 150 back.
+                app.wheel("id:editor", point(px(0.0), px(0.4))).unwrap();
+            }
+            3 => {
+                app.press("id:reveal").unwrap();
+                app.wheel("id:editor", point(px(0.0), px(0.4))).unwrap();
+            }
             4 => app.press("id:nudge").unwrap(),
             5 => app.scroll("id:editor", px(1.0)).unwrap(),
             7 => app.wheel("id:editor", point(px(0.0), px(0.4))).unwrap(),
@@ -4760,23 +4770,43 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
         if then == 5 {
             assert_eq!(held, before + 1.0);
         }
-        if then == 7 {
+        if matches!(then, 2 | 3 | 7) {
             assert!((held - before - 0.4).abs() < 0.01);
         }
         app.press("id:narrow").unwrap();
         app.wait(Duration::from_millis(300)).unwrap();
         let after = offset_now(&mut app);
         match then {
-            // The rows are taller now, and line 150 is still at the top.
-            0 | 7 => {
+            // The rows are taller now, and line 150 is snapped back to the exact top.
+            0 => {
                 assert_ne!(after, before, "the rows moved");
                 assert_eq!(top_row(&app).split(' ').nth(1), Some("150"));
+                held_top = Some(after);
             }
-            // Scrolled, edited or asked to scroll: nothing puts the line back.
-            _ => assert_eq!(
-                after, held,
-                "then {then}: the offset stays ({before} before)"
-            ),
+            7 => {
+                let exact = held_top.expect("case 0 runs first");
+                assert_ne!(after, before, "the rows moved");
+                assert!(
+                    (after - exact).abs() < 0.01,
+                    "sub-threshold drift still snaps line 150 to the top: {after} vs {exact}"
+                );
+                assert_eq!(top_row(&app).split(' ').nth(1), Some("150"));
+            }
+            // Scrolled to top: stays at 0 instead of jumping back to line 150.
+            1 => {
+                assert_eq!(after, held, "then 1: stays at the top ({before} before)");
+                assert_eq!(top_row(&app).split(' ').nth(1), Some("0"));
+            }
+            // Scrolled, edited or revealed: the held top line is released, so
+            // scroll anchoring keeps the visible continuation row instead of
+            // snapping line 150's start back to `exact`.
+            _ => {
+                let exact = held_top.expect("case 0 runs first");
+                assert!(
+                    after > exact + 0.3,
+                    "then {then}: held top line was released, should not snap back to {exact} (got {after}, held {held})"
+                );
+            }
         }
     }
 }
@@ -5119,15 +5149,29 @@ fn a_file_switch_gives_the_new_text_its_own_folds_and_no_line_of_the_old_one() {
 }
 
 /// A new text given without a line at the top keeps the scroll the editor is
-/// at. The old file’s line 50 stays at the top.
+/// at. The old file’s line 50 stays at the top, whether `Owed::Top` was still
+/// pending or the reader had already scrolled manually.
 #[test]
 fn a_new_text_without_a_requested_top_line_keeps_the_line_at_the_top() {
-    let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
-    wait_top_row(&mut app, "alpha 50");
-    assert_eq!(top_row(&app), "alpha 50");
-    app.press("id:swap").unwrap();
-    wait_top_row(&mut app, "beta 50");
-    assert_eq!(top_row(&app), "beta 50", "the scroll stayed");
+    for manual_scroll in [false, true] {
+        let mut app = start_sized::<FileSwitch>((), 400.0, 600.0);
+        wait_top_row(&mut app, "alpha 50");
+        assert_eq!(top_row(&app), "alpha 50");
+        if manual_scroll {
+            // Moving >= 0.5 pt releases `Owed::Top`, then returning leaves the
+            // same scroll offset with `owed == None`.
+            app.scroll("id:editor", px(1.0)).unwrap();
+            app.scroll("id:editor", px(-1.0)).unwrap();
+            wait_top_row(&mut app, "alpha 50");
+        }
+        app.press("id:swap").unwrap();
+        wait_top_row(&mut app, "beta 50");
+        assert_eq!(
+            top_row(&app),
+            "beta 50",
+            "the scroll stayed (manual_scroll={manual_scroll})"
+        );
+    }
 }
 
 /// A line held at the top stays there when the app moves a block across it:
@@ -6672,4 +6716,619 @@ fn a_value_with_a_line_added_above_keeps_the_selection_on_its_text() {
     let mut app = replacing_value();
     app.press("id:above").unwrap();
     see(&mut app, "Selected 1:0-1:2");
+}
+
+/// The screen `y` of the first drawn text node starting with `prefix`.
+fn drawn_row_y(screen: &Screen, prefix: &str) -> Option<f32> {
+    screen
+        .layout_nodes()
+        .iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with(prefix))
+        })
+        .map(|n| n.bounds.origin.y.0)
+}
+
+fn wait_drawn_row_y(app: &mut Headless, prefix: &str) -> f32 {
+    app.wait_until(
+        &format!("row {prefix:?} drawn"),
+        Duration::from_secs(5),
+        |s| drawn_row_y(s, prefix).is_some(),
+    )
+    .unwrap();
+    drawn_row_y(app.screen(), prefix).expect("row drawn")
+}
+
+fn wait_offset_where(app: &mut Headless, what: &str, pred: impl Fn(f32) -> bool) -> f32 {
+    let mut last = f32::NAN;
+    for _ in 0..60 {
+        last = offset_now(app);
+        if pred(last) {
+            return last;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!("offset never satisfied {what}: last {last}");
+}
+
+fn assert_drawn_row_y(app: &mut Headless, prefix: &str, expected: f32, what: &str) {
+    let mut last = None;
+    for _ in 0..40 {
+        last = drawn_row_y(app.screen(), prefix);
+        if last.is_some_and(|y| (y - expected).abs() < 1.0) {
+            return;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!("{what}: row {prefix:?} at {last:?}, expected {expected}");
+}
+
+/// Inserting, growing, shrinking, and removing blocks above the viewport keeps
+/// visible lines steady when scrolled past the top; at the top, a block above
+/// line 0 pushes line 0 down into view; a block growing below the top visible
+/// line expands downward without scrolling.
+#[test]
+fn blocks_above_the_viewport_keep_visible_lines_in_place() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn BlockAnchor() -> impl IntoElement {
+        let blocks = signal(Vec::<EditorBlock>::new());
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let source = (0..120)
+            .map(|i| format!("line {i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn()>| {
+            view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f)
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(source)
+                        .line_height(px(20.0))
+                        .blocks(move || blocks.get())
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+            .child(text_view(offset))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "read",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                offset.set(format!("{}", api.scroll_offset().y.0));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "scroll-mid",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_scroll_offset(point(px(0.0), px(600.0)));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "top-block",
+                        Box::new(move || blocks.set(vec![EditorBlock::above("top", 0, px(60.0))])),
+                    ))
+                    .child(button(
+                        "insert-above",
+                        Box::new(move || blocks.set(vec![EditorBlock::above("a", 5, px(60.0))])),
+                    ))
+                    .child(button(
+                        "grow-above",
+                        Box::new(move || {
+                            blocks.set(vec![
+                                EditorBlock::above("a", 5, px(120.0)),
+                                EditorBlock::below("b", 10, px(40.0)),
+                            ]);
+                        }),
+                    ))
+                    .child(button(
+                        "shrink-above",
+                        Box::new(move || blocks.set(vec![EditorBlock::above("a", 5, px(30.0))])),
+                    ))
+                    .child(button(
+                        "clear-blocks",
+                        Box::new(move || blocks.set(Vec::new())),
+                    ))
+                    .child(button(
+                        "below-visible",
+                        Box::new(move || {
+                            blocks.set(vec![EditorBlock::below("below", 30, px(80.0))]);
+                        }),
+                    )),
+            )
+    }
+
+    let mut app = start_sized::<BlockAnchor>((), 400.0, 400.0);
+    let y0 = wait_drawn_row_y(&mut app, "line 000");
+
+    // At scroll_y == 0, a block above line 0 pushes line 0 down into view.
+    app.press("id:top-block").unwrap();
+    assert_drawn_row_y(&mut app, "line 000", y0 + 60.0, "block above line 0");
+    assert_eq!(offset_now(&mut app), 0.0);
+    app.press("id:clear-blocks").unwrap();
+    assert_drawn_row_y(&mut app, "line 000", y0, "cleared top block");
+
+    // Scrolled past the top: line 30 sits at the top of the viewport.
+    app.press("id:scroll-mid").unwrap();
+    let y30 = wait_drawn_row_y(&mut app, "line 030");
+    let off0 = wait_offset_where(&mut app, "scrolled to 600", |y| (y - 600.0).abs() < 1.0);
+
+    // Insert above-block above viewport (+60).
+    app.press("id:insert-above").unwrap();
+    wait_offset_where(&mut app, "inserted +60", |y| {
+        (y - (off0 + 60.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 030", y30, "insert block above");
+
+    // Grow above-block and add below-block above viewport (total +160).
+    app.press("id:grow-above").unwrap();
+    wait_offset_where(&mut app, "grown to +160", |y| {
+        (y - (off0 + 160.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 030", y30, "grow blocks above");
+
+    // Shrink blocks above viewport (total +30).
+    app.press("id:shrink-above").unwrap();
+    wait_offset_where(&mut app, "shrunk to +30", |y| {
+        (y - (off0 + 30.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 030", y30, "shrink blocks above");
+
+    // Remove blocks above viewport (back to +0).
+    app.press("id:clear-blocks").unwrap();
+    wait_offset_where(&mut app, "cleared to +0", |y| (y - off0).abs() < 1.0);
+    assert_drawn_row_y(&mut app, "line 030", y30, "remove blocks above");
+
+    // A block below the top visible line expands downward without scrolling.
+    app.press("id:below-visible").unwrap();
+    assert_drawn_row_y(
+        &mut app,
+        "line 031",
+        y30 + 100.0,
+        "below-block pushes line 31",
+    );
+    assert!((offset_now(&mut app) - off0).abs() < 1.0);
+    assert_drawn_row_y(&mut app, "line 030", y30, "line 30 stays in place");
+}
+
+/// Toggling `softWrap` and narrowing/widening the editor while scrolled past
+/// wrapped lines above the viewport keeps the top visible line in place.
+#[test]
+fn soft_wrap_resize_and_toggle_keep_visible_line_in_place() {
+    #[component]
+    fn WrapAnchor() -> impl IntoElement {
+        let width = signal(400.0f32);
+        let wrap = signal(false);
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let filler = "word ".repeat(30);
+        let source = (0..120)
+            .map(|i| format!("line {i:03}: {filler}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn()>| {
+            view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f)
+        };
+        view()
+            .child(
+                view()
+                    .test_id("editor")
+                    .w(move || px(width.get()))
+                    .h(px(240.0))
+                    .child(
+                        editor()
+                            .component_ref(&ed)
+                            .default_value(source)
+                            .line_height(px(20.0))
+                            .soft_wrap(move || wrap.get())
+                            .read_only(true)
+                            .size_full(),
+                    ),
+            )
+            .child(text_view(offset))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "read",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                offset.set(format!("{}", api.scroll_offset().y.0));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "scroll-50",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_scroll_offset(point(px(0.0), px(1000.0)));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "toggle-wrap",
+                        Box::new(move || wrap.update(|w| *w = !*w)),
+                    ))
+                    .child(button("narrow", Box::new(move || width.set(260.0))))
+                    .child(button("widen", Box::new(move || width.set(400.0)))),
+            )
+    }
+
+    let mut app = start_sized::<WrapAnchor>((), 440.0, 400.0);
+    wait_drawn_row_y(&mut app, "line 000:");
+    app.press("id:scroll-50").unwrap();
+    let y50 = wait_drawn_row_y(&mut app, "line 050:");
+    let off_nowrap = wait_offset_where(&mut app, "unwrapped offset 1000", |y| {
+        (y - 1000.0).abs() < 1.0
+    });
+
+    // Enable soft wrap: wrapped lines above push offset down while line 50 stays put.
+    app.press("id:toggle-wrap").unwrap();
+    wait_offset_where(&mut app, "wrapped offset grew", |y| y > off_nowrap + 100.0);
+    app.wait(Duration::from_millis(200)).unwrap();
+    let off_wide = offset_now(&mut app);
+    assert!(off_wide > off_nowrap + 100.0);
+    assert_drawn_row_y(&mut app, "line 050:", y50, "softWrap enabled");
+
+    // Narrow the wrapped editor: more wrap rows above, line 50 stays put.
+    app.press("id:narrow").unwrap();
+    let off_narrow = wait_offset_where(&mut app, "narrowed offset grew", |y| y > off_wide + 100.0);
+    assert!(off_narrow > off_wide + 100.0);
+    assert_drawn_row_y(&mut app, "line 050:", y50, "narrowed with softWrap");
+
+    // Widen back to 400: offset returns and line 50 stays put.
+    app.press("id:widen").unwrap();
+    wait_offset_where(&mut app, "widened offset restored", |y| {
+        (y - off_wide).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 050:", y50, "widened with softWrap");
+
+    // Disable soft wrap: offset returns to unwrapped position and line 50 stays put.
+    app.press("id:toggle-wrap").unwrap();
+    wait_offset_where(&mut app, "unwrapped offset restored", |y| {
+        (y - off_nowrap).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 050:", y50, "softWrap disabled");
+}
+
+/// Folding and unfolding ranges above the viewport (both via the `fold`/`unfold`
+/// commands and `setFolds`) while scrolled down keeps visible lines steady.
+#[test]
+fn folds_above_the_viewport_keep_visible_lines_in_place() {
+    #[component]
+    fn FoldAnchor() -> impl IntoElement {
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let source = (0..120)
+            .map(|i| match i {
+                5 => "section 005".to_string(),
+                6..=24 => format!("    child {i:03}"),
+                _ => format!("line {i:03}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn(&EditorApi)>| {
+            view()
+                .test_id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        f(&api);
+                    }
+                })
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(source)
+                        .line_height(px(20.0))
+                        .folding(true)
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+            .child(text_view(offset))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "read",
+                        Box::new(move |api| offset.set(format!("{}", api.scroll_offset().y.0))),
+                    ))
+                    .child(button(
+                        "scroll-50",
+                        Box::new(|api| api.set_scroll_offset(point(px(0.0), px(1000.0)))),
+                    ))
+                    .child(button("fold-cmd", Box::new(|api| api.fold(5))))
+                    .child(button("unfold-cmd", Box::new(|api| api.unfold(5))))
+                    .child(button(
+                        "set-folds",
+                        Box::new(|api| api.set_folds(vec![EditorFoldRange::new(10, 29)])),
+                    ))
+                    .child(button(
+                        "clear-folds",
+                        Box::new(|api| api.set_folds(Vec::new())),
+                    ))
+                    .child(button(
+                        "scroll-and-unfold",
+                        Box::new(|api| {
+                            api.set_scroll_offset(point(px(0.0), px(600.0)));
+                            api.unfold(5);
+                        }),
+                    )),
+            )
+    }
+
+    let mut app = start_sized::<FoldAnchor>((), 400.0, 400.0);
+    wait_drawn_row_y(&mut app, "line 000");
+    app.press("id:scroll-50").unwrap();
+    let y50 = wait_drawn_row_y(&mut app, "line 050");
+    let off0 = wait_offset_where(&mut app, "scrolled to 1000", |y| (y - 1000.0).abs() < 1.0);
+
+    // Fold lines 5..=24 via fold command (hides 19 lines = 380px).
+    app.press("id:fold-cmd").unwrap();
+    wait_offset_where(&mut app, "fold command -380", |y| {
+        (y - (off0 - 380.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 050", y50, "fold command above viewport");
+
+    // Unfold lines 5..=24 via unfold command (+380px).
+    app.press("id:unfold-cmd").unwrap();
+    wait_offset_where(&mut app, "unfold command restored", |y| {
+        (y - off0).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 050", y50, "unfold command above viewport");
+
+    // Fold lines 10..=29 via setFolds (hides 19 lines = 380px).
+    app.press("id:set-folds").unwrap();
+    wait_offset_where(&mut app, "setFolds -380", |y| {
+        (y - (off0 - 380.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 050", y50, "setFolds above viewport");
+
+    // Unfold via setFolds([]) (+380px).
+    app.press("id:clear-folds").unwrap();
+    wait_offset_where(&mut app, "clear folds restored", |y| (y - off0).abs() < 1.0);
+    assert_drawn_row_y(&mut app, "line 050", y50, "clear setFolds above viewport");
+
+    // An explicit setScrollOffset paired with unfold in the same turn keeps
+    // the requested offset instead of anchoring against the folded layout.
+    app.press("id:fold-cmd").unwrap();
+    wait_offset_where(&mut app, "re-folded -380", |y| {
+        (y - (off0 - 380.0)).abs() < 1.0
+    });
+    app.press("id:scroll-and-unfold").unwrap();
+    wait_offset_where(&mut app, "explicit scroll offset kept", |y| {
+        (y - 600.0).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 030", y50, "line 30 at explicit offset 600");
+}
+
+/// Tall decorations and font/line-height changes above the viewport while
+/// scrolled down keep the top visible line anchored on screen.
+#[test]
+fn font_and_tall_decoration_changes_above_the_viewport_keep_visible_line_anchored() {
+    use nsh_base::editor::{EditorDecoration, EditorRange};
+
+    #[component]
+    fn MetricAnchor() -> impl IntoElement {
+        let font_size = signal(px(13.0));
+        let line_height = signal(px(20.0));
+        let decorations = signal(Vec::<EditorDecoration>::new());
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let source = (0..120)
+            .map(|i| format!("line {i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn()>| {
+            view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f)
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(source)
+                        .font_size(move || font_size.get())
+                        .line_height(move || line_height.get())
+                        .decorations(move || decorations.get())
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+            .child(text_view(offset))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "read",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                offset.set(format!("{}", api.scroll_offset().y.0));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "scroll-40",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_scroll_offset(point(px(0.0), px(800.0)));
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "tall-decos",
+                        Box::new(move || {
+                            let items = (5..15)
+                                .map(|line| {
+                                    let mut d = EditorDecoration::default();
+                                    d.range = EditorRange::new(
+                                        EditorPosition::new(line, 0),
+                                        EditorPosition::new(line, 8),
+                                    );
+                                    // 39 / 13 * 20 = 60px per line (+40px each = +400px total).
+                                    d.font_size = Some(px(39.0));
+                                    d
+                                })
+                                .collect();
+                            decorations.set(items);
+                        }),
+                    ))
+                    .child(button(
+                        "clear-decos",
+                        Box::new(move || decorations.set(Vec::new())),
+                    ))
+                    .child(button(
+                        "grow-font",
+                        Box::new(move || {
+                            font_size.set(px(20.0));
+                            line_height.set(px(30.0));
+                        }),
+                    ))
+                    .child(button(
+                        "reset-font",
+                        Box::new(move || {
+                            font_size.set(px(13.0));
+                            line_height.set(px(20.0));
+                        }),
+                    )),
+            )
+    }
+
+    let mut app = start_sized::<MetricAnchor>((), 400.0, 400.0);
+    wait_drawn_row_y(&mut app, "line 000");
+    app.press("id:scroll-40").unwrap();
+    let y40 = wait_drawn_row_y(&mut app, "line 040");
+    let off0 = wait_offset_where(&mut app, "scrolled to 800", |y| (y - 800.0).abs() < 1.0);
+
+    // Tall decorations on lines 5..15 add 400px above line 40.
+    app.press("id:tall-decos").unwrap();
+    wait_offset_where(&mut app, "tall decorations +400", |y| {
+        (y - (off0 + 400.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 040", y40, "tall decorations above viewport");
+
+    // Removing tall decorations shrinks back by 400px.
+    app.press("id:clear-decos").unwrap();
+    wait_offset_where(&mut app, "cleared decorations restored", |y| {
+        (y - off0).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 040", y40, "removed tall decorations");
+
+    // Growing font size and line height (20 -> 30px) adds 400px above line 40.
+    app.press("id:grow-font").unwrap();
+    wait_offset_where(&mut app, "grown font +400", |y| {
+        (y - (off0 + 400.0)).abs() < 1.0
+    });
+    assert_drawn_row_y(&mut app, "line 040", y40, "grown font metrics");
+
+    // Resetting font size and line height returns to 800px.
+    app.press("id:reset-font").unwrap();
+    wait_offset_where(&mut app, "reset font restored", |y| (y - off0).abs() < 1.0);
+    assert_drawn_row_y(&mut app, "line 040", y40, "reset font metrics");
+}
+
+/// Repeated `softWrap` width changes and folds above the viewport renumber the
+/// anchored row in place instead of feeding fast-scroll lead rows into
+/// `RowWindow`, keeping the laid-out node count flat.
+#[test]
+fn soft_wrap_and_folding_above_viewport_do_not_grow_row_window() {
+    #[component]
+    fn StableWindow() -> impl IntoElement {
+        let width = signal(560.0f32);
+        let ed = component_ref::<Editor>();
+        let source = (0..3000)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("line {i:04}: alpha beta gamma delta epsilon zeta eta theta iota")
+                } else {
+                    format!("line {i:04}: short text")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn()>| {
+            view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f)
+        };
+        view()
+            .child(
+                view()
+                    .test_id("editor")
+                    .w(move || px(width.get()))
+                    .h(px(400.0))
+                    .child(
+                        editor()
+                            .component_ref(&ed)
+                            .default_value(source)
+                            .line_height(px(20.0))
+                            .soft_wrap(true)
+                            .folding(true)
+                            .read_only(true)
+                            .size_full(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "scroll",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_scroll_offset(point(px(0.0), px(24_000.0)));
+                            }
+                        }),
+                    ))
+                    .child(button("narrow", Box::new(move || width.set(360.0))))
+                    .child(button("widen", Box::new(move || width.set(560.0))))
+                    .child(button(
+                        "fold",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_folds(vec![EditorFoldRange::new(100, 300)]);
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "unfold",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_folds(Vec::new());
+                            }
+                        }),
+                    )),
+            )
+    }
+
+    let mut app = start_sized::<StableWindow>((), 640.0, 520.0);
+    wait_drawn_row_y(&mut app, "line 0000:");
+    app.press("id:scroll").unwrap();
+    let y_mid = wait_drawn_row_y(&mut app, "line 1200:");
+    let baseline_nodes = app.screen().layout_nodes().len();
+
+    for step in ["narrow", "widen", "narrow", "widen", "fold", "unfold"] {
+        app.press(&format!("id:{step}")).unwrap();
+        assert_drawn_row_y(&mut app, "line 1200:", y_mid, step);
+        let nodes = app.screen().layout_nodes().len();
+        assert!(
+            nodes <= baseline_nodes + 20,
+            "step `{step}` grew laid-out nodes from {baseline_nodes} to {nodes}"
+        );
+    }
 }

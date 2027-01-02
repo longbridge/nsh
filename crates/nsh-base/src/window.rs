@@ -213,6 +213,24 @@ impl RowWindow {
         });
         start..end
     }
+
+    /// Shifts the remembered viewport start when rows above the viewport
+    /// are renumbered in place from `from` to `to` without scrolling, so
+    /// the next [`Self::rows`] call does not take the renumbering for a
+    /// scroll step.
+    pub(crate) fn renumber(&self, from: usize, to: usize) {
+        if self.follow {
+            return;
+        }
+        let mut w = self.window.get();
+        if w.end == 0 || from == to {
+            return;
+        }
+        let by = to as isize - from as isize;
+        w.first = w.first.saturating_add_signed(by);
+        w.last = to;
+        self.window.set(w);
+    }
 }
 
 #[cfg(test)]
@@ -317,5 +335,21 @@ mod tests {
         let w = RowWindow::default();
         assert_eq!(w.rows(0..200, 1000), 0..500);
         assert_eq!(w.rows(0..10, 1000), 0..26);
+    }
+
+    #[test]
+    fn renumbering_rows_above_the_viewport_adds_no_scroll_lead() {
+        let w = RowWindow::default();
+        assert_eq!(w.rows(200..240, 3000), 180..300);
+        // A small shift that stays within the existing window keeps it as is.
+        w.renumber(200, 205);
+        assert_eq!(w.rows(205..245, 3005), 180..300);
+        // A larger shift within LEAD_MAX moves the window without adding
+        // fast-scroll lead rows.
+        w.renumber(205, 455);
+        assert_eq!(w.rows(455..495, 3500), 435..555);
+        // Shifting back keeps the window at the same 120-row length.
+        w.renumber(455, 205);
+        assert_eq!(w.rows(205..245, 3000), 185..305);
     }
 }

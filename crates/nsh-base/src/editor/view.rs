@@ -793,6 +793,27 @@ fn rows_height(ed: &Ed) -> Points {
     content + beyond.room(ed.viewport.get().height, lh)
 }
 
+/// The height of the rows' box computed without subscribing to any signals,
+/// matching [`rows_height`] so the controller can compute the updated
+/// scrollable range immediately after a layout change.
+pub(crate) fn rows_box_height_untracked(ed: &Ed) -> Points {
+    let (min, max) = (
+        ed.props.min_rows.get_untracked(),
+        ed.props.max_rows.get_untracked(),
+    );
+    let (content, lh, least) = {
+        let st = ed.st.borrow();
+        let least = super::layout::grow_height(0, min, max, |rows| st.display.slot_top(rows));
+        (rows_content_height(&st), st.line_height(), least)
+    };
+    let content = content.max(lh);
+    if let Some(least) = least {
+        return content.max(least);
+    }
+    let beyond = ed.props.scroll_beyond_last_line.get_untracked();
+    content + beyond.room(ed.viewport.get_untracked().height, lh)
+}
+
 /// The height of an editor growing with its text (`minRows` /
 /// `maxRows`): its rows within their bounds, and the room its parts'
 /// padding and its own border take around them; `None` when the app sizes

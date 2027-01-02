@@ -173,6 +173,15 @@ held line when the buffer’s version changes, an interactive fold command chang
 the offset at least half a point from the held position. This tolerance covers device-pixel rounding of programmatic
 offsets. A text that ends before the line could be at the top shows its last rows.
 
+Once laid out, scrolled past the top, and owing no reveal or `revealLineAtTop`, layout changes above the viewport
+(blocks, soft-wrap width or toggles, folds, font or tab metrics, and tall or replacing decorations) keep the first
+display row whose text starts inside the viewport in place (`Ed::top_anchor`, `Ed::keep_top_anchor`). After updating
+the display map, the controller shifts the vertical scroll offset by that row's movement via a relative
+`ElementRef::scroll_by`, clamped to the updated rows' box height (`view::rows_box_height_untracked`) plus content
+padding. Anchoring does not run at `scroll_y == 0`, on initial wrap-width arrival, or during the render round of a
+full-text replacement or explicit `setScrollOffset`, so blocks above line 0 push into view, restored scroll offsets
+stay untouched, and companion props or folds set in the same turn do not shift the requested view.
+
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms
 `set_interval` scrolls by 12 to 64 points a tick, faster the farther out (`edge_speed`), within the content, and

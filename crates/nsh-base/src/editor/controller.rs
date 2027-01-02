@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    ops::Range,
     rc::Rc,
     time::Duration,
 };
@@ -229,6 +230,10 @@ pub(crate) struct Ed {
     owed: Rc<Cell<Option<Owed>>>,
     /// The rows' box has been laid out (`rows_top` holds its place).
     rows_laid_out: Rc<Cell<bool>>,
+    /// The render round of a full-text replacement or explicit
+    /// `setScrollOffset`, so companion prop or fold updates in the same turn
+    /// configure the new view without scroll-anchoring intermediate rows.
+    skip_anchor_round: Rc<Cell<Option<u64>>>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
     pub(crate) input: ElementRef,
@@ -342,6 +347,7 @@ impl Ed {
             highlighting: Rc::default(),
             owed: Rc::default(),
             rows_laid_out: Rc::default(),
+            skip_anchor_round: Rc::default(),
             vscroll: element_ref(),
             hscroll: element_ref(),
             input: element_ref(),
@@ -410,20 +416,21 @@ impl Ed {
                 ed.props.auto_close.get(),
                 ed.props.auto_indent.get(),
             );
-            let relayout = {
+            let tab_changed = {
                 let mut st = ed.st.borrow_mut();
                 let options = options_of(&ed.props, st.language);
-                let relayout = options.tab_size != st.options.tab_size;
+                let changed = options.tab_size != st.options.tab_size;
                 st.options = options;
-                if relayout {
-                    let tab = st.options.tab_size;
+                changed.then_some(st.options.tab_size)
+            };
+            if let Some(tab) = tab_changed {
+                let anchor = untracked(|| ed.top_anchor());
+                {
+                    let mut st = ed.st.borrow_mut();
                     st.display.set_tab_size(tab);
                     st.relayout();
                 }
-                relayout
-            };
-            if relayout {
-                ed.bump_text();
+                ed.bump_text_anchored(anchor);
             }
             // Dismiss active completions, ghost text, pending inline timers, and
             // snippet sessions once editing is disabled while the editor keeps focus.
@@ -436,16 +443,18 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             let folding = ed.props.folding.get();
-            let mut st = ed.st.borrow_mut();
-            if st.folding != folding {
-                st.folding = folding;
-                // Also forgets where folds could start while it was off.
-                st.clear_folds();
-                if !folding {
-                    st.relayout();
+            if ed.st.borrow().folding != folding {
+                let anchor = untracked(|| ed.top_anchor());
+                {
+                    let mut st = ed.st.borrow_mut();
+                    st.folding = folding;
+                    // Also forgets where folds could start while it was off.
+                    st.clear_folds();
+                    if !folding {
+                        st.relayout();
+                    }
                 }
-                drop(st);
-                ed.bump_text();
+                ed.bump_text_anchored(anchor);
                 ed.report_folds();
             }
         });
@@ -490,34 +499,55 @@ impl Ed {
             let scaling = font_scaling();
             let language = nsh_core::element::shaping_locale();
             let language_changed = measured_in.replace(language) != language;
-            let mut st = ed.st.borrow_mut();
-            st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font || st.font_scaling != scaling || language_changed {
-                st.display.set_measure(measurer(&font));
-                if language_changed {
-                    st.display.forget_face_widths();
+            let changed = {
+                let mut st = ed.st.borrow_mut();
+                st.display.set_cells(crate::terminal::is_terminal());
+                st.font != font || st.font_scaling != scaling || language_changed
+            };
+            if changed {
+                let anchor = untracked(|| ed.top_anchor());
+                {
+                    let mut st = ed.st.borrow_mut();
+                    st.display.set_measure(measurer(&font));
+                    if language_changed {
+                        st.display.forget_face_widths();
+                    }
+                    st.font = font;
+                    st.font_scaling = scaling;
+                    st.relayout();
                 }
-                st.font = font;
-                st.font_scaling = scaling;
-                st.relayout();
-                drop(st);
-                ed.bump_text();
+                ed.bump_text_anchored(anchor);
             }
         });
         let ed = self.clone();
         // Lines that do not wrap keep their layout at any width.
-        let wrap_width = computed(move || {
-            let width = ed.text_width.get();
-            (ed.props.soft_wrap.get() && width.0 > 0.0).then_some(width)
-        });
-        let ed = self.clone();
+        let prev = Cell::new((
+            ed.props.soft_wrap.get_untracked(),
+            ed.text_width.get_untracked(),
+        ));
         effect(move || {
-            let wrap_width = wrap_width.get();
-            let mut st = ed.st.borrow_mut();
-            let st = &mut *st;
-            st.display.set_wrap_width(wrap_width);
-            st.display.rebuild(&st.buffer);
-            ed.bump_text();
+            let soft_wrap = ed.props.soft_wrap.get();
+            let width = ed.text_width.get();
+            let (was_wrap, was_width) = prev.replace((soft_wrap, width));
+            let prev_wrap_width = (was_wrap && was_width.0 > 0.0).then_some(was_width);
+            let wrap_width = (soft_wrap && width.0 > 0.0).then_some(width);
+            if wrap_width == prev_wrap_width {
+                return;
+            }
+            // Do not anchor on initial mount width arrival (was_width == 0), so
+            // a restored `setScrollOffset` stays untouched while wrap settles.
+            let should_anchor = soft_wrap != was_wrap
+                || (soft_wrap && was_width > px(0.0) && width > px(0.0) && width != was_width);
+            let anchor = should_anchor
+                .then(|| untracked(|| ed.top_anchor()))
+                .flatten();
+            {
+                let mut st = ed.st.borrow_mut();
+                let st = &mut *st;
+                st.display.set_wrap_width(wrap_width);
+                st.display.rebuild(&st.buffer);
+            }
+            ed.bump_text_anchored(anchor);
         });
         let ed = self.clone();
         effect(move || {
@@ -543,25 +573,36 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             let items = ed.props.decorations.get();
+            let anchor = untracked(|| ed.top_anchor());
             let relaid = {
                 let mut st = ed.st.borrow_mut();
                 let indexes: Vec<usize> = (0..items.len()).collect();
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
                 st.set_decorations(marks, items)
             };
-            bump_revision(ed.marks_rev);
             if relaid {
-                ed.bump_text();
+                let scrolled = batch(|| {
+                    let scrolled = untracked(|| ed.keep_top_anchor(anchor));
+                    ed.bump_text();
+                    bump_revision(ed.marks_rev);
+                    scrolled
+                });
+                if scrolled {
+                    untracked(|| ed.schedule_highlight());
+                }
+                untracked(|| ed.reveal_pending());
+            } else {
+                bump_revision(ed.marks_rev);
             }
         });
         let ed = self.clone();
         effect(move || {
             let items = ed.props.blocks.get();
+            let anchor = untracked(|| ed.top_anchor());
             // The rows below a block changed places.
             if ed.st.borrow_mut().set_blocks(items) {
-                ed.bump_text();
-                // The line held at the top moved without the layout changing.
-                untracked(|| ed.reveal_pending());
+                // Keep visible lines in place or re-place a line held at the top.
+                ed.bump_text_anchored(anchor);
             }
         });
     }
@@ -702,6 +743,7 @@ impl Ed {
             self.end_composition_for_app();
         }
         self.empty_sink();
+        self.skip_anchor_this_round();
         self.bump_text();
         if ended {
             // Once the rows follow the new text, as in `type_text`.
@@ -744,9 +786,10 @@ impl Ed {
     /// `key`) was laid out `width` wide: the caret and presses after it go
     /// by that width.
     pub(crate) fn set_label_width(&self, item: usize, key: super::state::LabelKey, width: Points) {
+        let anchor = untracked(|| self.top_anchor());
         let relaid = self.st.borrow_mut().set_label_width(item, key, width.0);
         if relaid {
-            self.bump_text();
+            self.bump_text_anchored(anchor);
         }
     }
 
@@ -2133,15 +2176,24 @@ impl Ed {
 
     /// Runs a fold command, releasing a held top line if the folds change.
     pub(crate) fn fold_with(&self, f: impl FnOnce(&mut State) -> bool) {
+        let anchor = self.top_anchor_when(true);
         if f(&mut self.st.borrow_mut()) {
             self.drop_top_line();
-            self.folds_changed();
+            self.folds_changed(anchor);
         }
     }
 
-    fn folds_changed(&self) {
-        self.bump_text();
-        self.bump_selection();
+    fn folds_changed(&self, anchor: Option<TopAnchor>) {
+        let _ = self.st.borrow_mut().sync_labels();
+        let scrolled = batch(|| {
+            let scrolled = untracked(|| self.keep_top_anchor(anchor));
+            self.bump_text();
+            self.sel_rev.update(|r| *r += 1);
+            scrolled
+        });
+        if scrolled {
+            untracked(|| self.schedule_highlight());
+        }
         self.report_selections();
         self.report_folds();
     }
@@ -2159,9 +2211,10 @@ impl Ed {
     /// Replaces the folded ranges.
     pub(crate) fn set_folds(&self, ranges: &[EditorFoldRange]) {
         let ranges = ranges.iter().map(fold_range).collect();
+        let anchor = self.top_anchor();
         let changed = self.st.borrow_mut().set_folds(ranges);
         if changed {
-            self.folds_changed();
+            self.folds_changed(anchor);
             self.reveal_pending();
         }
     }
@@ -2485,6 +2538,143 @@ impl Ed {
         }
     }
 
+    /// Suppresses scroll anchoring for the rest of the current render round
+    /// (full-text replacements and explicit `setScrollOffset` calls, whose
+    /// companion prop or fold updates configure the new view rather than
+    /// shifting already-rendered rows).
+    pub(crate) fn skip_anchor_this_round(&self) {
+        self.skip_anchor_round
+            .set(Some(nsh_core::element::render_round()));
+    }
+
+    /// Captures the first visible row whose text starts inside the viewport so
+    /// [`Self::keep_top_anchor`] can keep it in place after a layout change
+    /// above the viewport. Returns `None` before initial layout, while at the
+    /// top of the document, or while a pending reveal / held top line owns the
+    /// scroll offset.
+    fn top_anchor(&self) -> Option<TopAnchor> {
+        self.top_anchor_when(false)
+    }
+
+    fn top_anchor_when(&self, ignore_owed: bool) -> Option<TopAnchor> {
+        if !self.laid_out()
+            || self.skip_anchor_round.get() == Some(nsh_core::element::render_round())
+        {
+            return None;
+        }
+        if !ignore_owed {
+            match self.owed.get() {
+                None => {}
+                Some(Owed::Top { version, .. }) => {
+                    if version == self.st.borrow().buffer.version() {
+                        return None;
+                    }
+                    self.drop_owed();
+                }
+                Some(_) => return None,
+            }
+        }
+        let scroll_y = self.scroll_y.get_untracked();
+        let rows_top = self.rows_top.get_untracked();
+        let y = scroll_y - rows_top;
+        if y <= Points::ZERO {
+            return None;
+        }
+        let viewport_height = self.viewport.get_untracked().height;
+        let (first_row, offset, top) = {
+            let st = self.st.borrow();
+            let count = st.display.row_count();
+            if count == 0 {
+                return None;
+            }
+            let first_row = self
+                .viewport_rows(&st, scroll_y, rows_top, viewport_height)
+                .start;
+            let mut row = st.display.row_at_y(y);
+            // Match `ListState::reading_anchor`: prefer the first row whose
+            // text actually starts inside the viewport rather than a row cut
+            // by the top edge or a row whose below-block spans `y`.
+            if st.display.row_top(row) < y
+                && row + 1 < count
+                && st.display.row_top(row + 1) < y + viewport_height
+            {
+                row += 1;
+            }
+            (
+                first_row,
+                st.display.row(row).range.start,
+                st.display.row_top(row),
+            )
+        };
+        let padding = (self.content_height.get_untracked()
+            - super::view::rows_box_height_untracked(self))
+        .max(px(0.0));
+        Some(TopAnchor {
+            first_row,
+            offset,
+            top,
+            padding,
+        })
+    }
+
+    /// Shifts the vertical scroll offset by the anchored row's movement via a
+    /// relative `scroll_by` so visible lines stay in place when rows above the
+    /// viewport grow or shrink, and renumbers [`Self::rows_window`] so the
+    /// shifted row index is not taken for a scroll step.
+    fn keep_top_anchor(&self, anchor: Option<TopAnchor>) -> bool {
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let new_top = {
+            let st = self.st.borrow();
+            let row = st.display.row_of(&st.buffer, anchor.offset);
+            st.display.row_top(row)
+        };
+        let delta = new_top - anchor.top;
+        let viewport_h = self.viewport.get_untracked().height;
+        let rows_top = self.rows_top.get_untracked();
+        let current = self.scroll_y.get_untracked();
+        let moved = if delta.abs() < px(0.5) {
+            px(0.0)
+        } else {
+            let new_content = super::view::rows_box_height_untracked(self) + anchor.padding;
+            let max_scroll = (new_content - viewport_h).max(px(0.0));
+            (current + delta).clamp(px(0.0), max_scroll) - current
+        };
+        let applied = if moved.abs() >= px(0.5) {
+            current + moved
+        } else {
+            current
+        };
+        let new_first = {
+            let st = self.st.borrow();
+            self.viewport_rows(&st, applied, rows_top, viewport_h).start
+        };
+        self.rows_window.renumber(anchor.first_row, new_first);
+        if moved.abs() >= px(0.5) {
+            self.scroll_y.set(applied);
+            self.vscroll.scroll_by(Point::new(px(0.0), moved));
+            return true;
+        }
+        false
+    }
+
+    /// Updates the anchored scroll offset and `rows_window` together with
+    /// `text_rev` in one reactive batch so visible-row memos run once at the
+    /// settled offset instead of building an intermediate window at the old
+    /// `scroll_y`.
+    fn bump_text_anchored(&self, anchor: Option<TopAnchor>) {
+        let scrolled = batch(|| {
+            let scrolled = untracked(|| self.keep_top_anchor(anchor));
+            self.bump_text();
+            scrolled
+        });
+        if scrolled {
+            untracked(|| self.schedule_highlight());
+        }
+        untracked(|| self.reveal_pending());
+    }
+
     pub(crate) fn on_scroll(&self, y: Points) {
         if matches!(self.owed.get(), Some(Owed::Top { y: Some(held), .. }) if (y.0 - held.0).abs() >= 0.5)
         {
@@ -2645,15 +2835,19 @@ impl Ed {
         });
     }
 
-    /// The display rows to make: those in view and a few around them.
-    pub(crate) fn visible_rows(&self) -> std::ops::Range<usize> {
-        let st = self.st.borrow();
+    fn viewport_rows(
+        &self,
+        st: &State,
+        scroll_y: Points,
+        rows_top: Points,
+        viewport_h: Points,
+    ) -> Range<usize> {
         let lh = st.line_height().0.max(1.0);
         let count = st.display.row_count();
-        let y = (self.scroll_y.get() - self.rows_top.get()).0.max(0.0);
-        let height = self.viewport.get().height.0.max(lh * 40.0);
-        let (first, last) = if st.display.rows_height().0 <= 0.0 {
-            (0, 0)
+        let y = (scroll_y - rows_top).0.max(0.0);
+        let height = viewport_h.0.max(lh * 40.0);
+        if st.display.rows_height().0 <= 0.0 {
+            0..0
         } else {
             // The row the bottom edge is in shows (with the blocks above
             // it), unless its slot starts there; a bottom past the last
@@ -2669,10 +2863,23 @@ impl Ed {
                 true => last,
                 false => st.display.row_at_y(Points(y)).min(last),
             };
-            (first, last)
+            first..last
+        }
+    }
+
+    /// The display rows to make: those in view and a few around them.
+    pub(crate) fn visible_rows(&self) -> Range<usize> {
+        let scroll_y = self.scroll_y.get();
+        let rows_top = self.rows_top.get();
+        let viewport_h = self.viewport.get().height;
+        let (visible, count) = {
+            let st = self.st.borrow();
+            (
+                self.viewport_rows(&st, scroll_y, rows_top, viewport_h),
+                st.display.row_count(),
+            )
         };
-        drop(st);
-        self.rows_window.rows(first..last, count)
+        self.rows_window.rows(visible, count)
     }
 
     // Highlighting.
@@ -2889,6 +3096,22 @@ impl Ed {
             self.drag_to(page);
         }
     }
+}
+
+/// The first visible display row's text position before a layout change, used
+/// to keep visible lines in place when rows above the viewport move
+/// (`Ed::top_anchor`, `Ed::keep_top_anchor`).
+#[derive(Debug, Clone, Copy)]
+struct TopAnchor {
+    /// First display row in the viewport before the layout change, for
+    /// renumbering `Ed::rows_window`.
+    first_row: usize,
+    /// Byte offset starting the anchored display row.
+    offset: usize,
+    /// The anchored row's text top in the rows' box before the layout change.
+    top: Points,
+    /// Vertical content padding outside the rows' box (`content_height - rows_height`).
+    padding: Points,
 }
 
 /// The editing options of `props` for `language`.
