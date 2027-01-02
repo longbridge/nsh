@@ -3307,8 +3307,10 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Remove { parent, child } if self.is_host(parent) => {
-                let place = self.leave_children(parent, child);
-                self.unplace(place, child);
+                match self.leave_children(parent, child) {
+                    place @ Placement::Nested(..) => self.unplace(place, child),
+                    _ => self.detach_id(child),
+                }
                 Ok(None)
             }
             // A host attribute: its root's node takes it over its own.
@@ -6339,7 +6341,9 @@ impl<M: TextEngine> Core<M> {
                 }
             } else if nested {
                 for node in self.placed(&o) {
-                    if self.is_slot_among(parent, node) {
+                    if !self.components.slot_names.contains_key(&node) {
+                        self.forget_child(parent, node);
+                    } else if self.is_child_of(parent, node) {
                         self.slot_leaves(parent, node, &o);
                     } else {
                         self.forget_nested(parent, node);
@@ -6805,6 +6809,11 @@ impl<M: TextEngine> Core<M> {
             self.unslot(child);
             return;
         }
+        self.forget_child(nested, child);
+    }
+
+    /// [`Self::forget_nested`] for a `child` that fills no slot of `nested`'s.
+    fn forget_child(&mut self, nested: NodeId, child: NodeId) {
         let Some(inst) = self.components.instances.get_mut(&nested) else {
             return;
         };
@@ -6912,21 +6921,25 @@ impl<M: TextEngine> Core<M> {
     /// if it is a slot node of another component, whose view puts it among
     /// this one's children: it is a child here, and stays a slot of its own
     /// component, which hears when the app fills it again.
+    // Inlined: asked of every child JS puts in or takes out of a component,
+    // and most have no slot's name.
+    #[inline(always)]
     fn is_slot_for(&self, host: NodeId, child: NodeId) -> bool {
-        self.components.slot_names.contains_key(&child)
-            && match self.components.slot_hosts.get(&child) {
-                Some(of) => *of == host,
-                // (One its component no longer has, until that renders.)
-                None => !self.is_child_of(host, child),
-            }
+        self.components.slot_names.contains_key(&child) && self.is_named_slot_for(host, child)
     }
 
-    /// Whether slot node `node` is a child of the component hosted by
-    /// `nested` ([`Self::is_slot_for`]).
-    fn is_slot_among(&self, nested: NodeId, node: NodeId) -> bool {
-        self.components.slot_names.contains_key(&node) && self.is_child_of(nested, node)
+    /// [`Self::is_slot_for`] for a `child` with a slot's name.
+    #[inline(never)]
+    fn is_named_slot_for(&self, host: NodeId, child: NodeId) -> bool {
+        match self.components.slot_hosts.get(&child) {
+            Some(of) => *of == host,
+            // (One its component no longer has, until that renders.)
+            None => !self.is_child_of(host, child),
+        }
     }
 
+    /// Whether `child` is among the JS children of the component hosted by
+    /// `host`.
     fn is_child_of(&self, host: NodeId, child: NodeId) -> bool {
         let inst = self.components.instances.get(&host);
         inst.is_some_and(|inst| inst.js_children.contains(&child))
@@ -6942,12 +6955,7 @@ impl<M: TextEngine> Core<M> {
             Some(now) if now.parent == nested => {}
             // In another view, which has the node.
             Some(_) => {
-                let mut host = nested;
-                while let Placement::Nested(deeper, _) = self.leave_children(host, node)
-                    && self.is_host(deeper)
-                {
-                    host = deeper;
-                }
+                self.leave_children(nested, node);
             }
             None => {
                 let _ = self.intercept(Op::Remove {
@@ -6978,9 +6986,24 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `child` is no longer among the JS children of the component hosted by
-    /// `parent`, which hears of it. Returns where that one's view places its
-    /// children: the node is still there.
-    fn leave_children(&mut self, parent: NodeId, child: NodeId) -> Placement {
+    /// `parent`, nor of those it passes them on to, which hear of it. Returns
+    /// where the last one's view places its children: the node is still
+    /// there.
+    fn leave_children(&mut self, mut parent: NodeId, child: NodeId) -> Placement {
+        loop {
+            match self.leave_children_of(parent, child) {
+                Placement::Nested(deeper, _)
+                    if self.is_host(deeper) && !self.is_slot_for(deeper, child) =>
+                {
+                    parent = deeper;
+                }
+                place => return place,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn leave_children_of(&mut self, parent: NodeId, child: NodeId) -> Placement {
         let inst = self.components.instances.get_mut(&parent).expect("host");
         let removed = inst.forget_js_child(child);
         let place = inst.children_at;
