@@ -958,7 +958,7 @@ fn Tracks() -> impl IntoElement {
 /// does (the part's thumb has the focus), and whether the field had it still.
 fn press_track(app: &mut Headless, part: &str, x: f32) -> (bool, bool, bool) {
     let changes = |app: &mut Headless| {
-        app.wait(Duration::from_millis(50)).unwrap();
+        assert!(app.settle(), "{part}: the app goes on updating");
         let texts = app.screen().texts();
         let said = texts.iter().find(|t| t.starts_with("Changes "));
         said.expect("the app says its changes").to_string()

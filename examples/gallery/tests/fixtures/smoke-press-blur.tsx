@@ -1,6 +1,7 @@
-// A press on a button leaves an input editing on macOS, as AppKit's does; a
-// row whose keys are the app's ends the editing in its press.
-import { Keyboard, keymap, mount, signal, Text, View } from "nsh";
+// A press on a button leaves an input editing on macOS, as AppKit's does, and
+// ends it in a browser; a row whose keys are the app's ends the editing in its
+// press.
+import { Keyboard, keymap, mount, platform, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
 const count = signal(0);
@@ -20,5 +21,6 @@ mount(() => (
     </View>
     <Text class="text-white">{`shortcut: ${count()} rows: ${rows()}`}</Text>
     <View testID="button" class="h-10 bg-gray-800" onPress={() => {}} />
+    <View testID={platform.os} class="w-1 h-1" />
   </View>
 ));
