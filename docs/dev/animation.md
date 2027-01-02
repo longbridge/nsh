@@ -202,8 +202,10 @@
   layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
   the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
   their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
-  or a spring with a delay, starts from rest. `transition/motion_tests.rs` films such motions and checks them frame by
-  frame. Layout moves, style transitions and a text's color do so on Android and the web too, not a view removed
+  or a spring with a delay, starts from rest. There, a style change that leaves the values of a transition their
+  target (the view follows the finger while its pressed color comes) interrupts nothing: the transition runs on, as in
+  CSS (`Live::restyle`). `transition/motion_tests.rs` films such motions and checks them frame by frame.
+  Layout moves, style transitions and a text's color keep their speed on Android and the web too, not a view removed
   while it appears. Android's `Tween.java` (`takeOver`; `TweenTest`) holds the numbers of a move or a transition for its
   `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that `encode.rs` sends: a
   layout move gets keyframes with a speed per number (`springFrames`), a CSS transition, which follows one curve, an
