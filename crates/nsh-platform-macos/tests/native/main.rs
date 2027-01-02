@@ -59,6 +59,8 @@ mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
 #[cfg(target_os = "macos")]
+mod focus_in_place;
+#[cfg(target_os = "macos")]
 mod focus_selection;
 #[cfg(target_os = "macos")]
 mod fps_collapse;
@@ -517,6 +519,8 @@ fn main() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
                 blur_focus::run();
+            } else if std::env::var_os("NSH_FOCUS_IN_PLACE_CHECK_ONLY").is_some() {
+                focus_in_place::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -817,6 +821,7 @@ fn main() {
                 scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
+                focus_in_place::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
