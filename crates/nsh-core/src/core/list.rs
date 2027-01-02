@@ -3502,19 +3502,55 @@ impl ListState {
 
     /// The sticky item currently pinned to the viewport's start (or its
     /// sticky offset from it): the last one that starts before that.
+    #[cfg(test)]
     pub(super) fn active_sticky(&self) -> Option<u32> {
+        self.active_sticky_index().map(|i| self.sticky[i])
+    }
+
+    /// Position in [`Self::sticky`] of the currently pinned sticky item.
+    /// Checks the first few headers in order, as a check further on costs
+    /// more than it saves there, then at doubling distances: O(log k) checks
+    /// for a deep offset, with nonnegative gaps.
+    fn active_sticky_index(&self) -> Option<usize> {
+        const NEAR: usize = 8;
         if !self.sticky_enabled() {
             return None;
         }
         let at = self.natural_offset() + self.sticky_offset;
-        let mut active = None;
-        for &s in &self.sticky {
-            if s >= self.count || self.item_at(s) > at {
-                break;
-            }
-            active = Some(s);
+        let body = self.blocks().body;
+        // `sticky_enabled()` guarantees `self.columns == 1`, so `row_of(s) == s`.
+        let reached = |s: u32| {
+            s < self.count
+                && (body + self.row_prefix(s) as f32).partial_cmp(&at)
+                    != Some(std::cmp::Ordering::Greater)
+        };
+        // A negative gap can put the next header before a short row.
+        // Preserve the first unreached header as the cutoff even then.
+        if self.main_gap() < 0.0 {
+            return self
+                .sticky
+                .iter()
+                .take_while(|&&s| reached(s))
+                .count()
+                .checked_sub(1);
         }
-        active
+        let near = self.sticky.iter().take(NEAR);
+        let passed = near.take_while(|&&s| reached(s)).count();
+        if passed < NEAR {
+            return passed.checked_sub(1);
+        }
+        let mut lo = NEAR - 1;
+        let mut step = 1usize;
+        while let Some(&s) = self.sticky.get(lo + step)
+            && reached(s)
+        {
+            lo += step;
+            step *= 2;
+        }
+        let hi = lo + step;
+        let end = hi.min(self.sticky.len());
+        let offset = self.sticky[lo + 1..end].partition_point(|&s| reached(s));
+        Some(lo + offset)
     }
 
     /// Sticky items need one column and a list that is not inverted (as in
@@ -3602,14 +3638,11 @@ impl ListState {
         let at = self.natural_offset();
         let (start, end) = self.item_window(at);
         let range = self.items_in(start, end);
-        let sticky = self.active_sticky();
+        let sticky_idx = self.active_sticky_index();
+        let sticky = sticky_idx.map(|i| self.sticky[i]);
         // And the one before it: scrolled back, it shows at once, pushed by
         // the pinned one, before a round of binding could render it.
-        let before = sticky.and_then(|s| {
-            self.sticky[..self.sticky.partition_point(|&p| p < s)]
-                .last()
-                .copied()
-        });
+        let before = sticky_idx.and_then(|i| i.checked_sub(1).map(|prev| self.sticky[prev]));
         let mut kept = std::mem::take(&mut self.kept);
         let kept_len = kept.len();
         // The row a scroll went to is kept rendered too until it is
@@ -5647,6 +5680,31 @@ mod tests {
         s.anchor_end(0.0);
         assert_eq!(s.offset, 0.0);
         assert_eq!(s.to_content(s.item_at(0), 50.0), 350.0);
+    }
+
+    #[test]
+    fn sticky_search_stops_at_the_first_unreached_header_with_negative_gaps() {
+        for horizontal in [false, true] {
+            let mut l = list(100, 50.0, 100.0);
+            l.set_horizontal(horizontal);
+            l.set_content(ListContentStyle {
+                row_gap: px(if horizontal { 0.0 } else { -10.0 }),
+                column_gap: px(if horizontal { -10.0 } else { 0.0 }),
+                ..Default::default()
+            });
+            l.set_sticky(vec![0, 1, 2, 30, 31]);
+            l.measured(30, 5.0);
+            assert_eq!((l.item_at(30), l.item_at(31)), (1200.0, 1195.0));
+            l.offset = 1196.0;
+            assert_eq!(l.active_sticky(), Some(2));
+            let mut binds = Vec::new();
+            l.update_window(&mut binds);
+            for header in [1, 2] {
+                assert!(binds.iter().any(|&(_, i)| i == header), "{binds:?}");
+            }
+            l.offset = 1200.0;
+            assert_eq!(l.active_sticky(), Some(31));
+        }
     }
 
     #[test]

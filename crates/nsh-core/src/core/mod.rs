@@ -756,8 +756,13 @@ struct InputState {
     value: String,
     /// JS set `value` (or `defaultValue`) at least once.
     value_set: bool,
-    /// Edits reported by the platform.
+    /// The last count the platform reported ([`crate::input_count`]).
     count: u32,
+    /// The serial of the value the platform was last sent, or of the one
+    /// its last edit was made on.
+    serial: u32,
+    /// What the platform may still show in place of the app's value.
+    typed: Option<Box<input::Typed>>,
     /// What the input shows while an input method composes in it: its
     /// value with the composition at the caret, as the platform reports
     /// it ([`Core::input_composing`]). Measured in place of the value, so
@@ -3090,6 +3095,13 @@ pub struct Core<M: TextEngine> {
     /// Where both write their files, made at the first write.
     #[cfg(not(target_arch = "wasm32"))]
     temp_session: Option<std::sync::Arc<temp_media::Session>>,
+    /// The other hosts a child in `Components::left_each` left, which may
+    /// have an element for it too: a view out of the tree keeps the one of a
+    /// child that left it, which can leave the next host in a later commit,
+    /// the one the first goes in.
+    /// (Boxed and last: hardly ever there, and in between it would move the
+    /// fields every commit reads.)
+    left_too: Option<Box<rustc_hash::FxHashMap<NodeId, Vec<components::LeftEach>>>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {

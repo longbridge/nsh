@@ -17,6 +17,7 @@ impl<M: TextEngine> Core<M> {
     /// typed cell pooling enabled (`itemType`) so recycled cells match
     /// incoming item types lazily without scanning the full data set.
     #[doc(hidden)]
+    #[inline]
     pub fn commit_with_item_types(
         &mut self,
         mut item_type: impl FnMut(NodeId, u32) -> u32,
@@ -29,8 +30,9 @@ impl<M: TextEngine> Core<M> {
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
-        self.components.left_each.clear();
-        self.components.child_waits = false;
+        if !self.components.left_each.is_empty() {
+            self.forget_all_left();
+        }
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -699,6 +701,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.uncull_for(commands.as_slice());
                 self.flush_dirty();
+            }
+            if let Command::SetSelection { start, end } = command
+                && let Some(input) = &mut self.nodes[key as usize].input
+            {
+                input.value_selected(start, end);
             }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID

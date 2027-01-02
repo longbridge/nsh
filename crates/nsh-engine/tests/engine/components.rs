@@ -1080,7 +1080,9 @@ fn a_rust_text_field_clears_after_typing_on((engine, rx): (Engine, Receiver<Moun
     control.dispatch_event(clear, EventKind::Press, EventPayload::None);
     let after = until(&rx, |b| shows(b, "name "));
     let value = after.iter().flat_map(|b| &b.items).find_map(|i| match i {
-        MountItem::InputValue { id, text, count } if *id == input => Some((text.clone(), *count)),
+        MountItem::InputValue { id, text, count } if *id == input => {
+            Some((text.clone(), *count & 0xff_ffff))
+        }
         _ => None,
     });
     assert_eq!(value, Some((String::new(), 2)));
@@ -9723,7 +9725,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
             .flat_map(|b| &b.items)
             .filter_map(|i| match i {
                 MountItem::InputValue { id, text, count } if *id == field => {
-                    Some((text.clone(), *count))
+                    Some((text.clone(), *count & 0xff_ffff))
                 }
                 _ => None,
             })
