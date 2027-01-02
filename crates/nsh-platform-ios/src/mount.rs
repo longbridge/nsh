@@ -361,6 +361,26 @@ fn still_judged(horizontal: bool, zoomable: bool) -> bool {
     !horizontal && !zoomable
 }
 
+/// Whether `view` shows inside `within`: in its window, with no view up to
+/// `within` hidden or laid out at no size (a tab not selected).
+fn shown_within(view: &UIView, within: &UIView) -> bool {
+    if view.window().is_none() || !view.isDescendantOfView(within) {
+        return false;
+    }
+    let chain = || {
+        std::iter::successors(Some(view.retain()), |v| v.superview())
+            .take_while(|v| !std::ptr::eq::<UIView>(&**v, within))
+    };
+    chain().all(|v| !v.isHidden())
+        && nsh_core::navigation::shown_in_layout(chain().map(|v| {
+            let f = v.frame();
+            Bounds::new(
+                point(Points(f.origin.x as f32), Points(f.origin.y as f32)),
+                size(Points(f.size.width as f32), Points(f.size.height as f32)),
+            )
+        }))
+}
+
 /// The innermost visible subview of `view` at `point` (in `view`),
 /// interaction enabled or not, honoring `pointerEvents`.
 fn innermost(view: &UIView, point: CGPoint) -> Retained<UIView> {
@@ -3421,6 +3441,8 @@ impl Mounter {
             (Command::AccessibilityFocus, native) => {
                 crate::system::accessibility_focus(native.accessibility_view())
             }
+            // A surface is one window: its root names it.
+            (Command::Back, _) => crate::navigation::default_back(&self.shared),
             (command, _) => log::warn!("{command:?} does not apply to view {id}"),
         }
     }
@@ -3676,11 +3698,18 @@ impl Mounter {
     /// The view of the topmost modal presented over `scope` (the surface
     /// root or a modal's view), in its window; `None` when none is.
     fn modal_over(&self, scope: &UIView) -> Option<Retained<UIView>> {
+        self.modal_in_front(scope)
+            .map(|(_, modal)| Retained::into_super(modal.view.clone()))
+    }
+
+    /// The topmost modal presented over `scope` (the surface root or a
+    /// modal's view), in its window, with its node.
+    fn modal_in_front(&self, scope: &UIView) -> Option<(NodeId, &ModalHost)> {
         let window = scope.window()?;
         let mut next = crate::navigation::controller_of(scope)?.presentedViewController();
         let mut top = None;
         while let Some(controller) = next {
-            if let Some(modal) = self.views.iter().find_map(|(_, slot)| match &slot.native {
+            if let Some((id, modal)) = self.views.iter().find_map(|(id, slot)| match &slot.native {
                 Native::Modal(modal)
                     if modal.presented
                         && std::ptr::eq(
@@ -3688,7 +3717,7 @@ impl Mounter {
                             Retained::as_ptr(&controller).cast::<u8>(),
                         ) =>
                 {
-                    Some(modal)
+                    Some((id as NodeId, &**modal))
                 }
                 _ => None,
             }) && modal
@@ -3696,11 +3725,73 @@ impl Mounter {
                 .window()
                 .is_some_and(|w| std::ptr::eq::<objc2_ui_kit::UIWindow>(&*w, &*window))
             {
-                top = Some(Retained::into_super(modal.view.clone()));
+                top = Some((id, modal));
             }
             next = controller.presentedViewController();
         }
         top
+    }
+
+    /// What going back as without the app's listeners acts on
+    /// (`Command::Back`, [`nsh_core::navigation::back_target`]): the
+    /// innermost stack that takes it inside the modal in front, else that
+    /// modal; without a modal the innermost stack that takes it.
+    pub(crate) fn default_back(&self) -> Option<crate::navigation::DefaultBack> {
+        use crate::navigation::DefaultBack;
+        let root = self.ui_view(nsh_core::ROOT_ID)?;
+        let front = self.modal_in_front(&root);
+        let target = nsh_core::navigation::back_target(front.map(|(id, _)| id), false, |_| {
+            let within = front.map_or(root.clone(), |(_, modal)| {
+                Retained::into_super(modal.view.clone())
+            });
+            self.back_stack(&within)
+        })?;
+        match target {
+            nsh_core::navigation::Back::Stack(id) => {
+                let nav = match self.splits.get(&id) {
+                    Some(split) => &split.compact.nav,
+                    None => match &self.slot(id)?.native {
+                        Native::Stack(stack) => &stack.nav,
+                        _ => return None,
+                    },
+                };
+                Some(DefaultBack::Stack(nav.clone()))
+            }
+            nsh_core::navigation::Back::Modal(_) => {
+                Some(DefaultBack::Modal(front?.1.controller.clone()))
+            }
+            nsh_core::navigation::Back::App => None,
+        }
+    }
+
+    /// The innermost stack (a split's compact one included) shown inside
+    /// `within` that takes going back: it has a page to pop, or its only
+    /// one hears it first (`popOnBack` false).
+    fn back_stack(&self, within: &UIView) -> Option<NodeId> {
+        let stacks = self
+            .views
+            .iter()
+            .filter_map(|(id, slot)| match &slot.native {
+                Native::Stack(stack) => Some((id as NodeId, &stack.nav)),
+                _ => None,
+            })
+            .chain(
+                self.splits
+                    .iter()
+                    .map(|(&id, split)| (id, &split.compact.nav)),
+            );
+        let candidates: Vec<(NodeId, Retained<UIView>)> = stacks
+            .filter_map(|(id, nav)| {
+                let view = nav.viewIfLoaded()?;
+                let takes = nav.viewControllers().count() > 1
+                    || self
+                        .stack_back_press(id)
+                        .is_some_and(|(_, _, prevent)| prevent);
+                (takes && shown_within(&view, within)).then_some((id, view))
+            })
+            .collect();
+        nsh_core::navigation::innermost(&candidates, |c, o| o.1.isDescendantOfView(&c.1))
+            .map(|c| c.0)
     }
 
     /// Return pressed in an input that submits (`submitBehavior`): reports

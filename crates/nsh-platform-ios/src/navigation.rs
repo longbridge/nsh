@@ -10,6 +10,11 @@
 //! button pop, may the sheet close): the answers come from props already
 //! mounted (`popOnSwipe`, `popOnBack`, `closeOnSwipe`, `closeOnEscape`),
 //! never from JS.
+//!
+//! Going back that the core took from UIKit and nothing used (an Escape a
+//! view passed on in a dialog, a back press no listener handled) comes back
+//! as `Command::Back`, and [`default_back`] goes back as Escape and the
+//! back button do: one step, in the modal in front first.
 
 use std::{
     cell::{Cell, RefCell},
@@ -434,6 +439,40 @@ pub(crate) fn escape_modal(view: &UIView) -> bool {
     }
     modal.cancel();
     true
+}
+
+/// What going back as without the app's listeners acts on
+/// ([`crate::mount::Mounter::default_back`]).
+pub(crate) enum DefaultBack {
+    /// The stack's top page goes, as with the header's back button.
+    Stack(Retained<NavController>),
+    /// The modal in front is asked to close.
+    Modal(Retained<ModalController>),
+}
+
+/// `Command::Back`: goes back as without the app's listeners, once the
+/// batch being applied is in: a stack inside the modal in front pops (its
+/// top page hears of it, and stays with `popOnBack` false), else that modal
+/// is asked to close (and closes with `closeOnEscape`); without a modal the
+/// innermost stack pops. The core sends it for what it took from UIKit and
+/// nothing used: an Escape a view passed on in a dialog, a back press no
+/// listener handled.
+pub(crate) fn default_back(shared: &SharedMounter) {
+    let shared = shared.clone();
+    DispatchQueue::main().exec_async(move || {
+        let mtm = MainThreadMarker::new().expect("the main queue");
+        // Taken out first: going back reads the mounter too.
+        let target = shared
+            .get(mtm)
+            .try_borrow()
+            .ok()
+            .and_then(|m| m.as_ref()?.default_back());
+        match target {
+            Some(DefaultBack::Stack(nav)) => nav.go_back(),
+            Some(DefaultBack::Modal(modal)) => modal.request_close(),
+            None => {}
+        }
+    });
 }
 
 /// Closes the overlay open in the modal in front (a menu in a sheet) that
@@ -1008,23 +1047,41 @@ impl ModalController {
         self.ivars().hears_back.set(hears);
     }
 
-    /// Escape: for an overlay open in it, else reported as `cancel`, and
-    /// closed natively with `closeOnEscape` (reported when done).
+    /// Escape: for an overlay open in it, else [`Self::request_close`].
     fn cancel(&self) {
+        if !self.takes_escape() {
+            return;
+        }
         let ivars = self.ivars();
-        // Not presented, already dismissing, or under another modal (the top one handles it).
-        if ivars.closed.get()
+        if ivars.hears_back.get() {
+            ivars
+                .control
+                .dispatch_event(ivars.id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
+        self.request_close();
+    }
+
+    /// Whether Escape reaches it: not when it is not presented, already
+    /// dismissing, or under another modal (the top one handles it).
+    fn takes_escape(&self) -> bool {
+        let ivars = self.ivars();
+        !(ivars.closed.get()
             || ivars.dismissing.get()
             || self.presentingViewController().is_none()
-            || self.presentedViewController().is_some()
-        {
+            || self.presentedViewController().is_some())
+    }
+
+    /// Escape as no overlay in it hears it (after [`Self::cancel`]'s, and
+    /// for `Command::Back`, which comes when none took it): reported as
+    /// `cancel`, and closed natively with `closeOnEscape` (reported when
+    /// done).
+    pub(crate) fn request_close(&self) {
+        if !self.takes_escape() {
             return;
         }
+        let ivars = self.ivars();
         let (id, control) = (ivars.id, ivars.control.clone());
-        if ivars.hears_back.get() {
-            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
-            return;
-        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
@@ -1906,6 +1963,36 @@ impl NavController {
         unsafe {
             msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
         }
+    }
+
+    /// Going back as the header's back button does, for `Command::Back`:
+    /// the top page hears of it while it listens to `onBackPress`, and goes
+    /// unless its `popOnBack` is false.
+    pub(crate) fn go_back(&self) {
+        let ivars = self.ivars();
+        let prevent = {
+            let Ok(mounter) = ivars.mounter.get(self.mtm()).try_borrow() else {
+                return;
+            };
+            let Some(m) = mounter.as_ref() else { return };
+            let Some((screen, listens, prevent)) = m.stack_back_press(ivars.stack) else {
+                return;
+            };
+            if listens {
+                m.dispatch(screen, EventKind::BackRequest);
+            }
+            prevent
+        };
+        if prevent || self.viewControllers().count() < 2 {
+            return;
+        }
+        // As the back button's: the keyboard hides with the pop.
+        if let Some(view) = self.topViewController().and_then(|c| c.view()) {
+            view.endEditing(true);
+        }
+        // UIKit does not ask `navigationBar:shouldPopItem:` about this pop:
+        // the top page heard of it above, once.
+        let _ = self.popViewControllerAnimated(true);
     }
 }
 
