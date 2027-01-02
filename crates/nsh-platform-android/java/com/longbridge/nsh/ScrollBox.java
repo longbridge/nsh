@@ -1643,12 +1643,13 @@ final class ScrollBox extends FrameLayout implements Node {
         return askedY - (scroller.getScrollY() - sinceY);
     }
 
-    void scrollByPx(int dx, int dy) {
+    /** Scrolls by so much, and says whether the view could not go as far now. */
+    boolean scrollByPx(int dx, int dy) {
         applied++;
         if (rescaling) {
             rescaledX += dx;
             rescaledY += dy;
-            return;
+            return false;
         }
         if (owedX == 0 && owedY == 0) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
@@ -1659,10 +1660,12 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        boolean clamped = (owedX | owedY) != 0;
         capOwed();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
+        return clamped;
     }
 
     /**

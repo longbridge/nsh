@@ -743,6 +743,7 @@ final class Mounter {
      * A list's row about to slide to its place, which the core put where it showed, moved by what it scrolled the
      * list ({@code list_motion.rs}): where the list, still at its old height, could not scroll that far yet, the row
      * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
+     * Returns whether it is such a row.
      */
     private boolean startShort(View v, Box.Frame f) {
         if (f.led != batch) return false;
@@ -983,8 +984,7 @@ final class Mounter {
                     float dx = b.getFloat(), dy = b.getFloat();
                     if (v instanceof ScrollBox) {
                         ScrollBox box = (ScrollBox) v;
-                        box.scrollByPx(px(dx), px(dy));
-                        if ((box.shortX() | box.shortY()) != 0 && !missed.contains(box)) missed.add(box);
+                        if (box.scrollByPx(px(dx), px(dy)) && !missed.contains(box)) missed.add(box);
                     }
                     break;
                 }
