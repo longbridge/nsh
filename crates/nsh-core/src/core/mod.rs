@@ -26,6 +26,7 @@ mod layout_scope;
 mod layout_tree;
 mod list;
 mod list_motion;
+mod list_places;
 mod lists;
 mod measure;
 use measure::PressTarget;
@@ -302,6 +303,15 @@ mod pointer_bit {
     /// or it is a dialog a popup opens in (scratch of
     /// `update_pointer_events`).
     pub(super) const AUTO_INSIDE: u8 = 32;
+    /// An item of a list (`role="listitem"`), or a view between one and its
+    /// list (`list_places.rs`). It says nothing of the pointer: this byte has
+    /// room for it, where a field of its own would make every node larger.
+    pub(super) const IN_LIST: u8 = 64;
+    /// It has an area in `Core::overflows`. As [`IN_LIST`], not of the
+    /// pointer.
+    pub(super) const OVERFLOWS: u8 = 128;
+    /// The bits that say nothing of it.
+    pub(super) const OTHERS: u8 = IN_LIST | OVERFLOWS;
 
     /// The bit of a value of its own.
     pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
@@ -1276,9 +1286,6 @@ struct Rare {
     clears_keyboard: bool,
     /// Animated values driven by gestures on the view.
     gestures: GestureValues,
-    /// The area descendants cover outside the bounds, as last mounted
-    /// (`MountItem::Overflow`).
-    overflow: Option<Bounds<Points>>,
     /// `android={{ elevation }}`.
     elevation: Points,
     /// Its corners follow its parent's ([`Prop::ParentCorners`]).
@@ -1362,7 +1369,6 @@ impl Default for Rare {
             copy_text: None,
             clears_keyboard: false,
             gestures: GestureValues::default(),
-            overflow: None,
             elevation: Points::ZERO,
             parent_corners: false,
             backdrop_material: crate::BackdropMaterial::default(),
@@ -1396,6 +1402,11 @@ impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
     fn spaced(&self) -> bool {
         self.positional.has(Positional::SPACED)
+    }
+
+    /// It has an area in `Core::overflows`.
+    fn overflows(&self) -> bool {
+        self.pointer_bits & pointer_bit::OVERFLOWS != 0
     }
 
     /// Detached from an `@container` subtree (`Core::detach`).
@@ -2526,6 +2537,11 @@ pub struct Core<M: TextEngine> {
     /// parent, invalidated locally when that parent or a direct child changes
     /// (`cull.rs`).
     columns: rustc_hash::FxHashMap<Key, cull::Column>,
+    /// The areas that descendants cover outside the bounds of a view, as last
+    /// mounted ([`MountItem::Overflow`]), of those with
+    /// [`pointer_bit::OVERFLOWS`]. Apart from the node and its [`Rare`]: a
+    /// text with something beside each of its rows has one a row.
+    overflows: rustc_hash::FxHashMap<Key, Bounds<Points>>,
     /// Raised when a property affecting [`Core::find_hit_child`] ordering or
     /// hit clipping (`zIndex`, `sticky`, `overflow_hidden`, `fixed_view`)
     /// changes without a [`Core::cull_epoch`] bump.
@@ -2643,6 +2659,10 @@ pub struct Core<M: TextEngine> {
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: relations::Relators,
+    /// Views whose list, themselves or the nearest around them, counts its
+    /// items again, each with the last place in it that still stands
+    /// ([`Core::recount_lists`]).
+    lists_recount: Vec<(Key, u32)>,
     /// Whether something any relator can observe changed since the last
     /// [`Core::sync_relations`].
     relations_dirty: bool,

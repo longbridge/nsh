@@ -144,7 +144,6 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
             }
             .boxed(),
             crate::element::builder::RareAttrs {
-                accessible: r.accessible,
                 hint: r.hint.clone(),
                 description: r.description.clone(),
                 value: r.value.clone(),
@@ -161,6 +160,7 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
         None => (None, None),
     };
     let target = Attrs {
+        accessible: attrs.accessible,
         disabled: attrs.disabled,
         label: attrs.label.clone(),
         role: attrs.role,
@@ -289,7 +289,6 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
         data.sort_unstable();
         data.dedup();
         crate::element::builder::RareAttrs {
-            accessible: or.accessible.or(jr.accessible),
             hint: or.hint.clone().or_else(|| jr.hint.clone()),
             description: or.description.clone().or_else(|| jr.description.clone()),
             value: or.value.clone().or_else(|| jr.value.clone()),
@@ -304,6 +303,7 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
         .boxed()
     };
     Attrs {
+        accessible: own.accessible.or(js.accessible),
         disabled: own.disabled || js.disabled,
         label: own.label.clone().or_else(|| js.label.clone()),
         role: if own.role == AccessibilityRole::None {
@@ -340,11 +340,7 @@ fn absorb(js: &mut Attrs, prop: &Prop) -> bool {
     use AccessibilityProp as A;
     match prop {
         Prop::Native(crate::NativeProp::Disabled(d)) => js.disabled = *d,
-        Prop::Accessibility(A::Accessible(v)) => {
-            if v.is_some() || js.rare.is_some() {
-                js.rare_mut().accessible = *v;
-            }
-        }
+        Prop::Accessibility(A::Accessible(v)) => js.accessible = *v,
         Prop::Accessibility(A::Label(v)) => js.label = v.clone().map(SharedString::from),
         Prop::Accessibility(A::Hint(v)) => {
             if v.is_some() || js.rare.is_some() {
@@ -647,19 +643,15 @@ impl<M: TextEngine> Core<M> {
                 .own_label(key)
                 .unwrap_or_else(|| a.label.clone())
                 .map(SharedString::from);
+            js.accessible = a.accessible;
             js.role = a.role;
             js.state = a.state;
             js.pointer_events = props.pointer_events;
             let description = self
                 .own_description(key)
                 .unwrap_or_else(|| a.description.clone());
-            if a.accessible.is_some()
-                || a.hint.is_some()
-                || description.is_some()
-                || a.value.is_some()
-            {
+            if a.hint.is_some() || description.is_some() || a.value.is_some() {
                 let r = js.rare_mut();
-                r.accessible = a.accessible;
                 r.hint = a.hint.clone().map(SharedString::from);
                 // Its own, not the text of an element describing it.
                 r.description = description.map(SharedString::from);

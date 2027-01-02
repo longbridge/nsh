@@ -257,6 +257,7 @@ pub(crate) fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Op
         AxRole::Timer => Role::Timer,
         AxRole::Toolbar => Role::Toolbar,
         AxRole::List => Role::List,
+        AxRole::ListItem => Role::ListItem,
         AxRole::Grid => Role::Grid,
         AxRole::Table => Role::Table,
         AxRole::Row => Role::Row,
@@ -534,6 +535,14 @@ fn describe(
     }
     if let Some(level) = a.level {
         node.set_level(level as usize);
+    }
+    if s.props.list_place > 0 {
+        let place = s.props.list_place as usize;
+        match role {
+            Role::List => node.set_size_of_set(place),
+            Role::ListItem => node.set_position_in_set(place - 1),
+            _ => {}
+        }
     }
     if let Some(expanded) = state.expanded {
         node.set_expanded(expanded);
@@ -1565,6 +1574,7 @@ mod tests {
             (AxRole::Textbox, Role::TextInput),
             (AxRole::Progressbar, Role::ProgressIndicator),
             (AxRole::List, Role::List),
+            (AxRole::ListItem, Role::ListItem),
             (AxRole::Radio, Role::RadioButton),
             (AxRole::Menuitem, Role::MenuItem),
             (AxRole::Listbox, Role::ListBox),

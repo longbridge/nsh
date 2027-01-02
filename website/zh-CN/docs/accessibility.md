@@ -51,7 +51,7 @@ view()
 | `.accessibility_description(..)` | `accessibilityDescription` | `string` | 名字之外对元素的说明，在名字之后朗读：对话框的说明文字、输入框要求的格式。 |
 | `.role(..)` | `role` | `AccessibilityRole` | 元素是什么。 |
 | `.accessibility_state(..)` | `accessibilityState` | `AccessibilityState` | 它的状态：禁用、选中、勾选、忙碌、展开、按下、当前项、弹出层。`selected` 同时让选中样式生效，`checked` 为 true 时让勾选样式生效，为 `"mixed"` 时让半选样式生效，`pressed` 为 true 时让按下样式生效。 |
-| `.accessibility_level(..)` | `accessibilityLevel` | `number` | 标题的级别（1 为最高），树节点的深度（顶层为 1）。 |
+| `.accessibility_level(..)` | `accessibilityLevel` | `number` | 标题的级别（1 为最高），树节点或列表项的深度（顶层为 1）；用在列表项上时，取代由外层[列表](#列表)得出的深度。 |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | 范围类或文本类元素的值。 |
 | `.accessibility_orientation(..)` | `accessibilityOrientation` | `"horizontal" \| "vertical"` | 滑块、分隔条、标签列表或工具栏的方向。 |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | 获得焦点的元素里当前活动的那一项：组合框高亮的选项、列表的光标行。 |
@@ -70,13 +70,14 @@ view()
 
 ### 角色
 
-角色（`.role(AccessibilityRole::Header)`、`role="header"`）告诉用户这是哪一类元素、如何操作。在 Rust 中它是 `AccessibilityRole` 的一个变体（`Button`、`Header`、`Switch` 等）；TSX 的取值有 `"none"`、`"button"`、`"link"`、`"search"`、`"textbox"`、`"image"`、`"imagebutton"`、`"keyboardkey"`、`"text"`、`"adjustable"`、`"header"`、`"summary"`、`"alert"`、`"status"`、`"checkbox"`、`"combobox"`、`"menu"`、`"menubar"`、`"menuitem"`、`"progressbar"`、`"radio"`、`"radiogroup"`、`"scrollbar"`、`"spinbutton"`、`"switch"`、`"tab"`、`"tablist"`、`"timer"`、`"toolbar"`、`"list"`、`"grid"`、`"table"`、`"rowgroup"`、`"row"`、`"columnheader"`、`"cell"`（[`Table`](../elements/table.md) 各部件的角色），以及 `"listbox"` 和 `"option"`（一组可供选择的选项，例如 [`Select`](../elements/select.md) 弹出的列表，及其中的选项，选中的那项由 `accessibilityState.selected` 标出），`"group"`（一组相关的元素），`"region"`（值得单独到达的一块区域，例如折叠面板的内容），`"navigation"`（在应用内跳转的一组链接，例如分页），`"tree"` 和 `"treeitem"`（可展开、收起的节点，各在自己的 `accessibilityLevel`），`"menuitemcheckbox"` 和 `"menuitemradio"`（可勾选的菜单项，单独勾选或在一组中单选），`"dialog"` 和 `"alertdialog"`（位于应用其余内容之上、以 `accessibilityLabel` 命名的对话框，以及请用户确认某件事的对话框；[`Dialog`](../elements/dialog.md) 默认是 `"dialog"`，除非它的 `role` 另有指定），`"tabpanel"`（标签列表中选中的标签页所显示的内容，标签页用 `accessibilityControls` 指向它；[`DockArea`](../elements/dock.md) 的每个组都是一个），`"splitter"`（可调整大小的面板之间可移动的分隔条，例如 [`ResizablePanelGroup`](../elements/resizable.md) 的手柄）。
+角色（`.role(AccessibilityRole::Header)`、`role="header"`）告诉用户这是哪一类元素、如何操作。在 Rust 中它是 `AccessibilityRole` 的一个变体（`Button`、`Header`、`Switch` 等）；TSX 的取值有 `"none"`、`"button"`、`"link"`、`"search"`、`"textbox"`、`"image"`、`"imagebutton"`、`"keyboardkey"`、`"text"`、`"adjustable"`、`"header"`、`"summary"`、`"alert"`、`"status"`、`"checkbox"`、`"combobox"`、`"menu"`、`"menubar"`、`"menuitem"`、`"progressbar"`、`"radio"`、`"radiogroup"`、`"scrollbar"`、`"spinbutton"`、`"switch"`、`"tab"`、`"tablist"`、`"timer"`、`"toolbar"`、`"list"` 和 `"listitem"`（列表及其各项）、`"grid"`、`"table"`、`"rowgroup"`、`"row"`、`"columnheader"`、`"cell"`（[`Table`](../elements/table.md) 各部件的角色），以及 `"listbox"` 和 `"option"`（一组可供选择的选项，例如 [`Select`](../elements/select.md) 弹出的列表，及其中的选项，选中的那项由 `accessibilityState.selected` 标出），`"group"`（一组相关的元素），`"region"`（值得单独到达的一块区域，例如折叠面板的内容），`"navigation"`（在应用内跳转的一组链接，例如分页），`"tree"` 和 `"treeitem"`（可展开、收起的节点，各在自己的 `accessibilityLevel`），`"menuitemcheckbox"` 和 `"menuitemradio"`（可勾选的菜单项，单独勾选或在一组中单选），`"dialog"` 和 `"alertdialog"`（位于应用其余内容之上、以 `accessibilityLabel` 命名的对话框，以及请用户确认某件事的对话框；[`Dialog`](../elements/dialog.md) 默认是 `"dialog"`，除非它的 `role` 另有指定），`"tabpanel"`（标签列表中选中的标签页所显示的内容，标签页用 `accessibilityControls` 指向它；[`DockArea`](../elements/dock.md) 的每个组都是一个），`"splitter"`（可调整大小的面板之间可移动的分隔条，例如 [`ResizablePanelGroup`](../elements/resizable.md) 的手柄）。
 
 最常用的几个：
 
 - `"button"` 用于不是链接的可按压元素；`"link"` 用于跳转到内容。
 - `"header"` 用于分区标题：屏幕阅读器用户会在标题之间跳转来快速浏览页面。平台能读出级别时，`accessibilityLevel` 给出它的级别（1 为最高）。
 - `"button"` 配合 `accessibilityState.pressed` 用于切换按钮，即保持开或关的按钮（工具栏里的加粗）。
+- `"list"` 用于一组同类的项，`"listitem"` 用于其中每一项：屏幕阅读器会报出「第 2 项，共 5 项」这样的位置。见[列表](#列表)。
 - `"navigation"` 包住在页面之间跳转的链接，当前页的链接带 `accessibilityState.current: "page"`。
 - `"textbox"` 用于用户输入文本的输入框，当它是应用自己的视图而不是 [`Input`](../elements/input.md) 时（后者的原生输入框本身就有这个角色）。
 - `"switch"`、`"checkbox"`、`"radio"` 配合 `accessibilityState.checked`。
@@ -95,6 +96,46 @@ text("Settings")
     .text_size(px(22.0))
     .font_weight(FontWeight::BOLD)
 ```
+
+### 列表
+
+列表的角色设为 `"list"`，每一项设为 `"listitem"`。NSH 统计项数，屏幕阅读器由此报出每一项的位置和总数，滚动视图里的长列表也是如此。
+
+```tsx tabs
+<View role="list" accessibilityLabel="Shopping">
+  <Each of={items()}>
+    {(item) => (
+      <View role="listitem" accessible class="flex-row gap-2">
+        <Text>•</Text>
+        <Text>{item().name}</Text>
+      </View>
+    )}
+  </Each>
+</View>
+```
+
+```rust tabs
+view()
+    .role(AccessibilityRole::List)
+    .label("Shopping")
+    .child(each(items, |item| item.id, |item, _index| {
+        view()
+            .role(AccessibilityRole::ListItem)
+            .accessible(true)
+            .flex_row()
+            .gap_2()
+            .child(text("•"))
+            .child(text(move || item.get().name))
+    }))
+```
+
+一项属于包住它的最近一个列表，中间隔着普通视图也一样；项里的列表自成一个列表。
+
+- `accessible` 让一项作为整体朗读。项里有链接、按钮或列表时不要设置，里面的元素才能逐个到达。
+- `accessibilityLevel` 用在一项上时，取代由外层列表得出的深度（最外层为 1）。把嵌套的项画成一个平铺列表的应用需要它；列表套列表时不用设置。
+- 虚拟列表 [`List`](../elements/list.md) 的项不计数，因为只有屏幕附近的行存在。
+- 供用户选择的项用 `"listbox"` 和 `"option"`。
+- iOS 没有列表项的角色，只有设了 `accessible` 的项才有位置。
 
 ### 状态与值
 

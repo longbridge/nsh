@@ -796,7 +796,7 @@ export interface WebViewDownload {
 }
 
 /** What an element is, for assistive technologies (`role`). */
-export type AccessibilityRole = "none" | "button" | "link" | "search" | "textbox" | "image" | "imagebutton" | "keyboardkey" | "text" | "adjustable" | "header" | "summary" | "alert" | "status" | "checkbox" | "combobox" | "menu" | "menubar" | "menuitem" | "progressbar" | "radio" | "radiogroup" | "scrollbar" | "spinbutton" | "switch" | "tab" | "tablist" | "timer" | "toolbar" | "list" | "grid" | "table" | "row" | "cell" | "columnheader" | "rowgroup" | "listbox" | "option" | "group" | "region" | "navigation" | "tree" | "treeitem" | "menuitemcheckbox" | "menuitemradio" | "dialog" | "alertdialog" | "tabpanel" | "splitter";
+export type AccessibilityRole = "none" | "button" | "link" | "search" | "textbox" | "image" | "imagebutton" | "keyboardkey" | "text" | "adjustable" | "header" | "summary" | "alert" | "status" | "checkbox" | "combobox" | "menu" | "menubar" | "menuitem" | "progressbar" | "radio" | "radiogroup" | "scrollbar" | "spinbutton" | "switch" | "tab" | "tablist" | "timer" | "toolbar" | "list" | "listitem" | "grid" | "table" | "row" | "cell" | "columnheader" | "rowgroup" | "listbox" | "option" | "group" | "region" | "navigation" | "tree" | "treeitem" | "menuitemcheckbox" | "menuitemradio" | "dialog" | "alertdialog" | "tabpanel" | "splitter";
 
 /** The state assistive technologies report (`accessibilityState`). */
 export interface AccessibilityState {
@@ -1054,7 +1054,7 @@ export interface HostProps {
   accessibilityLiveRegion?: "none" | "polite" | "assertive";
   /** Custom actions offered to assistive technologies (`onAccessibilityAction` reports them). */
   accessibilityActions?: { name: string; label?: string }[];
-  /** The level of a heading (`role="header"`, 1 the top) or the depth of a tree item (`role="treeitem"`, 1 at the top); others than whole numbers from 1 are none. */
+  /** The level of a heading (`role="header"`, 1 the top) or the depth of a tree item (`role="treeitem"`, 1 at the top) or of a list item (`role="listitem"`), there in place of the depth that the lists around it give; others than whole numbers from 1 are none. */
   accessibilityLevel?: number;
   /** The axis the element runs along (ARIA's `aria-orientation`): a slider's (`role="adjustable"`), a splitter's, a tab list's, a toolbar's. Android keeps the system's back gesture off an enabled slider that is `"horizontal"` and off a splitter that is `"vertical"`, so that they can be dragged from the edge of the screen. */
   accessibilityOrientation?: "horizontal" | "vertical";

@@ -34,7 +34,7 @@ final class A11y extends View.AccessibilityDelegate {
         "android.widget.ListView", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.widget.EditText", "android.view.View", "android.view.View",
-        "android.widget.SeekBar",
+        "android.widget.SeekBar", null,
     };
     /** Spoken role descriptions for roles without a widget class. */
     private static final String[] ROLE_DESCRIPTIONS = {
@@ -42,7 +42,7 @@ final class A11y extends View.AccessibilityDelegate {
         "menu bar", "menu item", null, null, null, "scroll bar", null, null, "tab", "tab list", "timer", null,
         null, null, null, "row", "cell", "column header", "row group", null, "option", null, "region",
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
-        "tab panel", "status", null,
+        "tab panel", "status", null, null,
     };
     static final int ROLE_LINK = 2;
     private static final int ROLE_IMAGE = 4;
@@ -51,6 +51,8 @@ final class A11y extends View.AccessibilityDelegate {
     private static final int ROLE_SWITCH = 22;
     static final int ROLE_ROW_GROUP = 33;
     private static final int ROLE_SPLITTER = 48;
+    private static final int ROLE_LIST = 27;
+    private static final int ROLE_LIST_ITEM = 49;
     /** Ids of custom actions (outside the framework's action ids). */
     private static final int CUSTOM_ACTION_BASE = 0x3f000000;
     /**
@@ -74,6 +76,8 @@ final class A11y extends View.AccessibilityDelegate {
     int accessible = -1;
     String label, hint, testId;
     int role;
+    /** An item's place among its list's items, from 1, or how many a list has; 0 when there is nothing to say. */
+    int listPlace;
     int state;
     /** The {@code disabled} prop; {@link #state}'s bit is also set by an {@code accessibilityState} alone. */
     boolean disabled;
@@ -167,7 +171,8 @@ final class A11y extends View.AccessibilityDelegate {
         boolean range = hasRange(), rangeBefore = before.hasRange();
         boolean rangeChanged = range && rangeBefore && (Float.compare(min, before.min) != 0
                 || Float.compare(max, before.max) != 0 || Float.compare(now, before.now) != 0);
-        boolean nodeChanged = range != rangeBefore || role != before.role || !Objects.equals(hint, before.hint)
+        boolean nodeChanged = range != rangeBefore || role != before.role || listPlace != before.listPlace
+                || !Objects.equals(hint, before.hint)
                 || (field != null && !Objects.equals(label, before.label)) || !Objects.equals(testId, before.testId)
                 || !Arrays.equals(actionNames, before.actionNames)
                 || !Arrays.equals(actionLabels, before.actionLabels);
@@ -324,6 +329,11 @@ final class A11y extends View.AccessibilityDelegate {
         }
         if ((state & 64) != 0) {
             info.addAction((state & 128) != 0 ? AccessibilityAction.ACTION_COLLAPSE : AccessibilityAction.ACTION_EXPAND);
+        }
+        if (role == ROLE_LIST && listPlace > 0) {
+            info.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(listPlace, 1, false));
+        } else if (role == ROLE_LIST_ITEM && listPlace > 0) {
+            info.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(listPlace - 1, 1, 0, 1, false));
         }
         if (hasRange()) {
             info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(

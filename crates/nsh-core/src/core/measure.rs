@@ -2160,7 +2160,8 @@ impl<M: TextEngine> Core<M> {
                     x1 = x1.max(sx1);
                     y1 = y1.max(sy1);
                 }
-                if let Some(e) = c.rare.as_ref().and_then(|r| r.overflow) {
+                if c.overflows() {
+                    let e = &self.overflows[&child];
                     x0 = x0.min(f.origin.x.0 + e.origin.x.0);
                     y0 = y0.min(f.origin.y.0 + e.origin.y.0);
                     x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
@@ -2173,14 +2174,25 @@ impl<M: TextEngine> Core<M> {
                 || y1 > h + OVERFLOW_EPSILON;
             out.then_some(rect(x0, y0, x1 - x0, y1 - y0))
         };
-        let node = &mut self.nodes[key as usize];
-        if node.rare().overflow == extent {
+        if (extent.is_none() && !node.overflows()) || !self.set_overflow(key, extent) {
             return false;
         }
-        node.set_rare(extent, |r| &mut r.overflow);
-        let id = node.id;
+        let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Overflow { id, extent });
         true
+    }
+
+    /// Sets the area `key`'s descendants cover outside its bounds; whether it
+    /// changed.
+    pub(super) fn set_overflow(&mut self, key: Key, area: Option<Bounds<Points>>) -> bool {
+        let node = &mut self.nodes[key as usize];
+        if let Some(area) = area {
+            node.pointer_bits |= pointer_bit::OVERFLOWS;
+            return self.overflows.insert(key, area) != Some(area);
+        }
+        let had = node.overflows();
+        node.pointer_bits &= !pointer_bit::OVERFLOWS;
+        had && self.overflows.remove(&key).is_some()
     }
 
     /// A child was made, reclaimed or changed its hit slop. Avoid scanning
@@ -2196,13 +2208,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // An existing area may need to shrink even if the child fits now.
-        if node.rare().overflow.is_none() {
+        if !node.overflows() {
             let bounds = Bounds::new(Point::default(), node.frame.size);
+            let area = child.overflows().then(|| self.overflows[&key]);
             if child
                 .frame
                 .extend(child.hit_slop())
                 .is_contained_within(&bounds)
-                && child.rare().overflow.is_none_or(|area| {
+                && area.is_none_or(|area| {
                     Bounds::new(child.frame.origin + area.origin, area.size)
                         .is_contained_within(&bounds)
                 })

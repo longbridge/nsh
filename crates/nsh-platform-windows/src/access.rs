@@ -185,8 +185,11 @@ pub(crate) enum Control {
     ToolBar,
     /// `UIA_ListControlTypeId`.
     List,
-    /// `UIA_ListItemControlTypeId`.
+    /// `UIA_ListItemControlTypeId`: an option of a listbox.
     ListItem,
+    /// The same control type without the SelectionItem pattern: an item of a
+    /// list, which cannot be chosen.
+    Item,
     /// `UIA_DataGridControlTypeId`.
     Grid,
     /// `UIA_TableControlTypeId`.
@@ -399,6 +402,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Toolbar => Control::ToolBar,
         // A listbox is UIA's list, as browsers map ARIA's `listbox`.
         Role::List | Role::Listbox => Control::List,
+        Role::ListItem => Control::Item,
         Role::Option => Control::ListItem,
         Role::Grid => Control::Grid,
         Role::Table => Control::Table,
@@ -582,6 +586,17 @@ pub(crate) fn name_of(view: &NshView) -> Option<String> {
     let mut name = String::new();
     content_name(view, &mut name);
     (!name.is_empty()).then_some(name)
+}
+
+/// The place of the item `view` in its list, from 1, and how many items the
+/// list has ([`nsh_core::ViewProps::list_place`]).
+pub(crate) fn place_in_list(view: &NshView) -> Option<(u32, u32)> {
+    let around = std::iter::successors(view.parent_view(), |v| v.parent_view());
+    let s = view.try_state()?;
+    s.props.place_in_list(around.map_while(|v| {
+        let s = v.try_state()?;
+        Some((s.props.accessibility.role, s.props.list_place))
+    }))
 }
 
 /// The longest name gathered from content.
@@ -2403,6 +2418,7 @@ mod tests {
             (Role::Radio, Control::RadioButton),
             (Role::Menuitem, Control::MenuItem),
             (Role::Listbox, Control::List),
+            (Role::ListItem, Control::Item),
             (Role::Option, Control::ListItem),
         ] {
             assert_eq!(

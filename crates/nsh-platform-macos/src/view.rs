@@ -66,8 +66,8 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSObject, NSObjectProtocol, NSPoint,
-    NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNumber, NSObject, NSObjectProtocol,
+    NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CATransform3D, kCAGravityBottomLeft};
 use rustc_hash::FxHashMap;
@@ -2569,8 +2569,10 @@ define_class!(
         }
 
         // `AXInvalid` beside AppKit's attributes while the content is
-        // invalid ([`crate::access::invalid`]): NSAccessibility has no
-        // property for it, so it is answered here, as WebKit does.
+        // invalid ([`crate::access::invalid`]), and the place of an item in
+        // its list ([`crate::access::place_in_list`]): NSAccessibility has no
+        // property for them, so they are answered here, as WebKit does. A
+        // scroll area's `AXContents` has one, but every view would have it.
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
             crate::access::on_main(|| {
@@ -2579,13 +2581,23 @@ define_class!(
                 // properties.
                 let names: Retained<NSArray> =
                     unsafe { msg_send![super(self), accessibilityAttributeNames] };
-                if self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s)) {
-                    let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
-                    // SAFETY: an array of attribute names, which are strings.
-                    unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
-                } else {
-                    names
+                let invalid =
+                    self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
+                let set = crate::access::place_in_list(&NshView(self.retain()));
+                let area = crate::access::scroll_bar::axis(&NshView(self.retain())).is_some();
+                let more: Vec<_> = invalid
+                    .then_some(crate::access::INVALID_ATTRIBUTE)
+                    .into_iter()
+                    .chain(set.iter().flat_map(|_| crate::access::SET_ATTRIBUTES))
+                    .chain(area.then_some(crate::access::scroll_bar::CONTENTS_ATTRIBUTE))
+                    .map(NSString::from_str)
+                    .collect();
+                if more.is_empty() {
+                    return names;
                 }
+                let more = NSArray::from_retained_slice(&more);
+                // SAFETY: arrays of attribute names, which are strings.
+                unsafe { msg_send![&*names, arrayByAddingObjectsFromArray: &*more] }
             })
         }
 
@@ -2593,7 +2605,17 @@ define_class!(
         fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
                 crate::access::settle(&NshView(self.retain()));
-                if attribute.to_string() == crate::access::INVALID_ATTRIBUTE {
+                let name = attribute.to_string();
+                if let Some(i) = crate::access::SET_ATTRIBUTES.iter().position(|a| *a == name) {
+                    let (place, items) = crate::access::place_in_list(&NshView(self.retain()))?;
+                    let n = [place, items][i];
+                    Some(Retained::into_super(Retained::into_super(Retained::into_super(
+                        NSNumber::new_u32(n),
+                    ))))
+                } else if name == crate::access::scroll_bar::CONTENTS_ATTRIBUTE {
+                    crate::access::scroll_bar::contents(&NshView(self.retain()))
+                        .map(|all| Retained::into_super(Retained::into_super(all)))
+                } else if name == crate::access::INVALID_ATTRIBUTE {
                     let invalid =
                         self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
                     let value = NSString::from_str(if invalid { "true" } else { "false" });

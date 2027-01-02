@@ -1892,7 +1892,8 @@ mod streaming {
         // every token rendered every item again.
         let (short, short_work, short_images) = run_steps_measured_with_caret(snapshots(60), true);
         let (long, long_work, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 31, 34]);
+        // An item added is told its place, and its list the number of items.
+        assert_eq!(short, vec![2, 2, 2, 26, 29]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
@@ -2982,6 +2983,96 @@ fn deferred_list_keeps_every_selectable_line_and_materializes_its_original_numbe
     app.press("label:Render again").unwrap();
     app.settle();
     assert!(app.shows("127."), "a shown run went back to its text");
+}
+
+#[component]
+fn ListsInAList() -> impl IntoElement {
+    text_view().markdown(
+        "- Tea\n- [Milk](https://example.com)\n  1. Oat\n  2. Cow\n- [ ] Pay\n\nAfter the list.\n",
+    )
+}
+
+/// The role and the place of each view of a list `C` shows as it is opened,
+/// and what has them: a view, one that is read whole, or a text.
+fn list_places<C: nsh_core::element::Component>(
+    os: nsh_core::platform::Os,
+) -> Vec<(AccessibilityRole, u32, &'static str)>
+where
+    C::Props: Default,
+{
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.set_environment(nsh_core::element::Environment {
+        os,
+        ..Default::default()
+    });
+    core.mount_root(&nsh_core::element::Root::of::<C>());
+    let batch = core.commit().expect("initial mount");
+    let texts: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            nsh_core::MountItem::Text { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut places: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            nsh_core::MountItem::ViewProps { id, props } => Some((*id, props)),
+            _ => None,
+        })
+        .filter(|(_, props)| {
+            matches!(
+                props.accessibility.role,
+                AccessibilityRole::List | AccessibilityRole::ListItem
+            )
+        })
+        .map(|(id, props)| {
+            let what = match props.accessibility.accessible {
+                _ if texts.contains(&id) => "text",
+                Some(true) => "whole",
+                _ => "view",
+            };
+            (props.accessibility.role, props.list_place, what)
+        })
+        .collect();
+    // Lists first.
+    places.sort_by_key(|&(role, place, what)| (role != AccessibilityRole::List, place, what));
+    places
+}
+
+/// A screen reader says where an item is in its list, and reads one with
+/// nothing to reach in it whole, its marker included. On Android an item is
+/// the text it starts with, so that it takes no native view more.
+#[test]
+fn a_lists_items_have_their_places() {
+    use AccessibilityRole::{List, ListItem};
+    use nsh_core::platform::Os;
+    for (os, [first, oat, milk, cow, pay]) in [
+        (Os::MacOs, ["whole", "whole", "view", "whole", "view"]),
+        (Os::Android, ["text"; 5]),
+    ] {
+        assert_eq!(
+            list_places::<ListsInAList>(os),
+            [
+                (List, 2, "view"),
+                (List, 3, "view"),
+                (ListItem, 1, first),
+                (ListItem, 1, oat),
+                (ListItem, 2, milk),
+                (ListItem, 2, cow),
+                (ListItem, 3, pay),
+            ],
+            "{os:?}"
+        );
+        // Also the items of a long list that are only their texts yet.
+        let shown = list_places::<DeferredOrderedList>(os);
+        assert_eq!(shown[0], (List, 240, "view"), "{os:?}");
+        let items = shown[1..].iter().map(|&(role, place, _)| (role, place));
+        assert!(items.eq((1..=240).map(|n| (ListItem, n))), "{os:?}");
+    }
 }
 
 #[test]
@@ -4595,10 +4686,15 @@ fn ordered_list_indent_expands_for_multi_digit_markers() {
         "4-digit indent: {thousand_x}"
     );
 
+    let marker_1 = bounds(&mut app, "text:1.");
     let marker_1000 = bounds(&mut app, "text:1000.");
+    assert_eq!(
+        marker_1000.size.height, marker_1.size.height,
+        "a 4-digit marker does not wrap"
+    );
     assert!(
-        marker_1000.size.width.0 >= 52.0,
-        "4-digit marker box widens to avoid wrapping: {marker_1000:?}"
+        (marker_1000.right().0 - origin_x - thousand_x).abs() <= 0.5,
+        "a marker ends where its item starts: {marker_1000:?}"
     );
 }
 

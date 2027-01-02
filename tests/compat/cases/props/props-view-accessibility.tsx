@@ -99,6 +99,7 @@ function App() {
       <View testID="role-tabpanel" role="tabpanel" style={{ height: 4 }} />
       <View testID="role-status" role="status" style={{ height: 4 }} />
       <View testID="role-splitter" role="splitter" style={{ height: 4 }} />
+      <View testID="role-listitem" role="listitem" style={{ height: 4 }} />
       <View
         testID="orientation"
         role="adjustable"

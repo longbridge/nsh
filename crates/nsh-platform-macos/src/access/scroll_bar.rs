@@ -106,21 +106,21 @@ fn position(view: &NSView) -> f64 {
     }
 }
 
+/// Whether scroll area `view` scrolls vertically; `None` for another view.
+pub(crate) fn axis(view: &NshView) -> Option<bool> {
+    let s = view.try_state()?;
+    let spec = s.access()?.spec.as_ref()?;
+    let vertical = !s.scroll.as_ref()?.horizontal;
+    (!spec.hidden && spec.role == super::Ax::ScrollArea).then_some(vertical)
+}
+
 /// The scroll bar of scroll area `view` on its axis (`vertical`), made the
 /// first time a client asks; `None` for another axis or view.
 pub(crate) fn bar(view: &NshView, vertical: bool) -> Option<Retained<ScrollBar>> {
-    let mut s = view.try_state_mut()?;
-    let area = s
-        .access()
-        .and_then(|a| a.spec.as_ref())
-        .is_some_and(|spec| !spec.hidden && spec.role == super::Ax::ScrollArea);
-    if !area
-        || s.scroll
-            .as_ref()
-            .is_none_or(|scroll| scroll.horizontal == vertical)
-    {
+    if axis(view)? != vertical {
         return None;
     }
+    let mut s = view.try_state_mut()?;
     if let Some(bar) = s
         .access()
         .and_then(|a| a.scroll_bar.as_ref())
@@ -152,15 +152,27 @@ pub(crate) fn with_bar(
     view: &NshView,
     children: Option<Retained<NSArray>>,
 ) -> Option<Retained<NSArray>> {
-    let vertical = view
-        .try_state()
-        .and_then(|s| s.scroll.as_ref().map(|scroll| !scroll.horizontal));
-    let Some(bar) = vertical.and_then(|vertical| bar(view, vertical)) else {
+    let Some(bar) = axis(view).and_then(|vertical| bar(view, vertical)) else {
         return children;
     };
     let mut all: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
     all.push(bar.into_super().into_super().into_super());
     Some(NSArray::from_retained_slice(&all))
+}
+
+/// The name of the attribute [`contents`] answers.
+pub(crate) const CONTENTS_ATTRIBUTE: &str = "AXContents";
+
+/// What scroll area `view` shows: its children without its scroll bar, as
+/// AppKit's scroll views answer. VoiceOver needs it where that is one
+/// container (a list, a table): without it, its cursor stays on the first
+/// item of the container. `None` for another view.
+pub(crate) fn contents(view: &NshView) -> Option<Retained<NSArray>> {
+    let bar = bar(view, axis(view)?)?;
+    let children = view.ns().accessibilityChildren()?;
+    let bar: &AnyObject = &bar;
+    let content = children.iter().filter(|c| !std::ptr::eq(&**c, bar));
+    Some(NSArray::from_retained_slice(&content.collect::<Vec<_>>()))
 }
 
 /// Scroll view `view` moved, or its content, size or content insets

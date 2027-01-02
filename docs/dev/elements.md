@@ -633,8 +633,17 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   style it; a slot's element keeps the app's beside the component's states),
   `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
   beside the component's states);
-  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth); `accessibilityOrientation`
-  (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it). Per platform: macOS a toggle is
+  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth, a list item's, in place of the depth that
+  a screen reader takes from the lists around it); `accessibilityOrientation`
+  (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it).
+  An item (`listitem`) has its place and a `list` its number of items in `ViewProps::list_place`, which the core
+  counts (`core/list_places.rs`): the native views cannot be counted, as a scroll view makes those near its viewport
+  only. macOS gives a counted list WebKit's `AXContentList` subrole, without which VoiceOver passes over it, and an item `AXGroup` (static text when it is one element) with
+  WebKit's `AXARIAPosInSet` and `AXARIASetSize`; iOS an item that is one element `accessibilityRowRange`, as WebKit
+  answers for an `<li>`; Android `CollectionInfo` and `CollectionItemInfo`; Windows the `ListItem` control type without
+  the SelectionItem pattern, `PositionInSet` and `SizeOfSet`; Linux GTK's `PosInSet` and `SetSize` relations, which GTK
+  gives AT-SPI from 4.21 on; GPUI AccessKit's `position_in_set` and `size_of_set`; on the web the browser counts. Per
+  platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text

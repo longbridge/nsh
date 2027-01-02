@@ -51,7 +51,7 @@ view()
 | `.accessibility_description(..)` | `accessibilityDescription` | `string` | More about the element than its name, read after it: a dialog's message, what a field expects. |
 | `.role(..)` | `role` | `AccessibilityRole` | What the element is. |
 | `.accessibility_state(..)` | `accessibilityState` | `AccessibilityState` | Its state: disabled, selected, checked, busy, expanded, pressed, current, has popup. `selected` also applies the selected style, `checked` the checked style when true and the indeterminate style when `"mixed"`, `pressed` the pressed style when true. |
-| `.accessibility_level(..)` | `accessibilityLevel` | `number` | The level of a heading (1 the top), the depth of a tree item (1 at the top). |
+| `.accessibility_level(..)` | `accessibilityLevel` | `number` | The level of a heading (1 the top), the depth of a tree item or a list item (1 at the top), there in place of the depth that the [lists](#lists) around it give. |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
 | `.accessibility_orientation(..)` | `accessibilityOrientation` | `"horizontal" \| "vertical"` | The axis a slider, a splitter, a tab list or a toolbar runs along. |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | The item that is active inside the focused element: a combo box's highlighted option, a list's cursor row. |
@@ -70,13 +70,15 @@ A component (`<Switch>`, `switch()`) takes these on its own element, with no vie
 
 ### Roles
 
-The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"status"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"`, `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one), `"splitter"` (a movable divider between resizable panes, such as [`ResizablePanelGroup`](../elements/resizable.md)'s handles).
+The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"status"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"` and `"listitem"` (a list and its items), `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one), `"splitter"` (a movable divider between resizable panes, such as [`ResizablePanelGroup`](../elements/resizable.md)'s handles).
 
 The most useful ones:
 
 - `"button"` for anything pressable that is not a link; `"link"` for navigation to content.
 - `"header"` for section titles: screen reader users jump between headers to skim a screen. `accessibilityLevel` gives its level (1 the top) where the platform reads one.
 - `"button"` with `accessibilityState.pressed` for a toggle button, one that stays on or off (bold in a toolbar).
+- `"list"` around items that belong together and `"listitem"` on each of them: a screen reader says "2 of 5". See
+  [Lists](#lists).
 - `"navigation"` around links that move between pages, the link of the shown page with `accessibilityState.current: "page"`.
 - `"textbox"` for a field the user types text into, when it is the app's own view rather than an
   [`Input`](../elements/input.md) (whose native field already has the role).
@@ -99,6 +101,48 @@ text("Settings")
     .text_size(px(22.0))
     .font_weight(FontWeight::BOLD)
 ```
+
+### Lists
+
+Give a list the role `"list"` and each of its items `"listitem"`. NSH counts the items, so a screen reader says the
+place of each one and how many there are, in a long list in a scroll view too.
+
+```tsx tabs
+<View role="list" accessibilityLabel="Shopping">
+  <Each of={items()}>
+    {(item) => (
+      <View role="listitem" accessible class="flex-row gap-2">
+        <Text>•</Text>
+        <Text>{item().name}</Text>
+      </View>
+    )}
+  </Each>
+</View>
+```
+
+```rust tabs
+view()
+    .role(AccessibilityRole::List)
+    .label("Shopping")
+    .child(each(items, |item| item.id, |item, _index| {
+        view()
+            .role(AccessibilityRole::ListItem)
+            .accessible(true)
+            .flex_row()
+            .gap_2()
+            .child(text("•"))
+            .child(text(move || item.get().name))
+    }))
+```
+
+An item belongs to the nearest list around it, whatever views are between the two; a list in an item is one of its own.
+`accessible` has an item read as a whole. Leave it out where the item holds links, buttons or a list, so that they are
+reached one by one. `accessibilityLevel` on an item replaces the depth that the lists around it give (1 in the outermost).
+It is for an app that draws nested items as one flat list; lists in lists need none.
+
+The items of a virtualized [`List`](../elements/list.md) are not counted, as only those near the screen exist. Items to
+choose from are a `"listbox"` and its `"option"`s. On iOS, which has no role for an item, only an `accessible` one has a
+place.
 
 ### States and values
 

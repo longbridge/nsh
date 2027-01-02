@@ -21,7 +21,9 @@ use objc2::{
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSNotFound, NSNumber, NSObject, NSObjectProtocol, NSRange, NSSet, NSString, ns_string,
+};
 use objc2_quartz_core::{CABasicAnimation, CAGradientLayer, CALayer};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIAccessibilityContainerType, UIAccessibilityCustomAction,
@@ -758,6 +760,13 @@ define_class!(
             container_type(&self.ivars().props.borrow().accessibility)
         }
 
+        /// The place of an item in its list, and how many the list has, as
+        /// WebKit answers for a web page's `<li>`.
+        #[unsafe(method(accessibilityRowRange))]
+        fn accessibility_row_range(&self) -> NSRange {
+            self.place_in_list().unwrap_or(NSRange::new(NSNotFound as usize, 0))
+        }
+
         #[unsafe(method(accessibilityElementsHidden))]
         fn accessibility_elements_hidden(&self) -> bool {
             self.ivars().props.borrow().accessibility.hidden || self.cut_from_table()
@@ -1175,6 +1184,17 @@ impl NshView {
             self.ivars().props.borrow().accessibility.role,
             AccessibilityRole::Row | AccessibilityRole::Cell | AccessibilityRole::ColumnHeader
         ) && crate::sight::cut_off(self)
+    }
+
+    fn place_in_list(&self) -> Option<NSRange> {
+        let around = std::iter::successors(self.superview(), |v| v.superview());
+        let around = around.filter_map(|v| {
+            let props = v.downcast_ref::<NshView>()?.ivars().props.borrow();
+            Some((props.accessibility.role, props.list_place))
+        });
+        let props = self.ivars().props.borrow();
+        let (place, items) = props.place_in_list(around)?;
+        Some(NSRange::new(place as usize - 1, items as usize))
     }
 
     fn a11y_label(&self) -> Option<Retained<NSString>> {
@@ -2053,7 +2073,8 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
             AccessibilityRole::Textbox => UIAccessibilityTraitNone,
             AccessibilityRole::Image => UIAccessibilityTraitImage,
             AccessibilityRole::KeyboardKey => UIAccessibilityTraitKeyboardKey,
-            AccessibilityRole::Text => UIAccessibilityTraitStaticText,
+            // An item is an element only when it is read whole, as a text is.
+            AccessibilityRole::Text | AccessibilityRole::ListItem => UIAccessibilityTraitStaticText,
             AccessibilityRole::Adjustable
             | AccessibilityRole::Spinbutton
             | AccessibilityRole::Splitter => UIAccessibilityTraitAdjustable,
