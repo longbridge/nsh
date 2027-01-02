@@ -415,6 +415,7 @@ fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
     TerminalLine::new(out)
 }
 
+#[inline(always)]
 fn push_scrollback_row(scrollback: &mut VecDeque<Row>, max_scrollback: usize, row: Row) -> Row {
     if max_scrollback == 0 {
         return row;
@@ -530,6 +531,7 @@ impl State {
 
     /// Keeps the departing row and returns a spare one for the screen.
     /// While history is growing there is no spare yet.
+    #[inline(always)]
     fn push_scrollback(&mut self, row: Row) -> Row {
         if self.primary.is_some() {
             return row;
@@ -537,8 +539,9 @@ impl State {
         push_scrollback_row(&mut self.scrollback, self.max_scrollback, row)
     }
 
-    /// A line feed at the lower margin, or a line of `CSI S`. Only a region
-    /// starting at the top of the primary screen can add a line to history.
+    /// A line feed at the lower margin. Only a region starting at the
+    /// top of the primary screen can add a line to history.
+    #[inline(always)]
     fn scroll_up(&mut self) {
         self.screen[self.top..=self.bottom].rotate_left(1);
         if self.top == 0 {
@@ -969,14 +972,7 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
-            // From the top of the primary screen the lines are history, as
-            // those line feeds scroll off.
-            ([], 'S') if self.top == 0 && self.primary.is_none() && self.max_scrollback > 0 => {
-                for _ in 0..n.min(self.bottom + 1) {
-                    self.scroll_up();
-                }
-            }
-            ([], 'S') => self.scroll_up_no_scrollback(n),
+            ([], 'S') => self.scroll_up_lines(n),
             ([], 'T') => self.scroll_down(n),
             ([], 'r') => {
                 let top = arg(params, 0, 1) - 1;
@@ -1056,6 +1052,27 @@ impl Perform for State {
 }
 
 impl State {
+    /// Scrolls the region up `n` lines (`CSI S`). From the top of the primary
+    /// screen they are history, as those line feeds scroll off.
+    #[inline(never)]
+    fn scroll_up_lines(&mut self, n: usize) {
+        if self.top > 0 || self.primary.is_some() || self.max_scrollback == 0 {
+            return self.scroll_up_no_scrollback(n);
+        }
+        let n = n.min(self.bottom + 1);
+        self.screen[..=self.bottom].rotate_left(n);
+        for row in &mut self.screen[self.bottom + 1 - n..=self.bottom] {
+            let departing = std::mem::take(row);
+            *row = push_scrollback_row(&mut self.scrollback, self.max_scrollback, departing);
+            if row.len() == self.cols {
+                row.fill(blank_cell(self.style));
+            } else {
+                // A row from before a resize may be much wider than the screen.
+                *row = blank(self.cols, self.style);
+            }
+        }
+    }
+
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
         let region = &mut self.screen[self.top..=self.bottom];
