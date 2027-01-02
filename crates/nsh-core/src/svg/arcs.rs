@@ -18,6 +18,10 @@ use lots::Powers;
 /// the largest is 570 000.
 pub(super) const MAX_RADIUS: f64 = 1e14;
 
+/// The most degrees that an arc is turned by for [`arc_drift`] not to matter. Nothing that
+/// draws pictures writes more than 360.
+const MAX_TURN: f64 = 1e5;
+
 /// The points of the longest unit, an inch.
 const INCH: f64 = 96.0;
 
@@ -827,11 +831,13 @@ fn has_small_arcs(data: Data<'_>, longest: Option<f64>) -> bool {
 }
 
 /// Reads the numbers of an arc without their signs: the radii, and where it
-/// ends.
+/// ends. None if that takes more care, as where it is turned by more than [`MAX_TURN`].
 #[inline(always)]
 fn read_arc(data: &[u8], at: &mut usize) -> Option<[f64; 4]> {
     let (rx, ry) = (read_number(data, at)?, read_number(data, at)?);
-    read_number(data, at)?;
+    if read_number(data, at)? > MAX_TURN {
+        return None;
+    }
     for _ in 0..2 {
         // A flag is a single digit.
         if !matches!(skip_spaces(data, at)?, b'0' | b'1') {
@@ -967,7 +973,7 @@ fn has_large_arc(data: &str) -> bool {
             PathSegment::VerticalLineTo { y, .. } => (at.0, top + y),
             PathSegment::ClosePath { .. } => start,
         };
-        let mut radius = 0.0;
+        let (mut radius, mut turn) = (0.0, 0.0);
         match segment {
             PathSegment::MoveTo { .. } => start = at,
             PathSegment::EllipticalArc {
@@ -977,6 +983,7 @@ fn has_large_arc(data: &str) -> bool {
                 ..
             } => {
                 let radii = (rx.abs(), ry.abs());
+                turn = arc_drift(x_axis_rotation);
                 radius = arc_radius(from, at, radii, x_axis_rotation, drift);
                 // Numbers may be too large to tell.
                 if radius.is_nan() || radius > MAX_RADIUS {
@@ -986,9 +993,18 @@ fn has_large_arc(data: &str) -> bool {
             _ => {}
         }
         // Far more than the errors of the numbers.
-        drift += 1e-12 * (at.0.abs() + at.1.abs() + radius);
+        drift += 1e-12 * (at.0.abs() + at.1.abs() + radius) + turn * radius;
     }
     false
+}
+
+/// How far from its end usvg may leave an arc that is turned by so many degrees, in radii.
+/// kurbo takes whole turns off the angle for the center, but not for the curves around it. An
+/// `f64` is too coarse for a whole turn, which adds up, until the two angles have nothing in
+/// common.
+fn arc_drift(rotation: f64) -> f64 {
+    // A turn is off by 2.5e-16. This is more than ten times of it for each 360 degrees.
+    (1e-17 * rotation.abs()).min(2.0)
 }
 
 /// The larger radius of the ellipse that an arc is of, computed as kurbo does
@@ -2079,6 +2095,39 @@ mod tests {
                 assert!(!found || is_distance || is_other, "{letter} at {at}");
             }
         }
+    }
+
+    #[test]
+    fn svg_arcs_end_as_far_off_as_is_known() {
+        use svgtypes::{SimplePathSegment, SimplifyingPathParser};
+
+        let mut most = 0.0f64;
+        for rotation in [
+            "0", "30", "-90", "359.5", "1e4", "99999", "-1e6", "1e9", "1e12", "1e15", "3e16",
+            "1e18", "1e30", "1e300",
+        ] {
+            for (rx, ry) in [(50.0, 50.0), (1e6, 1e6), (1e6, 1e3), (1e9, 1e9)] {
+                let data = format!("M0 0A{rx} {ry} {rotation} 1 0 9 9");
+                let segments = SimplifyingPathParser::from(data.as_str()).map_while(Result::ok);
+                let Some(SimplePathSegment::CurveTo { x, y, .. }) = segments.last() else {
+                    panic!("{data}");
+                };
+                let rotation: f64 = rotation.parse().unwrap();
+                let radius = arc_radius((0.0, 0.0), (9.0, 9.0), (rx, ry), rotation, 0.0);
+                let off = (x - 9.0).hypot(y - 9.0) / radius;
+                let known = 1e-12 + arc_drift(rotation);
+                assert!(off <= known, "{data} {off} {known}");
+                if rotation > MAX_TURN {
+                    most = most.max(off);
+                } else {
+                    assert!(off <= 1e-12, "{data} {off}");
+                }
+                let numbers = data.trim_start_matches("M0 0A");
+                let is_read = read_arc(numbers.as_bytes(), &mut 0).is_some();
+                assert_eq!(is_read, rotation.abs() <= MAX_TURN, "{data}");
+            }
+        }
+        assert!(most > 1.0, "{most}");
     }
 
     /// The outline is as before up to the limit.
