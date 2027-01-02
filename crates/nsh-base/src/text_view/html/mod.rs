@@ -42,7 +42,7 @@ const MAX_COLSPAN: usize = 64;
 
 /// Elements that are blocks: read in block context, and the reason an
 /// unknown element holding them is a container.
-fn is_block(name: &str) -> bool {
+pub(super) fn is_block(name: &str) -> bool {
     matches!(
         name,
         "address"
@@ -89,7 +89,7 @@ fn is_block(name: &str) -> bool {
 
 /// Elements whose content is never shown: metadata, scripts, form controls
 /// and embedded objects with no text of their own.
-fn is_dropped(name: &str) -> bool {
+pub(super) fn is_dropped(name: &str) -> bool {
     matches!(
         name,
         "audio"
@@ -256,7 +256,7 @@ pub(crate) fn is_element(name: &str) -> bool {
 
 /// Void elements: a `<tag … />` extension of one of these names is left as
 /// written, the rewrite to `<tag …></tag>` would add a second element.
-const VOID: &[&str] = &[
+pub(super) const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
     "wbr",
 ];
@@ -1095,7 +1095,7 @@ fn is_html_space(c: char) -> bool {
 }
 
 /// `text` with each run of whitespace one space.
-fn collapsed(text: &str) -> String {
+pub(super) fn collapsed(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for c in text.chars() {

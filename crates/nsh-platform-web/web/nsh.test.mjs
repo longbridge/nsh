@@ -2797,8 +2797,9 @@ test("a part of a Rust app's own UI set made by name loads its side module, then
   assert.deepEqual(announced, [gate]);
 });
 
-test("a part whose load failed is loaded again once the page is back online and shown", async () => {
-  const gate = "nsh_ui_set_app_ui__Editor";
+for (const [waits, name] of [["a part", "ui_set:app_ui__Editor"], ["what reads HTML", "feature:markup"]]) {
+test(`${waits} whose load failed is loaded again once the page is back online and shown`, async () => {
+  const gate = `nsh_${name.replace(":", "_")}`;
   const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
   let fail = true;
   const loads = [];
@@ -2827,8 +2828,8 @@ test("a part whose load failed is loaded again once the page is back online and 
   const settled = () => new Promise((r) => setTimeout(r, 0));
   try {
     player.watchPartRetries();
-    // The component made by name asked once; nothing asks again by itself.
-    await player.loadData("ui_set:app_ui__Editor");
+    // The engine asked once; nothing asks again by itself.
+    await player.loadData(name);
     assert.deepEqual(loads, [gate]);
     assert.deepEqual(after, []);
     // Shown again while offline: not yet.
@@ -2850,7 +2851,7 @@ test("a part whose load failed is loaded again once the page is back online and 
     on.get("online")();
     await settled();
     assert.deepEqual(loads, [gate, gate, gate]);
-    // The engine makes the components still waiting for it.
+    // The engine serves what still waits for it.
     assert.deepEqual(after, [gate]);
     // Loaded: nothing is asked for again.
     on.get("online")();
@@ -2864,6 +2865,7 @@ test("a part whose load failed is loaded again once the page is back online and 
     console.warn = saved.warn;
   }
 });
+}
 
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();

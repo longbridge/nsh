@@ -455,9 +455,11 @@ module, which has everything.
 html5ever and `regex` read what most texts do without: HTML (the `html` prop, tags in Markdown) and the `pattern`s of
 extensions. `text_view/markup.rs` is the one way to them. On the web it calls them through a slot that the gate
 `nsh_feature_markup` fills (`markup::install`), and `nsh package` keeps the gate in a side module unless the app's code
-parses itself. A view that meets such a text before the gate ran calls `runtime_data::load("feature:markup")` and shows
-the text with its HTML as text (as `html: false` does) and its patterns unmatched, or nothing for the `html` prop, and
-reads it again once the module is there (`markup::read`). What it read meanwhile stays out of the document cache.
+parses itself. A view that meets such a text before the gate ran calls `runtime_data::load("feature:markup")` and reads
+the text again once the module is there (`markup::Later`). Until then HTML in Markdown is text (as with `html: false`),
+patterns match nothing, and the `html` prop shows its words alone, a paragraph for each block (`markup::words`). What it
+read meanwhile stays out of the document cache. A view asks once: when the module cannot be loaded, the page asks for it
+again when it is back online or shown, as for a part (`Player.retryParts`).
 
 `Parser::markdown`, `Parser::html`, `MarkdownStream::new` and `TextView::parse` answer at once, so they run
 `markup::install` themselves: a Rust app that calls one links the readers where it does. TSX calls `TextView.parse` and

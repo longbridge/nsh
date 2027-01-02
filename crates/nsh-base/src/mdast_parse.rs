@@ -18,11 +18,25 @@ pub(crate) fn is_punctuation(c: char) -> bool {
         | '\u{3041}'..='\u{3096}'
         | '\u{30A1}'..='\u{30FA}'
         | '\u{AC00}'..='\u{D7A3}' => false,
-        _ => matches!(
-            c.general_category_group(),
-            GeneralCategoryGroup::Punctuation | GeneralCategoryGroup::Symbol
-        ),
+        // The usual marks beside CJK text, and all letters and digits (of which
+        // some in a circle or a square are symbols), without the lookup.
+        '\u{2010}'..='\u{2027}'
+        | '\u{3001}'..='\u{3003}'
+        | '\u{3008}'..='\u{3020}'
+        | '\u{FF01}'..='\u{FF0F}'
+        | '\u{FF1A}'..='\u{FF20}'
+        | '\u{FF3B}'..='\u{FF40}'
+        | '\u{FF5B}'..='\u{FF65}' => true,
+        '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}' => has_mark_category(c),
+        _ => !c.is_alphanumeric() && has_mark_category(c),
     }
+}
+
+fn has_mark_category(c: char) -> bool {
+    matches!(
+        c.general_category_group(),
+        GeneralCategoryGroup::Punctuation | GeneralCategoryGroup::Symbol
+    )
 }
 
 /// Whether the text after an `&` starts a CommonMark character reference.

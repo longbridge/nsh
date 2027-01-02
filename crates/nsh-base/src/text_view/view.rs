@@ -625,7 +625,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             );
         }
     });
-    let markup_loaded = markup::loaded();
+    let markup_later = markup::Later::new();
     let document = computed(move || {
         let options = props.options.get();
         let extensions = props.extensions.get();
@@ -637,7 +637,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         };
         if let Some(markdown) = props.markdown.get() {
             let parse = || {
-                let (parsed, whole) = markup::read(options, markup_loaded, |options| {
+                let (parsed, whole) = markup::read(options, markup_later.as_ref(), |options| {
                     read.borrow_mut().parse(&parser(options), &markdown)
                 });
                 if !whole {
@@ -680,7 +680,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         read.borrow_mut().clear();
         if let Some(html) = props.html.get() {
             let read = |options| Document::new(markup::blocks(&parser(options), &html));
-            markup::read(options, markup_loaded, read).0.into()
+            markup::read(options, markup_later.as_ref(), read).0.into()
         } else {
             props.document.get().unwrap_or_default().into()
         }
