@@ -17,6 +17,10 @@
 use super::{Core, Key, Kind, NO_KEY, dirty, pointer_bit};
 use crate::{AccessibilityRole as Role, platform::Os, text::TextEngine};
 
+/// How many children from the end a view that gets an item still counts as
+/// one being added to (a footer may come after it).
+const NEAR_END: usize = 8;
+
 impl<M: TextEngine> Core<M> {
     fn role(&self, key: Key) -> Role {
         let props = self.nodes[key as usize].props.as_deref();
@@ -77,7 +81,11 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             let children = &self.nodes[parent as usize].children;
-            if last && before.is_none() {
+            // Far from the end, the list counts again from its first item:
+            // rows that get their items in one round would each look past all
+            // the rows after them.
+            let near_end = || children.iter().rev().take(NEAR_END).any(|&c| c == at);
+            if last && before.is_none() && near_end() {
                 let earlier = children.iter().rev().skip_while(|&&c| c != at);
                 before = earlier
                     .filter(|&&c| c != at && self.counts(parent, c))

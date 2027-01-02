@@ -615,6 +615,7 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
+        let listed = node.pointer_bits & pointer_bit::IN_LIST != 0;
         if old_parent == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
@@ -662,7 +663,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.invalidate_column(parent);
         }
-        self.list_item_joined(child, !IN_REORDER_BATCH && before.is_none());
+        if listed {
+            self.list_item_joined(child, !IN_REORDER_BATCH && before.is_none());
+        }
         if !is_tail_append
             && self.nodes[parent as usize]
                 .positional
@@ -968,9 +971,13 @@ impl<M: TextEngine> Core<M> {
             };
             self.adjust_reclaim_ancestors(parent, -u, -n);
         }
-        let was_inline = self.nodes[key as usize].inline;
+        let node = &self.nodes[key as usize];
+        let was_inline = node.inline;
+        let listed = node.pointer_bits & pointer_bit::IN_LIST != 0;
         self.group_readers_linked(key, false);
-        self.list_item_changed(key);
+        if listed {
+            self.list_item_changed(key);
+        }
         if !self.window_schemes.is_empty() {
             self.taking_out(key);
         }

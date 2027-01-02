@@ -261,6 +261,29 @@ fn place_of(c: &Core<FakeEngine>, test_id: &str) -> Option<u32> {
 }
 
 #[test]
+fn rows_that_get_their_items_later_are_counted_in_order() {
+    let mut c = core();
+    roles(&mut c, &[(10, ROOT_ID, LIST)]);
+    let rows: [NodeId; 30] = std::array::from_fn(|i| 20 + i as NodeId);
+    let items = rows.map(|row| row + 100);
+    roles(&mut c, &rows.map(|row| (row, 10, VIEW)));
+    c.commit();
+    // The last ones first, then the rest in one round.
+    for i in (20..30).rev() {
+        roles(&mut c, &[(items[i], rows[i], ITEM)]);
+        c.commit();
+    }
+    assert_eq!(places(&c, [10, items[20], items[29]]), [10, 1, 10]);
+    for i in 0..20 {
+        roles(&mut c, &[(items[i], rows[i], ITEM)]);
+    }
+    c.commit();
+    let want: [u32; 30] = std::array::from_fn(|i| i as u32 + 1);
+    assert_eq!(places(&c, items), want);
+    assert_eq!(place(&c, 10), 30);
+}
+
+#[test]
 fn rows_not_rendered_yet_count_as_items() {
     let mut c = core();
     c.mount_root(&Root::of::<LongList>());
