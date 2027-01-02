@@ -5663,6 +5663,34 @@ fn a_parent_viewport_list_in_a_row_crossing_the_top_anchors_its_own_changes() {
     }
 }
 
+/// The rows of a list in its parent's viewport measure taller than estimated:
+/// the view around it scrolls that much farther only once they are in its
+/// layout, and the list goes on to its target then.
+#[test]
+fn a_list_in_a_page_reaches_its_target_as_the_page_grows() {
+    let to_last_row = Command::ScrollToIndex {
+        index: 2,
+        animated: false,
+        view_position: crate::geometry::Percentage(0.0),
+        view_offset: px(0.0),
+    };
+    // The page ends 10 points below the list.
+    for (command, offset) in [
+        (to_last_row, 210.0),
+        (Command::ScrollToEnd { animated: false }, 200.0),
+    ] {
+        let mut c = core();
+        page(&mut c, 0.0, &[3]);
+        c.apply(Op::Command { id: 4, command }).unwrap();
+        // With rows of 50 all of it shows.
+        assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 0.0)]);
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 200.0);
+        let batch = c.commit().unwrap();
+        assert_eq!(page_scrolls(&batch), [(false, offset)]);
+    }
+}
+
 /// A zoomable scroll view's first `zoomScale` goes out after its behavior
 /// (its zoom limits) in the same batch: the platforms make it zoomable from
 /// the behavior and drop a zoom to a view that does not zoom. A view first

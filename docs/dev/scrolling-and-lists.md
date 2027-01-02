@@ -334,7 +334,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   else the root view it is in. The window, `onLoadMore`, viewability and pins run unchanged in list coordinates.
   Anchoring is a browser's: the view moves only for rows measured or spliced wholly above its viewport's top while
   the list's start is scrolled past; `scrollToIndex`, `scrollToEnd` and `initialScrollIndex` scroll the view,
-  clamped to its content. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
+  clamped to its content as laid out last; a target cut off there stays pinned until the list's measured length is in
+  that layout. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
   `refreshing`, `refreshIndicator`, `pullValue`, paging and snapping, `contentInset`, `scrollbar`, `scrollable`,
   `keyboardDismissMode`) and what needs a scroll view of the list's own (`inverted`,
   `maintainVisibleContentPosition`) are ignored there, each warned of once. Sticky rows stick to the view's viewport,
