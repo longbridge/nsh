@@ -60,6 +60,15 @@ fn Page() -> impl IntoElement {
         ))
         .child(when(move || shown.get() > TOOLTIP, part))
         .child(when(move || shown.get() == CARD_MENU, part))
+        .child(
+            nsh_base::input()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(300.0))
+                .h(px(30.0))
+                .on_press(|| SHOWN.store(MENU, Ordering::SeqCst)),
+        )
 }
 
 /// Runs the app until `done`, for at most five seconds.
@@ -84,6 +93,13 @@ fn until(app: &NSApplication, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Lets AppKit finish with the windows. It may order them once more shortly
+/// after one got the keyboard, over one that a menu brought forward meanwhile.
+fn settle(app: &NSApplication) {
+    let settled = Instant::now() + Duration::from_millis(200);
+    until(app, || Instant::now() >= settled);
+}
+
 /// A transparent window at `x`.
 fn make_window(mtm: MainThreadMarker, x: f64) -> Retained<NSWindow> {
     // SAFETY: created on the main thread and retained until it closes.
@@ -105,11 +121,22 @@ fn make_window(mtm: MainThreadMarker, x: f64) -> Retained<NSWindow> {
 
 /// Presses and releases a button of the mouse in `window`.
 fn press(app: &NSApplication, window: &NSWindow, kinds: [NSEventType; 2]) {
+    press_at(app, window, kinds, 20.0, NSEventModifierFlags::empty());
+}
+
+/// [`press`] at `y`, up from the window's bottom, with `flags` held.
+fn press_at(
+    app: &NSApplication,
+    window: &NSWindow,
+    kinds: [NSEventType; 2],
+    y: f64,
+    flags: NSEventModifierFlags,
+) {
     for kind in kinds {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             kind,
-            NSPoint::new(150.0, 20.0),
-            NSEventModifierFlags::empty(),
+            NSPoint::new(150.0, y),
+            flags,
             NSProcessInfo::processInfo().systemUptime(),
             window.windowNumber(),
             None,
@@ -160,6 +187,7 @@ pub(super) fn run() {
         );
         return close();
     }
+    settle(&app);
 
     let first = || {
         // SAFETY: `orderedWindows` returns the app's windows, front to back.
@@ -181,6 +209,7 @@ pub(super) fn run() {
     let hide = || {
         SHOWN.store(0, Ordering::SeqCst);
         assert!(until(&app, || !has_panel()), "the panel stayed");
+        settle(&app);
     };
 
     for (name, what) in [("a tooltip", TOOLTIP), ("a hover card", CARD)] {
@@ -202,6 +231,28 @@ pub(super) fn run() {
     assert_eq!(first(), Some(behind.clone()), "the menu is behind a window");
     hide();
 
+    // An input is AppKit's view and keeps its events from the root view. With
+    // Command its press leaves the keyboard and the windows where they are.
+    front.orderFront(None);
+    press_at(
+        &app,
+        &behind,
+        [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp],
+        surface.view().frame().size.height - 15.0,
+        NSEventModifierFlags::Command,
+    );
+    assert!(
+        until(&app, has_panel),
+        "the press in the input opened nothing"
+    );
+    assert!(front.isKeyWindow(), "the press moved the keyboard");
+    assert_eq!(
+        first(),
+        Some(behind.clone()),
+        "the list an input opened is behind a window"
+    );
+    hide();
+
     // A press opens a window over the one it is in.
     press(
         &app,
@@ -213,6 +264,7 @@ pub(super) fn run() {
         "the press gave no keyboard"
     );
     front.makeKeyAndOrderFront(None);
+    settle(&app);
     show(CARD);
     assert_eq!(
         first(),

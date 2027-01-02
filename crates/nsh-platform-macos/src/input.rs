@@ -4715,6 +4715,7 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             surface.input.hosted_last.set(Some(MouseMark::of(raw)));
             let tracks_left = !e.modifierFlags().contains(NSEventModifierFlags::Control);
             surface.input.hosted_left_down.set(tracks_left);
+            crate::popup::note_press(root.ns());
             enter(surface, window_root);
             surface.measure(false, || event(surface, e));
         }
@@ -4788,6 +4789,7 @@ fn hosted_button(
             return;
         }
         input.hosted_buttons.set(others | bit);
+        crate::popup::note_press(root.ns());
         p
     } else {
         if input.hosted_buttons.replace(others) == others {
@@ -4879,6 +4881,7 @@ pub(crate) fn hosted_press_began(surface: &Rc<Surface>, view: &NshView, down: &N
     surface.input.hosted_last.set(Some(MouseMark::of(down)));
     let tracks_left = !down.modifierFlags().contains(NSEventModifierFlags::Control);
     surface.input.hosted_left_down.set(tracks_left);
+    crate::popup::note_press(view.ns());
     enter(surface, window_root);
     surface.measure(false, || event(surface, down));
 }
