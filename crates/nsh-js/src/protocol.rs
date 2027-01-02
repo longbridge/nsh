@@ -1608,7 +1608,13 @@ fn put(
     match unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } {
         qjs::JS_TAG_BOOL => out.bool(js::to_bool(cx, value)),
         qjs::JS_TAG_INT | qjs::JS_TAG_FLOAT64 => out.number(thrown(js::to_number(cx, value))?),
-        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => out.string(text(cx, value)?.utf8()?),
+        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
+            let value = text(cx, value)?;
+            match value.utf8() {
+                Ok(text) => out.string(text),
+                Err(_) => out.string(&js::from_wtf8(value.bytes())),
+            }
+        }
         // SAFETY: a class check of a live object.
         qjs::JS_TAG_OBJECT if unsafe { qjs::JS_IsArray(value) } => {
             let len = crate::dom::take_len(cx, value, &mut { u32::MAX });
@@ -1656,7 +1662,6 @@ fn put(
                 let key = text(cx, key.raw())?;
                 match key.utf8() {
                     Ok(key) => out.key(key),
-                    // ([`json`] has such a key as it is, which is no UTF-8.)
                     Err(_) => out.key(&js::from_wtf8(key.bytes())),
                 }
                 put(ctx, item, depth + 1, entries, out)?;

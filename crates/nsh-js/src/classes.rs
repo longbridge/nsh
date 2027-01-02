@@ -3414,7 +3414,7 @@ pub(crate) mod tests {
                     JSON.parse('{ "__proto__": { "a": [[], {}] }, "": 1, "0": 2, "\u00fc": 3 }')];
                 show(attempt(() => Orders.echo(kinds)));
                 show(attempt(() => Orders.echo(Object.fromEntries(kinds.map((kind, i) => [i, kind])))));
-                for (const value of ["half \ud83d", { get a() { throw new RangeError("getter"); } }, deep])
+                for (const value of [["half \ud83d", { "\ud83d": "\ude00\0" }], { get a() { throw new RangeError("getter"); } }, deep])
                     show(attempt(() => Orders.echo(value)));
                 show(attempt(() => Orders.echo(Array(2000000))));
                 // What is thrown: of its class, with its fields, and what a
