@@ -161,13 +161,24 @@ fn is_too_large(bounds: Rect, ts: Transform, clamp: Clamp, moved: f32) -> bool {
 
 /// The largest coordinate in a box of these sides, either way.
 fn reach(left: f32, top: f32, right: f32, bottom: f32) -> f32 {
-    right.max(-left).max(bottom.max(-top))
+    larger(larger(right, -left), larger(bottom, -top))
+}
+
+/// `a.max(b)`, which is one instruction on arm64 but several on x86-64, where this is one.
+/// There it is `b` if either is no number.
+#[inline(always)]
+fn larger(a: f32, b: f32) -> f32 {
+    if cfg!(target_arch = "x86_64") {
+        if a > b { a } else { b }
+    } else {
+        a.max(b)
+    }
 }
 
 /// How far from the origin the points of a shape may be for it to be far from
 /// too large in `ts` wherever they are, as nearly every shape is.
 fn small_reach(ts: &Transform) -> f32 {
-    let scale = (ts.sx.abs() + ts.kx.abs()).max(ts.ky.abs() + ts.sy.abs());
+    let scale = larger(ts.sx.abs() + ts.kx.abs(), ts.ky.abs() + ts.sy.abs());
     (1 << 26) as f32 / scale
 }
 
@@ -228,7 +239,7 @@ struct Walk {
 impl Walk {
     /// Notes where `ts` places a group.
     fn place(&mut self, ts: &Transform) {
-        self.moved = self.moved.max(ts.tx.abs()).max(ts.ty.abs());
+        self.moved = larger(ts.ty.abs(), larger(ts.tx.abs(), self.moved));
     }
 
     /// Counts work as slow as visiting `nodes` nodes.
@@ -287,7 +298,7 @@ impl Walk {
             return Some(0.0);
         };
         // resvg fills the box of its pixels with it.
-        let is_small = w.max(h) < small;
+        let is_small = larger(w, h) < small;
         if !is_small
             && image.is_visible()
             && Rect::from_xywh(0.0, 0.0, w, h)
