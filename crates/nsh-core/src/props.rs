@@ -93,8 +93,12 @@ pub enum AccessibilityRole {
     Timer,
     /// A toolbar.
     Toolbar,
-    /// A list.
+    /// A list of items (`listitem`s).
     List,
+    /// An item of the nearest list (`role="list"`) around it, with the item's
+    /// content in it. Screen readers say its place among the list's items.
+    #[prop(rename = "listitem")]
+    ListItem,
     /// A grid.
     Grid,
     /// A table: rows of cells under column headers.
@@ -334,7 +338,8 @@ pub struct Accessibility {
     /// `accessibilityActions`.
     pub actions: Vec<AccessibilityActionDef>,
     /// `accessibilityLevel`: the level of a heading (1 the top), the depth
-    /// of a tree item (1 at the top); `None` has none.
+    /// of a tree item or a list item (1 at the top), there in place of the
+    /// depth that the lists around it give; `None` has none.
     pub level: Option<u32>,
     /// `accessibilityActiveDescendant`: the view (its native id) that is
     /// the active one inside this focused view, which keeps the keyboard
@@ -358,12 +363,34 @@ pub struct Accessibility {
     /// web): `"horizontal"` or `"vertical"`, for a tab list or toolbar laid
     /// out along that axis; `None` has none.
     pub orientation: Option<crate::geometry::Axis>,
+    /// Of an item ([`AccessibilityRole::ListItem`]), its place among the
+    /// items of its list, from 1; of a list, how many items it has. Worked
+    /// out by the core, and 0 where there is nothing to say: an item in no
+    /// list, or in a virtualized one, whose views are not all of its rows,
+    /// and any on the web, where the browser counts.
+    pub list_place: u32,
 }
 
 impl Accessibility {
     /// True if nothing is set.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The place of an item in its list, from 1, and how many items the list
+    /// has, as ARIA's `aria-posinset` and `aria-setsize`; `None` when there is
+    /// nothing to say. `around` has the role and the
+    /// [`list_place`](Self::list_place) of each view around the item, the
+    /// nearest first.
+    pub fn set_position(
+        &self,
+        mut around: impl Iterator<Item = (AccessibilityRole, u32)>,
+    ) -> Option<(u32, u32)> {
+        if self.role != AccessibilityRole::ListItem || self.list_place == 0 {
+            return None;
+        }
+        let (_, items) = around.find(|(role, _)| *role == AccessibilityRole::List)?;
+        Some((self.list_place, items))
     }
 
     /// What a platform with one place for everything read after the name
@@ -448,7 +475,9 @@ pub enum AccessibilityProp {
     Actions(Vec<AccessibilityActionDef>),
     /// `accessibilityLevel`: the level of a heading (`role="header"`, 1
     /// the top) or the depth of a tree item (`role="treeitem"`, 1 at the
-    /// top); others than whole numbers from 1 are none.
+    /// top) or of a list item (`role="listitem"`), there in place of the
+    /// depth that the lists around it give; others than whole numbers from 1
+    /// are none.
     #[prop(js = "accessibilityLevel", with = crate::js::host_values::accessibility_level, reset = AccessibilityProp::Level(None), ts = "number")]
     Level(Option<u32>),
     /// `accessibilityActiveDescendant`: the element that is the active one

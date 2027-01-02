@@ -2444,6 +2444,7 @@ impl<M: TextEngine> Core<M> {
                 let props = node.props.get_or_insert_default();
                 let a = &mut props.accessibility;
                 let before = classes::accessibility_states(&a.state);
+                let (role, hidden) = (a.role, a.hidden);
                 let changed = match prop {
                     AccessibilityProp::Accessible(v) => put(&mut a.accessible, v),
                     AccessibilityProp::Label(v) => put(&mut a.label, v),
@@ -2478,6 +2479,13 @@ impl<M: TextEngine> Core<M> {
                 };
                 let states = classes::accessibility_states(&a.state);
                 let states_changed = states != before;
+                let (new_role, new_hidden) = (a.role, a.hidden);
+                if role != new_role {
+                    self.list_role_changed(key, role, new_role);
+                }
+                if hidden != new_hidden {
+                    self.list_item_changed(key);
+                }
                 if changed {
                     flags |= if label_only {
                         dirty::LABEL

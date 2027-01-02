@@ -1201,6 +1201,9 @@ struct Cx {
     /// Inside a checked task item's content: its muted, struck-through
     /// style is inherited, so the items nested in it reset it.
     in_done: std::cell::Cell<bool>,
+    /// The paragraph made next is the item it is in, for a screen reader
+    /// ([`Self::list_item`]).
+    text_is_item: std::cell::Cell<bool>,
     /// Which task item of the document the next one made is (a copy keeps
     /// its place, for content made later).
     task: std::cell::Cell<u32>,
@@ -1250,6 +1253,7 @@ impl Cx {
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
             in_done: std::cell::Cell::new(false),
+            text_is_item: std::cell::Cell::new(false),
             task: std::cell::Cell::new(0),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
@@ -1409,9 +1413,9 @@ impl Cx {
 
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
-        let el = text("")
-            .when(self.selectable, |t| t.select_text())
-            .children(self.inlines(content, key));
+        let el = self
+            .span(content, key)
+            .when(self.selectable, |t| t.select_text());
         let el = self.holding_matches(el, content);
         self.caret_after(el, tail)
     }
@@ -1536,7 +1540,10 @@ impl Cx {
                     .into_element(),
                 None => self
                     .part(
-                        aligned(self.paragraph(content, key, tail), *align),
+                        aligned(self.paragraph(content, key, tail), *align)
+                            .when(self.text_is_item.take(), |t| {
+                                t.role(AccessibilityRole::ListItem)
+                            }),
                         Part::Paragraph,
                     )
                     .into_element(),
@@ -1763,7 +1770,11 @@ impl Cx {
         } else {
             Part::UnorderedList
         };
-        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
+        let column = view()
+            .flex_col()
+            .gap(px(ITEM_GAP))
+            .when(!is_terminal(), |v| v.role(AccessibilityRole::List));
+        self.parts(column, &[Part::List, kind])
     }
 
     fn list_rows(
@@ -1811,6 +1822,7 @@ impl Cx {
         tail: bool,
     ) -> View {
         let terminal = is_terminal();
+        let task = item.checked.is_some();
         // A press on a task's box reports it; the item's first line
         // names the box to an assistive technology.
         let press = item.checked.map(|checked| {
@@ -1889,16 +1901,18 @@ impl Cx {
                 if checked {
                     parts.push(Part::TaskMarkerChecked);
                 }
-                // A box centered on the first line.
-                let marker = self
-                    .chrome(view())
-                    .flex_none()
-                    .size(px(TASK_BOX))
-                    .mt(px((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
-                    .rounded(px(4.0))
-                    .border(px(1.5))
-                    .items_center()
-                    .justify_center()
+                let marker = if checked {
+                    Marker::Checked.on(view()).child(
+                        text("✓")
+                            .text_size(px(11.0))
+                            .line_height(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().primary_foreground),
+                    )
+                } else {
+                    Marker::Unchecked.on(view())
+                };
+                let marker = marker
                     .role(AccessibilityRole::Checkbox)
                     .accessibility_state(AccessibilityState {
                         checked: Some(if checked {
@@ -1908,55 +1922,22 @@ impl Cx {
                         }),
                         ..AccessibilityState::default()
                     });
-                let marker = if checked {
-                    marker
-                        .bg(move || theme().primary)
-                        .border_color(move || theme().primary)
-                        .child(
-                            text("✓")
-                                .text_size(px(11.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().primary_foreground),
-                        )
-                } else {
-                    marker.border_color(move || theme().muted_foreground)
-                };
                 self.parts(pressable(marker, press), &parts).into_element()
             }
             None => {
                 let marker = if ordered {
-                    format!("{}.", start as usize + i)
+                    let number = text(format!("{}.", start as usize + i));
+                    let indent = list_indent(ordered, start, i + 1);
+                    Marker::Number
+                        .on(number)
+                        .when(indent > MARKER_BOX, |t| t.w(px(indent)))
                 } else {
-                    bullet(depth).to_owned()
+                    Marker::Bullet.on(text(bullet(depth)))
                 };
-                // In the indent before the content, its end against
-                // it, as a browser places CSS `::marker`: wider numbers
-                // reach further into the indent and the content stays in
-                // line, on the right in a right-to-left layout. Kept
-                // out of text selection and pointer hit-testing so drags
-                // across the indent or past an item's end never capture
-                // the marker.
-                let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
-                let marker = self
-                    .chrome(text(marker))
-                    .map(|marker| {
-                        if holds_line {
-                            marker.self_end()
-                        } else {
-                            marker.absolute().top(px(0.0))
-                        }
-                    })
-                    .end(relative(1.0))
-                    .w(px(marker_box))
-                    .pe(px(MARKER_GAP))
-                    .text_end()
-                    .pointer_events(PointerEvents::None)
-                    .text_color(move || theme().muted_foreground);
+                let marker = marker.when(holds_line, |t| t.relative().self_end());
                 self.part(marker, Part::ListMarker).into_element()
             }
         };
-        let task = item.checked.is_some();
         let done = item.checked == Some(true);
         let content = view()
             .flex_col()
@@ -1967,10 +1948,27 @@ impl Cx {
                     .line_through()
                     .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
             });
+        // On Android a row with a role is one more native view, so there an
+        // item is the text it starts with.
+        let text_is_item = !terminal
+            && self.rows.os == Os::Android
+            && matches!(
+                item.children.first(),
+                Some(Block::Paragraph { content, .. }) if lone_image(content).is_none()
+            );
         // A checked item's style is its own: an item nested in one,
         // its marker included, takes the document's again.
         let row = view()
             .flex_row()
+            .when(!terminal && !text_is_item, |v| {
+                v.role(AccessibilityRole::ListItem)
+            })
+            // With nothing to reach in it, it is read whole: its marker and
+            // its text.
+            .when(
+                !terminal && !text_is_item && !task && is_plain_item(item),
+                |v| v.accessible(true),
+            )
             .when(self.in_done.get(), |v| {
                 v.text_color(move || theme().foreground).no_underline()
             })
@@ -1999,6 +1997,7 @@ impl Cx {
         // item's text and its nested lists, as it reads.
         let content = content.child(inside).child(caret_line);
         let in_done = self.in_done.replace(done);
+        self.text_is_item.set(text_is_item);
         let content = self.blocks(content, &item.children, key, tail);
         self.in_done.set(in_done);
         self.part(row, Part::ListItem)
@@ -2040,12 +2039,9 @@ impl Cx {
         column = column.children(self.list_rows(shape, items, &key, false, 0..1));
         for from in (1..count - 1).step_by(RUN) {
             let end = (from + RUN).min(count - 1);
-            let plain = items[from..end].iter().all(|item| {
-                let [Block::Paragraph { content, .. }] = &item.children[..] else {
-                    return false;
-                };
-                item.checked.is_none() && copyable_inlines(content)
-            });
+            let plain = items[from..end]
+                .iter()
+                .all(|item| item.checked.is_none() && is_plain_item(item));
             if !plain {
                 column = column.children(self.list_rows(shape, items, &key, false, from..end));
                 continue;
@@ -2113,9 +2109,8 @@ impl Cx {
                     } else {
                         String::new()
                     };
-                    text("")
-                        .when(!marker.is_empty(), |t| t.child(text(marker)))
-                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                    cx.span_after(marker, content, &format!("{key}.{}.0", from + i))
+                        .role(AccessibilityRole::ListItem)
                         .when(cx.selectable, |t| t.select_text())
                 });
                 vec![
@@ -3031,17 +3026,23 @@ impl Cx {
             .into_element()
     }
 
-    /// The spans of `content`.
-    fn inlines(&self, content: &[Inline], key: &str) -> Vec<AnyElement> {
-        content
-            .iter()
-            .enumerate()
-            .map(|(i, inline)| self.inline(inline, &format!("{key}.{i}")))
-            .collect()
+    /// A text of `content`.
+    fn span(&self, content: &[Inline], key: &str) -> Text {
+        self.span_after(String::new(), content, key)
     }
 
-    fn span(&self, content: &[Inline], key: &str) -> Text {
-        text("").children(self.inlines(content, key))
+    /// A text of `content` after `lead`. Plain text at its start is the
+    /// text's own, not an element in it: most paragraphs are nothing else.
+    fn span_after(&self, mut lead: String, content: &[Inline], key: &str) -> Text {
+        let rest = match content {
+            [Inline::Text { text }, ..] => {
+                lead.push_str(text);
+                1
+            }
+            _ => 0,
+        };
+        let inlines = content.iter().enumerate().skip(rest);
+        text(lead).children(inlines.map(|(i, inline)| self.inline(inline, &format!("{key}.{i}"))))
     }
 
     fn footnote_matches(&self) -> Matches {
@@ -3921,6 +3922,72 @@ fn blank_in_terminal(block: &Block) -> bool {
     matches!(block, Block::Rule)
 }
 
+/// What is before an item of a list, outside a terminal.
+#[derive(Clone, Copy)]
+enum Marker {
+    Bullet,
+    Number,
+    Unchecked,
+    Checked,
+}
+
+impl Marker {
+    /// `el` with the style of the marker, one that all of them share: each
+    /// would keep a copy of its own as long as it is shown.
+    fn on<E: Element>(self, mut el: E) -> E {
+        nsh_core::pooled_thread_local! {
+            static STYLES: [StyleRefinement; 4] =
+                [Marker::Bullet, Marker::Number, Marker::Unchecked, Marker::Checked]
+                    .map(Marker::style);
+        }
+        *el.style() = STYLES.with(|styles| styles[self as usize].clone());
+        el
+    }
+
+    fn style(self) -> StyleRefinement {
+        let style = StyleRefinement::default().select_none();
+        match self {
+            // In the indent before the content, its end against it, as a
+            // browser places CSS `::marker`: wider numbers reach further
+            // into the indent and the content stays in line, on the right in
+            // a right-to-left layout. Kept out of text selection and pointer
+            // hit-testing so drags across the indent or past an item's end
+            // never capture the marker. A bullet always fits in the indent:
+            // its box is no wider, so it stays inside the row, and the views
+            // around have no area outside their bounds to tell the platform.
+            Self::Bullet | Self::Number => style
+                .absolute()
+                .top(px(0.0))
+                .end(relative(1.0))
+                .w(px(match self {
+                    Self::Bullet => LIST_INDENT,
+                    _ => MARKER_BOX,
+                }))
+                .pe(px(MARKER_GAP))
+                .text_end()
+                .pointer_events(PointerEvents::None)
+                .text_color(move || theme().muted_foreground),
+            // A box centered on the first line.
+            Self::Unchecked | Self::Checked => {
+                let style = style
+                    .flex_none()
+                    .size(px(TASK_BOX))
+                    .mt(px((BODY_SIZE * BODY_LINE - TASK_BOX) / 2.0))
+                    .rounded(px(4.0))
+                    .border(px(1.5))
+                    .items_center()
+                    .justify_center();
+                match self {
+                    Self::Checked => style
+                        .bg(move || theme().primary)
+                        .border_color(move || theme().primary),
+                    _ => style.border_color(move || theme().muted_foreground),
+                }
+            }
+        }
+    }
+}
+
 /// A browser's list markers by depth: disc, circle, square.
 fn bullet(depth: u8) -> &'static str {
     match depth {
@@ -3949,7 +4016,7 @@ const LIST_INDENT: f32 = BODY_SIZE * 1.4;
 const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
 /// Gap between a list marker and its item's content.
 const MARKER_GAP: f32 = 6.0;
-/// Minimum width of the box a list marker is right-aligned in before content.
+/// Minimum width of the box a number is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
 
 #[derive(Clone, Copy)]
@@ -4233,6 +4300,11 @@ fn marked_span_part(node: &CustomNode) -> Option<Part> {
         .iter()
         .any(|part| matches!(part, Inline::SearchMatch { .. }))
         .then_some(part)
+}
+
+/// Whether an item holds one paragraph and nothing to reach in it.
+fn is_plain_item(item: &ListItem) -> bool {
+    matches!(&item.children[..], [Block::Paragraph { content, .. }] if copyable_inlines(content))
 }
 
 /// Inlines whose rendered copy is exactly their document text.

@@ -3414,7 +3414,7 @@ impl<M: TextEngine> Core<M> {
                     debug_assert_eq!(k, NO_KEY, "a released parent");
                     return top;
                 };
-                let bits = node.pointer_bits & !pointer_bit::AUTO_INSIDE;
+                let bits = node.pointer_bits & !(pointer_bit::AUTO_INSIDE | pointer_bit::IN_LIST);
                 if bits != 0 {
                     break (node, bits);
                 }

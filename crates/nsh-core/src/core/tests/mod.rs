@@ -4100,6 +4100,7 @@ mod part_class_tokens;
 /// of colors: a token, the appearance, a state) lays nothing out again;
 /// one that changes the layout style still does.
 mod layout_kept_by_restyle;
+mod list_places;
 
 /// Web view downloads: the core's state machine, the files it stages and
 /// publishes (the file work is a real thread here, never an inline stub),

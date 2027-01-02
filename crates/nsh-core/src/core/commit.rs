@@ -377,6 +377,9 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.sync_relations();
         }
+        if !self.lists_recount.is_empty() {
+            self.recount_lists();
+        }
         if std::mem::take(&mut self.smooth_stale) {
             self.sync_smooth_wheel();
         }

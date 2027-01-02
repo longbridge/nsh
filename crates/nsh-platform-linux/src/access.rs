@@ -261,6 +261,9 @@ struct Spec {
     checked: Option<Checked>,
     /// A heading's level, a tree item's depth (`accessibilityLevel`).
     level: Option<u32>,
+    /// An item's place in its list, or how many items a list has; 0 none
+    /// ([`Accessibility::list_place`]).
+    list_place: u32,
     /// Orientation of a tab list, toolbar, slider or splitter (`aria-orientation`).
     orientation: Option<nsh_core::geometry::Axis>,
     expanded: Option<bool>,
@@ -1229,6 +1232,7 @@ fn host_spec(spec: &Spec) -> Spec {
         range: None,
         checked: None,
         level: None,
+        list_place: 0,
         orientation: None,
         expanded: None,
         flags: spec.flags & FLAG_HIDDEN,
@@ -1346,6 +1350,26 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
                 reset.push(gtk::AccessibleProperty::Level)
             }
             None => {}
+        }
+    }
+    if old.map_or(0, |o| o.list_place) != new.list_place {
+        // Orca takes the size from the item or from what it is in.
+        let place = new.list_place.min(i32::MAX as u32) as i32;
+        let (relation, key) = if new.role == Gtk::ListItem {
+            (
+                accessible::Relation::PosInSet(place),
+                gtk::AccessibleRelation::PosInSet,
+            )
+        } else {
+            (
+                accessible::Relation::SetSize(place),
+                gtk::AccessibleRelation::SetSize,
+            )
+        };
+        if place > 0 {
+            view.update_relation(&[relation]);
+        } else {
+            view.reset_relation(key);
         }
     }
     let changed_flags = old.map_or(0, |o| o.flags) ^ new.flags;
@@ -1529,6 +1553,7 @@ fn spec_for(
             _ => a.state.checked,
         },
         level: a.level,
+        list_place: a.list_place,
         orientation: a.orientation,
         expanded: a.state.expanded,
         flags: (u8::from(a.state.disabled) * FLAG_DISABLED)
@@ -1586,6 +1611,7 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
         Role::Timer => Gtk::Timer,
         Role::Toolbar => Gtk::Toolbar,
         Role::List => Gtk::List,
+        Role::ListItem => Gtk::ListItem,
         Role::Grid => Gtk::Grid,
         Role::Table => Gtk::Table,
         Role::Row => Gtk::Row,
@@ -4238,6 +4264,7 @@ mod tests {
             (Role::Status, Gtk::Status),
             (Role::Progressbar, Gtk::ProgressBar),
             (Role::List, Gtk::List),
+            (Role::ListItem, Gtk::ListItem),
             (Role::Listbox, Gtk::ListBox),
             (Role::Option, Gtk::Option),
         ] {

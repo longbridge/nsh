@@ -486,6 +486,9 @@ impl<M: TextEngine> Core<M> {
         // Children taking its corners (inside its borders and padding)
         // take the new ones.
         self.mark_parent_corners(key);
+        if hid_before != hid_after {
+            self.list_item_changed(key);
+        }
         let mut flags = 0;
         if view_changed || (!self.nodes[key as usize].is_overlay() && hid_before != hid_after) {
             flags |= dirty::VIEW;

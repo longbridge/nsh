@@ -796,7 +796,7 @@ pub(super) fn with_host(mut attrs: Attrs, host: &[Prop]) -> Attrs {
                 attrs.rare_mut().hint = hint.clone().map(SharedString::from);
             }
             Prop::Accessibility(A::Accessible(accessible)) => {
-                attrs.rare_mut().accessible = *accessible;
+                attrs.accessible = *accessible;
             }
             prop => give_host(&mut attrs.props, prop.clone()),
         }

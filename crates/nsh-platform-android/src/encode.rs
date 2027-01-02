@@ -1829,6 +1829,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // description of its own beside the label).
     e.opt_string(a.help_text(None).as_deref());
     e.int(role_index(a.role));
+    e.int(a.list_place as i32);
     let s = a.state;
     let mut flags = 0;
     if s.disabled {
@@ -2048,6 +2049,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         TabPanel => 46,
         Status => 47,
         Splitter => 48,
+        ListItem => 49,
     }
 }
 
@@ -2562,6 +2564,15 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Splitter),
             role_index(AccessibilityRole::Status) + 1
+        );
+    }
+
+    /// An item of a list follows the roles `A11y.java` already names.
+    #[test]
+    fn a_list_item_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::ListItem),
+            role_index(AccessibilityRole::Splitter) + 1
         );
     }
 

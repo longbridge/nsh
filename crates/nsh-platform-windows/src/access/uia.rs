@@ -47,7 +47,7 @@ use windows::{
 };
 
 use super::{
-    Control, Exposed, Part, is_selected, part, table,
+    Control, Exposed, Part, is_selected, part, set_position, table,
     text_spans::{SpanId, SpanPart},
     toggled_as,
 };
@@ -726,11 +726,11 @@ fn diff_properties(old: &Exposed, new: &Exposed, mut emit: impl FnMut(UIA_PROPER
                     );
                 }
             }
-            Some(Control::TreeItem) => {
+            Some(Control::TreeItem | Control::Item) => {
                 emit(
                     UIA_LevelPropertyId,
-                    tree_level_var(old.level),
-                    tree_level_var(new.level),
+                    count_var(old.level),
+                    count_var(new.level),
                 );
             }
             _ => {}
@@ -827,9 +827,9 @@ fn heading_level_id(level: Option<u32>) -> i32 {
     HeadingLevel1.0 + level.unwrap_or(1).clamp(1, 9) as i32 - 1
 }
 
-fn tree_level_var(level: Option<u32>) -> Var {
-    match level {
-        Some(level) => Var::i32(level.min(i32::MAX as u32) as i32),
+fn count_var(count: Option<u32>) -> Var {
+    match count {
+        Some(count) => Var::i32(count.min(i32::MAX as u32) as i32),
         None => Var::empty(),
     }
 }
@@ -1587,8 +1587,14 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_HeadingLevelPropertyId if control == Control::Heading => {
                 Var::i32(heading_level_id(view.state().props.accessibility.level))
             }
-            UIA_LevelPropertyId if control == Control::TreeItem => {
-                tree_level_var(view.state().props.accessibility.level)
+            UIA_LevelPropertyId if matches!(control, Control::TreeItem | Control::Item) => {
+                count_var(view.state().props.accessibility.level)
+            }
+            UIA_PositionInSetPropertyId if control == Control::Item => {
+                count_var(set_position(view).map(|(place, _)| place))
+            }
+            UIA_SizeOfSetPropertyId if control == Control::Item => {
+                count_var(set_position(view).map(|(_, items)| items))
             }
             UIA_LandmarkTypePropertyId => match control {
                 Control::Navigation => Var::i32(UIA_NavigationLandmarkTypeId.0),
@@ -3351,7 +3357,7 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
         Control::TabList => UIA_TabControlTypeId,
         Control::ToolBar => UIA_ToolBarControlTypeId,
         Control::List => UIA_ListControlTypeId,
-        Control::ListItem => UIA_ListItemControlTypeId,
+        Control::ListItem | Control::Item => UIA_ListItemControlTypeId,
         Control::Pane | Control::Dialog | Control::AlertDialog | Control::TabPanel => {
             UIA_PaneControlTypeId
         }

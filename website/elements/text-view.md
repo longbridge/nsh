@@ -1100,7 +1100,9 @@ parts with [`TextViewParts`](#typed-part-styles).
 
 Screen readers read the document in order, text by text. `TextView` gives the structure its roles: headings are
 headers, links are links (their title is the hint), task markers are checkboxes with their checked state, a
-disclosure's summary is a button that says whether it is expanded, and images are read by their alt text.
+disclosure's summary is a button that says whether it is expanded, and images are read by their alt text. Lists are
+lists with items, except in a terminal: a screen reader says the place of an item, and reads one without links, tasks or
+lists in it as a whole, its marker included (on Android the marker is read on its own).
 Search matches are drawn only: no platform's text exposes a span's background to assistive technologies, so a find
 bar should say the count and the current match itself (an announcement, its label).
 

@@ -340,6 +340,7 @@ impl<M: TextEngine> Core<M> {
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
         let group_readers = self.group_readers_linked(new_key, true);
+        self.list_item_joined(new_key, false);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
@@ -655,6 +656,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.invalidate_column(parent);
         }
+        self.list_item_joined(child, !IN_REORDER_BATCH && before.is_none());
         if !is_tail_append
             && self.nodes[parent as usize]
                 .positional
@@ -960,6 +962,7 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        self.list_item_changed(key);
         if !self.window_schemes.is_empty() {
             self.taking_out(key);
         }

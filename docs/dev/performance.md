@@ -4,6 +4,54 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+`TextView` lists with the roles `list` and `listitem` (`nsh-base` `text_view/view.rs`, `nsh-core`
+`core/list_places.rs`, 2027-01-02, against `8dbb7f0cf`). A role is a prop: 488 bytes in a view and 488 in the batch
+that mounts it, for each item and list. Three things pay for them: plain text at the start of a paragraph is the
+text's own and not a span in it, all markers of a kind share one style, and a bullet's box is as wide as the indent,
+so a row has no overflow area to work out and mount. Text measured by `ApproxTextEngine`, run as Android, Linux
+x86-64, release without LTO, 16 codegen units, one pinned CPU, medians of 25 runs of each build by turns. The
+instructions are callgrind's, for 200 to 1,000 items where it does not say 5,000:
+
+| Case | Time, ms | `main` again | Instructions, millions | Peak allocated, MB | Mount items | Native views |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open, one list of 1,000 items | 26.7 → 25.0 | +0.0% | 158.7 → 146.2 | 9.4 → 9.3 | 4,341 → 5,344 | 1,068 → 1,069 |
+| The same, 5,000 items | 155.9 → 144.9 | +1.3% | 1,026 → 962.6 | 42.6 → 41.9 | 21,591 → 26,594 | 5,318 → 5,319 |
+| Open, 50 lists of 20 | 61.0 → 60.5 | −1.0% | 325.5 → 322.2 | 27.8 → 27.8 | 9,212 → 10,437 | 2,052 → 2,102 |
+| Open, 1,000 items with a link each | 129.6 → 131.8 | +0.8% | 185.0 → 184.3 | 57.4 → 57.3 | 9,012 → 10,015 | 2,002 → 2,003 |
+| Open, 1,000 items six levels deep | 63.2 → 60.4 | −1.9% | 93.6 → 91.6 | 25.7 → 25.7 | 9,012 → 13,347 | 2,002 → 2,836 |
+| Open, 1,000 tasks | 60.4 → 59.1 | +1.3% | 92.9 → 91.2 | 26.6 → 26.1 | 11,547 → 12,747 | 2,386 → 2,436 |
+| Open, 1,000 items of two paragraphs | 70.0 → 64.9 | −0.6% | 113.9 → 110.4 | 27.5 → 26.7 | 13,012 → 14,015 | 3,002 → 3,003 |
+| Open, 1,000 paragraphs, no list | 33.5 → 32.3 | +0.0% | 210.5 → 205.0 | 12.5 → 12.1 | 4,011 → 4,011 | 1,002 → 1,002 |
+| Open, one list, only the views near the viewport | 21.3 → 19.6 | +0.9% | 140.7 → 127.3 | 6.6 → 5.9 | 337 → 398 | 66 → 67 |
+| Open, six levels deep, only the views near the viewport | 47.7 → 46.0 | −0.4% | 85.7 → 84.4 | 14.0 → 13.8 | 650 → 951 | 118 → 167 |
+| 60 widths, one list of 1,000 | 141.3 → 135.6 | +0.2% | 249.6 → 246.2 | 9.4 → 8.6 | 128,130 → 128,130 | 1,069 → 1,070 |
+| 60 widths, 50 lists of 20 | 391.6 → 386.2 | +0.1% | 639.6 → 636.5 | 23.9 → 21.7 | 140,572 → 137,662 | 2,052 → 2,102 |
+| 60 widths, six levels deep | 509.5 → 498.4 | +0.0% | 768.2 → 756.8 | 21.9 → 19.3 | 165,144 → 186,227 | 2,002 → 2,836 |
+| Written 24 bytes at a time, one list of 400 | 146.9 → 145.3 | +0.1% | 275.4 → 271.8 | 10.0 → 9.5 | 4,879 → 5,534 | 802 → 803 |
+| The same, 20 lists of 20 | 118.9 → 119.2 | +0.7% | 220.7 → 217.9 | 12.2 → 11.9 | 5,542 → 6,843 | 822 → 842 |
+| The same, six levels deep | 183.8 → 177.1 | +0.3% | 354.8 → 344.0 | 7.8 → 7.3 | 5,143 → 7,760 | 802 → 1,136 |
+| The same, one list, with a caret | 163.6 → 163.2 | +0.4% | 303.0 → 302.2 | 10.2 → 9.8 | 5,719 → 6,374 | 804 → 805 |
+| The same, 400 paragraphs, no list | 77.9 → 74.3 | −0.3% | 154.5 → 152.1 | 4.4 → 4.2 | 2,548 → 2,548 | 402 → 402 |
+
+Both builds have loops aligned to 64 bytes and the `markdown` crate at `opt-level = 3`. Without that the loop of
+`EditMap::add_impl`, which looks at every earlier edit and takes 30% of the instructions of opening 5,000 items, ran
+13% faster or slower with the address it got.
+
+Run as iOS, the changes in time are between −9.9% and +1.5%, with fewer instructions in every case, between 23% fewer
+and 22% more mount items, and no view more. On Android the paragraph an item starts with has the role: on its row it
+was one more native view for each item. A nested list is one view more.
+
+The core counts the items (`list_places.rs`). One added at the end goes on from the one before it, also where the
+items are in views of their own, as on Android: counted from the first each time, 400 items written 24 bytes at a time
+took 2% more instructions than before. In an app's list of 1,000 rows, one commit took, without and with the roles,
+0.54 → 0.55 ms for a row at the end (10 → 11 mount items), 1.80 → 2.05 ms for one at the front (1,899 → 2,949), which
+gives all others another place, and 1.68 → 1.95 ms for the first one taken out (1,714 → 2,665).
+
+In a window on macOS (arm64, release, CPU time of the process, medians of nine runs by turns, 1,000 items, an earlier
+state of the change against `33f036fb5`): opening one list 55 → 54 ms and 37.2 → 34.9 MB at its peak, 40 window widths
+329 → 324 ms, writing it 1,148 → 1,138 ms. Six levels deep: 58 → 57, 373 → 373 and 1,129 → 1,127 ms. 1,000 paragraphs
+without a list: 32 → 33, 285 → 290 and 883 → 892 ms.
+
 In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
 release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
 of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows

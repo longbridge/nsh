@@ -28,6 +28,9 @@ mod input_confirm;
 #[path = "accessibility/leaf_frames.rs"]
 mod leaf_frames;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/list.rs"]
+mod list;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/other_thread.rs"]
 mod other_thread;
 #[cfg(target_os = "macos")]
@@ -54,6 +57,7 @@ fn main() {
     macos::run();
     heading_level::run();
     table::run();
+    list::run();
     input_confirm::run();
     actions::run();
     behind_dialog::run();

@@ -56,7 +56,8 @@ colored with the theme's tokens; the app restyles each part over it.
   `TextView`'s own; the website page links to the Text page for them rather than describing them again.
   Search matches in inline code or a keycap split the text inside its span, keeping the `code` or `keyboard` style.
 - **Each block is made with primitives** (`Cx::block`): a paragraph or heading is one `text` whose children are spans
-  (`Inline` → nested texts, inline images, slots), lists are rows of a marker text and a column, code blocks a column
+  (`Inline` → nested texts, inline images, slots; plain text it starts with is the text's own),
+  lists are rows of a marker text and a column, code blocks a column
   with floating actions and a horizontal `scroll`, tables one grid in a horizontal `scroll` (below), disclosures a
   pressable summary and an `If`. With `selectable`, every content text carries `userSelect: "text"` (`.select_text()`)
   and the root is a selectable view (`Element::selectable`), so one selection runs across the blocks, and inside a
@@ -437,7 +438,11 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
-`image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
+`image` with their alt text as the label. A list has role `list` (the part `list`) and its items `listitem`, also the
+texts a long list shows before its rows. An item of one plain paragraph is `accessible`, so its marker and its text are
+one element. On Android the paragraph an item starts with has the role instead of its row: a row with a role is one more
+native view, a text is one already. A terminal's lists have no roles. The texts are real texts, so screen readers read
+the document in order.
 
 ## Formulas on the web
 

@@ -214,7 +214,6 @@ impl<E: Event> AnyEvent for E {
 /// non-default write.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RareAttrs {
-    pub(crate) accessible: Option<bool>,
     pub(crate) fallback_image_button: Option<Arc<str>>,
     pub(crate) hint: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
@@ -275,8 +274,7 @@ pub(crate) struct RareAttrs {
 
 impl RareAttrs {
     pub(crate) fn is_empty(&self) -> bool {
-        self.accessible.is_none()
-            && self.fallback_image_button.is_none()
+        self.fallback_image_button.is_none()
             && self.hint.is_none()
             && self.description.is_none()
             && self.value.is_none()
@@ -310,6 +308,7 @@ impl RareAttrs {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct Attrs {
+    pub(crate) accessible: Option<bool>,
     pub(crate) disabled: bool,
     pub(crate) role: AccessibilityRole,
     pub(crate) state: AccessibilityState,
@@ -329,7 +328,8 @@ pub struct Attrs {
 
 impl PartialEq for Attrs {
     fn eq(&self, other: &Self) -> bool {
-        self.disabled == other.disabled
+        self.accessible == other.accessible
+            && self.disabled == other.disabled
             && self.role == other.role
             && self.state == other.state
             && self.pointer_events == other.pointer_events
@@ -443,13 +443,11 @@ impl Attrs {
         if self.disabled != old.disabled {
             out.push(Prop::Native(NativeProp::Disabled(self.disabled)));
         }
+        if self.accessible != old.accessible {
+            out.push(Prop::Accessibility(A::Accessible(self.accessible)));
+        }
         let empty = std::cell::OnceCell::new();
         let rare = (self.rare.is_some() || old.rare.is_some()).then(|| self.rare_pair(old, &empty));
-        if let Some((sr, or)) = rare
-            && sr.accessible != or.accessible
-        {
-            out.push(Prop::Accessibility(A::Accessible(sr.accessible)));
-        }
         if self.label != old.label {
             out.push(Prop::Accessibility(A::Label(
                 self.label.as_ref().map(SharedString::to_arc),
@@ -1761,9 +1759,8 @@ pub trait ParentElement: Element {
 pub trait Accessible: Element {
     /// Whether assistive technologies see it as one element.
     fn accessible(mut self, accessible: impl IntoReactive<bool>) -> Self {
-        self.node().bind_attr(accessible, |a, accessible| {
-            a.rare_mut().accessible = Some(accessible)
-        });
+        self.node()
+            .bind_attr(accessible, |a, accessible| a.accessible = Some(accessible));
         self
     }
 
@@ -1844,7 +1841,8 @@ pub trait Accessible: Element {
 
     /// Its level for screen readers (TS: `accessibilityLevel`): a
     /// heading's (1 the top; `gpui-base`'s `aria_level`), a tree item's
-    /// depth (1 at the top); 0 has none.
+    /// depth (1 at the top), or a list item's, there in place of the depth
+    /// that the lists around it give; 0 has none.
     fn accessibility_level(mut self, level: impl IntoReactive<u32>) -> Self {
         self.node().bind_attr(level, |a, level| {
             super::host::set_in(

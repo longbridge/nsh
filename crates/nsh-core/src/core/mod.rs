@@ -26,6 +26,7 @@ mod layout_scope;
 mod layout_tree;
 mod list;
 mod list_motion;
+mod list_places;
 mod lists;
 mod measure;
 use measure::PressTarget;
@@ -301,6 +302,10 @@ mod pointer_bit {
     /// or it is a dialog a popup opens in (scratch of
     /// `update_pointer_events`).
     pub(super) const AUTO_INSIDE: u8 = 32;
+    /// An item of a list (`role="listitem"`), or a view between one and its
+    /// list (`list_places.rs`). It says nothing of the pointer: this byte has
+    /// room for it, where a field of its own would make every node larger.
+    pub(super) const IN_LIST: u8 = 64;
 
     /// The bit of a value of its own.
     pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
@@ -2618,6 +2623,10 @@ pub struct Core<M: TextEngine> {
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: relations::Relators,
+    /// Views whose list, themselves or the nearest around them, counts its
+    /// items again, each with the last place in it that still stands
+    /// ([`Core::recount_lists`]).
+    lists_recount: Vec<(Key, u32)>,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,

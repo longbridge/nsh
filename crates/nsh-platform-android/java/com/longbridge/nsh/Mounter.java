@@ -2953,6 +2953,7 @@ final class Mounter {
         a.label = string(objects, b.getInt());
         a.hint = string(objects, b.getInt());
         a.role = b.getInt();
+        a.listPlace = b.getInt();
         a.state = b.getInt();
         a.hasValue = b.getInt() != 0;
         if (a.hasValue) {

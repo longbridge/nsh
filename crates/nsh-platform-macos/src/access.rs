@@ -678,6 +678,8 @@ enum Ax {
     TabList,
     Toolbar,
     List,
+    /// A list of items (ARIA's `listitem`), which VoiceOver counts.
+    ContentList,
     /// An option of a listbox.
     Option,
     Grid,
@@ -1738,6 +1740,24 @@ pub(crate) fn invalid(s: &ViewState) -> bool {
         .is_some_and(|spec| spec.invalid && spec.role != Ax::Generic && !spec.hidden)
 }
 
+/// The names of the attributes [`set_position`] answers: WebKit's and
+/// Chromium's for ARIA's `aria-posinset` and `aria-setsize`, which VoiceOver
+/// reads ("2 of 5"). Without them it counts the views in the list, and a
+/// scroll view makes only those near its viewport.
+pub(crate) const SET_ATTRIBUTES: [&str; 2] = ["AXARIAPosInSet", "AXARIASetSize"];
+
+/// The place of the item `view` in its list, from 1, and how many items the
+/// list has ([`Accessibility::list_place`]).
+pub(crate) fn set_position(view: &NshView) -> Option<(u32, u32)> {
+    let around = std::iter::successors(view.parent_view(), |v| v.parent_view());
+    let s = view.try_state()?;
+    s.props().accessibility.set_position(around.map_while(|v| {
+        let s = v.try_state()?;
+        let a = &s.props().accessibility;
+        Some((a.role, a.list_place))
+    }))
+}
+
 /// Whether `name` is one of the standard actions this backend performs
 /// itself: `activate` is `AXPress`, and `increment` / `decrement` are
 /// `AXIncrement` / `AXDecrement`. Other names are custom actions.
@@ -1977,6 +1997,12 @@ fn ax_role(role: Ax) -> (Option<Retained<NSString>>, Option<Retained<NSString>>)
             Ax::TabList => (constant(NSAccessibilityTabGroupRole), None),
             Ax::Toolbar => (constant(NSAccessibilityToolbarRole), None),
             Ax::List => (constant(NSAccessibilityListRole), None),
+            // WebKit's for `<ul>` and `<ol>`. Without the subrole VoiceOver
+            // passes over the list.
+            Ax::ContentList => (
+                constant(NSAccessibilityListRole),
+                constant(NSAccessibilityContentListSubrole),
+            ),
             // WebKit's and Chromium's role for ARIA's `option`: AppKit's
             // rows are a table's or an outline's (they need the table's
             // columns and row index), and its menu items a menu's; an option
@@ -2145,7 +2171,12 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
 
 /// [`role_for`], whatever the pressed state.
 fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
-    match a.role {
+    let role = match a.role {
+        // In no list, an item is the view it is without the role.
+        Role::ListItem if a.list_place == 0 => Role::None,
+        role => role,
+    };
+    match role {
         Role::None => match kind {
             ViewKind::Text => Ax::Text,
             ViewKind::Image if a.label.is_some() => Ax::Image,
@@ -2189,6 +2220,10 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Tablist => Ax::TabList,
         Role::Timer => Ax::Timer,
         Role::Toolbar => Ax::Toolbar,
+        // AppKit has no role for an item, which is a group in WebKit too.
+        Role::ListItem if kind == ViewKind::Text || a.accessible == Some(true) => Ax::Text,
+        Role::ListItem => Ax::Group,
+        Role::List if a.list_place > 0 => Ax::ContentList,
         // A listbox is a list, as WebKit and Chromium map ARIA's `listbox`.
         Role::List | Role::Listbox => Ax::List,
         Role::Option => Ax::Option,
