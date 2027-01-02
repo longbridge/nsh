@@ -633,6 +633,10 @@ pub struct AccessibilityNode {
     pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// The control requires input or a selection.
+    pub required: bool,
+    /// The control's value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
     /// It is a multi-line text field (an input's `multiline`); `false` for
@@ -1769,6 +1773,8 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
+                required: v.accessibility_state.required,
+                invalid: v.accessibility_state.invalid,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
@@ -5495,6 +5501,8 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
         .to_owned()
     });
     out.busy = n.busy;
+    out.required = n.required;
+    out.invalid = n.invalid;
     out.value = n.value;
     out.level = n.level;
     out.description = n.description;
