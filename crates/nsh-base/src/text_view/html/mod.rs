@@ -13,7 +13,7 @@
 
 use std::{collections::BTreeMap, mem, rc::Rc};
 
-use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+use html5ever::{LocalName, ParseOpts, local_name, parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use regex::Regex;
 
@@ -681,16 +681,15 @@ impl<'p> Reader<'p> {
     fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>) {
         let mut cells = Vec::new();
         let mut align = Vec::new();
-        for cell in children(node) {
-            if !matches!(element_name(&cell), Some("th" | "td")) {
+        for cell in node.children.borrow().iter() {
+            if !matches!(element_name(cell), Some("th" | "td")) {
                 continue;
             }
-            let span = attr(&cell, "colspan")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(1)
+            let span = read_attr(cell, &local_name!("colspan"), |s| s.trim().parse().ok())
+                .unwrap_or(1_usize)
                 .clamp(1, MAX_COLSPAN);
-            let a = element_align(&cell);
-            let mut c = TableCell::new(self.inline_content(&cell, depth));
+            let a = element_align(cell);
+            let mut c = TableCell::new(self.inline_content(cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
             // Each column it spans takes its alignment.
@@ -712,8 +711,8 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
-        for child in children(node) {
-            self.inline_node(&child, out, depth + 1);
+        for child in node.children.borrow().iter() {
+            self.inline_node(child, out, depth + 1);
         }
     }
 
@@ -942,7 +941,12 @@ fn collapse(inlines: Vec<Inline>, ws: &mut Whitespace) -> Vec<Inline> {
                         collapsed.push(c);
                     }
                 }
-                push_text(&mut out, &collapsed);
+                match out.last_mut() {
+                    // `push_text`, but a text of its own is not copied.
+                    Some(Inline::Text { text: last }) => last.push_str(&collapsed),
+                    _ if collapsed.is_empty() => {}
+                    _ => out.push(Inline::text(collapsed)),
+                }
             }
             Inline::Break => {
                 ws.pending = false;
@@ -1074,8 +1078,7 @@ fn collapsed(text: &str) -> String {
 
 // --- The tree ---------------------------------------------------------------
 
-/// The children of `node` (cloned handles: reading never holds the
-/// tree's borrow).
+/// The children of `node`, as handles to keep or to take in any order.
 fn children(node: &Handle) -> Vec<Handle> {
     node.children.borrow().clone()
 }
@@ -1098,6 +1101,19 @@ fn attr(node: &Handle, name: &str) -> Option<String> {
         .map(|a| a.value.to_string())
 }
 
+/// What `read` makes of attribute `name` of `node`, read without a copy.
+fn read_attr<T>(
+    node: &Handle,
+    name: &LocalName,
+    read: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return None;
+    };
+    let attrs = attrs.borrow();
+    read(&attrs.iter().find(|a| a.name.local == *name)?.value)
+}
+
 fn attributes(node: &Handle) -> BTreeMap<String, String> {
     let NodeData::Element { attrs, .. } = &node.data else {
         return BTreeMap::new();
@@ -1116,8 +1132,11 @@ fn has_class(node: &Handle, class: &str) -> bool {
 /// Whether `node` is hidden from readers (`hidden`, `aria-hidden`, an
 /// inline `display: none`): KaTeX's HTML beside its MathML, icons.
 fn is_hidden(node: &Handle) -> bool {
-    attr(node, "hidden").is_some()
-        || attr(node, "aria-hidden").is_some_and(|v| v.trim() == "true")
+    read_attr(node, &local_name!("hidden"), |_| Some(())).is_some()
+        || read_attr(node, &local_name!("aria-hidden"), |v| {
+            (v.trim() == "true").then_some(())
+        })
+        .is_some()
         || style(node, "display", display_none).unwrap_or(false)
 }
 
@@ -1163,26 +1182,36 @@ fn display_none(value: &str) -> Option<bool> {
 /// The last declaration the reader understands at the highest priority.
 /// Pages often put a fallback first, e.g. an RGB color before a Display P3 one.
 fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let style = attr(node, "style")?;
-    let mut last = None;
-    for decl in style.rsplit(';') {
-        let Some((key, value)) = decl.split_once(':') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case(property) {
-            continue;
-        }
-        if let Some((value, priority)) = value.rsplit_once('!')
-            && priority.trim().eq_ignore_ascii_case("important")
-        {
-            if let Some(value) = parse(value.trim()) {
-                return Some(value);
+    read_attr(node, &local_name!("style"), |style| {
+        let mut last = None;
+        // Only the colons are searched for: most follow another property,
+        // and a declaration's ends matter only for the one asked for.
+        for (colon, _) in style.rmatch_indices(':') {
+            let key = style[..colon].trim_end().as_bytes();
+            let Some(start) = key.len().checked_sub(property.len()) else {
+                break;
+            };
+            if !key[start..].eq_ignore_ascii_case(property.as_bytes()) {
+                continue;
             }
-        } else if last.is_none() {
-            last = parse(value.trim());
+            let before = style[..start].trim_end();
+            if !before.is_empty() && !before.ends_with(';') {
+                continue;
+            }
+            let value = &style[colon + 1..];
+            let value = value.split_once(';').map_or(value, |(value, _)| value);
+            if let Some((value, priority)) = value.rsplit_once('!')
+                && priority.trim().eq_ignore_ascii_case("important")
+            {
+                if let Some(value) = parse(value.trim()) {
+                    return Some(value);
+                }
+            } else if last.is_none() {
+                last = parse(value.trim());
+            }
         }
-    }
-    last
+        last
+    })
 }
 
 fn is_blank_text(node: &Handle) -> bool {
@@ -1371,14 +1400,21 @@ fn text_color(node: &Handle) -> Option<String> {
 /// style, the style first, as a browser ranks them): a table cell's, a
 /// block's.
 fn element_align(node: &Handle) -> ColumnAlign {
-    let parse = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
-        "left" | "start" => Some(ColumnAlign::Left),
-        "center" => Some(ColumnAlign::Center),
-        "right" | "end" => Some(ColumnAlign::Right),
-        _ => None,
+    let parse = |value: &str| {
+        let value = value.trim();
+        let is = |keyword: &str| value.eq_ignore_ascii_case(keyword);
+        if is("left") || is("start") {
+            Some(ColumnAlign::Left)
+        } else if is("center") {
+            Some(ColumnAlign::Center)
+        } else if is("right") || is("end") {
+            Some(ColumnAlign::Right)
+        } else {
+            None
+        }
     };
     style(node, "text-align", parse)
-        .or_else(|| attr(node, "align").as_deref().and_then(parse))
+        .or_else(|| read_attr(node, &local_name!("align"), parse))
         .unwrap_or_default()
 }
 
