@@ -5450,6 +5450,22 @@ fn unproject(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
     Some(Point::new(Points((lx / w) as f32), Points((ly / w) as f32)))
 }
 
+/// The answer to a `SceneQuery::Pick` from a host or a remote scene.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn from_protocol_pick(value: &serde_json::Value) -> Result<Pick, String> {
+    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::One(id as NodeId));
+    }
+    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::Many(n as usize));
+    }
+    match value.as_str() {
+        Some("none") => Ok(Pick::None),
+        Some("disabled") => Ok(Pick::Disabled),
+        _ => Err(format!("the host answered oddly: {value}")),
+    }
+}
+
 /// A [`ViewLayout`] as the test protocol carries it.
 #[cfg(any(feature = "agent", feature = "js"))]
 pub(crate) fn protocol_layout(l: ViewLayout) -> nsh_dev::protocol::ViewLayout {
