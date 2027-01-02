@@ -4514,11 +4514,11 @@ impl Mounter {
                 // Sublayers animate implicitly in the transaction; the
                 // view's layer gets explicit animations.
                 let this: *mut Self = self;
-                crate::interaction::transition(&view, &t, || {
+                crate::interaction::transition(&view, &t, |shown| {
                     // SAFETY: `self` is borrowed mutably for the whole call;
                     // the closure runs synchronously inside it.
                     let this = unsafe { &mut *this };
-                    this.decorate_animated(id);
+                    this.decorate_animated(id, shown);
                     if let Some(s) = this.views.get_mut(id as usize)
                         && apply_dynamic(s, &this.animator, true).1
                     {
@@ -4606,8 +4606,9 @@ impl Mounter {
         self.layout_gpu(id);
     }
 
-    /// Restyles with Core Animation's implicit animations on.
-    fn decorate_animated(&mut self, id: NodeId) {
+    /// Restyles with Core Animation's implicit animations on, from what the
+    /// view's own layer has `shown` until now.
+    fn decorate_animated(&mut self, id: NodeId, shown: &CALayer) {
         let (mtm, animator) = (self.mtm, &self.animator);
         let Some(s) = self.views.get_mut(id as usize) else {
             return;
@@ -4615,11 +4616,14 @@ impl Mounter {
         let background = dynamic_background(s, animator);
         let kind = s.native.kind();
         let bound = bound_style(s, animator);
+        let target = self.target.clone();
         s.decor.apply_animated(
             s.native.view(),
+            shown,
             kind,
             bound.as_ref().unwrap_or(&s.style),
             background,
+            move || target.with_mounter(move |m| m.decorate(id)),
             mtm,
         );
         if bound.is_some() {
