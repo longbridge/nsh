@@ -578,7 +578,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 // while the list was not yet following changes to its query.
                 if let Opening::Input(before) = how
                     && props.query.get_untracked().is_some()
-                    && before != lb.query_revision.get()
+                    && before != lb.query_revision()
                 {
                     return shown.step(None, Move::First);
                 }
@@ -922,7 +922,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             } else {
                 pending.replace(Some(text.to_owned()));
                 if !matches!(opening.get(), Opening::Input(_)) {
-                    opening.replace(Opening::Input(lb.query_revision.get()));
+                    opening.replace(Opening::Input(lb.query_revision()));
                 }
                 input_change(true, OpenChangeReason::InputChange);
             }
