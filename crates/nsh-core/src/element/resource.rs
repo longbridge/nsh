@@ -245,7 +245,10 @@ where
             drop(task.replace(None));
             let Some(source) = source else {
                 batch(|| {
-                    resource.error.set(None);
+                    // Every write notifies: only one that clears an error.
+                    if resource.error.with(Option::is_some) {
+                        resource.error.set(None);
+                    }
                     resource.state.set(resource.runs.with(Runs::skip));
                 });
                 return;
