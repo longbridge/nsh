@@ -409,6 +409,9 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Input {
             self.measure_input(key);
         }
+        if matches!(kind, Kind::Input | Kind::WebView) {
+            self.note_tab_stop(key);
+        }
         if kind == Kind::Overlay
             && let Some(layout) = self.nodes[key as usize].layout
         {
