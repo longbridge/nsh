@@ -5565,44 +5565,60 @@ impl<M: TextEngine> Core<M> {
             !self.components.paint_patched.is_empty() && self.components.paint_patched.remove(&id);
         // Lowered with no classes beside, a style prop's declarations share
         // the element's rules: classes coming or going lower it again.
-        let mut fresh = false;
         let own = if !stale && style == old_style && user.is_some() == old.1.is_some() {
             old.0.clone()
         } else if style.is_empty() {
             None
         } else if self.restyling_bound && !style.is_bound() {
-            // A binding's value: lowered afresh, not cached (see
-            // `Core::restyling_bound`).
-            fresh = true;
-            Some(std::rc::Rc::new(match &old.0 {
-                // Beside classes, as before, with its style prop's
-                // declarations unchanged: their rules are the old ones.
-                Some(list)
-                    if !stale
-                        && user.is_some()
-                        && old.1.is_some()
-                        && style.has_given()
-                        && style.same_given(old_style) =>
-                {
-                    style.lower_reusing(list)
-                }
-                _ => style.lower_as(user.is_none()),
-            }))
+            return self.apply_bound_value(id, style, old_style, old, user, stale);
         } else {
             Some(self.components.lowered(style))
         };
         if stale || !same(&own, &old.0) || !same(&user, &old.1) {
-            // Nor is its merge: no later restyle merges that list again (the
-            // same styles keep the merged list, above).
-            let list = match (&own, &user) {
-                (Some(own), Some(user)) if fresh => Some(std::rc::Rc::new(own.merged(user))),
-                _ => self.merge_user(own.clone(), user.clone()),
-            };
+            let list = self.merge_user(own.clone(), user.clone());
             if let Ok(key) = self.key(id) {
                 self.set_class_list(key, list);
             }
         }
         (own, user)
+    }
+
+    /// [`Self::apply_styles`] of a binding's value: lowered afresh, not
+    /// cached (see `Core::restyling_bound`), and so is its merge with the
+    /// classes, as no later restyle merges that list again (the same styles
+    /// keep the merged list). Out of line, as mounting never comes here.
+    #[inline(never)]
+    fn apply_bound_value(
+        &mut self,
+        id: NodeId,
+        style: &StyleRefinement,
+        old_style: &StyleRefinement,
+        old: Classes,
+        user: Option<std::rc::Rc<ClassList>>,
+        stale: bool,
+    ) -> Classes {
+        let own = std::rc::Rc::new(match &old.0 {
+            // Beside classes, as before, with its style prop's declarations
+            // unchanged: their rules are the old ones.
+            Some(list)
+                if !stale
+                    && user.is_some()
+                    && old.1.is_some()
+                    && style.has_given()
+                    && style.same_given(old_style) =>
+            {
+                style.lower_reusing(list)
+            }
+            _ => style.lower_as(user.is_none()),
+        });
+        let list = match &user {
+            Some(user) => std::rc::Rc::new(own.merged(user)),
+            None => own.clone(),
+        };
+        if let Ok(key) = self.key(id) {
+            self.set_class_list(key, Some(list));
+        }
+        (Some(own), user)
     }
 
     /// Checks whether `key` can take the direct paint-only update fast path

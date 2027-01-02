@@ -1568,8 +1568,9 @@ impl Style {
         if typed {
             // Resolved here: the bound parts of what it adds would not run
             // in this resolution.
-            node.style
-                .bind_as(variant, move |s| s.extend_as(variant, f().1.resolved()));
+            node.style.bind_as(variant, move |s| {
+                s.extend_resolving(variant, f().1.resolved())
+            });
         }
     }
 }

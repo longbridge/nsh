@@ -1609,8 +1609,9 @@ fn bound_paint_beside_a_part_styles_paint_is_patched_in_place() {
 
 /// A part of [`RandomParts`]: `(how, kind, n)` of each declaration (`how`:
 /// 0 its own, 1 its own bound, 2 a part style's, 3 a bound part style's, 4
-/// a part style's while the value is odd; `kind`: [`declared`]), and its
-/// class (0 none, 1 always, 2 while the value's second bit is set, 3 a
+/// a part style's while the value is odd, 5 and 6 a part style of
+/// [`several`] declarations, static and bound; `kind`: [`declared`]), and
+/// its class (0 none, 1 always, 2 while the value's second bit is set, 3 a
 /// decoration's while that bit is set).
 #[derive(Clone, Debug)]
 struct PartRecipe {
@@ -1715,10 +1716,12 @@ fn RandomParts() -> impl IntoElement {
                 1 => bound(part, kind, value, at),
                 2 => part.inline_style(given(n)),
                 3 => part.inline_style(move || given(value.get() as usize + at)),
-                _ => part.state_inline_style(move || match value.get() % 2 {
+                4 => part.state_inline_style(move || match value.get() % 2 {
                     1 => given(n),
                     _ => Style::default(),
                 }),
+                5 => part.inline_style(several(kind, n)),
+                _ => part.inline_style(move || several(kind, value.get() as usize + at)),
             };
         }
         let class = recipe.class;
@@ -1732,6 +1735,16 @@ fn RandomParts() -> impl IntoElement {
     }
     VALUES.with(|v| *v.borrow_mut() = signals);
     parts
+}
+
+/// A part style of 2 to 4 declarations ([`declared`]), as `n` says: of
+/// `kind` and the kinds 5, 10 and 15 after it.
+fn several(kind: usize, n: usize) -> crate::element::Style {
+    let mut s = crate::element::StyleRefinement::default();
+    for i in 0..2 + n % 3 {
+        s = declared(s, (kind + 5 * i) % 17, n + i);
+    }
+    crate::element::Style::from(s)
 }
 
 /// `C` mounted, in dark appearance when `dark`, and its root view.
@@ -1777,30 +1790,75 @@ fn bound_styles_beside_part_styles_draw_what_a_fresh_mount_draws() {
                 class: [0, 0, 1, 2, 3][below(5)] as u8,
             })
             .collect();
-        RECIPES.with(|r| *r.borrow_mut() = (recipes.clone(), vec![0; recipes.len()]));
-        let dark = seed % 2 == 1;
-        let (mut c, top) = mount_in::<RandomParts>(dark);
-        let signals = VALUES.with(|v| v.borrow().clone());
-        let mut values = vec![0u32; recipes.len()];
-        for round in 0..8 {
-            {
-                let _entered = c.components.runtime.enter();
-                for (i, signal) in signals.iter().enumerate() {
-                    if below(3) != 0 {
-                        values[i] += 1 + below(2) as u32;
-                        signal.set(values[i]);
-                    }
+        random_parts_draw_what_a_fresh_mount_draws(seed, &recipes, &mut below);
+    }
+}
+
+/// [`RandomParts`] of `recipes`, in dark appearance for an odd `seed`, over
+/// 8 rounds of changed values (`below` picks them): what each draws is what
+/// a fresh mount of the same values draws.
+fn random_parts_draw_what_a_fresh_mount_draws(
+    seed: u64,
+    recipes: &[PartRecipe],
+    below: &mut impl FnMut(usize) -> usize,
+) {
+    RECIPES.with(|r| *r.borrow_mut() = (recipes.to_vec(), vec![0; recipes.len()]));
+    let dark = seed % 2 == 1;
+    let (mut c, top) = mount_in::<RandomParts>(dark);
+    let signals = VALUES.with(|v| v.borrow().clone());
+    let mut values = vec![0u32; recipes.len()];
+    for round in 0..8 {
+        {
+            let _entered = c.components.runtime.enter();
+            for (i, signal) in signals.iter().enumerate() {
+                if below(3) != 0 {
+                    values[i] += 1 + below(2) as u32;
+                    signal.set(values[i]);
                 }
             }
-            let _ = c.commit();
-            RECIPES.with(|r| r.borrow_mut().1 = values.clone());
-            let (fresh, fresh_top) = mount_in::<RandomParts>(dark);
-            assert_eq!(
-                drawn_parts(&c, top),
-                drawn_parts(&fresh, fresh_top),
-                "seed {seed}, round {round}: {recipes:?} at {values:?}"
-            );
         }
+        let _ = c.commit();
+        RECIPES.with(|r| r.borrow_mut().1 = values.clone());
+        let (fresh, fresh_top) = mount_in::<RandomParts>(dark);
+        assert_eq!(
+            drawn_parts(&c, top),
+            drawn_parts(&fresh, fresh_top),
+            "seed {seed}, round {round}: {recipes:?} at {values:?}"
+        );
+    }
+}
+
+/// Part styles of several declarations, static and bound, beside several
+/// bound paint declarations of the element's own (and, among them, some of
+/// the other kinds) draw what a fresh mount draws.
+#[test]
+fn several_part_declarations_beside_several_bound_ones_draw_what_a_fresh_mount_draws() {
+    // What a paint patch writes: backgrounds, an opacity, the transforms.
+    const PAINT: [usize; 7] = [0, 1, 2, 3, 10, 14, 16];
+    for seed in 0..200u64 {
+        let mut random = (seed + 991).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: usize| {
+            random ^= random >> 12;
+            random ^= random << 25;
+            random ^= random >> 27;
+            (random.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let recipes: Vec<_> = (0..6)
+            .map(|_| {
+                let mut decls: Vec<_> = (0..2 + below(3))
+                    .map(|_| (1, PAINT[below(PAINT.len())], below(8)))
+                    .collect();
+                for _ in 0..1 + below(3) {
+                    let decl = ([5, 5, 6, 0, 2, 3][below(6)], below(17), below(8));
+                    decls.insert(below(decls.len() + 1), decl);
+                }
+                PartRecipe {
+                    decls,
+                    class: [0, 0, 1, 2, 3][below(5)] as u8,
+                }
+            })
+            .collect();
+        random_parts_draw_what_a_fresh_mount_draws(seed, &recipes, &mut below);
     }
 }
 
@@ -2031,7 +2089,8 @@ fn PartStyleReplaced() -> impl IntoElement {
 fn the_elements_own_bound_paint_after_its_part_style_is_replaced_or_taken_away_draws_what_a_fresh_mount_draws()
  {
     // The part style's (a background, an opacity, none, another background
-    // and a translation) and the element's own value, one change a commit.
+    // and a translation) and the element's own value, one change a commit,
+    // then both in one.
     let steps = [
         (1, 0),
         (1, 1),
@@ -2043,6 +2102,11 @@ fn the_elements_own_bound_paint_after_its_part_style_is_replaced_or_taken_away_d
         (0, 0),
         (2, 0),
         (2, 1),
+        (3, 2),
+        (0, 3),
+        (1, 0),
+        (2, 1),
+        (0, 2),
     ];
     for own_kind in [0, 1, 2, 14] {
         for (own_first, dark) in (0..4).map(|i| (i & 1 != 0, i & 2 != 0)) {
@@ -2065,6 +2129,82 @@ fn the_elements_own_bound_paint_after_its_part_style_is_replaced_or_taken_away_d
                 );
             }
         }
+    }
+}
+
+thread_local! {
+    /// The value [`SharedPartStyle`]'s signal mounts at.
+    static SHARED_PART_AT: Cell<u32> = const { Cell::new(0) };
+    /// [`SharedPartStyle`]'s part style as it was made, and as a state gave
+    /// it each time.
+    static SHARED_PART_SEEN: std::cell::RefCell<(String, Vec<String>)> =
+        const { std::cell::RefCell::new((String::new(), Vec::new())) };
+}
+
+/// One part style, with a group of its own, given as it is to three parts
+/// (each with a group of its own first, so the part style's is renamed in
+/// each), by a state to a fourth, and last to a fifth, beside bound paint
+/// of each part's own.
+#[component]
+fn SharedPartStyle() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let value = signal(SHARED_PART_AT.with(Cell::get));
+    VALUES.with(|v| *v.borrow_mut() = vec![value]);
+    let part = Style::from(
+        StyleRefinement::default()
+            .h(px(12.0))
+            .bg(rgb(0x00ff00))
+            .group_hover_named("row", |s| s.opacity(0.5)),
+    );
+    SHARED_PART_SEEN.with(|s| *s.borrow_mut() = (format!("{part:?}"), Vec::new()));
+    let color = move || match value.get() % 2 {
+        0 => rgb(0x336699),
+        _ => rgb(0x993366),
+    };
+    let mut parts = view();
+    for name in ["a", "b", "c"] {
+        parts = parts.child(
+            view()
+                .group_hover_named(name, |s| s.w(px(6.0)))
+                .w(px(5.0))
+                .inline_style(part.clone())
+                .bg(color),
+        );
+    }
+    let later = part.clone();
+    parts = parts.child(view().w(px(5.0)).bg(color).state_inline_style(move || {
+        SHARED_PART_SEEN.with(|s| s.borrow_mut().1.push(format!("{later:?}")));
+        match value.get() % 2 {
+            1 => later.clone(),
+            _ => Style::default(),
+        }
+    }));
+    parts.child(view().w(px(5.0)).inline_style(part).bg(color))
+}
+
+#[test]
+fn a_part_style_given_to_several_parts_stays_as_the_app_made_it() {
+    let mount = |at: u32| {
+        SHARED_PART_AT.with(|s| s.set(at));
+        mount_in::<SharedPartStyle>(false)
+    };
+    let (mut c, top) = mount(0);
+    let [value] = VALUES.with(|v| v.borrow().clone()).try_into().unwrap();
+    for step in 1..5 {
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(step);
+        }
+        let _ = c.commit();
+        let (made, seen) = SHARED_PART_SEEN.with(|s| s.borrow().clone());
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|s| *s == made), "{made} then {seen:?}");
+        let (fresh, fresh_top) = mount(step);
+        assert_eq!(
+            drawn_parts(&c, top),
+            drawn_parts(&fresh, fresh_top),
+            "step {step}"
+        );
     }
 }
 
