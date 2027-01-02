@@ -2585,6 +2585,30 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
 /// CoreText would break one more line, only to drop it.
 pub const LINE_HEIGHT_SLACK: CGFloat = 1e-7;
 
+/// How far the ascent of a line in a font of `ascent` and `descent` passes
+/// the line's own bottom under a fixed `line_height`: 0 unless the line is
+/// much smaller than its font (about three quarters of the system font's
+/// size). CoreText centers the font in the line, in whole points.
+pub fn line_rise(ascent: f64, descent: f64, line_height: f64) -> f64 {
+    let up = (ascent + (line_height - (ascent + descent)) / 2.0).round();
+    (up - line_height).max(0.0)
+}
+
+/// How many lines a box `height` tall has room for, of at most `max_lines`
+/// (0: any number): with a `fixed` line height as many as fit its whole, else
+/// one, as their heights are not known. At least one: a box too short for a
+/// line still shows its top.
+pub fn lines_with_room(height: f64, fixed: Option<f64>, max_lines: u32) -> usize {
+    // CoreText lets a line miss 1e-4 points.
+    let lines = fixed.map_or(1, |line| ((height + 1e-4) / line) as usize);
+    let most = if max_lines > 0 {
+        max_lines as usize
+    } else {
+        usize::MAX
+    };
+    lines.clamp(1, most)
+}
+
 /// Whether `line_height` equals `font`'s natural rounded integer height
 /// (`round(ascent) + round(descent)`). When `MinimumLineHeight` equals a
 /// font's natural rounded line height, CoreText skips expanding `CTLine`
