@@ -2892,7 +2892,9 @@ Promise.all([
 fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (An array of nshs's has every element it is long.)
     let (_engine, rx) = start_app(&match crate::vm::nshs() {
-        true => DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"),
+        // (The call itself throws what is not of an argument's type.)
+        true => (DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"))
+            .replace("  start().then(", "  (async () => await start())().then("),
         false => DECODED_VALUES.to_owned(),
     });
     // The results are mounted once the starts settled: a start that did not
@@ -2908,7 +2910,10 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (On nshs what a native component and `clamp` are given is refused as
     // any other.)
     let (native, clamp) = match crate::vm::nshs() {
-        true => ("RangeError", "RangeError"),
+        true => (
+            "RangeError",
+            "TypeError(2097152 elements given for a tuple of 2)",
+        ),
         false => (
             "RangeError(a native component value is nested deeper than 64 or has more than \
              1048576 entries)",
