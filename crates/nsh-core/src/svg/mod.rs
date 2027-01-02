@@ -299,8 +299,8 @@ fn guarded<T: Send>(
     }
     caught(|| {
         let text = &*text_of(bytes)?;
-        let (mut checked, has_sheets) = checked(text)?;
-        checked.nesting = Nesting::of(&checked.doc, has_sheets)
+        let (mut checked, sheets) = checked(text)?;
+        checked.nesting = Nesting::of(&checked.doc, sheets)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
         // A short document has few styles, but a `<use>` may copy them many times.
@@ -637,6 +637,11 @@ fn walk_text<'a, 'input>(
         }
     };
     references.has_context = context;
+    let texts = OnceCell::new();
+    let mut read = StyleRules {
+        texts: &texts,
+        rules: None,
+    };
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
     scan.style = sheets
@@ -648,7 +653,9 @@ fn walk_text<'a, 'input>(
     if references.resources.is_empty() {
         scan.total = scan.document(doc)?;
         let layout = u64::from(scan.total.layout);
-        if layout <= MAX_LAYOUT && (!context || scan.has_few_copies(sheets, Styled::Nothing)) {
+        if layout <= MAX_LAYOUT
+            && (!context || scan.has_few_copies(sheets, Styled::Nothing, &mut read))
+        {
             return Ok(layout > 0);
         }
         return count_exactly(scan);
@@ -659,12 +666,36 @@ fn walk_text<'a, 'input>(
         references.styled(&sheets.styles)
     };
     if !matches!(styled, Styled::Unknown)
-        && let Some(result) = scan.bound(doc, sheets, styled)
-        && (result.is_err() || !context || scan.has_few_copies(sheets, styled))
+        && let Some(result) = scan.bound(doc, sheets, styled, &mut read)
+        && (result.is_err() || !context || scan.has_few_copies(sheets, styled, &mut read))
     {
         return result;
     }
+    // It reads them in its own way.
+    drop(read);
+    drop(texts);
     count_exactly(scan)
+}
+
+/// What was read of the stylesheets of a document, which takes a while for a small one.
+struct StyleRules<'t, 'a> {
+    texts: &'t OnceCell<Vec<Cow<'a, str>>>,
+    /// The rules, if [`TextScan::bound`] read them and [`TextScan::matched`] did not use them.
+    rules: Option<Rules<'t>>,
+}
+
+impl<'t, 'a> StyleRules<'t, 'a> {
+    /// The rules for what `references` has, which are not kept.
+    fn rules<'input>(
+        &mut self,
+        references: &mut References<'a, 'input>,
+        sheets: &matching::Sheets<'a, 'input>,
+    ) -> Rules<'t> {
+        self.rules.take().unwrap_or_else(|| {
+            let read = || sheets.styles.iter().map(|&it| style_text(it)).collect();
+            references.rules(self.texts.get_or_init(read))
+        })
+    }
 }
 
 /// Whether `doc` has no more nodes, and none nested deeper, than [`check_text`]
@@ -1104,6 +1135,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         doc: &'a roxmltree::Document<'input>,
         sheets: &matching::Sheets<'a, 'input>,
         styled: Styled,
+        read: &mut StyleRules<'_, 'a>,
     ) -> Option<Result<bool, Error>> {
         self.counts_resources = matches!(styled, Styled::Drawn { .. });
         // A rule may be for a marker at each vertex.
@@ -1181,9 +1213,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 && most(rounds, total.again.into(), added.again).saturating_add(added.layouts)
                     <= exact::MAX_REPEATED
         };
-        let texts = OnceCell::new();
-        let read_texts = || sheets.styles.iter().map(|&it| style_text(it)).collect();
-        let mut rules = None;
         // The radii take a while to read, and most do not matter.
         let mut rounds = self.references.rounds(Told::Guess);
         for told in [Told::Guess, Told::Arcs, Told::Short, Told::Each] {
@@ -1225,14 +1254,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let made = most(rounds, total.again.into(), once.again);
             if count > 0
                 && !inherits
-                && rules.is_none()
+                && read.rules.is_none()
                 && has_text == (total.layout > 0)
                 && is_little(rounds, once, made)
                 && self.references.is_outside(sheets)
             {
-                let texts: &Vec<_> = texts.get_or_init(read_texts);
-                let rules = rules.insert(self.references.rules(texts));
-                if rules.are_for_classes() {
+                let rules = read.rules(&mut self.references, sheets);
+                if read.rules.insert(rules).are_for_classes() {
                     return Some(Ok(has_text));
                 }
             }
@@ -1249,8 +1277,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let mut added = Added::default();
         if count > 0 && !inherits {
-            let mut rules =
-                rules.unwrap_or_else(|| self.references.rules(texts.get_or_init(read_texts)));
+            let mut rules = read.rules(&mut self.references, sheets);
             if rules.left < count {
                 let (added, _) = self.added(&total, rules.left, rounds);
                 let made = most(rounds, total.again.into(), added.again);
@@ -1263,6 +1290,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                         is_left = self.references.resources[left].named > 0
                             && self.resource_body(left, 0).ok()?.may_have_text();
                     }
+                    read.rules = Some(rules);
                     return Some(Ok(has_text && is_left));
                 }
             }
@@ -1275,6 +1303,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 && is_enough(added)
             {
                 self.added = added;
+                read.rules = Some(rules);
                 return Some(Ok(has_text));
             }
             let may_have_text;
@@ -1297,15 +1326,20 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// one as `context-fill` or `context-stroke`, are so few that a document may have as
     /// many elements, if all elements that [`Self::bound`] counted have one. `false` if that
     /// is not known.
-    fn has_few_copies(&mut self, sheets: &matching::Sheets<'a, 'input>, styled: Styled) -> bool {
+    fn has_few_copies(
+        &mut self,
+        sheets: &matching::Sheets<'a, 'input>,
+        styled: Styled,
+        read: &mut StyleRules<'_, 'a>,
+    ) -> bool {
         let mut rounds = self.references.rounds(Told::Guess);
         if rounds != Rounds::NONE {
-            if self.are_copies_few(sheets, styled, rounds, false) {
+            if self.are_copies_few(sheets, styled, rounds, false, read) {
                 return true;
             }
             rounds = self.references.rounds(Told::Each);
         }
-        self.are_copies_few(sheets, styled, rounds, true)
+        self.are_copies_few(sheets, styled, rounds, true, read)
     }
 
     /// [`Self::has_few_copies`] if a document takes so many `rounds` more. What each rule is
@@ -1316,6 +1350,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         styled: Styled,
         rounds: Rounds,
         may_match: bool,
+        read: &mut StyleRules<'_, 'a>,
     ) -> bool {
         let (count, inherits) = match styled {
             Styled::Drawn { count, inherits } => (count, inherits),
@@ -1447,8 +1482,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if count == 0 {
             return of_gradients && !self.references.may_pattern_be_around(None);
         }
-        let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
-        let mut rules = self.references.rules(&texts);
+        let mut rules = read.rules(&mut self.references, sheets);
         // An element that says `inherit` has what the one around it has.
         let may_have_plain = !self.is_matched && !inherits && !has_copies && are_few(made, plain);
         if of_gradients && !self.references.may_pattern_be_around(Some(&rules))
@@ -1465,7 +1499,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             && self.contexts.is_some()
         {
             self.added = added;
-            return self.are_copies_few(sheets, styled, rounds, may_match);
+            read.rules = Some(rules);
+            return self.are_copies_few(sheets, styled, rounds, may_match, read);
         }
         // Even what is drawn without what rules add may be too much.
         let is_done = self.is_matched || inherits || !may_match;
@@ -1474,7 +1509,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         // What each rule is for tells more, and takes less than to count exactly.
         (self.added, _) = self.matched(&total, &mut rules, sheets, rounds);
-        self.are_copies_few(sheets, styled, rounds, true)
+        self.are_copies_few(sheets, styled, rounds, true, read)
     }
 
     /// Whether what is in a cycle of one resource may be counted by this walk. It is
@@ -2456,20 +2491,20 @@ struct Checked<'a> {
 /// Parses the document's XML. What simplecss would take for its styles is
 /// checked here, as [`Nesting`] reads them before usvg does. Those of a short
 /// document are not: only the copies of a `<use>` could take long, and
-/// [`Nesting::uses`] tells whether there are any. Returns false too if the document is
-/// known to have no stylesheet.
-fn checked(text: &str) -> Result<(Checked<'_>, bool), Error> {
+/// [`Nesting::uses`] tells whether there are any. Returns how many stylesheets the document
+/// has at most too, which is not known of a short one.
+fn checked(text: &str) -> Result<(Checked<'_>, usize), Error> {
     let is_short = limits::is_short(text);
     if !is_short {
         limits::check_xml(text)?;
     }
     let doc = xml_checked(text)?;
-    let (css, has_sheets) = match is_short {
-        true => (None, true),
+    let (css, sheets) = match is_short {
+        true => (None, usize::MAX),
         false => limits::check_css(&doc)?,
     };
     let nesting = Nesting::default();
-    Ok((Checked { doc, css, nesting }, has_sheets))
+    Ok((Checked { doc, css, nesting }, sheets))
 }
 
 #[cfg(test)]

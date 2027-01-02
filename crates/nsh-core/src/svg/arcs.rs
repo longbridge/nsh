@@ -11,7 +11,7 @@ use super::{Error, MAX_DEPTH, nesting::Copies};
 
 mod lots;
 
-use lots::Powers;
+use lots::{Powers, has_brief_arcs, has_few_curves, has_small_numbers};
 
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
@@ -808,6 +808,10 @@ fn has_arc(data: Data<'_>) -> bool {
     }
 }
 
+with_avx2!(has_small_numbers_most, has_small_numbers::<WIDE>(data: Data<'_>) -> bool);
+with_avx2!(has_brief_arcs_most, has_brief_arcs::<WIDE>(data: Data<'_>) -> bool);
+with_avx2!(has_few_curves_most, has_few_curves::<WIDE>(data: Data<'_>) -> bool);
+
 /// The most vertices of the arcs in `data` that it does not have a byte for, if each byte
 /// counts as one. Few paths have any: most have no arc, or none of a large radius.
 pub(super) fn more_vertices(data: &str) -> u32 {
@@ -825,12 +829,15 @@ pub(super) fn more_vertices_or(data: &str, may_be_few: bool) -> Option<u32> {
     if !has_arc(bytes) {
         return Some(0);
     }
+    if has_small_numbers_most(bytes) {
+        return Some(0);
+    }
     // One radius is less than 10,000 times the other, and the ends of an arc are less than
     // 4,000 apart, half of which it grows to.
-    if may_be_few && lots::has_brief_arcs(bytes) {
+    if may_be_few && has_brief_arcs_most(bytes) {
         return None;
     }
-    if lots::has_few_curves(bytes) || has_small_arcs(bytes, Some(f64::INFINITY), FEW_CURVES) {
+    if has_few_curves_most(bytes) || has_small_arcs(bytes, Some(f64::INFINITY), FEW_CURVES) {
         return Some(0);
     }
     let mut more = 0u32;
@@ -1441,6 +1448,20 @@ mod tests {
                     let wide = $($name)::+::<true>(data $(, $arg)*);
                     assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
                 }
+            }
+            told
+        }};
+    }
+
+    /// As `look_both`, for what always has the copy of short data.
+    macro_rules! look_padded {
+        ($bytes:expr, $name:ident) => {{
+            let bytes: &[u8] = $bytes.as_ref();
+            let told = look(bytes, $name::<false>);
+            #[cfg(target_arch = "x86_64")]
+            if has_wide() {
+                let wide = look(bytes, $name::<true>);
+                assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
             }
             told
         }};
@@ -2243,7 +2264,7 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % count
         };
-        let (mut few, mut many, mut brief) = (0, 0, 0);
+        let (mut few, mut many, mut brief, mut small) = (0, 0, 0, 0);
         for _ in 0..60_000 {
             // Most have short numbers only, and a few of all kinds.
             let kinds = [14, 17, NUMBERS.len()][any(3)];
@@ -2277,8 +2298,11 @@ mod tests {
                 }
             }
             let is_large = any_arc(&data, |radius| radius.is_nan() || radius > FEW_CURVES);
-            let told = look(&data, lots::has_few_curves);
+            let told = look_padded!(data, has_few_curves);
             assert!(!(told && is_large), "{data}");
+            let is_small = look_padded!(data, has_small_numbers);
+            assert!(!(is_small && is_large), "{data}");
+            small += usize::from(is_small);
             assert!(is_large || more_vertices(&data) == 0, "{data}");
             few += usize::from(told);
             many += usize::from(is_large);
@@ -2292,8 +2316,8 @@ mod tests {
             }
         }
         assert!(
-            few > 20_000 && many > 5_000 && brief > 5_000,
-            "{few} {many} {brief}"
+            few > 20_000 && many > 5_000 && brief > 3_000 && small > 5_000,
+            "{few} {many} {brief} {small}"
         );
         for (data, is_brief) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
@@ -2307,7 +2331,33 @@ mod tests {
             // Wherever it is, in a lot or across two.
             for before in 0..70 {
                 let data = format!("{}{data}", " ".repeat(before));
-                assert_eq!(look(&data, lots::has_brief_arcs), is_brief, "{data}");
+                assert_eq!(look_padded!(data, has_brief_arcs), is_brief, "{data}");
+            }
+        }
+        for (data, is_small) in [
+            ("M10 10a25.5 20 0 0 1 12.5 7.25", true),
+            ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),
+            ("M10 10l5 5v9h9a99.12345 0.1 0 0 1 12.5-99.99z", true),
+            ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
+            ("M10 10a25.5 .05 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 0.05 0 0 1 12.5 7.25", false),
+            ("M10 10a100 20 0 0 1 12.5 7.25", false),
+            ("M10 10.05a25.5 20 0 0 1 12.05 7.0625", true),
+            (
+                "M10 10.05a25.5-20 0.05 01 12.05 7.0625a9.5 9 0 0 1 .05 1",
+                true,
+            ),
+            ("M10 10.05a25.5 20.05 0 0 1 12 7", false),
+            ("M10 10a25.5.05 0 0 1 12 7", false),
+            ("M10 10a5 5 0 0 1 9 9.05 5 5 0 0 1 9 9", false),
+            ("M10 10.05l9 9A25.5 20 0 0 1 12.05 7.0625", false),
+            ("M10 10a25.5 20 0 0 1 12.5-100.25", false),
+            ("M10 10a25.5 1e2 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 1E2 0 0 1 12.5 7.25", false),
+        ] {
+            for before in 0..70 {
+                let data = format!("{}{data}", " ".repeat(before));
+                assert_eq!(look_padded!(data, has_small_numbers), is_small, "{data}");
             }
         }
         // No arc is none, whatever the numbers are.
@@ -2319,7 +2369,7 @@ mod tests {
             "M10 10l5 5A9999 9999 0 0 1 12.5 7.25",
         ] {
             let data = data.replace(".5.5", ".5 .5");
-            assert!(look(&data, lots::has_few_curves), "{data}");
+            assert!(look_padded!(data, has_few_curves), "{data}");
         }
         // It may have more in these.
         for data in [
@@ -2330,7 +2380,7 @@ mod tests {
             "M10 10a999 1 0 0 1 9 9",
             "M-9999-9999A15.5 1 45 0 1 9999 9999",
         ] {
-            assert!(!look(data, lots::has_few_curves), "{data}");
+            assert!(!look_padded!(data, has_few_curves), "{data}");
         }
     }
 

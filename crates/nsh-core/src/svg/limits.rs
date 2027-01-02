@@ -403,8 +403,8 @@ fn levels_of<'a>(
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
-/// Returns what it read of the stylesheets, if it had to, and whether there are any.
-pub(super) fn check_css(doc: &Document<'_>) -> Result<(Option<CssRead>, bool), Error> {
+/// Returns what it read of the stylesheets, if it had to, and how many there are.
+pub(super) fn check_css(doc: &Document<'_>) -> Result<(Option<CssRead>, usize), Error> {
     let (mut again, mut longest) = (0u64, 0u64);
     let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
@@ -439,7 +439,7 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<(Option<CssRead>, bool), E
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
-    Ok((read, !sheets.is_empty()))
+    Ok((read, sheets.len()))
 }
 
 /// Whether the rules of stylesheets take few enough bytes, and are read again

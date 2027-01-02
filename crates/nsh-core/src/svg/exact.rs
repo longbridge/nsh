@@ -23,6 +23,7 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use super::{
     Error, MAX_DEPTH, MAX_STEPS, MAX_TEXT_CHARS, arcs, href, layers,
     limits::{is_known, style_text},
+    matching::Random,
     references::{
         ResourceKind, Span, attribute, filter_iris, func_iri, is_read, layout_cost, most_side,
         round_vertices,
@@ -844,7 +845,7 @@ struct Contexts {
     values: Vec<Values>,
     /// By [`Context`]: the values a child that declares none gets.
     passed: Vec<Context>,
-    places: HashMap<Values, Context>,
+    places: HashMap<Values, Context, Random>,
     /// The last one looked up: the next element often has the same.
     last: Context,
     /// Whether what follows are the contexts of copies.
@@ -858,7 +859,7 @@ impl Default for Contexts {
         Self {
             values: vec![none],
             passed: vec![Context::default()],
-            places: HashMap::from([(none, Context::default())]),
+            places: HashMap::from_iter([(none, Context::default())]),
             last: Context::default(),
             copies: false,
         }
@@ -949,7 +950,7 @@ struct Rules<'s> {
     rules: Vec<Rule<'s>>,
     /// Those with only a class for a selector, `.a`, which are most of what a
     /// drawing program writes: an element is only compared with its own.
-    by_class: HashMap<String, Vec<u32>>,
+    by_class: HashMap<String, Vec<u32>, Random>,
     /// All others.
     others: Vec<u32>,
 }

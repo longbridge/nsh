@@ -861,7 +861,7 @@ pub(super) fn may_have_arcs(text: Data<'_>) -> bool {
 /// ends at a place while something may lead by distances to where it starts. It is false for
 /// some where that is so too, as for all with an exponent.
 #[inline(always)]
-pub(super) fn has_brief_arcs(data: Data<'_>) -> bool {
+pub(super) fn has_brief_arcs<const WIDE: bool>(data: Data<'_>) -> bool {
     /// What the lot before has.
     #[derive(Default)]
     struct Brief {
@@ -874,9 +874,9 @@ pub(super) fn has_brief_arcs(data: Data<'_>) -> bool {
         distances: u64,
     }
 
-    impl Look<false> for &mut Brief {
+    impl<const WIDE: bool> Look<WIDE> for &mut Brief {
         #[inline(always)]
-        fn look(&mut self, lot: Lot<false>, _: usize) -> bool {
+        fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
             let (digits, points) = (lot.digits(), lot.equal(b'.'));
             let pairs = digits & after(digits, self.digits, 1);
             let fours = pairs & after(pairs, self.pairs, 2);
@@ -894,14 +894,132 @@ pub(super) fn has_brief_arcs(data: Data<'_>) -> bool {
     }
 
     let mut brief = Brief::default();
-    !any_lot::<false>(data, &mut brief) && (brief.places == 0 || brief.distances == 0)
+    !any_lot::<WIDE>(data, &mut brief) && (brief.places == 0 || brief.distances == 0)
+}
+
+/// Whether each number of `data` is less than 100, and each radius zero or 0.1 and more, so that
+/// no arc has a radius over [`FEW_CURVES`]. It is false for some where that is so too, as for
+/// all with an exponent. It stops at the first number that is larger.
+#[inline(always)]
+pub(super) fn has_small_numbers<const WIDE: bool>(data: Data<'_>) -> bool {
+    // One radius is less than 1,000 times the other, and an arc grows by that to half of how
+    // far its ends are apart. That is less than 71 if it ends at a distance, and less than 142
+    // if all of the path ends at places.
+    let is_near = |places: u64| places == 0 || !has_distance(data);
+    let mut small = Small::default();
+    if !any_lot::<WIDE>(data, &mut small) {
+        return is_near(small.places);
+    }
+    if !small.has_zero {
+        return false;
+    }
+    // Most of these zeros are in where an arc ends. To tell takes a look at each arc.
+    let mut radii = SmallRadii::default();
+    !any_lot::<WIDE>(data, &mut radii) && is_near(radii.small.places)
+}
+
+/// What the lot before has, for [`has_small_numbers`].
+#[derive(Default)]
+struct Small {
+    digits: u64,
+    starts: u64,
+    points: u64,
+    /// The arcs that end at a place.
+    places: u64,
+    /// Whether the look ended at a zero after a point, and at nothing else.
+    has_zero: bool,
+}
+
+impl Small {
+    /// The zeros after a point, and what is in no small number.
+    #[inline(always)]
+    fn look_at<const WIDE: bool>(&mut self, lot: Lot<WIDE>) -> (u64, u64) {
+        let (digits, points) = (lot.digits(), lot.equal(b'.'));
+        let starts = digits & !after(digits | points, self.digits | self.points, 1);
+        // The third digit before a point. Flags that are written together count as some.
+        let third = digits & after(digits, self.digits, 1) & after(starts, self.starts, 2);
+        let zeros = after(points, self.points, 1) & lot.equal(b'0');
+        let powers = lot.equal_but(0x20, b'E');
+        self.places |= lot.equal(b'A');
+        (self.digits, self.starts, self.points) = (digits, starts, points);
+        (zeros, third | powers)
+    }
+}
+
+impl<const WIDE: bool> Look<WIDE> for &mut Small {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let (zeros, others) = self.look_at(lot);
+        self.has_zero = others == 0;
+        zeros | others != 0
+    }
+}
+
+/// The same with the zeros that are not in a radius.
+#[derive(Default)]
+struct SmallRadii {
+    small: Small,
+    parts: Ends,
+    /// How many numbers of an arc the lot before ends in, with one that may go on.
+    open: Option<u32>,
+}
+
+impl<const WIDE: bool> Look<WIDE> for &mut SmallRadii {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let before = self.small.digits | self.small.points;
+        let points_before = self.small.points;
+        let (zeros, mut found) = self.small.look_at(lot);
+        let Small { digits, points, .. } = self.small;
+        // A point after another one starts a number that is not counted below.
+        found |= points & after(points, points_before, 1);
+        let parts = digits & after(points, points_before, 1);
+        found |= self.parts.after(digits, parts) & points;
+        if found != 0 {
+            return true;
+        }
+        let number = digits | points;
+        let firsts = number & !after(number, before, 1);
+        let letters = lot.letters();
+        // The numbers of an arc after `count` of them, in `from` and before the next of the
+        // `letters`. None if a zero is in one of its first two, or if it may be two arcs.
+        let numbers = |count: u32, from: u64, letters: u64| {
+            let within = from & letters.isolate_lowest_one().wrapping_sub(1);
+            let firsts = firsts & within;
+            // Up to where the third one starts. The second may have begun in the lot before.
+            let mut others = firsts;
+            for _ in count..2 {
+                others &= others.wrapping_sub(1);
+            }
+            let radii = within & others.isolate_lowest_one().wrapping_sub(1);
+            let all = count + firsts.count_ones();
+            let is_told = (count > 2 || zeros & radii == 0) && all < Uneven::<false, false>::TWO;
+            is_told.then_some(all)
+        };
+        if let Some(open) = self.open {
+            let Some(all) = numbers(open, !0, letters) else {
+                return true;
+            };
+            self.open = (letters == 0).then_some(all);
+        }
+        let mut arcs = letters & lot.equal_but(0x20, b'A');
+        while arcs != 0 {
+            let from = !1 << arcs.trailing_zeros();
+            arcs &= from;
+            let Some(all) = numbers(0, from, letters & from) else {
+                return true;
+            };
+            self.open = (letters & from == 0).then_some(all);
+        }
+        false
+    }
 }
 
 /// Whether no arc of `data` has a radius over [`FEW_CURVES`] for certain. This reads no
 /// number if all are short, each arc has a letter, and its radii are written in the same way.
 /// It is false for much that has none too: see [`has_even_arcs`].
 #[inline(always)]
-pub(super) fn has_few_curves(data: Data<'_>) -> bool {
+pub(super) fn has_few_curves<const WIDE: bool>(data: Data<'_>) -> bool {
     let mut arcs = ShortArcs {
         data,
         digits: 0,
@@ -915,7 +1033,7 @@ pub(super) fn has_few_curves(data: Data<'_>) -> bool {
         is_far: false,
         ratio: 1.0,
     };
-    !any_lot::<false>(data, &mut arcs) && arcs.are_small()
+    !any_lot::<WIDE>(data, &mut arcs) && arcs.are_small()
 }
 
 /// What [`has_few_curves`] sees of the arcs.
@@ -991,9 +1109,9 @@ impl ShortArcs<'_> {
     }
 }
 
-impl Look<false> for &mut ShortArcs<'_> {
+impl<const WIDE: bool> Look<WIDE> for &mut ShortArcs<'_> {
     #[inline(always)]
-    fn look(&mut self, lot: Lot<false>, at: usize) -> bool {
+    fn look(&mut self, lot: Lot<WIDE>, at: usize) -> bool {
         let (digits, points) = (lot.digits(), lot.equal(b'.'));
         let number = digits | points;
         let before = after(number, self.digits | self.points, 1);

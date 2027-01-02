@@ -1147,41 +1147,29 @@ impl<'a, 'input> References<'a, 'input> {
             latest: [const { Cell::new(("", 0)) }; 16],
         };
         let named = |value: &'a str| kinds.of(value);
-        let is_both = |(_, bits): &(_, u8)| bits & PATTERN != 0 && bits & MARKER != 0;
-        let has_both = classes.iter().any(is_both);
         let by_around = rules.is_some_and(Rules::are_by_around);
-        let are_apart = self.are_paints_apart(named, has_both, by_around);
+        let are_apart = self.are_paints_apart(named, by_around);
         are_apart.map_or_else(|| self.is_pattern_around(named), |are_apart| !are_apart)
     }
 
     /// Whether no element that was read has both a pattern and a marker, if none of those
     /// that have one pass it on to one with the other, or to a `<use>`. This takes little, and
     /// is known for most drawings. `named` has the [`kind_bit`]s of what rules name for a class,
-    /// which may be one that is only around the element, if they are `by_around`. One class
-    /// may have both, if `has_both`.
-    fn are_paints_apart(
-        &self,
-        named: impl Fn(&'a str) -> u8,
-        has_both: bool,
-        by_around: bool,
-    ) -> Option<bool> {
+    /// which may be one that is only around the element, if they are `by_around`.
+    fn are_paints_apart(&self, named: impl Fn(&'a str) -> u8, by_around: bool) -> Option<bool> {
         if self.has_images || self.inherits || self.passes_paint {
             return None;
         }
+        // Each is asked for more than once below.
+        let kinds: Vec<u8> = (self.classes.iter().map(|(class, ..)| named(class))).collect();
         // Several in a row are often of the same class.
         for &(place, linked) in &self.linked_classes {
-            let (class, ..) = self.classes.get(place as usize)?;
-            let all = linked | named(class);
+            let all = linked | kinds.get(place as usize)?;
             if all & PATTERN != 0 && all & MARKER != 0 {
                 return Some(false);
             }
         }
-        // One class seldom has both, and few elements have several.
-        let mut classes = self.classes.iter().map(|(class, ..)| *class);
-        let may_have_both = |class: &str| has_both || class.bytes().any(|byte| byte <= b' ');
-        if classes.any(|class| may_have_both(class) && named(class) == PATTERN | MARKER)
-            || !self.are_held_apart(&named)
-        {
+        if kinds.contains(&(PATTERN | MARKER)) || !self.are_held_apart(&kinds) {
             return None;
         }
         // What is around a resource may not have been read, nor what is around an element
@@ -1217,14 +1205,14 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     /// Whether none of the [`holders`](Self::holders) has a pattern or a marker while it, or
-    /// what was read in it, has the other. `named` is as for [`Self::are_paints_apart`].
-    fn are_held_apart(&self, named: impl Fn(&'a str) -> u8) -> bool {
+    /// what was read in it, has the other. `kinds` are the [`kind_bit`]s of what rules name
+    /// for each of `classes`.
+    fn are_held_apart(&self, kinds: &[u8]) -> bool {
         // By the bits that were looked for: from where on there are none. The last that was
         // read is around those before, or after them.
         let mut without = [None; 1 + (PATTERN | MARKER) as usize];
         for holder in self.holders.iter().rev() {
-            let class = holder.class.map(|place| self.classes[place as usize].0);
-            let has = holder.linked | class.map_or(0, &named);
+            let has = holder.linked | holder.class.map_or(0, |place| kinds[place as usize]);
             if has == 0 {
                 continue;
             }
@@ -1249,8 +1237,10 @@ impl<'a, 'input> References<'a, 'input> {
             let mut first = before.classes as usize;
             let next = self.classes.get(first).map_or(all.classed, |next| next.2);
             first -= usize::from(before.classed < next.min(all.classed));
-            let mut classes = self.classes[first..all.classes as usize].iter();
-            if classes.any(|(class, ..)| named(class) & other != 0) {
+            if kinds[first..all.classes as usize]
+                .iter()
+                .any(|has| has & other != 0)
+            {
                 return false;
             }
         }
@@ -2576,8 +2566,12 @@ impl<'a, 'input> References<'a, 'input> {
                 _ => None,
             };
             if let Some(property) = property {
-                // Most are a color, which names nothing.
-                let is_color = attribute.value().starts_with('#') && property != Property::Filter;
+                // Most are a color or a word, which names nothing: see `func_iri`. An `inherit`
+                // is no such word.
+                let first = attribute.value().as_bytes().first();
+                let is_color = first.is_some_and(|it| it.is_ascii_graphic())
+                    && !matches!(first, Some(b'u' | b'i'))
+                    && property != Property::Filter;
                 if is_color && kept.is_none() || !is_read(&attribute) {
                     continue;
                 }
