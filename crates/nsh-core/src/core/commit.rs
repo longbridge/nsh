@@ -79,6 +79,13 @@ impl<M: TextEngine> Core<M> {
         }
         self.pace_commit();
         self.sync_quit_requests();
+        // Settle updater prompt relaunches queued during `run_component_tasks`
+        // AFTER any buffered JS `Application.quit()` / `cancelQuitRequest()`
+        // ops from this turn were applied, so an earlier quit or cancel
+        // supersedes newly finished staging instead of being hijacked by it.
+        if !self.deferred_updater_relaunches.is_empty() {
+            self.flush_deferred_updater_relaunches();
+        }
         for c in &mut self.containers {
             c.seen.clear();
         }
@@ -138,11 +145,25 @@ impl<M: TextEngine> Core<M> {
         if !self.resized_roots.is_empty() || !self.resized_anchors.is_empty() {
             self.forget_resized_roots();
         }
+        // Settle any updater prompt relaunches queued during `commit_round`
+        // (for example by Rust component handlers) before finalizing
+        // `sync_quit_requests()`.
+        if !self.deferred_updater_relaunches.is_empty() {
+            self.flush_deferred_updater_relaunches();
+            self.commit_round(&mut Vec::new(), item_type);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
             self.commit_round(&mut Vec::new(), item_type);
+        }
+        // If the last `quitRequest` listener stopped without approving in this
+        // commit, drop any already-pending updater relaunch so a later `quit()`
+        // does not unexpectedly restart the app (without cancelling an
+        // in-flight staging that can finish directly once no listener remains).
+        if !self.components.asks_quit {
+            self.drop_pending_updater_relaunch();
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();

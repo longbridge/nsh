@@ -64,6 +64,16 @@ it and then checks; choosing the item again meanwhile gives one answer, and the 
 update downloads or installs, the prompt's window comes back to the front, or an alert says that an update is in
 progress. An open prompt installs the version it shows, even if a later check finds a newer one.
 
+On the desktop, if the app listens to [`Application.on("quitRequest")`](./nsh-desktop.md#quitting) (Rust:
+`on_quit_request`), choosing "Install and Relaunch" stages the update without replacing the installed app on disk or
+any prior [`installOnQuit`](#installonquit) update and emits `quitRequest` so the app can save or ask first. When the
+app approves by calling `Application.quit()`, the app swaps the staged update on exit (as `installOnQuit` does) and
+relaunches into the new version. If the user declines, call `Application.cancelQuitRequest()` (Rust:
+`cancel_quit_request()`) to clear the pending relaunch so a later `quit()` quits without updating or restarting. Closing
+the prompt window, switching to "Install on Quit", a separate Quit request (Cmd+Q, Ctrl+Q, the Quit item), or OS logout
+while staging or waiting also cancels the pending relaunch and leaves the installed app untouched. Without a
+`quitRequest` listener, "Install and Relaunch" replaces and restarts the app directly.
+
 ```tsx
 promptForUpdate({ quiet: true }); // at startup
 <Button onPress={() => promptForUpdate()}><Text>Check for Updates…</Text></Button>;

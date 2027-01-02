@@ -1902,7 +1902,7 @@ pub(super) struct Components {
     /// The app listened to quit requests at the last commit: the platform
     /// was told its quit requests go to the app
     /// ([`crate::desktop::DesktopCommand::SetQuitOnRequest`]).
-    asks_quit: bool,
+    pub(super) asks_quit: bool,
     /// Functions for the platform's main thread, for the engine
     /// ([`Core::take_main_thread_tasks`]).
     main_thread: Vec<crate::main_thread::MainThreadTask>,
@@ -3005,6 +3005,7 @@ impl<M: TextEngine> Core<M> {
     /// [`QUIT_TIMEOUT`](crate::element::desktop::QUIT_TIMEOUT) has passed.
     /// Whether any started.
     pub fn start_quit(&mut self) -> bool {
+        self.clear_updater_relaunch();
         let _entered = self.components.runtime.enter();
         let executor = self.components.executor.clone();
         let listeners = executor.quit.borrow().all();
@@ -10609,6 +10610,181 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(op);
     }
 
+    /// If a `promptForUpdate()` relaunch is pending and permitted, moves its
+    /// staged swap work into the process exit hook, advances the cancellation
+    /// epoch (invalidating any concurrent staging), and returns `true` so the
+    /// approving `DesktopCommand::Quit` becomes `DesktopCommand::Restart`.
+    pub(super) fn arm_updater_relaunch_at_exit(&mut self) -> bool {
+        if !self.access.allows_application() {
+            return false;
+        }
+        let Some(pending) = self.updater_relaunch_pending.take() else {
+            return false;
+        };
+        self.deferred_updater_relaunches.clear();
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+            let next = self
+                .components
+                .executor
+                .updater_relaunch_epoch
+                .get()
+                .wrapping_add(1);
+            self.components.executor.updater_relaunch_epoch.set(next);
+            crate::restart::set_at_exit(Some(pending.at_exit));
+        }
+        #[cfg(not(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        )))]
+        drop(pending);
+        true
+    }
+
+    /// Drops any pending `promptForUpdate()` relaunch and advances the
+    /// cancellation epoch so any in-flight `stage_for_quit` cannot arm a
+    /// relaunch after a superseding quit, cancel, or prompt close, without
+    /// disturbing an existing `installOnQuit()` exit hook.
+    pub(super) fn clear_updater_relaunch(&mut self) {
+        self.updater_relaunch_pending = None;
+        self.deferred_updater_relaunches.clear();
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+            let next = self
+                .components
+                .executor
+                .updater_relaunch_epoch
+                .get()
+                .wrapping_add(1);
+            self.components.executor.updater_relaunch_epoch.set(next);
+        }
+    }
+
+    /// Drops any already-pending `promptForUpdate()` relaunch without advancing
+    /// the cancellation epoch (used when `quitRequest` listeners disappear or
+    /// `application` access is revoked, where an in-flight staging may still
+    /// complete via the direct restart path).
+    pub(super) fn drop_pending_updater_relaunch(&mut self) {
+        self.updater_relaunch_pending = None;
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+        }
+    }
+
+    /// Settles deferred `promptForUpdate()` relaunch / re-ask actions during
+    /// `Core::commit_items()` once any buffered JS ops for the turn have been
+    /// applied.
+    pub(super) fn flush_deferred_updater_relaunches(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_updater_relaunches);
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        for item in deferred {
+            match item {
+                super::DeferredUpdaterRelaunch::Prompt {
+                    epoch,
+                    key,
+                    at_exit,
+                } => {
+                    if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                        // Superseded while staging (Cmd+Q / Ctrl+Q, quit,
+                        // cancel, prompt close, or Install on Quit): drop
+                        // staged copy.
+                        continue;
+                    }
+                    if self.access.allows_application()
+                        && !self.components.executor.quit_requests.borrow().is_empty()
+                    {
+                        self.updater_relaunch_pending =
+                            Some(super::PendingUpdaterRelaunch { epoch, at_exit });
+                        *self.components.executor.updater_relaunch_key.borrow_mut() =
+                            Some((epoch, key));
+                        self.quit_requested();
+                    } else {
+                        self.clear_updater_relaunch();
+                        crate::restart::set_at_exit(Some(at_exit));
+                        self.updater_restart = !self.access.allows_application();
+                        let _ = self.apply_op(Op::Command {
+                            id: crate::ROOT_ID,
+                            command: Command::Desktop(Box::new(
+                                crate::desktop::DesktopCommand::Restart,
+                            )),
+                        });
+                    }
+                }
+                super::DeferredUpdaterRelaunch::Reask(epoch) => {
+                    if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                        continue;
+                    }
+                    if !self
+                        .updater_relaunch_pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.epoch == epoch)
+                    {
+                        continue;
+                    }
+                    if self.access.allows_application()
+                        && !self.components.executor.quit_requests.borrow().is_empty()
+                    {
+                        self.quit_requested();
+                    } else if let Some(pending) = self.updater_relaunch_pending.take() {
+                        self.clear_updater_relaunch();
+                        crate::restart::set_at_exit(Some(pending.at_exit));
+                        self.updater_restart = !self.access.allows_application();
+                        let _ = self.apply_op(Op::Command {
+                            id: crate::ROOT_ID,
+                            command: Command::Desktop(Box::new(
+                                crate::desktop::DesktopCommand::Restart,
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        )))]
+        drop(deferred);
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
@@ -10636,12 +10812,84 @@ impl<M: TextEngine> Core<M> {
                 )
             ))]
             Action::UpdaterRestart => {
+                self.clear_updater_relaunch();
                 // Only where the check would take it.
                 self.updater_restart = !self.access.allows_application();
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
                     command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
                 });
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterPromptRelaunch {
+                epoch,
+                key,
+                at_exit,
+            } => {
+                if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                    return;
+                }
+                self.deferred_updater_relaunches
+                    .push(super::DeferredUpdaterRelaunch::Prompt {
+                        epoch,
+                        key,
+                        at_exit,
+                    });
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::ReaskUpdaterPromptRelaunch(epoch) => {
+                if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                    return;
+                }
+                self.deferred_updater_relaunches
+                    .push(super::DeferredUpdaterRelaunch::Reask(epoch));
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::CancelUpdaterRelaunch(cancel_epoch) => {
+                // `cancel_updater_relaunch()` already advanced the executor's
+                // epoch to `cancel_epoch` synchronously; drop only work armed
+                // before that cancellation so a newer request in the same turn
+                // stays intact.
+                let is_older = |epoch: u64| epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2);
+                if self
+                    .updater_relaunch_pending
+                    .as_ref()
+                    .is_some_and(|pending| is_older(pending.epoch))
+                {
+                    self.updater_relaunch_pending = None;
+                }
+                self.deferred_updater_relaunches.retain(|item| match item {
+                    super::DeferredUpdaterRelaunch::Prompt { epoch, .. }
+                    | super::DeferredUpdaterRelaunch::Reask(epoch) => !is_older(*epoch),
+                });
+                let mut key = self.components.executor.updater_relaunch_key.borrow_mut();
+                if key
+                    .as_ref()
+                    .is_some_and(|(armed_epoch, _)| is_older(*armed_epoch))
+                {
+                    *key = None;
+                }
             }
             Action::Listen {
                 id,
@@ -11749,15 +11997,18 @@ impl<M: TextEngine> Core<M> {
                         {
                             self.components.runtime.main_close_pressed(*reason);
                         }
-                        // The core's listeners hear it; without them (an
-                        // app whose runtime listens itself, nshs's) it
-                        // goes on to the app.
-                        crate::desktop::WindowEvent::QuitRequest
-                            if id == crate::ROOT_ID
-                                && !self.components.executor.quit_requests.borrow().is_empty() =>
-                        {
-                            self.quit_requested();
-                            return true;
+                        // An external quit request (Cmd+Q, Ctrl+Q, Quit menu,
+                        // OS logout) supersedes any pending updater relaunch:
+                        // approving it quits without restarting. The core's
+                        // listeners hear it; without them (an app whose
+                        // runtime listens itself, nshs's) it goes on to the
+                        // app.
+                        crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
+                            self.clear_updater_relaunch();
+                            if !self.components.executor.quit_requests.borrow().is_empty() {
+                                self.quit_requested();
+                                return true;
+                            }
                         }
                         _ => {}
                     }

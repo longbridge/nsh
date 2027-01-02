@@ -3052,6 +3052,17 @@ pub struct Core<M: TextEngine> {
     /// (`Action::UpdaterRestart`), which then leaves without the
     /// `application` capability; the app's own restarts need it.
     updater_restart: bool,
+    /// `promptForUpdate()` staged an update and emitted `quitRequest` to the
+    /// app: the exit swap work stays held here (without overwriting any prior
+    /// `installOnQuit()` exit hook) until the app approves via
+    /// `DesktopCommand::Quit`, which arms it at exit and turns the quit into
+    /// `DesktopCommand::Restart`. Clearing it drops the staged copy cleanly.
+    updater_relaunch_pending: Option<PendingUpdaterRelaunch>,
+    /// `promptForUpdate()` relaunch / re-ask actions queued by
+    /// `run_component_tasks()` or component handlers, deferred until
+    /// `commit_items()` so any buffered JS `Application.quit()` /
+    /// `cancelQuitRequest()` ops in the same turn are applied first.
+    deferred_updater_relaunches: Vec<DeferredUpdaterRelaunch>,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.
@@ -3113,6 +3124,63 @@ pub struct Core<M: TextEngine> {
     /// (Boxed and last: hardly ever there, and in between it would move the
     /// fields every commit reads.)
     left_too: Option<Box<rustc_hash::FxHashMap<NodeId, Vec<components::LeftEach>>>>,
+}
+
+/// A staged `promptForUpdate()` exit swap held on [`Core`] while waiting for
+/// the app's `quitRequest` listener to approve via `DesktopCommand::Quit`.
+#[cfg_attr(
+    not(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    )),
+    allow(dead_code)
+)]
+struct PendingUpdaterRelaunch {
+    epoch: u64,
+    at_exit: Box<dyn FnOnce() + Send>,
+}
+
+/// A `promptForUpdate()` relaunch or re-ask action deferred until
+/// `Core::commit_items()` so buffered JS `Application.*` ops from the same
+/// turn are applied before the relaunch arms or emits `quitRequest`.
+#[cfg_attr(
+    not(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    )),
+    allow(dead_code)
+)]
+enum DeferredUpdaterRelaunch {
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    Prompt {
+        epoch: u64,
+        key: crate::element::desktop::UpdaterRelaunchKey,
+        at_exit: Box<dyn FnOnce() + Send>,
+    },
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    Reask(u64),
 }
 
 impl<M: TextEngine + 'static> Core<M> {

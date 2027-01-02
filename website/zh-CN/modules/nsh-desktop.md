@@ -560,8 +560,8 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 没有监听 `quitRequest` 时，应用菜单的 `{ role: "quit" }`
 项和平台的退出快捷键（macOS 的 Cmd+Q、Linux 的 Ctrl+Q）会立即退出。需要先询问用户的应用（有未保存的修改、正在上传）用
 `Application.on("quitRequest", listener)`（Rust：`on_quit_request`）监听它，与 AppKit 的 `applicationShouldTerminate:`
-相同：此后「退出」项、退出快捷键和 Dock 的「退出」都交给 listener，应用不会退出；应用询问之后调用 `quit()`，`quit()`
-总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
+相同：此后「退出」项、退出快捷键、Dock 的「退出」以及在 [`promptForUpdate`](./nsh-updater.md#promptforupdate) 中点击「Install and Relaunch」都交给 listener，应用不会退出；应用询问之后调用 `quit()`，`quit()`
+总会退出（响应 `promptForUpdate` 时会在退出后重启）；用户取消退出时调用 `Application.cancelQuitRequest()`（Rust：`cancel_quit_request()`）清除待执行的更新重启，避免之后的 `quit()` 触发重启。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
 在 macOS 上，请求应用退出的脚本（`osascript -e 'quit app "Notes"'`）同样等待应用的答复：应用退出后，脚本成功返回；应用调用
@@ -610,7 +610,9 @@ Web 上原样可用。listener 立即调用 `quit()` 时，页面直接离开，
 import { Application } from "nsh/desktop";
 
 function Editor() {
-  Application.on("quitRequest", () => (dirty() ? askToSave() : Application.quit()));
+  Application.on("quitRequest", () =>
+    dirty() ? askToSave() : Application.quit(), // 取消退出时调用 Application.cancelQuitRequest()
+  );
   // 不论应用怎样退出都会运行；它不能让应用继续运行。
   Application.on("quit", async () => {
     await saveSession();
@@ -630,7 +632,7 @@ fn Editor() -> impl IntoElement {
     let dirty = signal(false);
     on_quit_request(move || {
         if dirty.get_untracked() {
-            ask_to_save(); // 它的「退出」按钮调用 `quit()`
+            ask_to_save(); // 确认退出调用 `quit()`，取消退出调用 `cancel_quit_request()`
         } else {
             quit();
         }

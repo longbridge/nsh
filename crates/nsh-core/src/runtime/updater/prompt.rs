@@ -156,8 +156,14 @@ impl UpdatePrompt {
     }
 
     /// Installs the downloaded update and restarts the app into it.
+    ///
+    /// On desktops where a `quitRequest` listener is active, stages the update
+    /// to install on exit without mutating installed files early, emits
+    /// `quitRequest`, and resolves `Ok(())` so the prompt stays usable while
+    /// the app decides whether to quit. Without a `quitRequest` listener,
+    /// installs and restarts directly.
     pub fn install_and_restart(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(|sys, update| native::install(sys, Some(update)))
+        self.updating(native::install_for_prompt)
     }
 
     /// Installs the downloaded update as the app quits.
@@ -185,6 +191,29 @@ impl UpdatePrompt {
     /// app.
     pub fn open_url(&self) -> impl Future<Output = bool> + 'static {
         crate::prelude::open_url(self.url.clone())
+    }
+
+    #[cfg(all(
+        test,
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    pub(super) fn for_test(sys: System, version: String, update: Rc<native::Pending>) -> Self {
+        Self {
+            app_name: "App".into(),
+            current_version: "1.0.0".into(),
+            version,
+            notes: None,
+            can_install: true,
+            automatic: false,
+            update: Some(update),
+            sys,
+            url: String::new(),
+        }
     }
 }
 
@@ -433,15 +462,31 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
     }
 }
 
+fn cancel_prompt_relaunch() {
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    crate::element::desktop::cancel_updater_relaunch();
+}
+
 /// Shows `prompt` in its window, which comes to the front when it is open;
 /// `false` where no window shows it.
-fn present(prompt: &UpdatePrompt) -> bool {
+pub(super) fn present(prompt: &UpdatePrompt) -> bool {
     let presenter = crate::element::global::<Presenters>().with_untracked(|p| p.0.clone());
     // The prompt's window is NSH's, not the app's: no
-    // `capabilities.windows` grant is needed for it.
+    // `capabilities.windows` grant is needed for it. Closing the prompt window
+    // cancels any pending relaunch inside `nsh-core`.
     crate::element::is_desktop()
-        && presenter
-            .is_some_and(|present| crate::element::desktop::open_builtin_window(|| present(prompt)))
+        && presenter.is_some_and(|present| {
+            crate::element::desktop::open_builtin_window_on_close(cancel_prompt_relaunch, || {
+                present(prompt)
+            })
+        })
 }
 
 /// An alert with an OK button.
@@ -550,14 +595,21 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
                 prompt.install_and_restart().await
             };
             if let Err(e) = installed.await {
+                cancel_prompt_relaunch();
                 alert("Update Error!".into(), e).await;
             }
         }
         Some(Choice::Install) => {
+            cancel_prompt_relaunch();
             prompt.open_url().await;
         }
-        Some(Choice::Skip) => prompt.skip(),
-        Some(Choice::Later) | None => {}
+        Some(Choice::Skip) => {
+            cancel_prompt_relaunch();
+            prompt.skip();
+        }
+        Some(Choice::Later) | None => {
+            cancel_prompt_relaunch();
+        }
     }
 }
 

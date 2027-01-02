@@ -589,8 +589,12 @@ A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notific
 The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q on macOS, Ctrl+Q on Linux) quit at once while nothing
 listens to `quitRequest`. An app that asks first (unsaved changes, a running upload) listens to it with
 `Application.on("quitRequest", listener)` (Rust: `on_quit_request`), as AppKit's `applicationShouldTerminate:`: the
-Quit item, the quit key and the Dock's Quit then reach the listener and nothing quits; the app asks, then calls
-`quit()`, which always quits. Once the last listener stops, the Quit item and the key quit at once again. By default,
+Quit item, the quit key, the Dock's Quit and choosing "Install and Relaunch" in
+[`promptForUpdate`](./nsh-updater.md#promptforupdate) then reach the listener and nothing quits; the app asks, then
+calls `quit()`, which always quits (and relaunches when answering `promptForUpdate`), or `cancelQuitRequest()`
+(Rust: `cancel_quit_request()`) when the user declines so any pending update relaunch is cleared and a later `quit()`
+quits without restarting. Once the last listener stops,
+the Quit item and the key quit at once again. By default,
 the system ending the app (the user logging out, the machine shutting down) runs the app's cleanup and quits. It
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
@@ -651,7 +655,9 @@ goes on when the user comes back. This works whatever `isAvailable` says; an app
 import { Application } from "nsh/desktop";
 
 function Editor() {
-  Application.on("quitRequest", () => (dirty() ? askToSave() : Application.quit()));
+  Application.on("quitRequest", () =>
+    dirty() ? askToSave() : Application.quit(), // Cancel calls Application.cancelQuitRequest()
+  );
   // Runs however the app quits; it cannot keep it running.
   Application.on("quit", async () => {
     await saveSession();
@@ -671,7 +677,7 @@ fn Editor() -> impl IntoElement {
     let dirty = signal(false);
     on_quit_request(move || {
         if dirty.get_untracked() {
-            ask_to_save(); // its Quit button calls `quit()`
+            ask_to_save(); // Quit calls `quit()`; Cancel calls `cancel_quit_request()`
         } else {
             quit();
         }

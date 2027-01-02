@@ -193,6 +193,58 @@ impl PromptDownload {
     }
 }
 
+/// Runs the prompt's install actions under its [`Owner`] so repeated presses
+/// while staging are ignored, and an install-and-relaunch that handed off to
+/// `quitRequest` returns the prompt to [`Stage::Ready`] instead of leaving it
+/// stuck disabled.
+#[derive(Clone, Copy)]
+struct PromptInstall {
+    owner: Owner,
+    stage: Signal<Stage>,
+}
+
+impl PromptInstall {
+    fn new(owner: Owner, stage: Signal<Stage>) -> Self {
+        Self { owner, stage }
+    }
+
+    fn start<F>(&self, install: impl FnOnce() -> F, on_ok: impl FnOnce() + 'static) -> bool
+    where
+        F: Future<Output = Result<(), String>> + 'static,
+    {
+        if self.stage.get_untracked() != Stage::Ready {
+            return false;
+        }
+        let stage = self.stage;
+        stage.set(Stage::Installing);
+        let installed = install();
+        self.owner.run(|| {
+            spawn(async move {
+                match installed.await {
+                    Ok(()) => on_ok(),
+                    Err(e) => stage.set(Stage::Failed(e)),
+                }
+            });
+        });
+        true
+    }
+
+    fn relaunch<F>(&self, install: impl FnOnce() -> F) -> bool
+    where
+        F: Future<Output = Result<(), String>> + 'static,
+    {
+        let stage = self.stage;
+        self.start(install, move || stage.set(Stage::Ready))
+    }
+
+    fn on_quit<F>(&self, install: impl FnOnce() -> F, close: impl FnOnce() + 'static) -> bool
+    where
+        F: Future<Output = Result<(), String>> + 'static,
+    {
+        self.start(install, close)
+    }
+}
+
 fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let window = current_window();
     // The footer's branches go as the stage changes, and a task spawned
@@ -202,6 +254,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let stage = signal(Stage::Ask);
     let automatic = signal(prompt.automatic);
     let downloads = PromptDownload::new(owner, stage);
+    let installs = PromptInstall::new(owner, stage);
     let close = {
         let window = window.clone();
         move || window.close()
@@ -312,32 +365,15 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 let relaunch = {
                     let prompt = prompt.clone();
                     move || {
-                        stage.set(Stage::Installing);
-                        let installed = prompt.install_and_restart();
-                        owner.run(|| {
-                            spawn(async move {
-                                if let Err(e) = installed.await {
-                                    stage.set(Stage::Failed(e));
-                                }
-                            });
-                        });
+                        installs.relaunch(|| prompt.install_and_restart());
                     }
                 };
                 let on_quit = {
                     let prompt = prompt.clone();
                     let close = close.clone();
                     move || {
-                        stage.set(Stage::Installing);
-                        let installed = prompt.install_on_quit();
                         let close = close.clone();
-                        owner.run(|| {
-                            spawn(async move {
-                                match installed.await {
-                                    Ok(()) => close(),
-                                    Err(e) => stage.set(Stage::Failed(e)),
-                                }
-                            });
-                        });
+                        installs.on_quit(|| prompt.install_on_quit(), close);
                     }
                 };
                 view()
@@ -620,6 +656,151 @@ mod tests {
             app.screen().shows(
                 "downloading:512000:Some(1000000)|starts=1|dropped_before_close=true|closes=1"
             )
+        );
+    }
+
+    #[component]
+    fn InstallHarness() -> impl IntoElement {
+        let stage = signal(Stage::Ready);
+        let relaunches = signal(0usize);
+        let on_quits = signal(0usize);
+        let closes = signal(0usize);
+        let installs = PromptInstall::new(Owner::current(), stage);
+
+        let relaunch_deferred = move || {
+            installs.relaunch(|| {
+                relaunches.set(relaunches.get_untracked() + 1);
+                async { Ok(()) }
+            });
+        };
+        let relaunch_direct = move || {
+            installs.relaunch(|| {
+                relaunches.set(relaunches.get_untracked() + 1);
+                std::future::pending::<Result<(), String>>()
+            });
+        };
+        let relaunch_fail = move || {
+            installs.relaunch(|| async { Err("disk full".into()) });
+        };
+        let on_quit = move || {
+            installs.on_quit(
+                || {
+                    on_quits.set(on_quits.get_untracked() + 1);
+                    async { Ok(()) }
+                },
+                move || closes.set(closes.get_untracked() + 1),
+            );
+        };
+        let status = move || {
+            let label = match stage.get() {
+                Stage::Ask => "ask".to_owned(),
+                Stage::Downloading(r, t) => format!("downloading:{r}:{t:?}"),
+                Stage::Ready => "ready".to_owned(),
+                Stage::Installing => "installing".to_owned(),
+                Stage::Failed(e) => format!("failed:{e}"),
+            };
+            format!(
+                "{label}|relaunches={}|on_quits={}|closes={}",
+                relaunches.get(),
+                on_quits.get(),
+                closes.get()
+            )
+        };
+
+        view()
+            .flex_col()
+            .gap_2()
+            .child(
+                button()
+                    .test_id("relaunch-deferred")
+                    .child(text("Install and Relaunch (deferred)"))
+                    .on_press(relaunch_deferred),
+            )
+            .child(
+                button()
+                    .test_id("relaunch-direct")
+                    .child(text("Install and Relaunch (direct)"))
+                    .on_press(relaunch_direct),
+            )
+            .child(
+                button()
+                    .test_id("relaunch-fail")
+                    .child(text("Install and Relaunch (fail)"))
+                    .on_press(relaunch_fail),
+            )
+            .child(
+                button()
+                    .test_id("on-quit")
+                    .child(text("Install on Quit"))
+                    .on_press(on_quit),
+            )
+            .child(text(status).test_id("status"))
+    }
+
+    #[test]
+    fn deferred_relaunch_returns_to_ready_and_remains_retryable_and_cancelable() {
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            ..EngineConfig::new(Root::of::<InstallHarness>())
+        };
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.screen().shows("ready|relaunches=0|on_quits=0|closes=0"));
+
+        // Deferred/unanswered `quitRequest` resolves `Ok(())`, returning the
+        // prompt to `Ready` instead of leaving it stuck in `Installing`.
+        app.press("id:relaunch-deferred").unwrap();
+        assert!(app.screen().shows("ready|relaunches=1|on_quits=0|closes=0"));
+
+        // Prompt stays usable: user can retry Install and Relaunch.
+        app.press("id:relaunch-deferred").unwrap();
+        assert!(app.screen().shows("ready|relaunches=2|on_quits=0|closes=0"));
+
+        // User can also switch to Install on Quit, which closes the prompt.
+        app.press("id:on-quit").unwrap();
+        assert!(
+            app.screen()
+                .shows("installing|relaunches=2|on_quits=1|closes=1")
+        );
+    }
+
+    #[test]
+    fn direct_relaunch_stays_installing_and_ignores_duplicate_presses() {
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            ..EngineConfig::new(Root::of::<InstallHarness>())
+        };
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        // Direct path (no `quitRequest` listener) stays in `Installing` while
+        // the app exits and restarts, ignoring repeated presses.
+        app.press("id:relaunch-direct").unwrap();
+        assert!(
+            app.screen()
+                .shows("installing|relaunches=1|on_quits=0|closes=0")
+        );
+        app.press("id:relaunch-direct").unwrap();
+        app.press("id:on-quit").unwrap();
+        assert!(
+            app.screen()
+                .shows("installing|relaunches=1|on_quits=0|closes=0")
+        );
+    }
+
+    #[test]
+    fn failed_relaunch_transitions_to_failed_stage() {
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            ..EngineConfig::new(Root::of::<InstallHarness>())
+        };
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        app.press("id:relaunch-fail").unwrap();
+        assert!(
+            app.screen()
+                .shows("failed:disk full|relaunches=0|on_quits=0|closes=0")
         );
     }
 }

@@ -450,6 +450,10 @@ pub(super) fn executor() -> Rc<Executor> {
     with_data(|d| d.ambient.executor.clone()).expect("the core sets the executor")
 }
 
+pub(super) fn try_executor() -> Option<Rc<Executor>> {
+    super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten()
+}
+
 pub(crate) fn act(action: Action) {
     executor().act(action);
 }
@@ -457,8 +461,7 @@ pub(crate) fn act(action: Action) {
 /// [`act`] while the engine runs Rust code, else nothing: for cleanups and
 /// handles that may outlive it.
 pub(super) fn act_if_running(action: Action) {
-    if let Some(executor) = super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten()
-    {
+    if let Some(executor) = try_executor() {
         executor.act(action);
     }
 }

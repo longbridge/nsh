@@ -1012,6 +1012,7 @@ impl PartialEq for Opened {
 
 crate::pooled_thread_local! {
     static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUILTIN_ON_CLOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f`, in which [`open_window`] opens NSH's own windows rather than
@@ -1027,6 +1028,24 @@ pub(crate) fn open_builtin_window<R>(f: impl FnOnce() -> R) -> R {
     }
     let _reset = Reset(BUILTIN.replace(true));
     f()
+}
+
+/// Like [`open_builtin_window`], also invoking `on_close` once if a new
+/// built-in window opens during `f` and later closes (or unmounts). Focusing
+/// an already-open window leaves its existing close hook untouched.
+pub(crate) fn open_builtin_window_on_close<R>(
+    on_close: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<Box<dyn FnOnce()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILTIN_ON_CLOSE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = BUILTIN_ON_CLOSE.with(|slot| slot.borrow_mut().replace(Box::new(on_close)));
+    let _reset = Reset(previous);
+    open_builtin_window(f)
 }
 
 /// Opens `window` (made with [`window`]) from anywhere: an event handler, a
@@ -1113,11 +1132,19 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         }
     }
     let builtin = window.options.builtin;
+    let builtin_on_close = if builtin {
+        BUILTIN_ON_CLOSE
+            .with(|slot| slot.borrow_mut().take())
+            .map(|f| Rc::new(RefCell::new(Some(f))))
+    } else {
+        None
+    };
     let (owner, early) =
         Owner::detached().run(|| super::create_root(|| super::signal(Early::default())));
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
+        let builtin_on_close = builtin_on_close.clone();
         Rc::new(move |change: &OpenChange| {
             if !opened.is_live() || Early::closed(early) {
                 return;
@@ -1128,28 +1155,43 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
             if pending {
                 owner.dispose();
             }
+            if let Some(f) = builtin_on_close
+                .as_ref()
+                .and_then(|slot| slot.borrow_mut().take())
+            {
+                f();
+            }
             if let Some(f) = &user {
                 f(change);
             }
         })
     };
-    let this = owner.run(|| WindowRef {
-        id: id.clone(),
-        target: Target::Own(super::element_ref()),
-        state: Some(super::signal(None)),
-        title_bar: Some(super::signal(Edges::default())),
-        close: Some({
-            let on_open_change = on_open_change.clone();
-            Rc::new(move |reason| {
-                on_open_change(&OpenChange {
-                    open: false,
-                    reason,
+    let this = owner.run(|| {
+        if let Some(builtin_on_close) = builtin_on_close {
+            super::cleanup(move || {
+                if let Some(f) = builtin_on_close.borrow_mut().take() {
+                    f();
+                }
+            });
+        }
+        WindowRef {
+            id: id.clone(),
+            target: Target::Own(super::element_ref()),
+            state: Some(super::signal(None)),
+            title_bar: Some(super::signal(Edges::default())),
+            close: Some({
+                let on_open_change = on_open_change.clone();
+                Rc::new(move |reason| {
+                    on_open_change(&OpenChange {
+                        open: false,
+                        reason,
+                    })
                 })
-            })
-        }),
-        close_press: Some(super::signal((0, CloseReason::default()))),
-        early: Some(early),
-        scheme: Some(super::ambient::WindowScheme::new(None)),
+            }),
+            close_press: Some(super::signal((0, CloseReason::default()))),
+            early: Some(early),
+            scheme: Some(super::ambient::WindowScheme::new(None)),
+        }
     });
     window.on_open_change = Some(on_open_change);
     window.open = None;
@@ -1501,6 +1543,122 @@ pub fn restart() {
 ))]
 pub(crate) fn restart_for_updater() {
     super::ambient::act(super::task::Action::UpdaterRestart);
+}
+
+/// Identity of a staged `promptForUpdate()` update held on `Core` while
+/// waiting for `quitRequest` approval.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdaterRelaunchKey {
+    pub(crate) version: String,
+    pub(crate) archive_path: std::path::PathBuf,
+    pub(crate) archive_sha256: Option<String>,
+}
+
+/// Whether the app currently listens to `quitRequest` and is allowed to use
+/// `application` quit requests (`promptForUpdate()`).
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn asks_quit_on_request() -> bool {
+    let has_listener = super::ambient::try_executor()
+        .is_some_and(|executor| !executor.quit_requests.borrow().is_empty());
+    has_listener && super::access().is_none_or(|access| access.allows_application())
+}
+
+/// Current cancellation epoch for `promptForUpdate()` relaunch staging.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn updater_relaunch_epoch() -> u64 {
+    super::ambient::try_executor().map_or(0, |executor| executor.updater_relaunch_epoch.get())
+}
+
+/// If `key` matches the staged `promptForUpdate()` relaunch already waiting on
+/// `quitRequest`, queues another `quitRequest` using that held copy and returns
+/// `true` so callers do not drop or re-unpack it.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn reask_updater_prompt_relaunch(key: &UpdaterRelaunchKey) -> bool {
+    let Some(executor) = super::ambient::try_executor() else {
+        return false;
+    };
+    let epoch = executor.updater_relaunch_epoch.get();
+    let matched = executor
+        .updater_relaunch_key
+        .borrow()
+        .as_ref()
+        .is_some_and(|(armed_epoch, pending)| *armed_epoch == epoch && pending == key);
+    if matched {
+        executor.act(super::task::Action::ReaskUpdaterPromptRelaunch(epoch));
+    }
+    matched
+}
+
+/// Asks the app to quit and relaunch for `promptForUpdate()` through its
+/// `quitRequest` listeners, holding `at_exit` until the app approves (or
+/// arming `at_exit` and restarting directly if no listener remains), provided
+/// `epoch` has not been superseded while staging.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn relaunch_for_updater_prompt(
+    epoch: u64,
+    key: UpdaterRelaunchKey,
+    at_exit: Box<dyn FnOnce() + Send>,
+) {
+    super::ambient::act_if_running(super::task::Action::UpdaterPromptRelaunch {
+        epoch,
+        key,
+        at_exit,
+    });
+}
+
+/// Cancels any pending or in-flight relaunch requested by `promptForUpdate()`.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn cancel_updater_relaunch() {
+    let Some(executor) = super::ambient::try_executor() else {
+        return;
+    };
+    let next_epoch = executor.updater_relaunch_epoch.get().wrapping_add(1);
+    executor.updater_relaunch_epoch.set(next_epoch);
+    *executor.updater_relaunch_key.borrow_mut() = None;
+    executor.act(super::task::Action::CancelUpdaterRelaunch(next_epoch));
 }
 
 /// The first launch of this desktop app (TS: `Application.launch()`), in
