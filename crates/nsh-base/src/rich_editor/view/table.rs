@@ -108,6 +108,13 @@ pub(crate) enum TableDrag {
     },
 }
 
+impl TableDrag {
+    /// Whether it is from a resize handle, not from a grip.
+    pub(crate) fn resizes(&self) -> bool {
+        matches!(self, Self::ColWidth { .. } | Self::RowHeight { .. })
+    }
+}
+
 /// A table gesture with what turns the pointer's place in the root into
 /// the content box's.
 #[derive(Debug, Clone, Copy)]

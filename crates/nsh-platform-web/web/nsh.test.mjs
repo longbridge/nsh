@@ -5276,7 +5276,7 @@ test("one failed GPU load notifies the runtime once and a replacement renderer c
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
   player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
   let failures = 0;
-  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  player.wasm = { memory: {}, nsh_gpu_load_failed() { failures++; } };
   const canvas = {};
   player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
   player.op_gpu(["gpu", 2, true]);

@@ -294,7 +294,10 @@ Neither applies in a code block (a textblock whose spec is `code`): a memo over 
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
 (`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
 drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
-the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+the correction, and a touch elsewhere makes it, as beside a native field (`PendingCorrection`). Not while the app's list for
+a `suggestion` is open: the corrected word is another query, and the row under the finger could go before the press
+reaches it. The correction waits for the next touch then. The editor tells its sink as the list opens and closes (`ElementRef::__correct_on_press`, on iOS only). No
+prop bound to the sink says so, as all of them are read again at every key. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes
 are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), except that a deletion is replayed as the
@@ -332,10 +335,12 @@ marks (origin `Input`). A change that deletes and types at once (autocorrect, a 
 of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
 text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
-take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
-`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
-at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
-platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
+a tap further along the line moves the caret, in the text the sink is set to for the new caret. iOS says what a
+correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
+against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
+"I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in
+after the word ("iI"). UIKit reports the caret after the new
 text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
 for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
@@ -507,7 +512,8 @@ cell. Up and Down on a cell's first or last visual line go to the cell above or 
 cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
 `controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
 right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
-on a band resizes, including the half of the last column's or row's band past the table's edge), the column- or
+on a band resizes, including the half of the last column's or row's band past the table's edge, and leaves the focus
+and the selection where they are), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
@@ -765,9 +771,12 @@ not.
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
   "3 of 12" counts `get_match_highlights`.
-- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
-  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
-  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+- When the selection covers a match in the plugin's list, `findNext` and `findPrev` step through that list,
+  wrapping at its ends unless asked to stop. Otherwise they scan from the selection so they can find a match
+  that overlaps an earlier one. In either case the empty remainder of a match (such as `x*` after matching
+  `xx`) is never a separate result. For `xx|$` in `xxx`, the list used by `replaceAll` contains `[1, 3]` and
+  `[4, 4]`. A scan from position 2 finds `[2, 4]` instead, so `findNextNoWrap` skips `[4, 4]` as its empty
+  remainder. `replaceNext` replaces the match the selection is exactly on
   and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
   selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
   keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
