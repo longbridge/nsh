@@ -221,6 +221,10 @@ With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`,
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
 or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
 the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
+On iOS a touch elsewhere first corrects the word the keyboard has a correction for, as it does beside an `Input`, so a
+Send button or an item of a menu reads the corrected text. While the list of a
+[suggestion](#links-character-counts-and-suggestions) is open the word stays as typed, so a press on a row picks that
+row.
 
 ### Bubble menu
 
@@ -1038,8 +1042,8 @@ While the document can be edited:
 
 - On desktops, the right border of each column and the bottom border of each row resize them: the pointer shows the
   resize cursor and the `tableResizeHandle` line, the table follows the drag, and the release sets `colwidth` or
-  `height` in one step that undo takes back. `resizable: false` turns this off, `lastColumnResizable: false` keeps the
-  last column's width.
+  `height` in one step that undo takes back. The focus and the caret stay where they are. `resizable: false`
+  turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
   (`tableDropIndicator`) and moves it there on release.

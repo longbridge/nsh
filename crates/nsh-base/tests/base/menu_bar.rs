@@ -76,6 +76,7 @@ fn a_menu_bar_draws_the_application_menu_with_the_standard_menus() {
     app.press("File").unwrap();
     app.wait_for("Ctrl+O").unwrap();
     app.wait_for("Quit").unwrap();
+    app.wait_for("Ctrl+Q").unwrap();
     app.press("Open").unwrap();
     app.wait_for("Opened 1").unwrap();
 }
@@ -85,7 +86,13 @@ fn a_checked_item_chosen_from_the_bar_runs_the_apps_handler() {
     let mut app = start(Os::Windows);
     app.wait_for("View").unwrap();
     app.press("File").unwrap();
-    app.wait_for("Alt+F4").unwrap();
+    app.wait_for("Quit").unwrap();
+    // Windows has no key for it; Alt+F4 closes the window.
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|t| *t == "Ctrl+Q" || *t == "Alt+F4"),
+        "{texts:?}"
+    );
     app.press("File").unwrap();
     app.press("View").unwrap();
     app.press("Sidebar").unwrap();

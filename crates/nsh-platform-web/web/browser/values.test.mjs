@@ -439,3 +439,58 @@ test("boundary calls leave weakened slots weak while retain and op 29 promote su
   for (const id of [domId, sigId, cbAId, cbBId]) values.release(id);
   values.dispose();
 });
+
+test("an async iterable is iterated and ended for Rust", async () => {
+  const values = new Values();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const { value } = values.imports(() => memory);
+  const puller = iterable => {
+    const id = values.put(iterable);
+    const pull = values.result(value(59, id, 0, 0, 0));
+    values.release(id);
+    return pull;
+  };
+  for (const other of [undefined, null, 7, "text", new Uint8Array(1), [1], {}]) {
+    assert.equal(puller(other), undefined);
+  }
+  const log = [];
+  const source = () => (async function* () {
+    log.push("began");
+    try { yield 1; yield 2; } finally { log.push("ended"); }
+  })();
+  // Never begun: nothing to end.
+  await puller(source())(true);
+  assert.deepEqual(log, []);
+  const left = puller(source());
+  assert.deepEqual(await left(false), { value: 1, done: false });
+  await left(true);
+  assert.deepEqual(log, ["began", "ended"]);
+  await left(true);
+  assert.equal(log.length, 2);
+  // A stream that is not iterable is read through a reader.
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull: c => c.enqueue("a"),
+    cancel: () => { cancelled = true; },
+  });
+  Object.defineProperty(stream, Symbol.asyncIterator, { value: undefined });
+  const read = puller(stream);
+  assert.equal(stream.locked, false);
+  assert.deepEqual(await read(false), { value: "a", done: false });
+  await read(true);
+  assert.equal(cancelled, true);
+  // What `return()` fails with is dropped, what `next()` fails with is not.
+  const failing = puller({
+    [Symbol.asyncIterator]: () => ({
+      next: async () => ({ value: "a", done: false }),
+      return: async () => { throw new Error("return failed"); },
+    }),
+  });
+  await failing(false);
+  await failing(true);
+  const error = new Error("next failed");
+  await assert.rejects(
+    puller({ [Symbol.asyncIterator]: () => ({ next: () => { throw error; } }) })(false),
+    e => e === error,
+  );
+});
