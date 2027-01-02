@@ -413,8 +413,11 @@ function settleRound(): void {
   }
   if (edits.length > 0) rewrite();
   // (Or the last views made would be kept until others are.)
-  if (made !== null) made = null;
-  if (held !== null) held = null;
+  if (lastViews) {
+    lastViews = false;
+    made = null;
+    held = null;
+  }
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
@@ -561,6 +564,12 @@ class Views extends Owner {}
 let made: Views | null = null;
 /** What [`heldUnder`] gave last. */
 let held: Views | null = null;
+/** Whether there is one of the two. */
+let lastViews = false;
+
+/** The owner of a view a `ref` was given that has no handlers: nothing
+ * disposes it, and nothing it owns throws. */
+export const given: Owner = new Views(null);
 
 /** An owner the current one owns, of what this run of it makes: disposed when
  * that runs again or is, as `disposed` of the current one is not. */
@@ -569,6 +578,7 @@ export function madeHere(): Owner | null {
   if (made !== null && made.owner === owner && !made.disposed) return made;
   // (Only a computation runs again: what another owner made is gone with it.)
   if (!(owner instanceof Computation)) return owner;
+  lastViews = true;
   made = new Views(owner);
   if (owner.owned === null) owner.owned = [made];
   else owner.owned.push(made);
@@ -580,7 +590,10 @@ export function madeHere(): Owner | null {
  * goes to the same boundary; under the current one when they have none. */
 export function heldUnder(from: Owner | null): Owner {
   const over = from === null ? owner : from instanceof Views ? from.owner : from;
-  if (held === null || held.owner !== over) held = new Views(over);
+  if (held === null || held.owner !== over) {
+    lastViews = true;
+    held = new Views(over);
+  }
   return held;
 }
 

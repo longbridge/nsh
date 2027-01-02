@@ -528,11 +528,12 @@ setDispatcher((id: number, name: string, payload: string): void => {
   // (Before its handler, whose writes answer this edit, and without one: any
   // write after the edit counts.)
   if (name === "onChange" || name === "$typed") typed(id);
-  const handler = touchHandler(id, name);
-  if (typeof handler !== "function") return;
   const node = nodeOf(id);
-  const owner = node === undefined ? null : node.owner;
-  if (node !== undefined && gone(node) && !outlives(name)) return;
+  if (node === undefined) return;
+  const handler = handlerOf(node, name);
+  if (typeof handler !== "function") return;
+  const owner = node.owner;
+  if (owner !== null && owner.disposed && gone(node) && !outlives(name)) return;
   // An empty payload is `undefined` (a press's default event comes encoded).
   const event: any = payload === "" ? undefined : JSON.parse(payload);
   if (name === "onPaste" || name === "onFileDrop") bringFiles(event, deliversFiles());

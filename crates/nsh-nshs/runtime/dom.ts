@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, give, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, give, given, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -715,19 +715,19 @@ setForget((ids: number[]): void => {
 });
 
 /** The app may hold `node` from now on, as it got it by a `ref`: also after
- * what made it is gone, so its owner is one nothing disposes. */
+ * what made it is gone, so its owner is one nothing disposes. (Most have no
+ * handlers yet: one under what sets the first is made with it.) */
 export function hold(node: ViewNode): void {
-  node.owner = heldUnder(node.owner);
+  if (node.owner === null) node.owner = given;
+  else if (node.owner !== given) node.owner = heldUnder(node.owner);
 }
 
-/** Whether `node` left the tree for good: what made it is gone (disposed, or
- * run again) and the app holds neither it, by a `ref`, nor a view it is in.
- * nsh-js frees such a node at once, so nothing hears its late events (the
- * blur of its removal, the press that removed it); here it is there until it
- * is collected. */
+/** Whether `node`, whose owner is disposed, left the tree for good: what made
+ * it is gone (disposed, or run again) and the app holds neither it, by a
+ * `ref`, nor a view it is in. nsh-js frees such a node at once, so nothing
+ * hears its late events (the blur of its removal, the press that removed it);
+ * here it is there until it is collected. */
 export function gone(node: ViewNode): boolean {
-  const own = node.owner;
-  if (own === null || !own.disposed) return false;
   // (From `node` itself: the root's owner is the first component that listened
   // to it, and the root outlives that.)
   for (let at: ViewNode | null = node; at !== null; at = at.parent) {
@@ -779,6 +779,7 @@ function changeHandler(node: ViewNode, name: string, value: any, touch: boolean)
     if (!has) return;
     if (node.handlers === null) {
       if (node.owner === null) node.owner = currentOwner();
+      else if (node.owner === given) node.owner = heldUnder(null);
       if (node !== rootNode) crossed(node);
     }
     node.handlers = new Handler(name, value, node.handlers);
@@ -933,7 +934,7 @@ function specialProp(node: ViewNode, name: string, value: any): boolean {
     case "ref":
       if (typeof value === "function") {
         give(value, node);
-        node.owner = heldUnder(node.owner);
+        hold(node);
       }
       return true;
     case "tooltip":

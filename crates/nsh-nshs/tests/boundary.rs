@@ -71,6 +71,16 @@ fn a_boundary_catches_what_a_view_throws_after_its_ref_was_passed_on() {
     assert!(ui.errors.borrow().is_empty(), "{:?}", ui.errors.borrow());
 }
 
+/// A view a `ref` was given before it has handlers: what the first one throws
+/// goes to the boundary the view is in.
+#[test]
+fn a_boundary_catches_what_a_handler_throws_that_came_after_the_ref() {
+    let mut ui = Ui::start("ref_first.tsx");
+    ui.press("throw");
+    assert_eq!(ui.texts(), ["caught handler"]);
+    assert!(ui.errors.borrow().is_empty(), "{:?}", ui.errors.borrow());
+}
+
 /// Without a boundary the first failure is reported once; the other
 /// computations and later writes still run.
 #[test]

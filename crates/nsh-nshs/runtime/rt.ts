@@ -12,8 +12,8 @@ import {
   templateElement,
   templateText,
 } from "native:nsh";
-import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, guarded, heldUnder, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
+import { ViewNode, dropPlaceholder, growing, hold, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -476,7 +476,7 @@ export function ref<T>(target: any, node: T, name?: string): boolean {
         "a signal nor a function: declare it with `let`, or give a signal or a function",
     );
   }
-  if (node instanceof ViewNode) node.owner = heldUnder(node.owner);
+  if (node instanceof ViewNode) hold(node);
   return given;
 }
 
