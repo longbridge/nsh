@@ -201,13 +201,20 @@ fn a_screen_past_a_full_scrollback_makes_no_row_again() {
     }
     assert_eq!(*made.lock().unwrap(), 0);
     // So it does with the view scrolled back, once the lines in it are gone.
+    let top = |app: &Headless, n: usize| {
+        let row = app.screen().layout(&format!("text:line {n}")).unwrap();
+        row.unwrap().bounds.origin.y
+    };
+    let at_end = top(&app, 82);
     app.wheel("id:box", point(px(0.0), px(-600.0))).unwrap();
     app.settle();
+    let at_top = top(&app, 82);
+    assert!(at_top > at_end, "scrolled back: {at_end:?} {at_top:?}");
     *made.lock().unwrap() = 0;
     for n in 6..=8 {
         app.press("id:burst").unwrap();
         app.wait_for(&format!("text:Written {}", n * 20)).unwrap();
     }
-    assert!(!app.shows("line 160"), "no longer scrolled back");
+    assert_eq!(top(&app, 142), at_top, "no longer at the top");
     assert_eq!(*made.lock().unwrap(), 0);
 }
