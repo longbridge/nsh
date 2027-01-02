@@ -34,7 +34,7 @@ const ALL = 0x7fffffff;
 export class Owner {
   owner: Owner | null;
   /** (Most own nothing and have nothing to clean up: `null` then.) */
-  owned: Computation[] | null = null;
+  owned: Owner[] | null = null;
   cleanups: Cleanup[] | null = null;
   context: Map<object, unknown> | null = null;
   disposed: boolean = false;
@@ -374,6 +374,9 @@ let uncaught: Error | null = null;
 
 /** The error boundary above `from`, itself included, while it is there. */
 function boundaryOf(from: Owner | null): Cell<Failure | null> | null {
+  // (What made the views has the boundary: a handler may throw after it
+  // removed its own view, and a view may be held longer than the boundary.)
+  if (from instanceof Views) from = from.owner;
   if (from === null || from.disposed) return null;
   let o: Owner | null = from;
   while (o !== null) {
@@ -449,6 +452,12 @@ function settleRound(): void {
     flush();
   }
   if (edits !== null) rewrite(edits);
+  // (Or the last views made would be kept until others are.)
+  if (lastViews) {
+    lastViews = false;
+    made = null;
+    held = null;
+  }
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
@@ -619,6 +628,47 @@ export function run(c: Computation): void {
   }
 }
 
+/** The owner of views alone, for how long they are the app's ([`madeHere`],
+ * [`heldUnder`]). */
+class Views extends Owner {}
+
+/** What [`madeHere`] gave last. */
+let made: Views | null = null;
+/** What [`heldUnder`] gave last. */
+let held: Views | null = null;
+/** Whether there is one of the two. */
+let lastViews = false;
+
+/** The owner of a view a `ref` was given that has no handlers: nothing
+ * disposes it, and nothing it owns throws. */
+export const given: Owner = new Views(null);
+
+/** An owner the current one owns, of what this run of it makes: disposed when
+ * that runs again or is, as `disposed` of the current one is not. */
+export function madeHere(): Owner | null {
+  if (owner === null) return null;
+  if (made !== null && made.owner === owner && !made.disposed) return made;
+  // (Only a computation runs again: what another owner made is gone with it.)
+  if (!(owner instanceof Computation)) return owner;
+  lastViews = true;
+  made = new Views(owner);
+  if (owner.owned === null) owner.owned = [made];
+  else owner.owned.push(made);
+  return made;
+}
+
+/** An owner that nothing disposes, of views the app may hold after what made
+ * them is gone. It is under `from`, the one they have, so that what they throw
+ * goes to the same boundary; under the current one when they have none. */
+export function heldUnder(from: Owner | null): Owner {
+  const over = from === null ? owner : from instanceof Views ? from.owner : from;
+  if (held === null || held.owner !== over) {
+    lastViews = true;
+    held = new Views(over);
+  }
+  return held;
+}
+
 /** A computation owned by the current owner. */
 export function computation(fn: () => void, user: boolean): Computation {
   const c = new Computation(owner, fn, user);
@@ -714,6 +764,19 @@ export function untracked<T>(fn: () => T): T {
   listener = null;
   try {
     return fn();
+  } finally {
+    listener = prev;
+  }
+}
+
+/** Gives `value` to a `ref`, a signal or a function, untracked. (Without a
+ * function made for it.) */
+export function give(target: any, value: any): void {
+  const prev = listener;
+  listener = null;
+  try {
+    if (typeof target.set === "function" && typeof target.update === "function") target.set(value);
+    else target(value);
   } finally {
     listener = prev;
   }
