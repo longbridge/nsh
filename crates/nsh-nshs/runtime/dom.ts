@@ -248,13 +248,16 @@ export function text(value: any): ViewNode {
   return new ViewNode(id, "#text", new Held(id, 1));
 }
 
-/** A row of an `<Each>` not rendered yet: what renders it, where its
- * placeholder is. */
-interface PendingRow {
+/** The placeholder of a row of an `<Each>` not rendered yet: what renders it,
+ * where it is. */
+class PendingRow extends ViewNode {
   /** Renders the row: its nodes when they are one node. */
   render: () => ViewNode | null;
-  node: ViewNode;
-  place: Shown | null;
+  place: Shown | null = null;
+  constructor(id: number, held: Held, render: () => ViewNode | null) {
+    super(id, "#placeholder", held);
+    this.render = render;
+  }
 }
 
 /** The rows waiting, by their placeholders' ids. */
@@ -265,8 +268,8 @@ const pendingRows: Map<number, PendingRow> = new Map<number, PendingRow>();
 export function placeholder(render: () => ViewNode | null): ViewNode {
   const id = newId();
   createPlaceholder(id);
-  const node = new ViewNode(id, "#placeholder", new Held(id, 1));
-  pendingRows.set(id, { render, node, place: null });
+  const node = new PendingRow(id, new Held(id, 1), render);
+  pendingRows.set(id, node);
   return node;
 }
 
@@ -302,11 +305,11 @@ export function renderRows(ids: number[]): void {
     const node = row.render();
     const place = row.place;
     if (node === null || place === null) continue;
-    const at = indexNear(place.nodes, row.node, place.rendered + 1);
+    const at = indexNear(place.nodes, row, place.rendered + 1);
     if (at < 0) continue;
     place.rendered = at;
-    insertBefore(place.parent, node, row.node);
-    remove(place.parent, row.node);
+    insertBefore(place.parent, node, row);
+    remove(place.parent, row);
     place.nodes[at] = node;
   }
 }
@@ -523,8 +526,8 @@ function replace(place: Shown, next: ViewNode[]): void {
   }
   if (pendingRows.size > 0) {
     for (let i = start; i < to; i++) {
-      const row = next[i].tag === "#placeholder" ? pendingRows.get(next[i].id) : undefined;
-      if (row !== undefined) row.place = place;
+      const row = next[i];
+      if (row instanceof PendingRow) row.place = place;
     }
   }
   if (start === from) {
