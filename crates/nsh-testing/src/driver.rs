@@ -11,11 +11,13 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestClipboardItem, TestMouseButton, TestStep, ViewStyle};
+use nsh_dev::protocol::{
+    ClockChange, PickTarget, SceneQuery, TestClipboardItem, TestMouseButton, TestStep, ViewStyle,
+};
 use serde_json::Value;
 
 use crate::{
-    DragOptions,
+    DragOptions, Pick,
     failure::{TIMED_OUT, code_of, never_happened, waited_for},
     headless::{DialogAnswer, Headless},
     module::{LocaleSettingsOptions, NetworkStateOptions},
@@ -44,6 +46,8 @@ pub(crate) trait Driver: Send {
     fn submit(&mut self, selector: &str) -> Result<(), String>;
     fn clear(&mut self, selector: &str) -> Result<(), String>;
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String>;
+    /// How far the pointer moves between the two views, in the root's points.
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String>;
     fn drag(
         &mut self,
         selector: &str,
@@ -346,6 +350,17 @@ impl Driver for Headless {
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
         Headless::scroll(self, selector, distance)
     }
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String> {
+        self.catch_up();
+        let screen = self.screen();
+        let center = |selector: &str| {
+            screen
+                .drawn_center(screen.id(selector)?)
+                .ok_or_else(|| format!("`{selector}` is not on screen"))
+        };
+        let start = center(from)?;
+        Ok(center(to)? - start)
+    }
     fn drag(
         &mut self,
         selector: &str,
@@ -572,7 +587,7 @@ impl Driver for Headless {
         self.catch_up();
         Ok(self
             .screen()
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |views| self.animated_ends(views))?
             .map(crate::style_protocol::view_style))
     }
     fn native_component(
@@ -745,6 +760,24 @@ impl Remote {
 
     fn action(&self, step: TestStep) -> Result<(), String> {
         self.take(step).map(drop)
+    }
+
+    /// The host starts a drag at the center of the native view's bounds.
+    fn drag_bounds(&self, selector: &str) -> Result<Option<[f32; 4]>, String> {
+        let pick = self.take(TestStep::Scene {
+            query: SceneQuery::Pick {
+                selector: selector.into(),
+                target: PickTarget::View,
+            },
+        })?;
+        let id = match crate::screen::from_protocol_pick(&pick)? {
+            Pick::One(id) => id,
+            Pick::Many(n) => return Err(format!("`{selector}` matches {n} views")),
+            Pick::None | Pick::Disabled => return Err(crate::failure::not_found("view", selector)),
+        };
+        self.query(TestStep::Scene {
+            query: SceneQuery::Bounds { id },
+        })
     }
 
     /// One look of a `waitFor`, a host's wait of no time: at the app's views
@@ -938,6 +971,23 @@ impl Driver for Remote {
             selector: selector.into(),
             distance: distance.0,
         })
+    }
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String> {
+        let (start, end) = if let Some(a) = self.drag_bounds(from)?
+            && let Some(b) = self.drag_bounds(to)?
+        {
+            (a, b)
+        } else {
+            // A shared translation cancels only if both ends use the same coordinates.
+            let mut layout = |selector: &str| {
+                self.layout(selector)?
+                    .map(|l| [l.x, l.y, l.width, l.height])
+                    .ok_or_else(|| crate::failure::not_found("view", selector))
+            };
+            (layout(from)?, layout(to)?)
+        };
+        let center = |[x, y, w, h]: [f32; 4]| Point::new(Points(x + w / 2.0), Points(y + h / 2.0));
+        Ok(center(end) - center(start))
     }
     fn drag(
         &mut self,
