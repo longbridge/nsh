@@ -2832,7 +2832,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         float density = mounter.density;
         if (pressable) at.track(e);
-        if (pressable) longOnly.forward(e, mounter.handlesTap(id), mounter);
+        if (pressable) longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), mounter);
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 panDown(e.getRawX(), e.getRawY());
@@ -2982,7 +2982,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             return target;
         }
 
-        void forward(MotionEvent e, boolean taps, Mounter mounter) {
+        /**
+         * Hands the touch on, unless what it is on listens to {@code taps} itself. Where that has a long press of its
+         * own ({@code held}), the box gets none.
+         */
+        void forward(MotionEvent e, boolean taps, boolean held, Mounter mounter) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 target = null;
@@ -3002,6 +3006,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
                     && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return;
             send(to, e, action);
+            if (held && action == MotionEvent.ACTION_DOWN) to.removeCallbacks(to.longPress);
         }
 
         /** The view's long press fired: the taps' box gets no press. */

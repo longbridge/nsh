@@ -9962,7 +9962,7 @@ class Player {
         : b.snapAlignment === "end" ? viewport - interval : 0;
       const count = Math.max(0, Math.ceil((max + shift) / interval));
       for (let i = 0; i <= count; i++) points.push(Math.min(max, Math.max(0, i * interval - shift)));
-    } else if (b.snapOffsets.length) points = b.snapOffsets.map(p => Math.min(max, Math.max(0, p)));
+    } else if (b.snapOffsets?.length) points = b.snapOffsets.map(p => Math.min(max, Math.max(0, p)));
     else if (b.paging && viewport > 0) {
       for (let i = 0; i <= Math.ceil(max / viewport); i++) points.push(Math.min(max, i * viewport));
     }
@@ -9970,9 +9970,10 @@ class Player {
     if (el._mirrored) points = points.map((p) => max - p);
     el._snapPoints = [...points].sort((a, b) => a - b);
     el.classList.add(el._horizontal ? "nsh-snap-x" : "nsh-snap-y");
+    const oneStep = !!b.oneStep || (!!b.paging && !(b.snapInterval > 0 || b.snapOffsets?.length));
     for (const p of points) {
       const m = document.createElement("div");
-      m.className = b.paging || b.snapInterval > 0 ? "nsh-snap nsh-snap-stop" : "nsh-snap";
+      m.className = oneStep ? "nsh-snap nsh-snap-stop" : "nsh-snap";
       m.style.cssText = el._horizontal ? `left:${p}px` : `top:${p}px`;
       el.append(m);
       el._markers.push(m);
@@ -12107,7 +12108,9 @@ class Player {
     const el = this.view(id);
     const field = el?._field;
     if (!field) return;
-    if (count < field._count) {
+    // The low bits count edits, the rest number the value (nsh-core's
+    // `EventPayload::Text`), also when it is the text shown.
+    if ((count & 0xffffff) < (field._count & 0xffffff)) {
       (this.staleValues ??= new Set()).add(id);
       return;
     }
@@ -12115,6 +12118,7 @@ class Player {
       field._pending = [text, count];
       return;
     }
+    field._count = count;
     field._known = text;
     if (field.value !== text) {
       const end = field.selectionEnd;
@@ -19485,18 +19489,21 @@ class Player {
 
   /** The snap point a snapping view released at `v` (points per ms)
    * settles on, as the core's `snap_target` picks it: faster than 0.3,
-   * pages and snap intervals (one stop per scroll here) move one point,
-   * other snap points round where the glide would go that way; slower,
-   * the nearest. */
+   * pages (without explicit snap points) and `oneStep` move one point,
+   * other snapping rounds where the glide would go that way (clamping
+   * to the extreme snap stop on overshoot); slower, the nearest. */
   releaseSnap(el, v) {
-    const b = el._behavior;
+    const points = el._snapPoints;
+    if (!points?.length) return undefined;
     const dir = v > 0.3 ? 1 : v < -0.3 ? -1 : 0;
-    if (!dir || b.paging || b.snapInterval > 0) return this.snapPoint(el, dir);
+    if (!dir) return this.snapPoint(el, 0);
+    const b = el._behavior ?? {};
+    const oneStep = !!b.oneStep || (!!b.paging && !(b.snapInterval > 0 || b.snapOffsets?.length));
+    if (oneStep) return this.snapPoint(el, dir) ?? points[dir > 0 ? points.length - 1 : 0];
     // Snapping glides decelerate by 0.99 per ms (`scroll::rate`).
     const projected = (el._horizontal ? el.scrollLeft : el.scrollTop) - v / Math.log(0.99);
-    const points = el._snapPoints;
     return (dir > 0 ? points.find((q) => q >= projected - 0.5) : [...points].reverse().find((q) => q <= projected + 0.5))
-      ?? this.snapPoint(el, dir);
+      ?? points[dir > 0 ? points.length - 1 : 0];
   }
 
   /** Whether a scroll view inside a panning view can scroll for a touch

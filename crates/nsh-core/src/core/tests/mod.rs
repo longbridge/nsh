@@ -5645,6 +5645,7 @@ mod shared_layout;
 mod shared_motion;
 mod shared_scope;
 mod styles;
+mod tab_beside;
 mod text_1;
 mod text_2;
 mod tree_1;

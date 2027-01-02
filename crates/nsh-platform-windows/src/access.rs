@@ -659,6 +659,8 @@ pub(crate) fn help_of(a: &Accessibility, control: Option<Control>) -> Option<Str
     }
 }
 
+const RANGE_STEPS: f64 = 20.0;
+
 /// A range's minimum, maximum and current value (the RangeValue pattern),
 /// or `None` when the element has no range.
 pub(crate) fn range_of(a: &Accessibility, control: Control) -> Option<(f64, f64, f64)> {
@@ -667,9 +669,18 @@ pub(crate) fn range_of(a: &Accessibility, control: Control) -> Option<(f64, f64,
     }
     let v = a.value.as_ref()?;
     let min = v.min.unwrap_or(0.0) as f64;
-    let max = v.max.map_or(100.0f64.max(min), |m| m as f64);
     let now = v.now? as f64;
-    Some((min, max.max(min), now.clamp(min, max.max(min))))
+    let max = match v.max {
+        Some(max) => (max as f64).max(min),
+        None if control == Control::Splitter && min.is_finite() && now.is_finite() => {
+            // Leave room for one UIA SmallChange above the current size.
+            // Dock and panel handles take 10-point steps.
+            let step = ((now - min) / (RANGE_STEPS - 1.0)).ceil().max(10.0);
+            min + RANGE_STEPS * step
+        }
+        None => 100.0f64.max(min),
+    };
+    Some((min, max, now.clamp(min, max)))
 }
 
 /// The live region setting of `a`: an alert defaults to assertive, as

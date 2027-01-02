@@ -418,6 +418,7 @@ impl<M: TextEngine> Core<M> {
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if hidden_changed {
+            self.tab_beside.goes_stale();
             self.selected_texts_changed(key);
         }
         if transform_plain_changed {
@@ -473,6 +474,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
+            self.tab_beside.goes_stale();
             // The frame of an empty view may stay as it is.
             self.selected_texts_changed(key);
             if self.nodes[key as usize].subtree_overlays > 0 {

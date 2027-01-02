@@ -17,6 +17,7 @@ impl<M: TextEngine> Core<M> {
     /// typed cell pooling enabled (`itemType`) so recycled cells match
     /// incoming item types lazily without scanning the full data set.
     #[doc(hidden)]
+    #[inline]
     pub fn commit_with_item_types(
         &mut self,
         mut item_type: impl FnMut(NodeId, u32) -> u32,
@@ -29,8 +30,9 @@ impl<M: TextEngine> Core<M> {
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
-        self.components.left_each.clear();
-        self.components.child_waits = false;
+        if !self.components.left_each.is_empty() {
+            self.forget_all_left();
+        }
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -349,12 +351,16 @@ impl<M: TextEngine> Core<M> {
         }
         // The rows holding the focus, an open overlay or a drag's source
         // stay rendered, before the lists update their windows.
-        if self.focus.is_some()
-            || !self.overlay_state.shown_overlays.is_empty()
-            || self.drag.source().is_some()
-            || !self.kept_lists.is_empty()
+        if !self.kept_lists.is_empty()
+            || (!self.lists.is_empty()
+                && (self.focus.is_some()
+                    || !self.overlay_state.shown_overlays.is_empty()
+                    || self.drag.source().is_some()))
         {
             self.sync_kept();
+        }
+        if self.tab_beside.due && (self.focus.is_some() || !self.tab_beside.kept.is_empty()) {
+            self.sync_tab_beside();
         }
         self.sync_back();
         self.sync_back_progress();
@@ -483,6 +489,10 @@ impl<M: TextEngine> Core<M> {
         // (`pace.rs`).
         if !self.pace.waiting.is_empty() {
             self.sync_paced();
+        }
+        // Not while placeholders wait for their layout, as above.
+        if self.focus.is_some() && !sized && self.tab_beside.has_news() {
+            self.end_tab_beside();
         }
         // After every frame of the round: what followers follow is placed.
         self.place_followers(relayout);
@@ -694,6 +704,11 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.uncull_for(commands.as_slice());
                 self.flush_dirty();
+            }
+            if let Command::SetSelection { start, end } = command
+                && let Some(input) = &mut self.nodes[key as usize].input
+            {
+                input.value_selected(start, end);
             }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
