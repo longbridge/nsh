@@ -7,7 +7,8 @@
 //! starts the render thread). Its frames go to IOSurfaces
 //! ([`GpuViews::show_on_surfaces`]). An isolated change on an idle surface
 //! asks for a frame on the main queue. Changes within a frame of the last
-//! pass share the display link's next frame. The render thread sets the
+//! pass share the display link's frames. A wake just after an empty tick
+//! can still draw on that frame. The render thread sets the
 //! resulting surface as the layer's contents.
 //! Frames without a surface are read back and shown as CGImages. The layer is
 //! shaped as a shader's fill ([`crate::decor`]: under the children, inside
@@ -17,7 +18,7 @@
 //! the app as the views' `NativeEvent`s.
 
 use std::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     rc::Rc,
     sync::{
         Arc,
@@ -64,6 +65,9 @@ enum Drive {
     Link,
 }
 
+/// Keep the link through gaps in a burst, as for JS frames.
+const LINK_GRACE: u8 = 2;
+
 /// The surface's GPU views, and whether its draw callback runs.
 #[derive(Default)]
 pub(crate) struct SurfaceGpu {
@@ -74,15 +78,27 @@ pub(crate) struct SurfaceGpu {
     /// Last pass on either driver. A wake just after the link stops must
     /// wait for the next display frame too.
     last_frame: Option<Instant>,
-    /// While a pass is due or the clock runs, it picks up the render
-    /// thread's events and wakes itself ([`finish`]).
+    /// Empty ticks left before giving up the draw callback.
+    grace: u8,
+    /// An empty display frame a late change can still use, once.
+    empty_tick: Option<Instant>,
+    /// A pass is due, so the render thread need not wake the main queue.
+    /// An empty tick lets a wake through again ([`finish`]).
     ticking: Arc<AtomicBool>,
 }
 
 impl SurfaceGpu {
     fn drive(&mut self, drive: Drive) {
         self.drive = drive;
+        self.grace = if drive == Drive::Link { LINK_GRACE } else { 0 };
+        self.empty_tick = None;
         self.ticking.store(drive != Drive::Idle, Ordering::SeqCst);
+    }
+
+    fn close_tick(&mut self) {
+        if self.empty_tick.take().is_some() {
+            self.ticking.store(true, Ordering::SeqCst);
+        }
     }
 
     fn views(&mut self, surface_key: u64) -> &mut GpuViews {
@@ -344,12 +360,26 @@ fn send_events(surface: &Surface, events: Vec<(NodeId, EventKind, EventPayload)>
 /// An isolated change can render once its batch is done. The display
 /// link paces bursts and continuing work.
 fn start(surface: &Rc<Surface>) {
-    if surface.gpu.borrow().drive == Drive::Link {
-        return;
-    }
+    start_with_clock(surface, Instant::now);
+}
+
+fn start_with_clock(surface: &Rc<Surface>, now: impl FnOnce() -> Instant) {
+    let tick = {
+        let gpu = surface.gpu.borrow();
+        if gpu.drive == Drive::Link && gpu.empty_tick.is_none() {
+            return;
+        }
+        gpu.empty_tick
+    };
     sync(surface, false);
     let mut gpu = surface.gpu.borrow_mut();
-    if gpu.drive == Drive::Soon {
+    if let Some(tick) = tick {
+        if gpu.drive != Drive::Link || gpu.empty_tick != Some(tick) {
+            return;
+        }
+        return catch_up(surface, gpu, tick, now);
+    }
+    if gpu.drive != Drive::Idle {
         // The pass picks up the change and checks the clock again.
         return;
     }
@@ -357,6 +387,60 @@ fn start(surface: &Rc<Surface>) {
     gpu.drive(next);
     drop(gpu);
     schedule(surface, next);
+}
+
+/// Leave half a frame for the renderer and keep successive passes apart.
+fn can_catch_up(
+    empty_tick: Option<Instant>,
+    last_frame: Option<Instant>,
+    now: Instant,
+    frame_interval: Duration,
+) -> bool {
+    let half = frame_interval / 2;
+    empty_tick.is_some_and(|tick| now.saturating_duration_since(tick) < half)
+        && last_frame.is_none_or(|last| now.saturating_duration_since(last) >= half)
+}
+
+fn catch_up(
+    surface: &Rc<Surface>,
+    mut gpu: RefMut<'_, SurfaceGpu>,
+    tick: Instant,
+    now: impl FnOnce() -> Instant,
+) {
+    // An event alone leaves the tick open for a later change.
+    if !gpu
+        .views
+        .as_ref()
+        .is_some_and(GpuViews::has_unscheduled_change)
+    {
+        return;
+    }
+    gpu.close_tick();
+    if can_catch_up(
+        Some(tick),
+        gpu.last_frame,
+        now(),
+        surface.display_frame_interval(),
+    ) {
+        drop(gpu);
+        frame(surface);
+    }
+}
+
+/// Only near-display-rate work (or a renderer needing the clock) refills
+/// link grace, so a half-rate stream (for example 60 Hz on a 120 Hz panel)
+/// that briefly enters `Drive::Link` leaves it again instead of oscillating
+/// on every other tick.
+fn keep_grace(
+    needs_clock: bool,
+    last_frame: Option<Instant>,
+    now: Instant,
+    frame_interval: Duration,
+) -> bool {
+    needs_clock
+        || last_frame.is_none_or(|last| {
+            now.saturating_duration_since(last) < frame_interval + frame_interval / 2
+        })
 }
 
 fn next_drive(gpu: &SurfaceGpu, surface: &Surface) -> Drive {
@@ -433,8 +517,8 @@ fn soon(key: u64, ticking: Arc<AtomicBool>) {
 /// One pass off the display link. The render thread shows the frame and
 /// tells us if it needs another, however long the frame takes.
 fn pass(surface: &Rc<Surface>, ticking: &Arc<AtomicBool>) {
-    frame(surface);
-    finish_or_continue(surface, ticking, Drive::Soon);
+    let drew = frame(surface);
+    finish_or_continue(surface, ticking, Drive::Soon, drew);
 }
 
 /// [`pass`], for unit tests that run no main queue.
@@ -455,19 +539,24 @@ fn drive_on_link(surface: &Rc<Surface>) {
             return false;
         }
         drop(gpu);
-        frame(surface);
-        finish_or_continue(surface, &ticking, Drive::Link)
+        let drew = frame(surface);
+        finish_or_continue(surface, &ticking, Drive::Link, drew)
     });
 }
 
-fn finish_or_continue(surface: &Rc<Surface>, ticking: &Arc<AtomicBool>, drive: Drive) -> bool {
+fn finish_or_continue(
+    surface: &Rc<Surface>,
+    ticking: &Arc<AtomicBool>,
+    drive: Drive,
+    drew: bool,
+) -> bool {
     {
         let gpu = surface.gpu.borrow();
         // Delivering a frame's events may have stopped the app.
         if !Arc::ptr_eq(&gpu.ticking, ticking) {
             return false;
         }
-        if drive == Drive::Link && next_drive(&gpu, surface) != Drive::Idle {
+        if drive == Drive::Link && (drew || next_drive(&gpu, surface) != Drive::Idle) {
             return true;
         }
     }
@@ -481,57 +570,90 @@ fn finish_or_continue(surface: &Rc<Surface>, ticking: &Arc<AtomicBool>, drive: D
                 .unwrap_or_default();
             (events, next_drive(gpu, surface))
         },
-        |next, events| {
+        |next, events, tick| {
             if drive != Drive::Link || next != Drive::Link {
                 schedule(surface, next);
             }
             send_events(surface, events);
+            let Some(tick) = tick else {
+                return;
+            };
+            let gpu = surface.gpu.borrow_mut();
+            if Arc::ptr_eq(&gpu.ticking, ticking) {
+                catch_up(surface, gpu, tick, Instant::now);
+            }
         },
     );
     drive == Drive::Link && next == Drive::Link
 }
 
-/// Publish idle before looking for work: a racing wake either sees the
-/// cleared flag or leaves work for this check. Settle who drives the views
+/// Let wakes through before looking for work: a racing wake either sees
+/// the cleared flag or leaves work for this check. Settle who drives the views
 /// before delivering events, which may themselves start another pass.
 fn finish<T>(
     gpu: &RefCell<SurfaceGpu>,
     check: impl FnOnce(&mut SurfaceGpu) -> (T, Drive),
-    send: impl FnOnce(Drive, T),
+    send: impl FnOnce(Drive, T, Option<Instant>),
 ) -> Drive {
-    let (events, next) = {
+    let (events, next, tick) = {
         let mut gpu = gpu.borrow_mut();
-        gpu.drive(Drive::Idle);
-        let (events, next) = check(&mut gpu);
-        if next != Drive::Idle {
-            gpu.drive(next);
+        if gpu.drive == Drive::Link && gpu.grace > 0 {
+            gpu.grace -= 1;
+            gpu.empty_tick = Some(Instant::now());
+            gpu.ticking.store(false, Ordering::SeqCst);
+        } else {
+            gpu.drive(Drive::Idle);
         }
-        (events, next)
+        let (events, next) = check(&mut gpu);
+        // A wake that missed the cleared flag can use this very tick.
+        let mut tick = None;
+        if next != Drive::Idle {
+            tick = gpu.empty_tick;
+            gpu.drive(if tick.is_some() { Drive::Link } else { next });
+        }
+        (events, gpu.drive, tick)
     };
-    send(next, events);
+    send(next, events, tick);
     next
 }
 
 /// Asks for the frames due, shows those done and reports the events.
-fn frame(surface: &Rc<Surface>) {
+fn frame(surface: &Rc<Surface>) -> bool {
     sync(surface, true);
     let mut new = Vec::new();
-    let events = {
+    let (events, drew) = {
         let mut gpu = surface.gpu.borrow_mut();
+        gpu.close_tick();
         let SurfaceGpu {
             views,
             shown,
             last_frame,
+            drive,
+            grace,
             ..
         } = &mut *gpu;
         let Some(views) = views.as_mut() else {
-            return;
+            return false;
         };
         // A final callback can find that the render thread took the last
         // frame. Only date a pass with work, after syncing size and sight.
-        if views.needs_clock() || views.has_unscheduled_change() || views.wants_frame() {
+        let drew = views.needs_clock() || views.has_unscheduled_change() || views.wants_frame();
+        if drew {
+            let now = Instant::now();
+            let prev = *last_frame;
+            let needs_clock = views.needs_clock();
             views.tick(|id| new.push(id));
-            *last_frame = Some(Instant::now());
+            *last_frame = Some(now);
+            if *drive == Drive::Link {
+                let interval = if !needs_clock && prev.is_some() {
+                    surface.display_frame_interval()
+                } else {
+                    Duration::ZERO
+                };
+                if keep_grace(needs_clock, prev, now, interval) {
+                    *grace = LINK_GRACE;
+                }
+            }
         }
         for id in &new {
             let Some(view) = shown.iter().find(|v| v.id() == *id) else {
@@ -549,9 +671,10 @@ fn frame(surface: &Rc<Surface>) {
                 views.with_frame(*id, |f| crate::shader::show_pixels(layer, f));
             }
         }
-        views.take_view_events()
+        (views.take_view_events(), drew)
     };
     send_events(surface, events);
+    drew
 }
 
 #[cfg(test)]
@@ -594,20 +717,243 @@ mod tests {
     }
 
     #[test]
-    fn a_discrete_change_needs_no_display_link() {
+    fn discrete_changes_need_no_display_link() {
         let gpu = RefCell::new(SurfaceGpu::default());
+        let mut now = Instant::now();
+        for hz in [30.0, 60.0] {
+            for _ in 0..3 {
+                let last = gpu.borrow().last_frame;
+                let next = drive(false, false, true, last, now, INTERVAL);
+                gpu.borrow_mut().drive(next);
+                assert_drive(&gpu, Drive::Soon);
+                gpu.borrow_mut().last_frame = Some(now);
+                finish(
+                    &gpu,
+                    |_| ((), Drive::Idle),
+                    |next, (), tick| {
+                        assert_eq!(next, Drive::Idle);
+                        assert_eq!(tick, None);
+                    },
+                );
+                assert_drive(&gpu, Drive::Idle);
+                assert_eq!(gpu.borrow().grace, 0);
+                assert_eq!(gpu.borrow().empty_tick, None);
+                now += Duration::from_secs_f64(1.0 / hz);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_first_half_of_an_empty_frame_can_still_draw() {
+        let tick = Instant::now();
+        let late = tick + Duration::from_micros(50);
+        for hz in [60.0, 120.0] {
+            let interval = Duration::from_secs_f64(1.0 / hz);
+            let half = interval / 2;
+            let ns = Duration::from_nanos(1);
+            assert!(!can_catch_up(None, None, late, interval));
+            let can = |last, now| can_catch_up(Some(tick), last, now, interval);
+            assert!(can(None, tick + half - ns));
+            assert!(!can(None, tick + half));
+            assert!(!can(None, tick + interval));
+            assert!(can(Some(late - half), late));
+            assert!(!can(Some(late - half + ns), late));
+            assert!(!can(Some(late), late));
+        }
+        assert!(can_catch_up(
+            Some(tick),
+            Some(late - Duration::from_micros(8300)),
+            late,
+            Duration::from_secs_f64(1.0 / 120.0),
+        ));
+    }
+
+    #[test]
+    fn two_empty_ticks_let_a_wake_through_before_the_link_stops() {
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        surface.gpu.borrow_mut().drive(Drive::Link);
+        let ticking = surface.gpu.borrow().ticking.clone();
+        for left in [1, 0] {
+            assert!(!frame(&surface));
+            assert!(finish_or_continue(&surface, &ticking, Drive::Link, false));
+            let gpu = surface.gpu.borrow();
+            assert_eq!(gpu.drive, Drive::Link);
+            assert_eq!(gpu.grace, left);
+            assert!(gpu.empty_tick.is_some());
+            assert!(!ticking.load(Ordering::SeqCst));
+            assert!(!picture_due(&surface));
+        }
+        assert!(!frame(&surface));
+        assert!(!finish_or_continue(&surface, &ticking, Drive::Link, false));
+        assert_drive(&surface.gpu, Drive::Idle);
+        assert_eq!(surface.gpu.borrow().empty_tick, None);
+    }
+
+    #[test]
+    fn half_rate_work_does_not_refill_link_grace() {
+        let first = Instant::now();
+        let ns = Duration::from_nanos(1);
+        for hz in [60.0, 120.0] {
+            let interval = Duration::from_secs_f64(1.0 / hz);
+            let limit = interval + interval / 2;
+            assert!(keep_grace(false, None, first, interval));
+            assert!(keep_grace(false, Some(first), first + interval, interval));
+            assert!(keep_grace(false, Some(first), first + limit - ns, interval));
+            assert!(!keep_grace(false, Some(first), first + limit, interval));
+            assert!(!keep_grace(
+                false,
+                Some(first),
+                first + interval * 2,
+                interval
+            ));
+            assert!(keep_grace(
+                true,
+                Some(first),
+                first + interval * 2,
+                interval
+            ));
+        }
+
+        // A 60 Hz stream on a 120 Hz panel draws every second tick: without
+        // refilling grace on those 2-frame gaps, it leaves `Drive::Link`.
+        let interval = Duration::from_secs_f64(1.0 / 120.0);
+        let gpu = RefCell::new(SurfaceGpu::default());
+        gpu.borrow_mut().drive(Drive::Link);
+        let mut now = first;
+        gpu.borrow_mut().last_frame = Some(now);
+        for expected_grace in [1, 0] {
+            now += interval;
+            finish(&gpu, |_| ((), Drive::Idle), |_, (), _| {});
+            assert_eq!(gpu.borrow().drive, Drive::Link);
+            assert_eq!(gpu.borrow().grace, expected_grace);
+
+            now += interval;
+            let mut g = gpu.borrow_mut();
+            g.close_tick();
+            let prev = g.last_frame;
+            g.last_frame = Some(now);
+            if keep_grace(false, prev, now, interval) {
+                g.grace = LINK_GRACE;
+            }
+            assert_eq!(g.grace, expected_grace);
+        }
+        finish(&gpu, |_| ((), Drive::Idle), |_, (), _| {});
         assert_drive(&gpu, Drive::Idle);
-        let now = Instant::now();
-        let change = |changed| drive(false, false, changed, None, now, INTERVAL);
-        gpu.borrow_mut().drive(change(true));
-        assert_drive(&gpu, Drive::Soon);
-        // The render thread may still be drawing it.
+    }
+
+    #[test]
+    fn a_wake_racing_an_empty_tick_can_still_use_it() {
+        let gpu = RefCell::new(SurfaceGpu::default());
+        gpu.borrow_mut().drive(Drive::Link);
+        let ticking = gpu.borrow().ticking.clone();
+        let work = AtomicBool::new(false);
+        // The wake missed both the pass and the check before finish.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                work.store(true, Ordering::SeqCst);
+                assert!(ticking.load(Ordering::SeqCst));
+            });
+        });
         finish(
             &gpu,
-            |_| ((), change(false)),
-            |next, ()| assert_eq!(next, Drive::Idle),
+            |gpu| {
+                assert!(!ticking.load(Ordering::SeqCst));
+                let now = gpu.empty_tick.unwrap();
+                let changed = work.load(Ordering::SeqCst);
+                (now, drive(false, false, changed, None, now, INTERVAL))
+            },
+            |next, now, tick| {
+                assert_eq!(next, Drive::Link);
+                assert!(can_catch_up(tick, None, now, INTERVAL));
+                assert_drive(&gpu, Drive::Link);
+                assert_eq!(gpu.borrow().grace, LINK_GRACE);
+                assert_eq!(gpu.borrow().empty_tick, None);
+            },
         );
-        assert_drive(&gpu, Drive::Idle);
+    }
+
+    #[cfg(feature = "shader")]
+    fn surface_with_empty_tick() -> (Rc<Surface>, Instant) {
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let view = &surface.root;
+        view.set_test_top_shown(true);
+        {
+            let mut gpu = surface.gpu.borrow_mut();
+            gpu.drive(Drive::Link);
+            gpu.shown.push(view.clone());
+            gpu.views(surface.key()).set(view.id(), None);
+        }
+        let ticking = surface.gpu.borrow().ticking.clone();
+        assert!(finish_or_continue(&surface, &ticking, Drive::Link, false));
+        let tick = surface.gpu.borrow().empty_tick.unwrap();
+        (surface, tick)
+    }
+
+    #[cfg(feature = "shader")]
+    #[test]
+    fn a_start_without_a_change_leaves_the_tick_open() {
+        use nsh_core::{Points, Size};
+
+        let _appkit = crate::test_appkit::lock();
+        let (surface, tick) = surface_with_empty_tick();
+        start_with_clock(&surface, || tick);
+        {
+            let gpu = surface.gpu.borrow();
+            assert_eq!(gpu.empty_tick, Some(tick));
+            assert!(!gpu.ticking.load(Ordering::SeqCst));
+            assert_eq!(gpu.last_frame, None);
+        }
+
+        let view = &surface.root;
+        view.state_mut().frame.size = Size::new(Points(2.0), Points(2.0));
+        view.place();
+        start_with_clock(&surface, || tick + Duration::from_micros(50));
+        assert_drive(&surface.gpu, Drive::Link);
+        assert_eq!(surface.gpu.borrow().empty_tick, None);
+        assert!(surface.gpu.borrow().last_frame.is_some());
+    }
+
+    #[cfg(feature = "shader")]
+    #[test]
+    fn a_late_change_can_use_an_empty_frame_only_once() {
+        use nsh_core::{Points, Size};
+
+        let _appkit = crate::test_appkit::lock();
+        let (surface, tick) = surface_with_empty_tick();
+        let ticking = surface.gpu.borrow().ticking.clone();
+        let view = &surface.root;
+        view.state_mut().frame.size = Size::new(Points(2.0), Points(2.0));
+        view.place();
+        start_with_clock(&surface, || tick + Duration::from_micros(50));
+        let last = surface.gpu.borrow().last_frame.unwrap();
+        assert_drive(&surface.gpu, Drive::Link);
+        assert_eq!(surface.gpu.borrow().grace, LINK_GRACE);
+        assert_eq!(surface.gpu.borrow().empty_tick, None);
+
+        view.state_mut().frame.size.width = Points(3.0);
+        for _ in 0..10 {
+            start_with_clock(&surface, || panic!("the frame already drew"));
+            assert!(ticking.load(Ordering::SeqCst));
+        }
+        assert_eq!(surface.gpu.borrow().last_frame, Some(last));
+        assert!(frame(&surface));
+        assert!(finish_or_continue(&surface, &ticking, Drive::Link, true));
+        assert_drive(&surface.gpu, Drive::Link);
+
+        // A change too late for this frame still has the next callback.
+        let last = surface.gpu.borrow().last_frame;
+        let interval = surface.display_frame_interval();
+        surface.gpu.borrow_mut().empty_tick = Some(tick);
+        ticking.store(false, Ordering::SeqCst);
+        view.state_mut().frame.size.width = Points(4.0);
+        start_with_clock(&surface, || tick + interval);
+        assert_drive(&surface.gpu, Drive::Link);
+        assert_eq!(surface.gpu.borrow().empty_tick, None);
+        assert_eq!(surface.gpu.borrow().last_frame, last);
+        assert!(frame(&surface));
     }
 
     #[test]
@@ -629,6 +975,7 @@ mod tests {
             for next in [Drive::Soon, Drive::Link] {
                 let gpu = RefCell::new(SurfaceGpu::default());
                 gpu.borrow_mut().drive(from);
+                gpu.borrow_mut().grace = 0;
                 let now = Instant::now();
                 gpu.borrow_mut().last_frame = (next == Drive::Link).then_some(now);
                 let ticking = gpu.borrow().ticking.clone();
@@ -648,7 +995,7 @@ mod tests {
                         let work = work.load(Ordering::SeqCst);
                         ((), drive(false, false, work, gpu.last_frame, now, INTERVAL))
                     },
-                    |scheduled, ()| assert_eq!(scheduled, next),
+                    |scheduled, (), _| assert_eq!(scheduled, next),
                 );
                 assert_drive(&gpu, next);
             }
@@ -709,14 +1056,21 @@ mod tests {
             surface.gpu.borrow_mut().drive(from);
             let now = Instant::now();
             surface.gpu.borrow_mut().last_frame = Some(now);
+            if from == Drive::Link {
+                let ticking = surface.gpu.borrow().ticking.clone();
+                assert!(finish_or_continue(&surface, &ticking, from, false));
+                assert!(surface.gpu.borrow().empty_tick.is_some());
+            }
             let ticking = surface.gpu.borrow().ticking.clone();
             clear(&surface);
             assert_drive(&surface.gpu, Drive::Idle);
+            assert_eq!(surface.gpu.borrow().grace, 0);
+            assert_eq!(surface.gpu.borrow().empty_tick, None);
             let last = surface.gpu.borrow().last_frame;
             assert_eq!(last, None);
             assert_eq!(drive(false, false, true, last, now, INTERVAL), Drive::Soon);
             assert!(!ticking.load(Ordering::SeqCst));
-            assert!(!finish_or_continue(&surface, &ticking, from));
+            assert!(!finish_or_continue(&surface, &ticking, from, false));
             assert!(!Arc::ptr_eq(&surface.gpu.borrow().ticking, &ticking));
         }
     }
@@ -725,10 +1079,11 @@ mod tests {
     fn delivering_a_trailing_event_can_start_another_pass() {
         let gpu = RefCell::new(SurfaceGpu::default());
         gpu.borrow_mut().drive(Drive::Link);
+        gpu.borrow_mut().grace = 0;
         finish(
             &gpu,
             |_| (Drive::Soon, Drive::Idle),
-            |next, change| {
+            |next, change, _| {
                 assert_eq!(next, Drive::Idle);
                 assert_drive(&gpu, Drive::Idle);
                 gpu.borrow_mut().drive(change);
