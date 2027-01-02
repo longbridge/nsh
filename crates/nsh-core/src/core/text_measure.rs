@@ -1,6 +1,7 @@
 //! Frame geometry, rounding and text measurement helpers.
 
 use super::*;
+use crate::text::TextLine;
 
 /// How far out of sight unbound list cells are moved.
 pub(super) const HIDDEN: f32 = 1.0e6;
