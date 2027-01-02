@@ -77,6 +77,8 @@ NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native --
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# `sample_backdrop` in a popover reads the popover's own views, alone and side by side (tests/native/popover_backdrop.rs):
+NSH_POPOVER_BACKDROP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Compare NSH and TextKit draw times for the same paragraph in a multiline input.
@@ -1409,6 +1411,9 @@ taken only when what they show changed:
 - a backdrop reader pictures what draws under it, only its box and `overflow` and only the layers that draw there,
   after a view under it changed where it reads (a scroll view under it pictures every frame it moves; an animation
   over it or elsewhere, none), and gives the shader only pixels that differ from the last;
+- a backdrop reader in an overlay's panel (a popover, `popup.rs`) pictures that panel, whose layers are not in the
+  window's tree; a change in the window below takes no backdrop of it (`shader::behind`, `mount::changed_panels`), nor
+  one in the panel a picture of the window;
 - backdrop readers due in the same frame near each other (a tab bar of glass buttons, a row of glass cards) share one
   picture of their union when the layers only the others leave out draw nothing where each reads
   (`shader::share_backdrops`, [shaders.md](shaders.md) "Shared backdrops"): one `renderInContext:` for the group, each
