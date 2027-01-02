@@ -64,6 +64,9 @@ struct Pending {
     platform: Option<Arc<dyn Network>>,
     /// The host's network's task, once the test let it through.
     task: Option<Box<dyn FetchTask>>,
+    /// Whether the app paused the answer: the host's network's task is told
+    /// once it is here.
+    paused: bool,
 }
 
 impl Forwarder {
@@ -108,6 +111,7 @@ impl Forwarder {
                 cookies,
                 platform,
                 task: None,
+                paused: false,
             },
         );
         (self.send)(Outgoing::Fetch(id, wire));
@@ -130,12 +134,17 @@ impl Forwarder {
                         let request = entry.request.clone();
                         let cookies = entry.cookies;
                         drop(pending);
-                        let task = match cookies {
+                        let mut task = match cookies {
                             true => network.fetch(request, events),
                             false => network.fetch_without_cookies(request, events),
                         };
                         let mut pending = self.lock();
                         if let Some(entry) = pending.get_mut(&id) {
+                            // Its body may already arrive, and the app pause
+                            // it, before `fetch` returned.
+                            if entry.paused {
+                                task.pause(true);
+                            }
                             entry.task = Some(task);
                         } else {
                             drop(pending);
@@ -211,9 +220,12 @@ impl Forwarder {
         }
     }
 
-    fn with_task(&self, id: u64, f: impl FnOnce(&mut Box<dyn FetchTask>)) {
-        if let Some(task) = self.lock().get_mut(&id).and_then(|e| e.task.as_mut()) {
-            f(task);
+    fn pause(&self, id: u64, paused: bool) {
+        if let Some(entry) = self.lock().get_mut(&id) {
+            entry.paused = paused;
+            if let Some(task) = entry.task.as_mut() {
+                task.pause(paused);
+            }
         }
     }
 }
@@ -329,7 +341,7 @@ impl FetchTask for ForwardTask {
 
     fn pause(&mut self, paused: bool) {
         if let State::Sent(id) = self.state {
-            self.forwarder.with_task(id, |task| task.pause(paused));
+            self.forwarder.pause(id, paused);
         }
     }
 
@@ -508,5 +520,40 @@ mod tests {
         forwarder.reply(6, FetchReply::Pass);
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
         assert!(forwarder.lock().is_empty());
+    }
+
+    #[test]
+    fn a_pause_before_the_hosts_fetch_returns_reaches_its_task() {
+        struct HostTask(Arc<Mutex<Vec<bool>>>);
+        impl FetchTask for HostTask {
+            fn send(&mut self, _: Vec<u8>) {}
+            fn finish(&mut self) {}
+            fn pause(&mut self, paused: bool) {
+                self.0.lock().unwrap().push(paused);
+            }
+            fn cancel(self: Box<Self>) {}
+        }
+        /// The app's task, which the host's `fetch` pauses as the app's
+        /// thread would while the body already arrives.
+        type App = Arc<Mutex<Option<Box<dyn FetchTask>>>>;
+        struct HostNet(App, Arc<Mutex<Vec<bool>>>);
+        impl Network for HostNet {
+            fn fetch(&self, _: HttpRequest, _: FetchEvents) -> Box<dyn FetchTask> {
+                self.0.lock().unwrap().as_mut().unwrap().pause(true);
+                Box::new(HostTask(self.1.clone()))
+            }
+        }
+        let (app, paused) = (App::default(), Arc::new(Mutex::new(Vec::new())));
+        let forwarder = Forwarder::new(Arc::new(|_| {}));
+        let network = ForwardNetwork {
+            forwarder: forwarder.clone(),
+            platform: Some(Arc::new(HostNet(app.clone(), paused.clone()))),
+        };
+        let task = network.fetch(HttpRequest::get("https://api.test/a"), Box::new(|_| {}));
+        *app.lock().unwrap() = Some(task);
+        forwarder.reply(1, FetchReply::Pass);
+        assert_eq!(*paused.lock().unwrap(), [true]);
+        app.lock().unwrap().as_mut().unwrap().pause(false);
+        assert_eq!(*paused.lock().unwrap(), [true, false]);
     }
 }
