@@ -107,7 +107,7 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
         // the controller's `drawn_font` measures it.
         .font_family(move || super::controller::font_family(props.font_family.get()))
         .text_size(move || Length::from(props.font_size.get()))
-        .line_height(move || {
+        .__row_line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
         .child(

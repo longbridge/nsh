@@ -39,7 +39,7 @@ use self::{
 use crate::{
     geometry::{Points, Size},
     props::PointerEvents,
-    style::{Color, EllipsizeMode, PropertyValue, Style, TextShadow},
+    style::{Color, EllipsizeMode, PropertyValue, Style, StyleKey, TextShadow},
 };
 
 /// Interaction states a class can depend on (`active:`, `hover:`, ...).
@@ -413,6 +413,9 @@ pub(crate) struct Rule {
     important: bool,
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
+    /// Which of the lists put over each other it is from, the innermost
+    /// first.
+    layer: u8,
 }
 
 /// One variant's place in Tailwind's variant order (Tailwind sorts the
@@ -561,6 +564,7 @@ impl Rule {
             rank: rank.into(),
             important: false,
             theme: false,
+            layer: 0,
         }
     }
 
@@ -711,6 +715,9 @@ mod rule_flags {
     pub(super) const PSEUDO: u8 = 1 << 1;
     pub(super) const PARTS: u8 = 1 << 2;
     pub(super) const INTERACTIVE_BG: u8 = 1 << 3;
+    /// A text size went over the line height of another list
+    /// ([`ClassList::line_height`](super::ClassList::line_height)).
+    pub(super) const SIZE_OVER_LINE_HEIGHT: u8 = 1 << 4;
 }
 
 /// A parsed class string.
@@ -782,9 +789,12 @@ impl ClassList {
     /// stack rank when moving changes their position or joining a parent
     /// changes their group and direction.
     pub(crate) fn may_set_stack_rank(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
+        self.any_decl(Decl::affects_stack_rank)
+    }
+
+    /// Whether any rule declares what `decl` looks for.
+    fn any_decl(&self, decl: impl Fn(&Decl) -> bool) -> bool {
+        (self.rules.iter()).any(|rule| rule.decls.iter().any(&decl))
     }
 
     /// Group names this view defines (`""`: an unnamed `group`).
@@ -925,6 +935,11 @@ impl ClassList {
                 }
             }
         }
+        if self.flags & rule_flags::SIZE_OVER_LINE_HEIGHT != 0
+            && let Some(value) = self.line_height(cx, data)
+        {
+            let _ = style.apply_value(StyleKey::LineHeight, value);
+        }
         let state_color = if state_background {
             style.view.background_color
         } else {
@@ -992,6 +1007,40 @@ impl ClassList {
 }
 
 impl ClassList {
+    /// The line height of lists put over each other, where a size of one goes
+    /// over what a list under it sets: that of the text size which applies
+    /// (`text-lg`), or of another size of its list where it has none
+    /// (`text-sm dark:text-[30px]`). A rule after that size that sets one goes
+    /// over it, and so does a `leading-*` of its own list or of one over it,
+    /// wherever it is. `None`: as the rules have it, one after the other.
+    fn line_height(&self, cx: &Context<'_>, data: Data<'_>) -> Option<&PropertyValue> {
+        // The list of the size that applies, the line height its sizes bring,
+        // and whether one that is set gives way to that.
+        let (mut layer, mut size, mut over) = (None, None, false);
+        for rule in self.rules.iter().rev() {
+            let applies = || !rule.cond.pseudo() && rule.cond.matches(cx, data);
+            for decl in rule.decls.iter().rev() {
+                match decl {
+                    Decl::Set(StyleKey::LineHeight, value) if applies() => {
+                        if size.is_none() || Some(rule.layer) >= layer {
+                            return Some(value);
+                        }
+                        over = true;
+                    }
+                    Decl::Set(StyleKey::FontSize, _) if applies() => {
+                        layer.get_or_insert(rule.layer);
+                    }
+                    Decl::Default(StyleKey::LineHeight, value) if applies() => {
+                        let of_size = *layer.get_or_insert(rule.layer) == rule.layer;
+                        size = size.or(of_size.then_some(value));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        size.filter(|_| over)
+    }
+
     /// CSS's `currentColor` of a node with these classes in `cx`: the text
     /// color of its `!` classes, its inline style, its classes, else the
     /// one it inherits, else black.
@@ -1047,18 +1096,7 @@ impl ClassList {
         self.deps |= rule.cond.deps();
         self.positions |= rule.cond.position;
         if let Some((name, states)) = &rule.cond.group {
-            let data = !rule.cond.group_data.is_empty();
-            match self.group_reads.iter_mut().find(|r| r.name == *name) {
-                Some(read) => {
-                    read.states |= states;
-                    read.data |= data;
-                }
-                None => self.group_reads.push(GroupRead {
-                    name: name.clone(),
-                    states: *states,
-                    data,
-                }),
-            }
+            self.read_group(name, *states, !rule.cond.group_data.is_empty());
         }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
@@ -1089,22 +1127,60 @@ impl ClassList {
         self.rules.push(rule);
     }
 
-    /// `self`, then `over`: at equal rank `over`'s rules win (the app's
-    /// classes on a Rust component).
-    pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
-        let mut list = self.clone();
-        for rule in &over.rules {
-            list.add(rule.clone());
+    /// Notes that a rule reads `states` (and `data`) of the group `name`.
+    fn read_group(&mut self, name: &str, states: u16, data: bool) {
+        match self.group_reads.iter_mut().find(|r| *r.name == *name) {
+            Some(read) => {
+                read.states |= states;
+                read.data |= data;
+            }
+            None => self.group_reads.push(GroupRead {
+                name: name.into(),
+                states,
+                data,
+            }),
         }
-        list.deps |= over.deps;
+    }
+
+    /// `self`, then `over`: at equal rank `over`'s rules win (the app's
+    /// classes on a Rust component). Done again for each value of a style
+    /// that is bound, so what each list knows of its rules is put together,
+    /// not worked out again.
+    pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
+        let mut list = ClassList {
+            rules: Vec::with_capacity(self.rules.len() + over.rules.len()),
+            deps: self.deps | over.deps,
+            tracked: self.tracked | over.tracked,
+            positions: self.positions | over.positions,
+            flags: self.flags | over.flags,
+            groups: self.groups.clone(),
+            group_reads: self.group_reads.clone(),
+            containers: self.containers.clone(),
+            unknown: self.unknown.clone(),
+        };
+        if over.flags & rule_flags::DEFAULTS != 0
+            && over.any_decl(|d| matches!(d, Decl::Default(StyleKey::LineHeight, _)))
+            && self.any_decl(|d| matches!(d, Decl::Set(StyleKey::LineHeight, _)))
+        {
+            list.flags |= rule_flags::SIZE_OVER_LINE_HEIGHT;
+        }
+        let top = self.rules.iter().map(|rule| rule.layer).max();
+        let layers = top.map_or(0, |top| top.saturating_add(1));
+        list.rules.extend(self.rules.iter().cloned());
+        list.rules.extend(over.rules.iter().map(|rule| Rule {
+            layer: rule.layer.saturating_add(layers),
+            ..rule.clone()
+        }));
         list.groups.extend(over.groups.iter().cloned());
+        for read in &over.group_reads {
+            list.read_group(&read.name, read.states, read.data);
+        }
         for name in &over.containers {
             if !list.containers.contains(name) {
                 list.containers.push(name.clone());
             }
         }
         list.unknown.extend(over.unknown.iter().cloned());
-        list.tracked |= over.tracked;
         list.rules
             .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
         list
@@ -1409,6 +1485,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         // `rounded-md` with a `radius-md` token: one rule, since numbers
         // are the same in both appearances, that follows the tokens.
         theme: utilities::reads_token(theme, utility),
+        layer: 0,
     }))
 }
 
@@ -1468,6 +1545,7 @@ fn themed(
         rank: rank.clone(),
         important,
         theme: true,
+        layer: 0,
     };
     // `dark:bg-primary` only needs the dark values.
     if dark_only {

@@ -315,6 +315,44 @@ fn root_classes_override_typed_parts_and_inline_styles_override_classes() {
     );
 }
 
+#[component]
+fn SizedParts() -> impl IntoElement {
+    let classes = TextViewClasses {
+        root: Some("text-3xl".into()),
+        heading2: Some("text-sm".into()),
+        ..Default::default()
+    };
+    view()
+        .child(text_view().markdown("Sized").classes(classes.clone()))
+        .child(
+            text_view()
+                .markdown("Spaced\n\n## Heading")
+                .classes(classes)
+                .line_height(px(16.0)),
+        )
+}
+
+/// A text size's line height goes over the one a part has by default, as the
+/// size itself does, and yields to a `leading` beside it.
+#[test]
+fn a_parts_text_size_brings_its_line_height() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<SizedParts>())).unwrap();
+    app.wait_for("Heading").unwrap();
+    for (text, size, line) in [
+        ("Sized", 30.0, 36.0),
+        ("Spaced", 30.0, 16.0),
+        ("Heading", 14.0, 20.0),
+    ] {
+        let style = app.screen().span_style(text).unwrap();
+        assert_eq!(style.font_size, px(size), "{text}");
+        assert!(
+            (style.line_height.0 - line).abs() < 0.01,
+            "{text}: {style:?}"
+        );
+    }
+}
+
 #[test]
 fn root_without_typed_parts_keeps_the_default_typography() {
     let mut app = Headless::start(EngineConfig::new(

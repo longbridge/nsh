@@ -2265,6 +2265,43 @@ fn typing_before_empty_stops_keeps_the_active_stop() {
     see(&mut app, "Selected 0:6");
 }
 
+/// An editor whose classes name a text size.
+#[component]
+fn SizedEditor() -> impl IntoElement {
+    let ed = component_ref::<Editor>();
+    view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+        editor()
+            .font_size(px(14.0))
+            .line_height(px(28.0))
+            .text_sm()
+            .completion(true)
+            .on_completion_request(move |e: &EditorCompletionRequest| {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.present_completions(e.id, items(), None);
+                }
+            })
+            .component_ref(&ed)
+            .size_full(),
+    )
+}
+
+/// The size's line height is not the rows': `line_height` places them, in the
+/// text, the gutter and the list.
+#[test]
+fn a_text_size_leaves_the_rows_their_line_height() {
+    let root = nsh_testing::windowed_root::<SizedEditor>();
+    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    app.wait_for("id:editor").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "println");
+    // The typed text and the four items, then the line's number.
+    let rows = (0..5).map(|at| format!("text:p >> nth={at}"));
+    for shown in rows.chain(["text:1".into()]) {
+        let style = app.screen().span_style(&shown).unwrap();
+        assert_eq!(style.line_height, px(28.0), "{shown}");
+    }
+}
+
 #[test]
 fn turning_completion_off_releases_enter() {
     let mut app = start(props(""));

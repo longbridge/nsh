@@ -5185,3 +5185,29 @@ fn the_split_sides_stay_in_step_after_another_layout() {
     press(&mut app, "id:split");
     assert_scrolled(&app, 0.0, "back at the start");
 }
+
+/// A diff whose classes name a text size.
+#[component]
+fn SizedDiff() -> impl IntoElement {
+    view().w(px(600.0)).h(px(400.0)).child(
+        diff_view()
+            .old_value("old\n")
+            .new_value("new\n")
+            .font_size(px(14.0))
+            .line_height(px(28.0))
+            .text_sm()
+            .size_full(),
+    )
+}
+
+/// The size's line height is not the rows': `line_height` places them.
+#[test]
+fn a_text_size_leaves_the_rows_their_line_height() {
+    let root = nsh_testing::windowed_root::<SizedDiff>();
+    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    see(&mut app, "new");
+    for shown in ["old", "new", "1 >> nth=0", "1 >> nth=1"] {
+        let style = app.screen().span_style(&format!("text:{shown}")).unwrap();
+        assert_eq!(style.line_height, px(28.0), "{shown}");
+    }
+}

@@ -209,7 +209,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 
 ### Size, color and line height
 
-`text-<size>` sets the font size and Tailwind's matching line height, which a `leading-*` class replaces wherever it is in the string and whatever its variant (`leading-tight md:text-lg` keeps the tight leading):
+`text-<size>` sets the font size and Tailwind's matching line height. A `leading-*` class of the same element replaces that line height wherever it is in the string and whatever its variant (`leading-tight md:text-lg` keeps the tight leading). On a component, your size's line height replaces the one the component sets, and your `leading-*` replaces both.
 
 | Class | Size | Line height |
 |---|---|---|
