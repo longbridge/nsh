@@ -45,6 +45,28 @@ fn arrows_reach_the_gap_between_atoms() {
 }
 
 #[test]
+fn escape_leaves_a_gap_cursor_between_atoms() {
+    let mut app = start(two_atoms());
+    focus_start(&mut app);
+    keys(&mut app, &["end", "right"]);
+    see(&mut app, "Sel 4-5");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 5-5");
+    app.type_text("id:editor", "z").unwrap();
+    see(&mut app, &doc("ab|@|z|@|"));
+}
+
+#[test]
+fn escape_moves_into_the_paragraph_after_the_last_atom() {
+    let mut app = start(two_atoms());
+    focus_start(&mut app);
+    keys(&mut app, &["end", "right", "right", "right"]);
+    see(&mut app, "Sel 5-6");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 7-7");
+}
+
+#[test]
 fn a_mention_shows_its_text_and_is_one_position() {
     let mut app = start(json!({"type": "doc", "content": [
         {"type": "paragraph", "content": [
@@ -2121,6 +2143,18 @@ fn start_escape<C: Component<Props = HarnessProps>>(taken: Option<u32>) -> Headl
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).expect("the engine starts")
+}
+
+#[test]
+fn a_plugin_takes_escape_before_a_text_selection_collapses_to_its_head() {
+    let mut app = start_escape_page(Some(1));
+    keys(&mut app, &["end", "shift+left"]);
+    see(&mut app, "Sel 3-4");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 3-4");
+    keys(&mut app, &["escape"]);
+    see(&mut app, "Sel 3-3");
+    see(&mut app, "Ran 0");
 }
 
 #[test]

@@ -108,6 +108,12 @@ Default bundles and packages are `.nsh/out/`; `--out` still overrides that locat
 output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
 `output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
+`nsh build`'s `app.json` describes the app its bundle is built with: the id, links, file types and data and log
+directories come from the `nsh.json` of the app's directory (`nsh_bundler::app_dir::app_dir_of`,
+`package::bundle_config_dir`), whichever module of the app is the entry: the file the bundle's `appInfo()` and
+capabilities come from. The main window and lifecycle options stay the entry's own (`config_dir_of`), as the bundle
+reads them.
+
 ## Output
 
 
@@ -544,11 +550,11 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  (Linux with default timing; macOS, Windows, iOS and Android with custom timing too). `DragOptions.hold` is total
   milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, macOS, Windows, iOS and Android honour custom timing; other agents refuse custom timing
   (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the

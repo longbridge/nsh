@@ -17,7 +17,7 @@ use nsh_core::{
     SharedResize, ViewStyle,
     geometry::{Point, Size, px, size},
 };
-pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
+pub(crate) use nsh_platform_apple::outline::{add_rounded, add_rounded_to, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
     gradient_layer, outline,
