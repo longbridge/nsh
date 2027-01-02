@@ -34,6 +34,7 @@ impl<M: TextEngine> Core<M> {
             geometry_engine: None,
             geometries: Default::default(),
             measure_cache: MeasureCache::default(),
+            field_sample: None,
             resizing_commit: 0,
             resize_settling: false,
             resized_roots: Vec::new(),

@@ -808,19 +808,27 @@ impl<M: TextEngine> Core<M> {
         // A new input has no sample yet.
         let created = self.nodes[key as usize].created;
         let held = created.then(|| self.text_cx(layout).field.as_ref());
-        let field_stands = held.flatten().is_some_and(|field| {
+        let held = held.flatten();
+        let first = held.is_none();
+        let field_stands = held.is_some_and(|field| {
             let field = &field.text;
             field.paragraph_strut.as_ref() == Some(field_style)
                 && field.max_lines == max_lines
                 && field.locale == locale
         });
-        let field = (!field_stands)
-            .then(|| Arc::new(self.input_text_in(field_style, multiline, FIELD_SAMPLE)));
+        let field = (!field_stands).then(|| {
+            if first {
+                let (sample, hash) = self.field_sample(field_style, multiline);
+                return (sample, Some(hash));
+            }
+            let sample = self.input_text_in(field_style, multiline, FIELD_SAMPLE);
+            (Arc::new(sample), None)
+        });
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
         let field = match (field, cx.field.as_mut()) {
-            (Some(new), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
+            (Some((new, _)), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
                 // Another color, say: measured the same, and kept to compare
                 // the next key's style with.
                 f.text = new;
@@ -846,8 +854,9 @@ impl<M: TextEngine> Core<M> {
             *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
-        if let Some(field) = field {
-            cx.field = Some(Box::new(TextContext::new_for(field, merge_paint_spans)));
+        if let Some((field, hash)) = field {
+            let hash = hash.unwrap_or_else(|| field.layout_hash_for(merge_paint_spans));
+            cx.field = Some(Box::new(TextContext::with_hash(field, hash)));
         }
         let node = &self.nodes[key as usize];
         let can_skip = same_field
@@ -884,6 +893,28 @@ impl<M: TextEngine> Core<M> {
         }
         self.layout.mark_dirty(layout);
         self.needs_layout = true;
+    }
+
+    /// [`FIELD_SAMPLE`] in a new input's text `style`, with its layout hash.
+    /// Most inputs of an app look alike: the last one built here is shared.
+    #[cold]
+    #[inline(never)]
+    fn field_sample(
+        &mut self,
+        style: &ResolvedTextStyle,
+        multiline: bool,
+    ) -> (Arc<AttributedText>, u64) {
+        if let Some((sample, hash)) = &self.field_sample
+            && sample.paragraph_strut.as_ref() == Some(style)
+            && sample.max_lines == u32::from(!multiline)
+            && sample.locale == Some(self.components.shaping_locale)
+        {
+            return (Arc::clone(sample), *hash);
+        }
+        let sample = Arc::new(self.input_text_in(style, multiline, FIELD_SAMPLE));
+        let hash = sample.layout_hash_for(self.merge_paint_spans());
+        self.field_sample = Some((Arc::clone(&sample), hash));
+        (sample, hash)
     }
 
     /// `content` in the text style of input `key`, as it is measured.

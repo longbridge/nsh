@@ -2043,8 +2043,14 @@ impl<P> TextContext<P> {
     }
 
     fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
+        let layout_hash = text.layout_hash_for(merge_paint_spans);
+        Self::with_hash(text, layout_hash)
+    }
+
+    /// [`Self::new_for`] of a text whose layout hash is known.
+    fn with_hash(text: Arc<AttributedText>, layout_hash: u64) -> Self {
         Self {
-            layout_hash: text.layout_hash_for(merge_paint_spans),
+            layout_hash,
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2430,6 +2436,8 @@ pub struct Core<M: TextEngine> {
     /// their `TextLayout` events are dispatched ([`keep_geometry`]).
     geometries: rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
     measure_cache: MeasureCache<M::Prepared>,
+    /// The last [`FIELD_SAMPLE`] built, with its layout hash.
+    field_sample: Option<(Arc<AttributedText>, u64)>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
     /// The next layout follows a change of the viewport, or the text that
