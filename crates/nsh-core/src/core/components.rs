@@ -7446,12 +7446,15 @@ impl<M: TextEngine> Core<M> {
                     return;
                 }
                 let mut at = std::mem::replace(&mut fill.at, Placement::None);
-                if let Placement::InFill(nested, _) = at {
+                if let Placement::InFill(nested, _) = at
+                    && let Some((deeper, slot)) = fill.forwarded
+                {
                     // (Passed on to another one since, it is there.)
-                    let passed = fill.forwarded.filter(|&(deeper, _)| deeper == nested);
-                    at = passed.map_or(Placement::None, |(deeper, slot)| {
+                    at = if deeper == nested {
                         self.fill_place(deeper, slot)
-                    });
+                    } else {
+                        Placement::None
+                    };
                 }
                 if at == Placement::None {
                     return;

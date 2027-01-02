@@ -444,6 +444,74 @@ fn a_slot_passed_on_as_a_child_too_comes_back() {
     wrong.finish();
 }
 
+#[component]
+fn SlotAlone(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    view().child(when(|| true, move || label.place(|s| s)))
+}
+
+/// Passes its slot on to a [`SlotAlone`] while [`GATE`] is open, and to a
+/// [`LabeledPager`] as the first of its rows while [`PASSES`], with [`LINES`]
+/// rows after it.
+#[component]
+fn PassesSlotToTwo(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let (passes, lines) = (signal(true), signal(1));
+    PASSES.with(|s| s.set(Some(passes)));
+    LINES.with(|s| s.set(Some(lines)));
+    let rows = each(
+        move || (u32::from(!passes.get())..lines.get() + 1).collect::<Vec<_>>(),
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => label.place(|s| s).into_element(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    view()
+        .child(SlotAlone::element(LabeledProps::default()).fill(
+            "label",
+            when(move || gate.get(), move || label.place(|s| s)),
+        ))
+        .child(LabeledPager::element(LabeledProps::default()).fill("label", rows))
+}
+
+#[component]
+fn FillsSlotPassedToTwo() -> impl IntoElement {
+    view().child(PassesSlotToTwo::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// What fills a slot passed on to two components shows in neither once both
+/// let go of it, whichever had it last.
+#[test]
+fn a_slot_passed_on_to_two_leaves_both() {
+    PASSED.with(|s| s.set(Passed::Dynamic));
+    let mut wrong = Wrong::default();
+    let mut c = core();
+    c.mount_root(&Root::of::<FillsSlotPassedToTwo>());
+    let _ = c.commit();
+    let gate = |on: bool| GATE.with(Cell::get).unwrap().set(on);
+    wrong.check(
+        &c,
+        "a row".into(),
+        "previous page-0 page-1 kid-0 row-1 next",
+    );
+    write(&mut c, || gate(true));
+    wrong.check(
+        &c,
+        "the other's".into(),
+        "previous page-0 page-1 row-1 next",
+    );
+    // The rows change while the slot's own stays, and then it goes.
+    write(&mut c, || LINES.with(Cell::get).unwrap().set(2));
+    write(&mut c, || PASSES.with(Cell::get).unwrap().set(false));
+    write(&mut c, || gate(false));
+    let rows = "previous page-0 page-1 row-1 row-2 next";
+    wrong.check(&c, "neither's".into(), rows);
+    wrong.finish();
+}
+
 /// Fills the slot of a [`LabeledPager`] with a region it makes while [`PASSES`].
 #[component]
 fn FillsLater() -> impl IntoElement {
