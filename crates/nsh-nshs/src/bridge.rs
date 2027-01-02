@@ -299,13 +299,22 @@ impl Bridge {
 
     /// What the runtime's maker `name` gives for `args`.
     fn make(&self, name: &str, args: &[AnyValue]) -> Result<AnyValue, PropError> {
+        self.call(self.maker(name)?, args)
+            .map_err(|e| PropError(cx(|cx| message_of(cx, e))))
+    }
+
+    /// The runtime's maker `name`.
+    fn maker(&self, name: &str) -> Result<AnyValue, PropError> {
         let makers = self.makers.borrow().as_ref().map(Root::get);
         let Some(makers) = makers else {
             return Err(PropError(format!("`{name}` before the runtime started")));
         };
-        let maker = cx(|cx| makers.field(cx, name)).unwrap_or(AnyValue::UNDEFINED);
-        self.call(maker, args)
-            .map_err(|e| PropError(cx(|cx| message_of(cx, e))))
+        Ok(cx(|cx| makers.field(cx, name)).unwrap_or(AnyValue::UNDEFINED))
+    }
+
+    /// The promise of the answer to call `call` (its number).
+    pub(crate) fn answer_of(&self, call: AnyValue) -> Result<AnyValue, PropError> {
+        self.make("answer", &[call])
     }
 
     // ----- instances -----
@@ -1108,6 +1117,15 @@ impl JsHost for ValueHost {
         let args: Vec<AnyValue> = args.iter().map(|&a| value(a)).collect();
         let (name, args) = cx(|cx| (AnyValue::string(cx, name), AnyValue::array(cx, &args)));
         self.made("invoke", &[value(v), name, args])
+    }
+
+    fn chunk_puller(&self, v: JsRaw) -> Result<Option<JsRaw>, PropError> {
+        // (What a getter of the app's throws is what the call throws.)
+        let pull = (self.bridge)
+            .call(self.bridge.maker("chunks")?, &[value(v)])
+            .map_err(|e| self.threw(e))?;
+        let pull = self.bridge.hold(pull);
+        Ok((self.kind(pull) == JsKind::Function).then_some(pull))
     }
 
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {

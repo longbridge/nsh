@@ -1,5 +1,5 @@
 //! The quit request the app is asked and has not answered yet: the user's
-//! (the Quit item, its Ctrl+Q) and, with `QuitRequestOptions::system` on the
+//! (the Quit item) and, with `QuitRequestOptions::system` on the
 //! standalone app ([`crate::app::run_app`]'s view), the session's end
 //! (signing out, shutting down, restarting).
 //!
@@ -42,8 +42,8 @@ const BLOCK_REASON: PCWSTR = w!("Finishing before it quits");
 #[derive(Default)]
 pub(crate) struct QuitRequests {
     /// The app listens to quit requests
-    /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item and its
-    /// Ctrl+Q ask it, and the session's end when the options say.
+    /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item
+    /// asks it, and the session's end when the options say.
     listening: Cell<bool>,
     /// The sources the app asked to hear besides the user's
     /// (`DesktopCommand::SetQuitRequestOptions`).
@@ -70,7 +70,7 @@ impl QuitRequests {
     }
 }
 
-/// The user asked to quit (`system` false: the Quit item, its Ctrl+Q) or
+/// The user asked to quit (`system` false: the Quit item) or
 /// the session is ending (`system`): while the app listens to quit
 /// requests and, for the session's, asked to hear it on the standalone app,
 /// the app hears it ([`WindowEvent::QuitRequest`]) and decides, and this is

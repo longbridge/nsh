@@ -1407,9 +1407,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
+        long handle = mounter.handle();
+        // Out of a window no WebView draws, and there may be no limit to ask for yet.
+        if (isAttachedToWindow() && Pictures.tooLarge(w, h)) {
+            Pictures old = backdrop ? backdropPictures : pictures;
+            if (old != null) old.release();
+            // libnsh lets the last one go and says why: the children show as they are.
+            boolean wantsFrame = Native.shaderInput(handle, id, input, null, w, h, w * 4);
+            if (wants != null) wants[0] |= wantsFrame;
+            return false;
+        }
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        long handle = mounter.handle();
         return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);

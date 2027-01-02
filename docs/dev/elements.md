@@ -73,13 +73,20 @@ core and never mounted (Android's `Native.java` still lists their codes, as it l
 holding a JS function (`HostInput::callback`) asked once per drag with `Callback::call_async`; the value of a JS
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
-sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
-pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
-where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). Both go by the box a view
-shows as under the zooms of the scroll views around it (`Core::shown`). While a drag goes on, the
-core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
-bindings.
+sets on its own overlay). Each move tests destinations against the last layout. Each ~16 ms tick steps the scroll
+view or list near whose edge the pointer is and repeats the hit test if the tree may have changed. The drag keeps
+the accepting destinations' boxes until the geometry or the answers change. Moving `data-drag-over` between rows
+keeps the boxes unless a style reacts to it. Hit testing and auto-scroll both skip what
+the views around the pointer clip (`Core::shows_at`). The hit box and scroll edges (`Core::drag_bounds`) follow
+scroll zoom, translations and sticky pinning. Each remembered page origin also
+names the innermost view around it that may be drawn away from its place (`Place`), so a page where nothing moves costs
+one comparison, and a moved view adds that view's shift. A tick
+away from all scroll edges needs no new scan while the pointer and views stay put. `onDragOver`
+and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
+tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
+and both hits and positions use the layout box.
+While a drag goes on, the core binds Escape in its window with every combination of modifiers, over the app's,
+the views' and the overlays' bindings.
 
 ## WebView downloads
 
@@ -1189,7 +1196,10 @@ and hides its size from the page's scripts. So it gets `visible`. In every other
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
 script looks at the page's own styles when its body appears, before that is drawn, again once the
 document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
-the host runs it again on `DOMContentLoaded` and once the page has loaded.
+the host runs it again on `DOMContentLoaded` and once the page has loaded. WebKitGTK shows a page
+from the history as the user left it, without running its document scripts again. So once
+`scrollable` has changed, the Linux host runs the script in each page it commits that has not
+heard of the change.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can

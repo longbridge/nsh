@@ -401,7 +401,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
   with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
   while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
-  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace. A `Terminal`'s field keeps the
+  line, and the program gets a Backspace for each letter that changed (`SinkText` in `nsh-base/src/term`).
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -441,7 +442,15 @@ Things that were found the hard way. Read the section of the area you change bef
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
-  candidates are placed by its marked text's rect (`sink_text_rect`).
+  candidates are placed by its marked text's rect (`sink_text_rect`). Without the prompt UIKit does not make the
+  correction either as a touch elsewhere ends, which it does in a field that shows one, and a Send button or a menu's
+  item read the word as it was typed. So NSH makes it: UIKit asks for the rect when it would show the prompt, about
+  250 ms after the last letter, and from then on a gesture recognizer that recognizes nothing waits in the window
+  (`PendingCorrection`). As the next touch there ends, or VoiceOver presses a view, the keyboard hears from the sink that
+  the selection changes, and finishes the word. Any touch counts, as in a field, a scroll's too, but not one that UIKit
+  cancels. A press on the bar over the keyboard leaves the word alone in both: the bar is in another window. Without a
+  correction to make the keyboard must not hear of it: that takes milliseconds, and a Korean keyboard, which corrects
+  nothing and marks no text, ends the syllable being typed (하 and ㄴ for 한).
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
@@ -1149,7 +1158,11 @@ Things that were found the hard way. Read the section of the area you change bef
   (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
   (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
   `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
-  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
+  windows. A view whose context leads to no activity (in a service's window, as a custom keyboard's) follows its window's
+  visibility instead, and needs no focus to be active when the window never takes it (`FLAG_NOT_FOCUSABLE`). Such a
+  window stays visible while the device sleeps, so the view also asks whether its display is on; `onScreenStateChanged`
+  would miss an always-on display, which dozes and never turns off.
+  `tests/lifecycle-focus/run.py` checks the shade, an alert, a menu, such a view and sleep on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).
@@ -1403,7 +1416,8 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
-  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  `audioSession` says it is to be heard there; Android can refuse the audio focus (in a call, and from Android 15 to an app in the
+  background), so `VideoBox` asks for it before `start` (`play`), checked by `tests/video-focus/run.py`; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
   `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
   clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
@@ -1430,6 +1444,10 @@ Things that were found the hard way. Read the section of the area you change bef
   with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
   level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
   (`tracking-tight`).
+- **Pango, negative letter spacing**: Pango puts half the letter spacing on each side of a cluster and leaves it out at the edges
+  of a line, but counts all of it where it breaks lines. A tightened span then starts half a spacing back, over the text before it,
+  and a line is wider than it was broken. CoreText and DirectWrite take all of a cluster's spacing off after it: `text.rs` of
+  `nsh-platform-linux` moves it there (`tighten_after`) and counts it at the edges (`edge_tightening`), for measuring and drawing.
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,
@@ -1860,6 +1878,13 @@ Things that were found the hard way. Read the section of the area you change bef
   (`beginWithCompletionHandler:`); `NSAlert` shows on its own only app-modal (`runModal`), as Electron's message boxes
   do without a visible parent (electron/electron#22671). How that modal loop is entered and ended, so the app's batches
   go on while it shows, is in `system::run_alone` and its neighbours' comments (`tests/native/window_alert.rs`).
+- **`+[NSOpenPanel openPanel]` and `+[NSSavePanel savePanel]` can return `nil`** despite AppKit's nonnull header
+  annotations: both are backed by `com.apple.appkit.xpc.openAndSavePanelService`, which can fail to initialize (for
+  example when an app bundle is replaced in place on disk while an older process is still running). Decoding them as
+  non-null `Retained<AnyObject>` panics across ObjC FFI callbacks (`displayLinkDidFire:`, `WKUIDelegate`) and aborts
+  the process. Create panels through `file_requests::new_open_panel` / `new_save_panel` (`Option<Retained<AnyObject>>`,
+  logging a warning on `nil`) and read `-[NSOpenPanel URLs]` through `file_requests::panel_urls`
+  (`Option<Retained<NSArray<NSURL>>>`).
 - While the screen is locked an app cannot become active (`activateIgnoringOtherApps:` does nothing), its windows are
   occluded and the display link stops; events posted to the app's own queue, `sendEvent:` and in-process drawing
   keep working. `CGSessionCopyCurrentDictionary`'s `CGSSessionScreenIsLocked` (present only while locked) and

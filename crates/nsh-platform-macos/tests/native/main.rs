@@ -197,6 +197,8 @@ mod right_to_left_tab;
 #[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
+mod scaled_input_bench;
+#[cfg(target_os = "macos")]
 mod screen_density;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod screenshot_images;
@@ -317,6 +319,8 @@ mod window_placement;
 mod window_press;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod window_screen_effect;
+#[cfg(target_os = "macos")]
+mod window_size_limits;
 #[cfg(target_os = "macos")]
 mod window_tab_layout;
 #[cfg(target_os = "macos")]
@@ -537,6 +541,8 @@ fn main() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
                 fps_collapse::run();
+            } else if std::env::var_os("NSH_SCALED_INPUT_BENCH").is_some() {
+                scaled_input_bench::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
             } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {
@@ -710,6 +716,10 @@ fn main() {
                 window_placement::run_case();
             } else if std::env::var_os("NSH_WINDOW_PLACEMENT_CHECK_ONLY").is_some() {
                 window_placement::run();
+            } else if std::env::var_os("NSH_WINDOW_SIZE_LIMITS_CASE").is_some() {
+                window_size_limits::run_case();
+            } else if std::env::var_os("NSH_WINDOW_SIZE_LIMITS_CHECK_ONLY").is_some() {
+                window_size_limits::run();
             } else {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
@@ -769,6 +779,7 @@ fn main() {
                 window_layout::run();
                 window_mode_layout::run();
                 window_placement::run();
+                window_size_limits::run();
                 window_bounds_animation::run();
                 window_tab_layout::run();
                 presenting::run();
