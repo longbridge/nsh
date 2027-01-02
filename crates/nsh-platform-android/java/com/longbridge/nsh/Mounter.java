@@ -779,7 +779,7 @@ final class Mounter {
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
             int op = b.getInt();
-            if (!led.isEmpty() && op != FRAME && op != SCROLL_BY && op != LAYOUT_ANIMATION) placeLed();
+            if (op != FRAME && op != SCROLL_BY && op != LAYOUT_ANIMATION && !led.isEmpty()) placeLed();
             switch (op) {
                 case CREATE: create(b.getInt(), b.getInt()); break;
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;

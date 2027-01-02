@@ -1708,7 +1708,7 @@ final class ScrollBox extends FrameLayout implements Node {
         return shortY;
     }
 
-    /** Scrolls by so much, and says whether the view could not go as far now. */
+    /** Scrolls by so much, and says whether the view may be short of that now, or was before. */
     boolean scrollByPx(float dx, float dy) {
         applied++;
         int ix = carry.stepX(dx), iy = carry.stepY(dy);
@@ -1717,24 +1717,24 @@ final class ScrollBox extends FrameLayout implements Node {
             rescaledY += iy;
             return false;
         }
-        if (owedX == 0 && owedY == 0) owedToCommand = false;
+        boolean owed = owedX != 0 || owedY != 0;
+        if (!owed) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
         int x = fromX + ix + owedX, y = fromY + iy + owedY;
         if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollByTo(x, y);
         else scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        if (owedX != 0 || owedY != 0) owed = true;
         capOwed();
-        int movedX = scroller.getScrollX() - fromX, movedY = scroller.getScrollY() - fromY;
         // A fling in flight moves with the view: its next frame continues from here
-        if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(movedY);
-        else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(movedX);
+        if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
+        else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
         else if (scroller instanceof ZScroll) {
-            ((ZScroll) scroller).shiftGlide(movedX, movedY);
+            ((ZScroll) scroller).shiftGlide(scroller.getScrollX() - fromX, scroller.getScrollY() - fromY);
         }
-        if (movedX == ix && movedY == iy) return false;
-        fellShort(ix - movedX, iy - movedY);
-        return true;
+        if (owed) fellShort(ix - (scroller.getScrollX() - fromX), iy - (scroller.getScrollY() - fromY));
+        return owed;
     }
 
     /**
