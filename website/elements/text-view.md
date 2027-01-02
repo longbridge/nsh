@@ -315,6 +315,9 @@ but are not drawn. Ranges inside custom nodes are drawn where the nodes show as 
 Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
 when the text changes, they stop showing until new ranges are given.
 
+Footnote text follows the body in `TextView.plainText(document)`. You can highlight a match in a footnote and
+scroll to it with `revealRange` just as you would in the body.
+
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
 const matches = () => rangesOf(text, query()); // [{ start, end }, …]
