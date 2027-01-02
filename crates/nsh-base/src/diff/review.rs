@@ -525,18 +525,25 @@ impl Dv {
 
     /// Whether row `row`'s line of `side` (`None`: either side's) is
     /// selected.
-    pub(crate) fn row_selected(&self, row: usize, side: Option<DiffSide>) -> bool {
-        let Some(selection) = self.selection.get() else {
-            return false;
-        };
-        if side.is_some_and(|s| s != selection.side) {
-            return false;
+    pub(crate) fn row_selected(
+        &self,
+        row: usize,
+        side: Option<DiffSide>,
+    ) -> impl Fn() -> bool + 'static {
+        let (selected, st) = (self.selected, self.st.clone());
+        move || {
+            let Some((selection, _)) = selected.get() else {
+                return false;
+            };
+            if side.is_some_and(|s| s != selection.side) {
+                return false;
+            }
+            let st = st.borrow();
+            st.rows
+                .get(row)
+                .and_then(|r| line_at(r, selection.side))
+                .is_some_and(|l| selection.start as usize <= l && l <= selection.end as usize)
         }
-        let st = self.st.borrow();
-        st.rows
-            .get(row)
-            .and_then(|r| line_at(r, selection.side))
-            .is_some_and(|l| selection.start as usize <= l && l <= selection.end as usize)
     }
 
     /// Line `line` of `side` with its number and file, `None` past the

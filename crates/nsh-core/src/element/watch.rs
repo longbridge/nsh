@@ -183,6 +183,27 @@ pub(crate) struct Watches {
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
     pub(crate) directions_dirty: bool,
+    pub(crate) relations_dirty: bool,
+}
+
+/// Watches are appended in id order and removed without swapping. Whole
+/// groups often go in insertion order or in reverse, so try both ends first.
+#[inline]
+fn watch_index<T>(watches: &[T], id: u32, id_of: impl Fn(&T) -> u32) -> Option<usize> {
+    if id_of(watches.first()?) == id {
+        return Some(0);
+    }
+    let last = watches.len() - 1;
+    if last == 0 {
+        return None;
+    }
+    if id_of(&watches[last]) == id {
+        return Some(last);
+    }
+    watches[1..last]
+        .binary_search_by_key(&id, id_of)
+        .ok()
+        .map(|i| i + 1)
 }
 
 impl Watches {
@@ -206,7 +227,7 @@ impl Watches {
     /// Removes watch `id`; returns it so it is dropped outside the borrow
     /// (its handler may own what removes others).
     pub(crate) fn remove(&mut self, id: u32) -> Option<Watch> {
-        let i = self.list.iter().position(|w| w.id == id)?;
+        let i = watch_index(&self.list, id, |w| w.id)?;
         Some(self.list.remove(i))
     }
 
@@ -345,7 +366,7 @@ impl Watches {
     /// Removes focus watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_focus(&mut self, id: u32) -> Option<FocusWatch> {
-        let i = self.focus.iter().position(|w| w.id == id)?;
+        let i = watch_index(&self.focus, id, |w| w.id)?;
         Some(self.focus.remove(i))
     }
 
@@ -374,8 +395,13 @@ impl Watches {
     /// Removes measure watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_measure(&mut self, id: u32) -> Option<MeasureWatch> {
-        let i = self.measures.iter().position(|w| w.id == id)?;
+        let i = self.measure_at(id)?;
         Some(self.measures.remove(i))
+    }
+
+    #[inline]
+    pub(crate) fn measure_at(&self, id: u32) -> Option<usize> {
+        watch_index(&self.measures, id, |w| w.id)
     }
 
     pub(crate) fn add_direction(&mut self, target: RefTarget, rtl: Signal<Option<bool>>) -> u32 {

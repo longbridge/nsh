@@ -3,11 +3,16 @@
 //! more or what loaded it unmounts.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use nsh_core::audio::{AudioBackend, AudioCommand, AudioEvent, AudioSink};
+use crossbeam_channel::{Receiver, Sender};
+use nsh_core::{
+    MountBatch, MountItem,
+    audio::{AudioBackend, AudioCommand, AudioEvent, AudioSink},
+};
 use nsh_engine::{Engine, Environment};
 
 use crate::{ChannelSink, components::app_config};
@@ -131,5 +136,176 @@ fn only_dispose_cuts_a_sound_off() {
             "play b", "play g", "play h", "unload g", "unload h", "play a", "play c", "unload c",
             "play d", "play e", "stop e", "unload e", "play d", "unload f",
         ]
+    );
+}
+
+/// Async player backend controlled directly by the test so command/event
+/// interleaving is deterministic.
+struct AsyncPlayerBackend {
+    tx: Sender<(u32, String)>,
+    sinks: Mutex<HashMap<u32, AudioSink>>,
+}
+
+impl AsyncPlayerBackend {
+    fn new() -> (Arc<Self>, Receiver<(u32, String)>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (
+            Arc::new(Self {
+                tx,
+                sinks: Mutex::default(),
+            }),
+            rx,
+        )
+    }
+
+    fn emit(&self, id: u32, event: AudioEvent) {
+        let sink = self
+            .sinks
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .expect("player sink must be registered");
+        sink.send(event);
+    }
+}
+
+impl AudioBackend for AsyncPlayerBackend {
+    fn command(&self, command: AudioCommand, events: &AudioSink) {
+        let id = command.id();
+        self.sinks
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| events.clone());
+        let label = match &command {
+            AudioCommand::Open { src, .. } => format!("open {src}"),
+            AudioCommand::Preload { .. } => "preload".into(),
+            AudioCommand::Resume { .. } => "resume".into(),
+            AudioCommand::Pause { .. } => "pause".into(),
+            AudioCommand::Seek { position, .. } => format!("seek {}", position.as_secs()),
+            AudioCommand::Set { .. } => "set".into(),
+            AudioCommand::Close { .. } => "close".into(),
+            other => format!("{other:?}"),
+        };
+        let _ = self.tx.send((id, label));
+    }
+}
+
+fn next_cmd(cmd_rx: &Receiver<(u32, String)>) -> (u32, String) {
+    cmd_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for AudioCommand")
+}
+
+fn wait_for_text(mount_rx: &Receiver<MountBatch>, prefix: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for text `{prefix}`"
+        );
+        let batch = mount_rx
+            .recv_timeout(remaining)
+            .expect("timed out waiting for mount batch");
+        for item in batch.items {
+            if let MountItem::Text { text, .. } = item
+                && text.text.starts_with(prefix)
+            {
+                return text.text.clone();
+            }
+        }
+    }
+}
+
+#[test]
+fn pausing_audio_player_while_loading_aborts_play_and_resumes_cleanly() {
+    const PLAYER_APP: &str = r#"import { AudioPlayer, mount, signal, Text, View } from "nsh";
+
+const status = signal("");
+const player = new AudioPlayer("https://example.com/slow.m4a");
+const errors: string[] = [];
+const settle = (p: Promise<void>) =>
+  p.then(
+    () => "ok",
+    (err: any) => `${err?.name}:${err?.code}`,
+  );
+let sLoading = "";
+let p1: Promise<string> | null = null;
+player.on("error", (e) => errors.push(e.code));
+player.on("buffer", async (b) => {
+  if (!b.buffering || !p1) return;
+  const pending = p1;
+  p1 = null;
+  player.pause();
+  const r1 = await pending;
+  const sPaused = player.state;
+  // Same-turn play -> pause -> play while loading: only pre-pause play aborts.
+  const p2 = settle(player.play());
+  player.pause();
+  const p3 = settle(player.play());
+  const [r2, r3] = await Promise.all([p2, p3]);
+  const sPlaying = player.state;
+  // Same-turn pause -> play while playing must still resolve cleanly.
+  player.pause();
+  const r4 = await settle(player.play());
+  const sRestarted = player.state;
+  status.set(
+    `DONE:${sLoading}|${sPaused}|${r1}|${r2}|${r3}|${sPlaying}|${r4}|${sRestarted}|${errors.length}`,
+  );
+});
+player.on("load", () => {
+  p1 = settle(player.play());
+  sLoading = player.state;
+});
+player.preload();
+
+mount(() => (
+  <View>
+    <Text>{status()}</Text>
+  </View>
+));
+"#;
+
+    let (backend, cmd_rx) = AsyncPlayerBackend::new();
+    let mut config = app_config(
+        PLAYER_APP,
+        Environment::default(),
+        Some(r#"{ "audio": true, "network": { "hosts": ["example.com"] } }"#),
+        None,
+    );
+    config.audio = Some(backend.clone());
+    let (tx, mount_rx) = crossbeam_channel::unbounded();
+    let _engine = Engine::start(config, || nsh_core::ApproxTextEngine, ChannelSink(tx)).unwrap();
+
+    let (id, cmd) = next_cmd(&cmd_rx);
+    assert_eq!(cmd, "open https://example.com/slow.m4a");
+    assert_eq!(next_cmd(&cmd_rx), (id, "preload".into()));
+    backend.emit(
+        id,
+        AudioEvent::Load {
+            duration: Some(Duration::from_secs(60)),
+        },
+    );
+    assert_eq!(next_cmd(&cmd_rx), (id, "resume".into()));
+    backend.emit(id, AudioEvent::Buffer { buffering: true });
+    assert_eq!(next_cmd(&cmd_rx), (id, "pause".into()));
+    backend.emit(id, AudioEvent::Buffer { buffering: false });
+    backend.emit(id, AudioEvent::Paused);
+    // Same-turn play -> pause -> play while loading.
+    assert_eq!(next_cmd(&cmd_rx), (id, "resume".into()));
+    assert_eq!(next_cmd(&cmd_rx), (id, "pause".into()));
+    assert_eq!(next_cmd(&cmd_rx), (id, "resume".into()));
+    backend.emit(id, AudioEvent::Paused);
+    backend.emit(id, AudioEvent::Playing);
+    // Same-turn pause -> play while playing.
+    assert_eq!(next_cmd(&cmd_rx), (id, "pause".into()));
+    assert_eq!(next_cmd(&cmd_rx), (id, "resume".into()));
+    backend.emit(id, AudioEvent::Paused);
+    backend.emit(id, AudioEvent::Playing);
+    assert_eq!(
+        wait_for_text(&mount_rx, "DONE:"),
+        "DONE:loading|paused|AbortError:ABORT_ERR|AbortError:ABORT_ERR|ok|playing|ok|playing|0"
     );
 }

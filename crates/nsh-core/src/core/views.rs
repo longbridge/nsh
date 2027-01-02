@@ -259,8 +259,13 @@ impl Bound {
 /// changes later goes through the patch queue.
 struct Runs<T> {
     first: Rc<RefCell<Option<T>>>,
-    started: std::cell::Cell<bool>,
+    /// Where in the queue the patch of its last run went
+    /// (`run_style`), [`NOT_RUN`] before the first run.
+    at: std::cell::Cell<u32>,
 }
+
+/// See [`Runs::at`].
+const NOT_RUN: u32 = u32::MAX;
 
 impl<T> Runs<T> {
     fn new() -> (Self, Rc<RefCell<Option<T>>>) {
@@ -268,7 +273,7 @@ impl<T> Runs<T> {
         (
             Self {
                 first: first.clone(),
-                started: std::cell::Cell::new(false),
+                at: std::cell::Cell::new(NOT_RUN),
             },
             first,
         )
@@ -276,11 +281,35 @@ impl<T> Runs<T> {
 
     /// The value of a run: kept if it is the first, else `patch`ed.
     fn run(&self, value: T, patch: impl FnOnce(T)) {
-        if self.started.replace(true) {
-            patch(value);
-        } else {
+        if self.at.get() == NOT_RUN {
+            self.at.set(0);
             *self.first.borrow_mut() = Some(value);
+        } else {
+            patch(value);
         }
+    }
+}
+
+impl Runs<StyleRefinement> {
+    /// [`Self::run`] for the bound style of node `id` of `host`'s view. A run
+    /// before the core took the patch of the one before replaces that patch,
+    /// as a region's later run does ([`superseded_region_patches`]): a style
+    /// that is back where it was then sends the platform nothing.
+    fn run_style(&self, style: StyleRefinement, patches: &Patches, host: NodeId, id: NodeId) {
+        self.run(style, |style| {
+            let mut patches = patches.borrow_mut();
+            match patches.get_mut(self.at.get() as usize) {
+                Some(Patch::Style {
+                    host: of,
+                    id: node,
+                    style: queued,
+                }) if (*of, *node) == (host, id) => *queued = style,
+                _ => {
+                    self.at.set(patches.len() as u32);
+                    patches.push(Patch::Style { host, id, style });
+                }
+            }
+        });
     }
 }
 
@@ -343,11 +372,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(style) = bound.style {
             let (runs, first) = Runs::new();
-            render_effect(move || {
-                runs.run(style.resolved(), |style| {
-                    patches.borrow_mut().push(Patch::Style { host, id, style });
-                });
-            });
+            render_effect(move || runs.run_style(style.resolved(), &patches, host, id));
             if let Some(style) = first.take() {
                 el.style = style;
             }

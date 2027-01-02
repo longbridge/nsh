@@ -4,28 +4,40 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-Long texts in tiles on macOS (`nsh-platform-macos` `text/tiles.rs`, 2027-01-02, against `36dcb4d50`): a text with a
-side over 8,192 pixels is drawn where it shows, and not in one layer as large as itself. Lines of Menlo 12/18 in a
-window of 900 × 600 points at 2x (arm64, macOS 27 in a virtual machine, release), CPU time of the process, medians of
-five runs of each build by turns (nine for 263 lines written). Texts of 88 lines and of one line keep their one layer:
+Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
+ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
+positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.
+Measure watches track runs by id. The core resolves relations again when a target, tree or relevant property
+changes, including labels read through an ancestor.
 
-| Case | CPU time, ms | `main` again | Peak memory, MB | `main` again |
-|---|---:|---:|---:|---:|
-| Open, 88 lines | 17 → 18 | 17 | 28.7 → 28.7 | 28.7 |
-| Open, 263 lines | 19 → 14 | 19 | 32.4 → 19.4 | 32.3 |
-| Open, 3,497 lines | 72 → 27 | 74 | 225.8 → 25.3 | 225.8 |
-| 300 frames of 14 points, 263 lines | 327 → 337 | 320 | 32.5 → 23.1 | 32.4 |
-| 300 frames of 60 points, 263 lines | 183 → 195 | 184 | 32.4 → 23.1 | 32.5 |
-| 300 frames of 60 points, 3,497 lines | 341 → 387 | 336 | 230.8 → 29.7 | 230.8 |
-| 300 frames of 208 points, 3,497 lines | 309 → 524 | 306 | 242.8 → 32.9 | 242.7 |
-| 200 lines written at the end of 63 | 1,167 → 1,102 | 1,172 | 146.7 → 152.2 | 152.5 |
-| 200 lines written at the end of 3,297 | 5,310 → 1,664 | 5,141 | 774.8 → 111.8 | 768.0 |
-| Open, 1,166 texts of a line | 29 → 31 | 31 | 23.2 → 23.0 | 23.2 |
-| Scroll through them in 300 frames | 877 → 860 | 842 | 35.6 → 35.8 | 35.9 |
+Medians of 30 alternating pairs on one pinned CPU, against `3cdce3c6d` with the `old_parent` build fix
+from #9855 applied to both builds. Release without LTO, 16 codegen units, `bench_watch_lookups` and
+`bench_relations_dirty_gate`. Brackets give zero-based child positions in watch order.
 
-A scroll draws what it brings into sight, which opening the text did before: 0.7 ms a frame at 208 points a frame.
-Four fifths of Core Animation's time for the tiles is glyphs. Tiles of twice the height, tiles whose layers are used
-again, and tiles painted into the surfaces of `raster.rs`'s pool took the same time, the last with twice the memory.
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `tree_paths` (1 of 4) | 0.0303 µs | 0.0209 µs | 1.45× |
+| `tree_paths` (3 of 3) | 0.0549 µs | 0.0495 µs | 1.11× |
+| `tree_paths` (8 of 8) | 0.1193 µs | 0.1149 µs | 1.04× |
+| `tree_paths` (16 of 16) | 0.2453 µs | 0.2209 µs | 1.11× |
+| `tree_paths` (100 of 100) | 3.46 µs | 2.22 µs | 1.56× |
+| `tree_paths` (1 of 2,000, first) | 0.0301 µs | 0.0211 µs | 1.43× |
+| `tree_paths` (3 of 2,000, last) | 1.22 µs | 0.81 µs | 1.51× |
+| `tree_paths` ([2, 0, 1] of 2,000) | 0.0548 µs | 0.0491 µs | 1.12× |
+| `tree_paths` ([4, 2, 0] of 2,000) | 0.0543 µs | 0.0510 µs | 1.07× |
+| `tree_paths` ([0, 4, 2] of 2,000) | 0.0546 µs | 0.0502 µs | 1.09× |
+| `tree_paths` ([6, 4, 2, 0] of 2,000) | 0.0669 µs | 0.0670 µs | 1.00× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.3468 µs | 0.3499 µs | 0.99× |
+| `tree_paths` (100 rows × 4, depth 6) | 12.01 µs | 11.62 µs | 1.03× |
+| `tree_paths` (2,000 in order) | 452.4 µs | 47.9 µs | 9.45× |
+| `tree_paths` (2,000 reverse) | 441.3 µs | 52.3 µs | 8.43× |
+| `tree_paths` (2,000 shuffled) | 443.0 µs | 68.8 µs | 6.44× |
+| `measure_watches(400)` | 545.4 µs | 456.4 µs | 1.20× |
+| `remove_measure(400, FIFO)` | 55.52 µs | 55.58 µs | 1.00× |
+| `relations: 500 unrelated commits w/ 400 relators` | 32170.3 µs | 512.2 µs | 62.80× |
+
+Debug `nsh test examples/counter/App.tsx --trace` (30 alternating pairs). The median commit took 720.5 → 716.5 µs
+and the first frame 4745 → 4764.5 µs. Both builds sent 50 ops and 50 mount items for 15 nodes.
 
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
 release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
