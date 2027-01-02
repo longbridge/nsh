@@ -2024,6 +2024,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// How tall a text with `adjustsFontSizeToFit` is at the size it is drawn
+    /// at, which `textAlignVertical` places it by without fitting it again.
+    /// NaN when this layout was not placed by it.
+    fitted_height: Points,
     /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
     /// less or more than that of `content`; infinite when no width would show
     /// more of it.
