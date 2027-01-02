@@ -898,6 +898,10 @@ chmod +x Counter-x86_64.AppImage
 ./Counter-x86_64.AppImage
 ```
 
+The app's [login item](../modules/nsh-desktop.md#opening-at-login), its desktop entry for links and files and
+`Application.restart()` start the `.AppImage` file, so keep it where it is: after a move, the links and files open again
+once the app has run from there, and the login item is turned on again.
+
 #### Flatpak
 
 ```sh

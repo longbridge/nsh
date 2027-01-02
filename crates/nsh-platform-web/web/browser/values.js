@@ -27,6 +27,44 @@ const NUMBER_KEY_GENERATIONS = 2 ** 21;
 const { setTimeout: collectLater, clearTimeout: cancelCollect } = globalThis;
 const pageNow = globalThis.performance.now.bind(globalThis.performance);
 
+/**
+ * `JsHost::chunk_puller`: iterates `iterable` for Rust, or undefined when it
+ * is no async iterable. `pull(false)` gives the iterator's next result,
+ * `pull(true)` ends an iteration that began and is not over.
+ */
+function chunkPuller(iterable) {
+  let begin;
+  if (iterable?.[Symbol.asyncIterator] != null) begin = () => iterable[Symbol.asyncIterator]();
+  // A browser whose streams are not iterable yet (older Safari).
+  else if (globalThis.ReadableStream && iterable instanceof ReadableStream) {
+    begin = () => {
+      const reader = iterable.getReader();
+      return { next: () => reader.read(), return: () => reader.cancel() };
+    };
+  } else return undefined;
+  let iterator = null, started = false;
+  return async end => {
+    if (end) {
+      const left = iterator;
+      iterator = null;
+      try { await left?.return?.(); } catch { /* The app is told why it ended. */ }
+      return;
+    }
+    if (!started) {
+      started = true;
+      iterator = begin();
+    }
+    try {
+      const result = await iterator.next();
+      if (result?.done) iterator = null;
+      return result;
+    } catch (error) {
+      iterator = null;
+      throw error;
+    }
+  };
+}
+
 export class Values {
   constructor() {
     this.slots = [undefined, null, false, true].map(value => ({ value, refs: Infinity, generation: 0 }));
@@ -594,6 +632,7 @@ export class Values {
           case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
           case 52: return this.put(this.rustSignal(this.get(a)));
           case 43: return this.put(String(this.get(a)));
+          case 59: return this.put(chunkPuller(this.get(a)));
           case 45: return Number(this.hasError);
           case 46: this.edges?.push([a, b, c, number >>> 0]); return 0;
           // An object's keys as one string, apart by NUL (null when a key
