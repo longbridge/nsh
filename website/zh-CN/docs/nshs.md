@@ -52,8 +52,8 @@ nsh run --nshs
 ## 目前还不支持
 
 - 只提供 JavaScript 的 npm 包，以及应用自己的 `.js`、`.jsx` 模块。nshs 需要 TypeScript 源码。
-- `eval`、`new Function`、`Proxy`、`Reflect` 和装饰器。
-- 在运行时修改原型，例如 `Array.prototype.last = …`。
+- `eval`、`new Function`、`Proxy` 和装饰器。
+- 在运行时修改原型，例如 `Array.prototype.last = …` 或 `Reflect.setPrototypeOf`。
 - 没有写类型的参数和属性（隐式 `any`）。
 - 读取超过 64 MiB 的文件：应用运行时 `fs.readFile` 会拒绝，错误码是 `ERR_FS_FILE_TOO_LARGE`。
 
