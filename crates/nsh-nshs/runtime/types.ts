@@ -938,6 +938,9 @@ export type PasteBehavior = "insert" | "report";
 /** The side of the anchor an overlay goes on (`placement`), as `gpui-base`'s `Placement`. */
 export type Placement = "top" | "bottom" | "left" | "right";
 
+/** What the cursor of a drag of files from another app shows over a drop destination (`fileDropEffect`), and what the drag's source allows (`allowedEffects`). */
+export type FileDropEffect = "copy" | "move";
+
 /** An edge or a corner of a frameless window that a view resizes it by (`desktop={{ windowResize }}`). */
 export type ResizeEdge = "top" | "bottom" | "left" | "right" | "topLeft" | "topRight" | "bottomLeft" | "bottomRight";
 
@@ -1076,6 +1079,8 @@ export interface HostProps {
   dragPreview?: JSX.Element;
   /** Whether the drop destination takes a drag's value, asked once per drag (`crate::drag::CanDrop`). Without it, it takes every value. */
   canDrop?: (value: unknown) => boolean;
+  /** Whether the cursor shows `"copy"` (default) or `"move"` while files from another app are over this drop destination (`onFileDrop`); when the source does not allow the one chosen, the one it does allow. Your app copies or moves the files itself: the source is never told that they were moved. Once set, a source that only allows a move is taken too, on Windows; macOS refuses it. Elsewhere the cursor shows a copy. */
+  fileDropEffect?: FileDropEffect;
   /** Whether the view is a stop of the keyboard focus (Tab, on the platforms that move it between views): `true` makes any view one, whether or not it takes presses (a chart or a slider in a pressable card, which takes its keys while focused); `false` leaves a view that takes presses to the pointer (a backdrop that closes a popover). Unset, the views that take presses are stops. */
   focusable?: boolean;
   /** The hardware keys this view or a focused descendant consumes before native defaults run: `"none"`, `"all"`, or the canonical keystrokes (`"mod+k"`, `"shift+tab"`) it takes. Decided from mounted props; eligible app shortcuts and focused native inputs keep their keys. Omitting it restores `"none"`. */
@@ -1112,8 +1117,8 @@ export interface HostProps {
   onAuxClick?: (e: AuxClickEvent) => void;
   /** The secondary button (a right click, Control-click on Apple platforms) was pressed over the view: open a menu with `Menu.popup(items, e.pagePosition)`. The nearest listener hears it; a text input or selectable text nearer shows its own menu instead. */
   onContextMenu?: (e: ContextMenuEvent) => void;
-  /** A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`""` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows. */
-  onFileDragEnter?: (e: { uris: string[]; mimeTypes: string[]; links: string[] }) => void;
+  /** A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`""` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. `allowedEffects`: which of `"copy"` and `"move"` the source allows and the cursor can show here (`fileDropEffect`); `"move"` on Windows and macOS only. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows. */
+  onFileDragEnter?: (e: { uris: string[]; mimeTypes: string[]; links: string[]; allowedEffects: FileDropEffect[] }) => void;
   /** A drag of local files or web links moved over this destination (a view with `onFileDrop`), or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, iOS, Android and the Web). `e` is where the drag is, with the modifier keys held; `onFileDragEnter` told the files. On Wayland the compositor may keep the keys of a drag from another app to itself: `e.modifiers` holds none then. */
   onFileDragOver?: (e: MouseEvent) => void;
   /** A drag of local files or web links left this destination (desktops, iOS, Android and the Web). */

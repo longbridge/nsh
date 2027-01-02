@@ -86,7 +86,7 @@ view 用 flexbox 布局子元素，默认值为：`flexDirection: "column"`、`f
 
 ## 属性
 
-`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseDown` / `onMouseUp`、`onAuxClick`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，应用内拖放属性（`dragValue`、`dragPreview`、`canDrop` 及其事件，见[拖放](./drag-and-drop.md)），`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
+`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseDown` / `onMouseUp`、`onAuxClick`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，应用内拖放属性（`dragValue`、`dragPreview`、`canDrop` 及其事件，见[拖放](./drag-and-drop.md)），`fileDropEffect`（[移动还是复制](#移动还是复制)），`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
 
 ## 可选择的视图
 
@@ -163,7 +163,7 @@ view()
 | `onMouseUp` | `.on_mouse_up` | `MouseEvent` | 鼠标按键在视图（或其内部的视图）上松开：`button`、`position`、`pagePosition` 和 `modifiers`；桌面平台、终端和 Web 支持，iOS 和 Android 不报告。在视图外松开时，只有 `onMouseDown` 收到过按下的视图才会收到。 |
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | 非主鼠标按键在 10 点阈值内按下并松开、且未被既有动作消费：`button`（为 `"other"` 时附带 `nativeButton`）、`position`、`pagePosition` 和 `modifiers`；在 `onMouseUp` 之后从最近存活共享祖先触发（见[辅助按键点击](./index.md#auxiliary-clicks)）。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
-| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
+| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[], allowedEffects: FileDropEffect[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型、链接，以及[来源允许的操作](#移动还是复制)。 |
 | `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | 拖动在当前拖放目标上移动，或停留时修饰键有变化，每帧最多一次（macOS、Windows、Linux、iOS、Android 与 Web）。 |
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
@@ -210,7 +210,7 @@ view()
 />
 ```
 
-`onFileDragOver` 适用于 macOS、Windows、Linux、iOS、Android 和 Web。iOS 和 Android 的拖动不带按键，所以那里两个事件的 `modifiers` 都为空；GPUI 后端的 `onFileDrop` 也不报告按键。移动或复制文件由应用自己完成：来源得到的操作始终是复制，光标也显示复制。在 macOS 上按住 Control 拖动时系统只提供链接操作，拖动会离开目标，请改用 Option 或 Command。在 Wayland 上，合成器可能不把其他应用拖动时的按键告诉应用，这时 `modifiers` 中没有按键。
+`onFileDragOver` 适用于 macOS、Windows、Linux、iOS、Android 和 Web。iOS 和 Android 的拖动不带按键，所以那里两个事件的 `modifiers` 都为空；GPUI 后端的 `onFileDrop` 也不报告按键。移动或复制文件由应用自己完成；视图没有设置 [`fileDropEffect`](#移动还是复制) 时，光标显示复制。在 macOS 上按住 Control 拖动时系统只提供链接操作，拖动会离开目标，请改用 Option 或 Command。在 Wayland 上，合成器可能不把其他应用拖动时的按键告诉应用，这时 `modifiers` 中没有按键。
 
 ```tsx tabs
 const hint = signal("");
@@ -253,9 +253,53 @@ view()
     .child(text(move || files.get().join("\n")))
 ```
 
-最近的、已启用且监听 `onFileDrop` 的祖先视图接收文件，搜索范围止于模态根节点。`disabled` 会移除文件拖入、离开和放下的监听；离开、取消、完成或移除目标会清除当前拖放状态。原生侧根据已挂载的状态同步接受 Copy 操作（在 AppKit 上，来源不提供 Copy 时接受通用操作）。应用决定如何读取、打开或传输收到的文件。
+最近的、已启用且监听 `onFileDrop` 的祖先视图接收文件，搜索范围止于模态根节点。`disabled` 会移除文件拖入、离开和放下的监听；离开、取消、完成或移除目标会清除当前拖放状态。原生侧根据已挂载的状态同步接受 Copy 操作（在 AppKit 上，来源不提供 Copy 时接受通用操作），或 `fileDropEffect` 所选的操作。应用决定如何读取、打开或传输收到的文件。
 
 文本输入框属于包住它的拖放目标：文件放到输入框的文字上，和放到目标其他位置一样由该目标接收，拖入、离开事件也相同，输入框里的文字保持不变。拖进输入框的文字，以及放到不在任何拖放目标内的输入框上的文件，按平台文本框的方式处理。
+
+### 移动还是复制
+
+`fileDropEffect` 决定其他应用的文件拖到视图上时光标显示什么：`"copy"`（默认）或 `"move"`。`onFileDragEnter` 的 `allowedEffects` 说明来源允许、这里的光标又能显示的是哪几种，含有 `"move"` 时才提供移动：
+
+```tsx tabs
+const canMove = signal(false);
+const copying = signal(false);
+
+<View
+  fileDropEffect={canMove() && !copying() ? "move" : "copy"}
+  onFileDragEnter={({ allowedEffects }) => canMove.set(allowedEffects.includes("move"))}
+  onFileDragOver={({ modifiers }) => copying.set(modifiers.control || modifiers.alt)}
+  onFileDrop={({ uris, modifiers }) => {
+    const copy = !canMove() || modifiers.control || modifiers.alt;
+    receive(uris, copy ? "copy" : "move");
+  }}
+/>
+```
+
+```rust tabs
+let can_move = signal(false);
+let copying = signal(false);
+
+view()
+    .file_drop_effect(move || {
+        if can_move.get() && !copying.get() { FileDropEffect::Move } else { FileDropEffect::Copy }
+    })
+    .on_file_drag_enter(move |e: &FileDragEvent| {
+        can_move.set(e.allowed_effects.contains(&FileDropEffect::Move));
+    })
+    .on_file_drag_over(move |e: &MouseEvent| copying.set(e.modifiers.ctrl || e.modifiers.alt))
+    .on_file_drop(move |e: &FileDropEvent| {
+        let copy = !can_move.get() || e.modifiers.ctrl || e.modifiers.alt;
+        receive(&e.uris, copy);
+    })
+```
+
+- **整个移动由应用完成**，包括删除原文件，用多久都可以，例如先询问同名文件怎么处理。Native Shell 从不告诉来源文件已被移动，所以跳过或取消的文件会留在原处。
+- 来源不允许所选的操作时，光标显示它允许的那种。
+- 按键规则由应用决定，读取方法见上文。按键变化后光标会稍晚一点改变：应用先更新属性，系统再次询问时才生效。
+- 在 Windows 上，设置了 `fileDropEffect` 的视图也接收只允许移动的来源；没有设置时拒收。拖动期间请保持该属性有值。
+- 在 macOS 上，移动显示为普通箭头，适用于允许通用操作的来源，例如 Finder。按住 Option 时，无论你选了什么，系统都只提供复制，所以要像上面那样把 Option（`alt`）当作复制。`allowedEffects` 是拖动进入时允许的操作：进入时按着 Option，它就只有 `"copy"`。只允许移动的来源会被拒收。
+- 在 Linux、Web、iOS、Android 和 GPUI 后端上，光标显示复制，`allowedEffects` 为 `["copy"]`。
 
 ## ref 方法
 

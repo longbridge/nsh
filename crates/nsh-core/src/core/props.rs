@@ -2383,6 +2383,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::FileDropEffect(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.file_drop_effect != value {
+                    props.file_drop_effect = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::Focusable(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.focusable != value {

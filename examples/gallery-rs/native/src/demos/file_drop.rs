@@ -1,6 +1,7 @@
 //! Desktop local-file destinations; drag files from the system file manager.
 //! The card is the destination: files dropped on its inputs' text reach it
-//! as anywhere else on it, and the inputs insert nothing.
+//! as anywhere else on it, and the inputs insert nothing. While Shift is held
+//! the cursor shows a move; the demo leaves the files where they are.
 use nsh_base::input;
 use nsh_core::{element::Input, prelude::*};
 
@@ -11,6 +12,8 @@ pub(crate) fn FileDrop() -> impl IntoElement {
     let hovering = signal(false);
     let offered = signal(0usize);
     let images = signal(false);
+    let moving = signal(false);
+    let movable = signal(false);
     let files = signal(Vec::<String>::new());
     view()
         .flex_1()
@@ -37,11 +40,21 @@ pub(crate) fn FileDrop() -> impl IntoElement {
                         colors::SURFACE
                     }
                 })
+                .file_drop_effect(move || {
+                    if moving.get() {
+                        FileDropEffect::Move
+                    } else {
+                        FileDropEffect::Copy
+                    }
+                })
                 .on_file_drag_enter(move |event: &FileDragEvent| {
+                    moving.set(false);
+                    movable.set(event.allowed_effects.contains(&FileDropEffect::Move));
                     offered.set(event.uris.len());
                     images.set(event.mime_types.iter().all(|t| t.starts_with("image/")));
                     hovering.set(true);
                 })
+                .on_file_drag_over(move |event: &MouseEvent| moving.set(event.modifiers.shift))
                 .on_file_drag_leave(move || hovering.set(false))
                 .on_file_drop(move |event: &FileDropEvent| {
                     files.set(event.uris.clone());
@@ -65,6 +78,15 @@ pub(crate) fn FileDrop() -> impl IntoElement {
                         (true, n) if n > 1 => format!("Release to attach {n} items"),
                         (true, _) => "Release to attach".to_string(),
                         _ => "Files dropped anywhere on this card are attached".to_string(),
+                    })
+                    .text_size(px(13.0))
+                    .text_color(colors::MUTED),
+                )
+                .child(
+                    text(move || match (hovering.get(), movable.get()) {
+                        (true, true) => "Hold Shift to show a move",
+                        (true, false) => "This drag can only show a copy",
+                        _ => "",
                     })
                     .text_size(px(13.0))
                     .text_color(colors::MUTED),

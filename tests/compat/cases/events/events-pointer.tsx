@@ -45,8 +45,9 @@ function App() {
       <View
         testID="drop"
         style={{ height: 40 }}
+        fileDropEffect="move"
         onFileDragEnter={(e) =>
-          drop.set(`enter ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)}`)
+          drop.set(`enter ${e.uris.length}: ${e.uris.join(" ")} [${e.mimeTypes.join(" ")}]${linked(e.links)} ${e.allowedEffects.join("+")}`)
         }
         onFileDragOver={() => drop.set(drop() + " over")}
         onFileDragLeave={() => drop.set(drop() + " leave")}

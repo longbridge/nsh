@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     io::Read,
+    mem::ManuallyDrop,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -11,27 +12,29 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, FileContents, MouseButton, MouseEvent, NodeId, Point, Points, ROOT_ID,
+    EventKind, EventPayload, FileContents, FileDropEffect, MouseButton, MouseEvent, NodeId, Point,
+    Points, ROOT_ID,
     image::ImageData,
     keymap::Modifiers,
     picker::{FilePickRequest, MAX_PICKED_FILE_BYTES, PickedFile, finish_files},
 };
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HGLOBAL, HWND, POINT, POINTL, S_FALSE},
+        Foundation::{FILETIME, GlobalFree, HGLOBAL, HWND, POINT, POINTL, S_FALSE},
         Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar},
         Graphics::Gdi::ScreenToClient,
         System::{
             Com::{
                 DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STATFLAG_NONAME, STATSTG,
-                STGMEDIUM, STREAM_SEEK_SET, TYMED, TYMED_FILE, TYMED_HGLOBAL, TYMED_ISTREAM,
+                STGMEDIUM, STGMEDIUM_0, STREAM_SEEK_SET, TYMED, TYMED_FILE, TYMED_HGLOBAL,
+                TYMED_ISTREAM,
             },
             DataExchange::RegisterClipboardFormatW,
-            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
                 CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY,
-                DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium,
-                RevokeDragDrop,
+                DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
+                ReleaseStgMedium, RevokeDragDrop,
             },
             SystemServices::{
                 MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
@@ -41,8 +44,8 @@ use windows::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN},
             Shell::{
                 CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORA, CFSTR_FILEDESCRIPTORW, CFSTR_INETURLA,
-                CFSTR_INETURLW, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME,
-                FILEDESCRIPTORA, FILEDESCRIPTORW, HDROP,
+                CFSTR_INETURLW, CFSTR_PERFORMEDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES,
+                FD_FILESIZE, FD_WRITESTIME, FILEDESCRIPTORA, FILEDESCRIPTORW, HDROP,
             },
         },
     },
@@ -115,16 +118,23 @@ impl Offered {
         self.links.clear();
     }
 
-    fn drag_payload(&self) -> EventPayload {
-        if self.links.is_empty() && self.mime_types.is_empty() {
-            EventPayload::FileDrop(self.uris.clone())
-        } else {
-            EventPayload::FileContents(Box::new(
-                FileContents::new(Vec::new(), self.mime_types.clone(), None)
-                    .with_uris(self.uris.clone())
-                    .with_links(self.links.clone()),
-            ))
+    /// Its entry on a destination, of a source that allows `allowed`.
+    fn drag_payload(&self, allowed: DROPEFFECT) -> EventPayload {
+        let moves = allowed.contains(DROPEFFECT_MOVE);
+        if self.links.is_empty() && self.mime_types.is_empty() && !moves {
+            return EventPayload::FileDrop(self.uris.clone());
         }
+        let mut contents = FileContents::new(Vec::new(), self.mime_types.clone(), None)
+            .with_uris(self.uris.clone())
+            .with_links(self.links.clone());
+        // A copy alone goes without saying.
+        if moves {
+            if allowed.contains(DROPEFFECT_COPY) {
+                contents.allowed_effects.push(FileDropEffect::Copy);
+            }
+            contents.allowed_effects.push(FileDropEffect::Move);
+        }
+        EventPayload::FileContents(Box::new(contents))
     }
 
     fn drop_payload(self, at: DropAt) -> EventPayload {
@@ -157,6 +167,8 @@ pub(crate) struct State {
     /// views it shows.
     registered: RefCell<Vec<HWND>>,
     offered: Cell<bool>,
+    /// The effects the drag's source allows, as OLE last said.
+    allowed: Cell<DROPEFFECT>,
     payload: RefCell<Offered>,
     /// Whether the drag offers text ([`offers_text`]), asked of `data` once
     /// it is over a place only text could go.
@@ -302,6 +314,7 @@ pub(crate) fn reset(surface: &Surface) {
 /// The drag is over: nothing of it is offered any more.
 fn forget_offer(surface: &Surface) {
     surface.file_drop.offered.set(false);
+    surface.file_drop.allowed.set(DROPEFFECT_NONE);
     surface.file_drop.text.set(None);
     surface.file_drop.data.take();
     surface.file_drop.payload.borrow_mut().clear();
@@ -327,7 +340,11 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
         && !surface.file_drop.takes_text.get()
         && next.state().events.contains(EventKind::FileDragEnter)
     {
-        let payload = surface.file_drop.payload.borrow().drag_payload();
+        let payload = surface
+            .file_drop
+            .payload
+            .borrow()
+            .drag_payload(surface.file_drop.allowed.get());
         surface.event(next.id(), EventKind::FileDragEnter, payload);
     }
 }
@@ -350,6 +367,61 @@ fn over(surface: &Surface, (x, y): (f32, f32), keys: MODIFIERKEYS_FLAGS) {
     }
 }
 
+/// The effect the cursor shows over a destination that chose `chosen`
+/// (`fileDropEffect`), of those the source allows: a copy or a move.
+fn shown_effect(chosen: Option<FileDropEffect>, allowed: DROPEFFECT) -> DROPEFFECT {
+    let moves = chosen == Some(FileDropEffect::Move) || !allowed.contains(DROPEFFECT_COPY);
+    if moves && allowed.contains(DROPEFFECT_MOVE) {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
+    }
+}
+
+/// What a drop answers a source that allows `allowed` where the cursor
+/// showed `shown`: never a move, which has the source delete the files the
+/// app is about to move itself.
+fn told_effect(shown: DROPEFFECT, allowed: DROPEFFECT) -> DROPEFFECT {
+    if shown == DROPEFFECT_MOVE && !allowed.contains(DROPEFFECT_COPY) {
+        DROPEFFECT_NONE
+    } else if shown == DROPEFFECT_MOVE {
+        DROPEFFECT_COPY
+    } else {
+        shown
+    }
+}
+
+/// Says in the data of a drag shown as a move that nothing was moved
+/// (`CFSTR_PERFORMEDDROPEFFECT`), for a source that reads that rather than
+/// what the drop answered. A source that takes no data hears the answer alone.
+fn tell_unmoved(data: &IDataObject) {
+    let Some(format) = url_format(CFSTR_PERFORMEDDROPEFFECT) else {
+        return;
+    };
+    // SAFETY: the block is written while locked, and belongs to the data
+    // object once it took it (`frelease`), else to this function.
+    unsafe {
+        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>()) else {
+            return;
+        };
+        let value = GlobalLock(block).cast::<u32>();
+        if value.is_null() {
+            let _ = GlobalFree(Some(block));
+            return;
+        }
+        value.write(DROPEFFECT_NONE.0);
+        let _ = GlobalUnlock(block);
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: block },
+            pUnkForRelease: ManuallyDrop::new(None),
+        };
+        if data.SetData(&format, &medium, true).is_err() {
+            let _ = GlobalFree(Some(block));
+        }
+    }
+}
+
 fn update(
     surface: &Surface,
     place: Place,
@@ -362,15 +434,25 @@ fn update(
         return;
     }
     // SAFETY: OLE supplies an in/out effect pointer for this callback.
-    let copy_allowed = unsafe { (*effect).0 & DROPEFFECT_COPY.0 != 0 };
+    let allowed = unsafe { *effect };
+    let copy_allowed = allowed.contains(DROPEFFECT_COPY);
     let drop = &surface.file_drop;
-    let texts = drop.destinations.borrow().text != 0;
-    let at = (copy_allowed && (drop.offered.get() || texts))
+    drop.allowed.set(allowed);
+    let texts = copy_allowed && drop.destinations.borrow().text != 0;
+    let files_allowed = copy_allowed || allowed.contains(DROPEFFECT_MOVE);
+    let at = (files_allowed && drop.offered.get() || texts)
         .then(|| client_points(surface, place, point))
         .flatten();
     let files = at
-        .filter(|_| drop.offered.get())
-        .and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y));
+        .filter(|_| files_allowed && drop.offered.get())
+        .and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y))
+        .and_then(|view| {
+            let chosen = view.state().props.file_drop_effect;
+            // A view that chose no effect takes copies only.
+            (copy_allowed || chosen.is_some()).then(|| (shown_effect(chosen, allowed), view))
+        });
+    let shown = files.as_ref().map_or(DROPEFFECT_COPY, |(shown, _)| *shown);
+    let files = files.map(|(_, view)| view);
     let takes_text = files.is_none() && texts && at.is_some() && holds_text(surface);
     let target = files.or_else(|| {
         at.filter(|_| takes_text)
@@ -380,7 +462,7 @@ fn update(
     // SAFETY: checked above; the effect is returned synchronously to OLE.
     unsafe {
         *effect = if target.is_some() {
-            DROPEFFECT_COPY
+            shown
         } else {
             DROPEFFECT_NONE
         }
@@ -1853,6 +1935,16 @@ impl IDropTarget_Impl for Destination_Impl {
             // Before the data is read, which a slow source holds up.
             let modifiers = modifiers(keys);
             update(&surface, self.place(), keys, point, effect);
+            let moved = if effect.is_null() {
+                false
+            } else {
+                // SAFETY: OLE's callback output pointer, which `update` wrote.
+                unsafe {
+                    let shown = *effect;
+                    *effect = told_effect(shown, surface.file_drop.allowed.get());
+                    shown == DROPEFFECT_MOVE
+                }
+            };
             let target = surface.file_drop.target.borrow().clone();
             let takes_text = surface.file_drop.takes_text.get();
             let dropped = match data.as_ref() {
@@ -1864,6 +1956,11 @@ impl IDropTarget_Impl for Destination_Impl {
                 position: nsh_core::prelude::point(Points(x), Points(y)),
                 modifiers,
             });
+            if let Some(data) = data.as_ref()
+                && moved
+            {
+                tell_unmoved(data);
+            }
             let mut accepted = false;
             // Calling the source's GetData can reenter the UI thread.
             // A dialog or removal may have ended the hover in the meantime.
@@ -2048,7 +2145,7 @@ mod tests {
         assert_eq!(with_files.uris, files);
         assert!(with_files.links.is_empty());
         assert_eq!(
-            with_files.drag_payload(),
+            with_files.drag_payload(DROPEFFECT_COPY),
             EventPayload::FileDrop(files.clone())
         );
         assert_eq!(
@@ -2064,7 +2161,7 @@ mod tests {
         assert!(https_only.uris.is_empty());
         assert_eq!(https_only.links, ["https://example.com/a%20b.png?w=80"]);
         assert_eq!(
-            https_only.drag_payload(),
+            https_only.drag_payload(DROPEFFECT_COPY),
             EventPayload::FileContents(Box::new(
                 FileContents::new(Vec::new(), Vec::new(), None)
                     .with_links(vec!["https://example.com/a%20b.png?w=80".to_owned()]),
@@ -2696,6 +2793,8 @@ mod tests {
 
     #[implement(IDataObject)]
     struct MockDataObject {
+        /// The effect the destination said it performed, as `SetData` took it.
+        performed: Cell<Option<u32>>,
         on_read: Cell<Option<Box<dyn FnOnce()>>>,
         formats: Vec<MockFormat>,
         get_data_calls: Rc<RefCell<Vec<u16>>>,
@@ -2723,6 +2822,7 @@ mod tests {
             let calls = Rc::new(RefCell::new(Vec::new()));
             let requests = Rc::new(RefCell::new(Vec::new()));
             let obj = Self {
+                performed: Cell::default(),
                 on_read: Cell::default(),
                 formats,
                 get_data_calls: calls.clone(),
@@ -2735,6 +2835,7 @@ mod tests {
             let calls = Rc::new(RefCell::new(Vec::new()));
             let requests = Rc::new(RefCell::new(Vec::new()));
             let obj = Self {
+                performed: Cell::default(),
                 on_read: Cell::default(),
                 formats,
                 get_data_calls: calls,
@@ -2832,13 +2933,26 @@ mod tests {
 
         fn SetData(
             &self,
-            _pformatetc: *const FORMATETC,
-            _pmedium: *const STGMEDIUM,
-            _frelease: windows::core::BOOL,
+            format: *const FORMATETC,
+            medium: *const STGMEDIUM,
+            release: windows::core::BOOL,
         ) -> Result<()> {
-            Err(windows::core::Error::from_hresult(
-                windows::Win32::Foundation::E_NOTIMPL,
-            ))
+            // SAFETY: the caller's format and medium, which becomes this
+            // object's as `release` says.
+            unsafe {
+                if (*format).cfFormat != reg_cf(CFSTR_PERFORMEDDROPEFFECT) {
+                    return Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_NOTIMPL,
+                    ));
+                }
+                let block = (*medium).u.hGlobal;
+                self.performed.set(Some(*GlobalLock(block).cast::<u32>()));
+                let _ = GlobalUnlock(block);
+                if release.as_bool() {
+                    let _ = GlobalFree(Some(block));
+                }
+            }
+            Ok(())
         }
 
         fn EnumFormatEtc(
@@ -2937,7 +3051,7 @@ mod tests {
         assert_eq!(local.uris, ["file:///C:/tmp/a%20b.obj"]);
         assert!(local.links.is_empty());
         assert_eq!(
-            local.drag_payload(),
+            local.drag_payload(DROPEFFECT_COPY),
             EventPayload::FileDrop(vec!["file:///C:/tmp/a%20b.obj".to_owned()])
         );
         assert!(classify(Vec::new(), Some("file://attacker.com/share/a.txt")).is_empty());
@@ -2975,21 +3089,24 @@ mod tests {
         (target.into(), POINTL { x: pt.x, y: pt.y })
     }
 
-    fn listen(root: &NshView, id: NodeId) {
+    fn listen(root: &NshView, id: NodeId) -> NshView {
         let area = crate::geom::rect(0., 0., 400., 300.);
         root.state_mut().frame = area;
         let view = NshView::new(id, ViewKind::View);
         view.insert_before(root, None);
-        let mut state = view.state_mut();
-        state.frame = area;
-        for kind in [
-            EventKind::FileDragEnter,
-            EventKind::FileDragOver,
-            EventKind::FileDragLeave,
-            EventKind::FileDrop,
-        ] {
-            state.events.set(kind, true);
+        {
+            let mut state = view.state_mut();
+            state.frame = area;
+            for kind in [
+                EventKind::FileDragEnter,
+                EventKind::FileDragOver,
+                EventKind::FileDragLeave,
+                EventKind::FileDrop,
+            ] {
+                state.events.set(kind, true);
+            }
         }
+        view
     }
 
     fn drag_events(surface: &Surface) -> Vec<(NodeId, EventKind)> {
@@ -3093,6 +3210,123 @@ mod tests {
         crate::app_window::close_all(surface);
     }
 
+    /// A drag of one file from a source that allows `allowed`, entered,
+    /// rested with Ctrl held and dropped on a view that chose `chosen`: the
+    /// effects answered to the three, what the source's data says was
+    /// performed, and the effects the view was told at entry.
+    fn drag_of(
+        chosen: Option<FileDropEffect>,
+        allowed: DROPEFFECT,
+    ) -> ([DROPEFFECT; 3], Option<u32>, Option<Vec<FileDropEffect>>) {
+        use windows::core::Interface;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let view = listen(&surface.root, 2);
+        view.state_mut().props.file_drop_effect = chosen;
+        let (main, at) = destination(surface, ROOT_ID, app.hwnd());
+        let (data, _) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(CFSTR_INETURLW),
+            tymed: TYMED_HGLOBAL,
+            bytes: wide_nul("file:///C:/tmp/a.txt"),
+        }]);
+        surface.record_events();
+        let mut effects = [allowed; 3];
+        // SAFETY: the test owns the destination and data object on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, at, &mut effects[0])
+                .unwrap();
+            main.DragOver(MK_LBUTTON | MK_CONTROL, at, &mut effects[1])
+                .unwrap();
+            main.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effects[2])
+                .unwrap();
+        }
+        let events = surface.take_events();
+        let dropped = events
+            .iter()
+            .any(|(_, kind, _)| *kind == EventKind::FileDrop);
+        assert_eq!(dropped, effects[0] != DROPEFFECT_NONE);
+        let told = events.iter().find_map(|(_, kind, payload)| match payload {
+            EventPayload::FileDrop(_) if *kind == EventKind::FileDragEnter => Some(Vec::new()),
+            EventPayload::FileContents(c) if *kind == EventKind::FileDragEnter => {
+                assert_eq!(c.uris, ["file:///C:/tmp/a.txt"]);
+                Some(c.allowed_effects.clone())
+            }
+            _ => None,
+        });
+        let performed = data
+            .cast_object_ref::<MockDataObject>()
+            .unwrap()
+            .performed
+            .get();
+        (effects, performed, told)
+    }
+
+    #[test]
+    fn a_move_is_shown_where_chosen_and_never_told_to_the_source() {
+        use FileDropEffect::{Copy, Move};
+        const C: DROPEFFECT = DROPEFFECT_COPY;
+        const M: DROPEFFECT = DROPEFFECT_MOVE;
+        const N: DROPEFFECT = DROPEFFECT_NONE;
+        let (both, none) = (C | M, Some(N.0));
+        // Without a choice: copies, and no source that only moves.
+        assert_eq!(drag_of(None, C), ([C, C, C], None, Some(vec![])));
+        assert_eq!(
+            drag_of(None, both),
+            ([C, C, C], None, Some(vec![Copy, Move]))
+        );
+        assert_eq!(drag_of(None, M), ([N, N, N], None, None));
+        assert_eq!(
+            drag_of(Some(Copy), both),
+            ([C, C, C], None, Some(vec![Copy, Move]))
+        );
+        assert_eq!(
+            drag_of(Some(Move), both),
+            ([M, M, C], none, Some(vec![Copy, Move]))
+        );
+        // The one the source allows, of either choice, and to the end.
+        assert_eq!(drag_of(Some(Move), C), ([C, C, C], None, Some(vec![])));
+        for chosen in [Copy, Move] {
+            assert_eq!(
+                drag_of(Some(chosen), M),
+                ([M, M, N], none, Some(vec![Move])),
+                "{chosen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_choice_shows_at_the_next_update_of_a_resting_drag() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let view = listen(&surface.root, 2);
+        let (main, at) = destination(surface, ROOT_ID, app.hwnd());
+        let (data, _) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(CFSTR_INETURLW),
+            tymed: TYMED_HGLOBAL,
+            bytes: wide_nul("file:///C:/tmp/a.txt"),
+        }]);
+        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        let mut effect = allowed;
+        // SAFETY: the test owns the destination and data object on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            for (chosen, shown) in [
+                (Some(FileDropEffect::Move), DROPEFFECT_MOVE),
+                (Some(FileDropEffect::Copy), DROPEFFECT_COPY),
+                (Some(FileDropEffect::Move), DROPEFFECT_MOVE),
+                (None, DROPEFFECT_COPY),
+            ] {
+                view.state_mut().props.file_drop_effect = chosen;
+                effect = allowed;
+                main.DragOver(MK_LBUTTON, at, &mut effect).unwrap();
+                assert_eq!(effect, shown, "{chosen:?}");
+            }
+            main.DragLeave().unwrap();
+        }
+    }
+
     #[test]
     fn a_dialog_opened_during_get_data_cancels_the_drop() {
         use windows::core::Interface;
@@ -3141,7 +3375,7 @@ mod tests {
         assert_eq!(entered.uris, ["file:///C:/tmp/a%20b.obj"]);
         assert!(entered.links.is_empty());
         assert_eq!(
-            entered.drag_payload(),
+            entered.drag_payload(DROPEFFECT_COPY),
             EventPayload::FileDrop(vec!["file:///C:/tmp/a%20b.obj".to_owned()])
         );
 

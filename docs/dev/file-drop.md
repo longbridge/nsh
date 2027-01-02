@@ -46,7 +46,7 @@ the read files in `files` or classified web links in `links` at the drop, and
 ## Contract
 
 - `Interactive::on_file_drag_enter(listener)` receives
-  `FileDragEvent { uris, mime_types, links }` for the active drop destination
+  `FileDragEvent { uris, mime_types, links, allowed_effects }` for the active drop destination
   (unit listeners still work); `on_file_drag_leave(listener)` receives a unit
   event.
 - `Interactive::on_file_drag_over(listener)` receives a `MouseEvent` (the
@@ -71,7 +71,8 @@ the read files in `files` or classified web links in `links` at the drop, and
   state as the drop arrives (GTK holds a drop back until its file list has
   loaded, which it mostly has by then). A promised or converted file keeps the
   keys of its release however long it takes. iOS, Android and the GPUI
-  backend report none. The operation told to the source stays a copy.
+  backend report none. The source is never told of a move
+  (see "A move or a copy").
   `page_position` is where the files were let go, in the coordinates of a mouse
   event's `page_position` (the root view of the window, in points): a drop
   carries it as `EventPayload::FileDropAt` (or `FileContents` with a point);
@@ -142,13 +143,37 @@ the read files in `files` or classified web links in `links` at the drop, and
 - On the GPUI backend the first enter comes with the platform's first move
   report after the drag enters the window, not with the entry itself: the
   layer that receives the drag appears with the drag's next frame.
-- The operation is Copy. AppKit also takes the generic operation when the
+- The operation is Copy unless the destination chose another
+  (`Interactive::file_drop_effect`, "A move or a copy"). AppKit also takes the generic operation when the
   source offers no copy, as chat apps and similar sources do when they drag
   a picture as image data; such pictures, and promised files, drop as their
-  contents (`files`; see "File drag metadata" in `macos.md`). A Move or Link
-  drag operation is refused. Delivery means the user dropped the URI list, not
+  contents (`files`; see "File drag metadata" in `macos.md`). A Link
+  drag operation is refused, and a Move one where the destination chose nothing (on AppKit always). Delivery means the user dropped the URI list, not
   that the application accepted or read the files. No transfer starts
   automatically.
+
+## A move or a copy
+
+`file_drop_effect` (`ViewProps::file_drop_effect`) is what the cursor shows over the destination, kept apart from what
+the source hears: the app moves files itself, often after a prompt that outlives the drag, so a source told of a move
+would delete files that were never moved.
+
+- **Mounted, not asked.** The platform answers each of the system's questions from the mounted prop. An app that follows
+  the modifier keys sets the prop from `on_file_drag_over`, and the next question shows it: the systems repeat them while a
+  drag rests.
+- **`allowed_effects`** is what the source allows of what can be shown. It travels in `FileContents::allowed_effects`, which
+  only entry fills and only when a move is among them: every other entry keeps its payload, which decodes as a copy alone.
+- **Win32.** `DragEnter` and `DragOver` answer `DROPEFFECT_MOVE` where a move was chosen or is all the source allows.
+  `Drop` answers Copy, or None to a source that allows no copy, and after a move was shown it sets
+  `CFSTR_PERFORMEDDROPEFFECT` to None in the source's data: an
+  [optimized move](https://learn.microsoft.com/en-us/windows/win32/shell/datascenarios#handling-optimized-move-operations).
+  A destination that chose either effect takes a source that only moves, whatever it shows, to the end of the drag:
+  refusing it while Ctrl is held would end the hover, and the key's release would never be heard.
+- **AppKit** has one answer for both, so a move is told as `NSDragOperation::Generic`, whose cursor is a move's, and only
+  while the source's mask has it. The mask follows the modifier keys and AppKit does not check an answer against it, so it
+  is read at every question. `Move` is never answered, and a source that allows nothing else stays refused.
+- **Elsewhere** the cursor shows a copy: on Wayland the action selected at the release is the result, and a browser's page
+  cannot remove the original.
 
 ## Text
 

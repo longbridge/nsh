@@ -59,6 +59,10 @@ pub struct FileDragEvent {
     pub mime_types: Vec<String>,
     /// The web links offered, as [`FileDropEvent::links`].
     pub links: Vec<String>,
+    /// What the source allows of what the cursor can show here
+    /// ([`Interactive::file_drop_effect`](super::Interactive::file_drop_effect)):
+    /// `Move` on Windows and macOS only, `Copy` alone elsewhere.
+    pub allowed_effects: Vec<crate::FileDropEffect>,
 }
 
 /// The MIME types of the files `uris` name, in their order.
@@ -1070,12 +1074,17 @@ pub(crate) fn file_drag(p: &EventPayload) -> Option<Cow<'_, FileDragEvent>> {
                 uris: uris.clone(),
                 mime_types: mime_types(uris),
                 links: Vec::new(),
+                allowed_effects: vec![crate::FileDropEffect::Copy],
             }))
         }
         EventPayload::FileContents(c) => Some(Cow::Owned(FileDragEvent {
             uris: c.uris.clone(),
             mime_types: content_mime_types(c),
             links: c.links.clone(),
+            allowed_effects: match &*c.allowed_effects {
+                [] => vec![crate::FileDropEffect::Copy],
+                allowed => allowed.to_vec(),
+            },
         })),
         _ => None,
     }

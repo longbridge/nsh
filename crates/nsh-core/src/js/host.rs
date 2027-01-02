@@ -876,8 +876,8 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::FileDragEnter,
         on::ALL,
-        "(e: { uris: string[]; mimeTypes: string[]; links: string[] }) => void",
-        "A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
+        "(e: { uris: string[]; mimeTypes: string[]; links: string[]; allowedEffects: FileDropEffect[] }) => void",
+        "A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. `allowedEffects`: which of `\"copy\"` and `\"move\"` the source allows and the cursor can show here (`fileDropEffect`); `\"move\"` on Windows and macOS only. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
     ),
     (
         EventKind::FileDragOver,

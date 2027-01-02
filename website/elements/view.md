@@ -96,7 +96,7 @@ set (`flexDirection: "column"`, `flex-col`, `.flex_col()`). A view that sets no 
 `classList`; the `Styled` methods in Rust), `disabled`, the press props (`onPress`, `onLongPress`, `onPressDown`,
 `onPressUp`, `delayLongPress`, `hitSlop`), the state styles (`activeStyle`, `hoverStyle`,
 `focusStyle`, `disabledStyle`, `checkedStyle`), `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseDown` / `onMouseUp`, `onAuxClick`, `onContextMenu`,
-`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, the drag and drop props inside the app (`dragValue`, `dragPreview`, `canDrop` and their events, [Drag and drop](./drag-and-drop.md)), `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
+`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, the drag and drop props inside the app (`dragValue`, `dragPreview`, `canDrop` and their events, [Drag and drop](./drag-and-drop.md)), `fileDropEffect` ([a move or a copy](#a-move-or-a-copy)), `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
 markup on the web (`web={{ element }}`), the
 gesture props (`pan`, `pinch`, `rotation` and their events), the touch and responder props, the accessibility props
 and `ios` / `android` / `desktop`.
@@ -181,7 +181,7 @@ view()
 | `onMouseUp` | `.on_mouse_up` | `MouseEvent` | A mouse button was released over the view (or a view inside it): `button`, `position`, `pagePosition` and `modifiers`; desktops, the terminal and the web, never iOS or Android. A release outside the view is reported only after the view's `onMouseDown`. |
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | A non-primary mouse button was pressed and released within 10 points without an existing action taking either transition: `button` (with `nativeButton` when `"other"`), `position`, `pagePosition` and `modifiers`; dispatched after `onMouseUp` from the nearest live shared ancestor ([auxiliary clicks](./index.md#auxiliary-clicks)). Desktops, the terminal and the web, never iOS or Android. |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
-| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
+| `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[], allowedEffects: FileDropEffect[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links, and [what its source allows](#a-move-or-a-copy). |
 | `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | The drag moved over the active destination, or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, iOS, Android and the Web). |
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
@@ -281,7 +281,7 @@ release in its own `modifiers`, so what the drop does agrees with what the hint 
 
 `onFileDragOver` is for macOS, Windows, Linux, iOS, Android and the Web. iOS and Android tell no keys with a drag, so
 `modifiers` holds none in either event there, nor in `onFileDrop` on the GPUI backend. The app moves or copies the
-files itself: the source is always told of a copy, and the cursor shows one. On macOS a drag held with Control offers
+files itself, and the cursor shows a copy unless the view has a [`fileDropEffect`](#a-move-or-a-copy). On macOS a drag held with Control offers
 only a link, so it leaves the destination: use Option or Command there. On Wayland the compositor can keep the keys of
 another app's drag to itself, and `modifiers` holds none then.
 
@@ -328,12 +328,65 @@ view()
 
 The closest enabled ancestor listening to `onFileDrop` receives the drop. A modal root bounds that search. `disabled`
 removes file-drag/drop listeners; leaving, cancellation, completion and destination removal clear the active state.
-Acceptance uses the Copy operation (on AppKit, the generic operation when the source offers no copy) and mounted
-native state. The app decides whether to read, open or transfer the received files.
+Acceptance uses the Copy operation (on AppKit, the generic operation when the source offers no copy), or what
+`fileDropEffect` chose, and mounted native state. The app decides whether to read, open or transfer the received files.
 
 Text inputs belong to the destination around them: files dropped on an input's text reach that destination as
 anywhere else in it, with the same enter and leave events, and the input keeps its text as it was. Text dragged
 into an input, and files dropped on an input outside any destination, behave as the platform's text fields do.
+
+### A move or a copy
+
+`fileDropEffect` chooses what the cursor shows while files from another app are over the view: `"copy"` (the default) or
+`"move"`. `allowedEffects` of `onFileDragEnter` says which of the two the source allows and the cursor can show here, so
+offer a move only when it has `"move"`:
+
+```tsx tabs
+const canMove = signal(false);
+const copying = signal(false);
+
+<View
+  fileDropEffect={canMove() && !copying() ? "move" : "copy"}
+  onFileDragEnter={({ allowedEffects }) => canMove.set(allowedEffects.includes("move"))}
+  onFileDragOver={({ modifiers }) => copying.set(modifiers.control || modifiers.alt)}
+  onFileDrop={({ uris, modifiers }) => {
+    const copy = !canMove() || modifiers.control || modifiers.alt;
+    receive(uris, copy ? "copy" : "move");
+  }}
+/>
+```
+
+```rust tabs
+let can_move = signal(false);
+let copying = signal(false);
+
+view()
+    .file_drop_effect(move || {
+        if can_move.get() && !copying.get() { FileDropEffect::Move } else { FileDropEffect::Copy }
+    })
+    .on_file_drag_enter(move |e: &FileDragEvent| {
+        can_move.set(e.allowed_effects.contains(&FileDropEffect::Move));
+    })
+    .on_file_drag_over(move |e: &MouseEvent| copying.set(e.modifiers.ctrl || e.modifiers.alt))
+    .on_file_drop(move |e: &FileDropEvent| {
+        let copy = !can_move.get() || e.modifiers.ctrl || e.modifiers.alt;
+        receive(&e.uris, copy);
+    })
+```
+
+- **Your app does the whole move**, removing the originals included, and takes the time it needs: it can ask about a name
+  that is taken first. Native Shell never tells the source that its files were moved, so a skipped or cancelled file
+  stays where it is.
+- When the source does not allow the effect you chose, the cursor shows the one it does allow.
+- The keys are yours to read, as above. The cursor follows a key a moment later: your app updates the property, and the
+  system asks for it again.
+- On Windows, a view with a `fileDropEffect` also takes files from a source that allows only a move; without one it refuses
+  them. Keep the property set during the drag.
+- On macOS, a move shows as the plain arrow, for sources that allow the generic operation, as Finder does. While Option is
+  held the system offers a copy only, whatever you chose, so read Option (`alt`) as a copy, as above. `allowedEffects` is
+  what was allowed as the drag entered: with Option held then, it has just `"copy"`. A source that allows
+  only a move is refused.
+- On Linux, the Web, iOS, Android and the GPUI backend the cursor shows a copy and `allowedEffects` is `["copy"]`.
 
 ## Ref methods
 

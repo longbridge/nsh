@@ -18,7 +18,7 @@ use std::{any::Any, fmt, rc::Rc, sync::Arc};
 
 use crate::{
     JsonValue,
-    element::{Callback, JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
+    element::{Callback, JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes},
     geometry::{Point, Points, Size},
 };
 
@@ -44,6 +44,21 @@ impl DragValue {
     pub fn json(&self) -> Option<&JsonValue> {
         self.downcast_ref()
     }
+}
+
+/// What the cursor of a drag of files from another app shows over a drop
+/// destination (TSX `fileDropEffect`, Rust
+/// [`Interactive::file_drop_effect`](crate::element::Interactive::file_drop_effect)),
+/// and what the drag's source allows
+/// ([`FileDragEvent::allowed_effects`](crate::element::FileDragEvent::allowed_effects)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PropEnum)]
+#[non_exhaustive]
+pub enum FileDropEffect {
+    /// The app copies the files.
+    Copy,
+    /// The app moves the files itself. The source is never told that they
+    /// were moved, so it removes nothing.
+    Move,
 }
 
 /// JSON's `null`.

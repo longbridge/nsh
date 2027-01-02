@@ -216,7 +216,7 @@ pub mod webview;
 extern crate self as nsh_core;
 
 #[doc(hidden)]
-pub use drag::{CanDrop, DragEvent, DragValue};
+pub use drag::{CanDrop, DragEvent, DragValue, FileDropEffect};
 /// The image header reader's slot (`imagesize`), which a web runtime fills
 /// from a gate of its own.
 #[doc(hidden)]

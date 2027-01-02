@@ -2149,6 +2149,21 @@ pub trait Interactive: Element {
         )
     }
 
+    /// What the cursor shows while files from another app are over this drop
+    /// destination ([`Self::on_file_drop`]; TSX `fileDropEffect`): a copy, as
+    /// without it, or a move; when the source does not allow the one chosen,
+    /// the one it does allow
+    /// ([`FileDragEvent::allowed_effects`](events::FileDragEvent::allowed_effects)).
+    /// Your app copies or moves the files itself, when it likes: the source is
+    /// never told that they were moved, so it removes nothing. Once set, a
+    /// source that only allows a move is taken too, on Windows; macOS refuses
+    /// it. A move is shown on Windows, and on macOS for sources that allow the
+    /// generic operation (Finder); elsewhere the cursor shows a copy.
+    fn file_drop_effect(mut self, effect: impl IntoReactive<crate::FileDropEffect>) -> Self {
+        super::host::bind_prop(self.node(), effect, |v| Prop::FileDropEffect(Some(v)));
+        self
+    }
+
     /// Makes it a drag source carrying `value` to the drop destinations of
     /// the app ([`Self::on_drop`]; TSX `dragValue`), as GPUI's `on_drag`
     /// and SwiftUI's `draggable`. A pointer drags once it moved 4 points,

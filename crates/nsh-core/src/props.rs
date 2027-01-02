@@ -585,6 +585,10 @@ pub struct ViewProps {
     /// `windowResize` (desktops): the edge or corner of a frameless window
     /// pressing the view resizes it by.
     pub window_resize: Option<crate::desktop::ResizeEdge>,
+    /// `fileDropEffect`: what the cursor shows while files from another app
+    /// are over the view; `None` shows a copy and refuses a source that only
+    /// allows a move.
+    pub file_drop_effect: Option<crate::FileDropEffect>,
     /// `focusable`: whether the view is a stop of the keyboard focus (Tab):
     /// `Some(true)` makes any view one, whether or not it takes presses (a
     /// chart, a slider, a list that moves its selection with the arrow

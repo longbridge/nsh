@@ -173,7 +173,10 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
                     obj.insert("pagePosition".into(), point_object(*page_position));
                     *modifiers
                 }
-                _ => Default::default(),
+                _ => {
+                    obj.insert("allowedEffects".into(), allowed_effects(&[]));
+                    Default::default()
+                }
             };
             obj.insert("modifiers".into(), modifiers_object(&modifiers));
         }
@@ -214,9 +217,13 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
                 })
                 .collect();
             obj.insert("files".into(), Value::Array(files));
-            if let Some(at) = drop.page_position {
-                obj.insert("pagePosition".into(), point_object(at));
-            }
+            match drop.page_position {
+                Some(at) => obj.insert("pagePosition".into(), point_object(at)),
+                None => obj.insert(
+                    "allowedEffects".into(),
+                    allowed_effects(&drop.allowed_effects),
+                ),
+            };
             obj.insert("modifiers".into(), modifiers_object(&drop.modifiers));
         }
         EventPayload::TextDrop(drop) => {
@@ -542,6 +549,16 @@ fn modifiers_object(m: &Modifiers) -> Value {
     })
 }
 
+/// `allowedEffects` of a file drag's entry: a copy where the platform says
+/// nothing else.
+fn allowed_effects(allowed: &[nsh_core::FileDropEffect]) -> Value {
+    use nsh_core::{FileDropEffect, element::PropEnum};
+    match allowed {
+        [] => json!([FileDropEffect::Copy.js_name()]),
+        allowed => allowed.iter().map(|effect| effect.js_name()).collect(),
+    }
+}
+
 /// A payload value. (not JSON: a non-finite number becomes `null`.)
 fn payload_value(value: &PayloadValue) -> Value {
     match value {
@@ -634,5 +651,23 @@ mod tests {
             }))
         );
         assert_eq!(payload_json(&EventPayload::None), None);
+    }
+
+    #[test]
+    fn a_file_drags_entry_says_what_the_source_allows_and_a_drop_does_not() {
+        use nsh_core::{FileContents, FileDropEffect};
+        let allowed = |payload: EventPayload| {
+            payload_json(&payload).expect("an event object")["allowedEffects"].clone()
+        };
+        let contents = |allowed_effects, page_position| {
+            let mut contents = FileContents::new(Vec::new(), Vec::new(), page_position);
+            contents.allowed_effects = allowed_effects;
+            EventPayload::FileContents(Box::new(contents))
+        };
+        let at = nsh_core::geometry::point(nsh_core::Points(1.0), nsh_core::Points(2.0));
+        let both = || vec![FileDropEffect::Copy, FileDropEffect::Move];
+        assert_eq!(allowed(contents(both(), None)), json!(["copy", "move"]));
+        assert_eq!(allowed(contents(Vec::new(), None)), json!(["copy"]));
+        assert_eq!(allowed(contents(both(), Some(at))), Value::Null);
     }
 }

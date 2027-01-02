@@ -2035,7 +2035,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                     obj.set("pagePosition", point_object(cx, *page_position)?)?;
                     *modifiers
                 }
-                _ => Default::default(),
+                _ => {
+                    obj.set("allowedEffects", allowed_effects(cx, &[])?)?;
+                    Default::default()
+                }
             };
             obj.set("modifiers", modifiers_object(cx, &modifiers)?)?;
         }
@@ -2087,8 +2090,12 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 files.set(index, entry)?;
             }
             obj.set("files", files)?;
-            if let Some(at) = drop.page_position {
-                obj.set("pagePosition", point_object(cx, at)?)?;
+            match drop.page_position {
+                Some(at) => obj.set("pagePosition", point_object(cx, at)?)?,
+                None => obj.set(
+                    "allowedEffects",
+                    allowed_effects(cx, &drop.allowed_effects)?,
+                )?,
             }
             obj.set("modifiers", modifiers_object(cx, &drop.modifiers)?)?;
         }
@@ -2403,6 +2410,23 @@ pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CSt
         (c"platform", m.cmd),
         (c"altGraph", m.alt_graph),
     ]
+}
+
+/// `allowedEffects` of a file drag's entry: a copy where the platform says
+/// nothing else.
+fn allowed_effects<'js>(
+    cx: &Ctx<'js>,
+    allowed: &[nsh_core::FileDropEffect],
+) -> rquickjs::Result<rquickjs::Array<'js>> {
+    use nsh_core::{FileDropEffect, element::PropEnum};
+    let names = rquickjs::Array::new(cx.clone())?;
+    if allowed.is_empty() {
+        names.set(0, FileDropEffect::Copy.js_name())?;
+    }
+    for (index, effect) in allowed.iter().enumerate() {
+        names.set(index, effect.js_name())?;
+    }
+    Ok(names)
 }
 
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
@@ -3769,6 +3793,35 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn a_file_drags_entry_says_what_the_source_allows_and_a_drop_does_not() {
+        use nsh_core::FileDropEffect::{Copy, Move};
+        let host = Host::new().unwrap();
+        let contents = |at, allowed: &[nsh_core::FileDropEffect]| {
+            let mut contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), at);
+            contents.allowed_effects = allowed.to_vec();
+            EventPayload::FileContents(Box::new(contents))
+        };
+        let at = nsh_core::geometry::point(nsh_core::Points(3.0), nsh_core::Points(4.0));
+        host.cx.with(|cx| {
+            for (payload, expected) in [
+                (EventPayload::FileDrop(Vec::new()), Some(vec!["copy"])),
+                (contents(None, &[]), Some(vec!["copy"])),
+                (contents(None, &[Copy, Move]), Some(vec!["copy", "move"])),
+                (contents(None, &[Move]), Some(vec!["move"])),
+                (contents(Some(at), &[]), None),
+            ] {
+                let value = payload_object(&cx, &payload).unwrap();
+                let said: Option<Vec<String>> =
+                    value.as_object().unwrap().get("allowedEffects").unwrap();
+                assert_eq!(
+                    said,
+                    expected.map(|e| e.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                );
+            }
         });
     }
 

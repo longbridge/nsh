@@ -29,7 +29,7 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    EventKind, EventPayload, FileContents, MouseEvent, TextDrop,
+    EventKind, EventPayload, FileContents, FileDropEffect, MouseEvent, TextDrop,
     geometry::{Point, Points, point},
     keymap::Modifiers,
     picker::{FilePickRequest, PickedFile, finish_files, read_picked_files},
@@ -264,6 +264,9 @@ struct DragMetadata {
     /// Whether it drops as text where no view takes its files and links
     /// ([`is_text`]), once that was asked.
     text: OnceCell<bool>,
+    /// The operations the source allows (bits of `NSDragOperation`), as
+    /// AppKit last said: they follow the modifier keys.
+    allowed: Cell<usize>,
 }
 
 impl DragMetadata {
@@ -273,15 +276,43 @@ impl DragMetadata {
     }
 
     fn entered_payload(&self) -> EventPayload {
-        if self.urls.links.is_empty() && !self.urls.uris.is_empty() {
-            EventPayload::FileDrop(self.urls.uris.clone())
-        } else {
-            EventPayload::FileContents(self.urls.clone().contents(
-                Vec::new(),
-                self.mime_types.clone(),
-                None,
-            ))
+        let allowed = NSDragOperation(self.allowed.get());
+        // The generic operation shows what a move does.
+        let moves = allowed.contains(NSDragOperation::Generic);
+        if self.urls.links.is_empty() && !self.urls.uris.is_empty() && !moves {
+            return EventPayload::FileDrop(self.urls.uris.clone());
         }
+        let mut contents = self
+            .urls
+            .clone()
+            .contents(Vec::new(), self.mime_types.clone(), None);
+        // A copy alone goes without saying.
+        if moves {
+            if allowed.contains(NSDragOperation::Copy) {
+                contents.allowed_effects.push(FileDropEffect::Copy);
+            }
+            contents.allowed_effects.push(FileDropEffect::Move);
+        }
+        EventPayload::FileContents(contents)
+    }
+}
+
+/// The operation told for a drag over a view that chose `chosen`
+/// (`fileDropEffect`), where a drop makes `operation` of the source's
+/// `mask`. A move is told as the generic operation, whose cursor is a move's:
+/// AppKit hands the source what the destination told last, and a source told
+/// of a move may remove the files the app is about to move itself. Asked
+/// anew each time, as the mask follows the modifier keys and AppKit does not
+/// check the answer against it.
+fn shown_operation(
+    chosen: Option<FileDropEffect>,
+    operation: NSDragOperation,
+    mask: NSDragOperation,
+) -> NSDragOperation {
+    if chosen == Some(FileDropEffect::Move) && mask.contains(NSDragOperation::Generic) {
+        NSDragOperation::Generic
+    } else {
+        operation
     }
 }
 
@@ -319,6 +350,8 @@ struct Offered {
     root: NshView,
     at: (f32, f32),
     operation: NSDragOperation,
+    /// The operations its source allows now.
+    mask: NSDragOperation,
     /// It has files or links.
     files: bool,
     /// A view takes text, and the drag is not known to have none.
@@ -335,7 +368,8 @@ fn offered(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Op
     if !files && !text {
         return None;
     }
-    let operation = operation(sender);
+    let mask = sender.draggingSourceOperationMask();
+    let operation = drop_operation(mask);
     if operation.is_empty() {
         return None;
     }
@@ -344,6 +378,7 @@ fn offered(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Op
         at: location(&root, sender),
         root,
         operation,
+        mask,
         files,
         text,
     })
@@ -459,10 +494,15 @@ pub(crate) fn update(
         return NSDragOperation::None;
     };
     let target = target(surface, sender, &drag);
-    let operation = if target.is_some() {
-        drag.operation
-    } else {
-        NSDragOperation::None
+    surface.file_drop.metadata.borrow().allowed.set(drag.mask.0);
+    let operation = match &target {
+        Some(DropTarget::Files(view)) => shown_operation(
+            view.state().props().file_drop_effect,
+            drag.operation,
+            drag.mask,
+        ),
+        Some(DropTarget::Text(_)) => drag.operation,
+        None => NSDragOperation::None,
     };
     set_target(surface, target);
     over(surface, drag.at.0, drag.at.1, Mouse::now);
@@ -617,6 +657,7 @@ impl DragOffers {
             } else {
                 OnceCell::from(false)
             },
+            allowed: Cell::default(),
         }
     }
 
@@ -1437,6 +1478,43 @@ mod tests {
             (Op::None, Op::None),
         ] {
             assert_eq!(drop_operation(mask), expected, "{mask:?}");
+        }
+    }
+
+    #[test]
+    fn a_move_is_shown_as_the_generic_operation_and_never_told() {
+        use FileDropEffect::{Copy, Move};
+        use NSDragOperation as Op;
+        let all = Op::Copy | Op::Generic | Op::Move;
+        for (mask, move_shows, allowed) in [
+            // Finder, then with Option and with Command held.
+            (Op::Every, Op::Generic, &[Copy, Move][..]),
+            (all, Op::Generic, &[Copy, Move]),
+            (Op::Copy, Op::Copy, &[]),
+            (Op::Generic, Op::Generic, &[Move]),
+            // A move shown there would be told.
+            (Op::Copy | Op::Move, Op::Copy, &[]),
+            (Op::Move, Op::None, &[]),
+        ] {
+            let plain = drop_operation(mask);
+            assert_eq!(shown_operation(None, plain, mask), plain);
+            assert_eq!(shown_operation(Some(Copy), plain, mask), plain);
+            assert_eq!(shown_operation(Some(Move), plain, mask), move_shows);
+
+            let metadata = DragMetadata {
+                urls: DropUrls {
+                    uris: vec!["file:///tmp/a.txt".into()],
+                    links: Vec::new(),
+                },
+                ..DragMetadata::default()
+            };
+            metadata.allowed.set(mask.0);
+            let told = match metadata.entered_payload() {
+                EventPayload::FileDrop(_) => Vec::new(),
+                EventPayload::FileContents(c) => c.allowed_effects,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(told, allowed, "{mask:?}");
         }
     }
 

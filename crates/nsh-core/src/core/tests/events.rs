@@ -1457,6 +1457,57 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
 }
 
 #[test]
+fn a_file_drop_effect_follows_what_the_source_allows() {
+    use crate::prelude::*;
+    #[component]
+    fn DropView() -> impl IntoElement {
+        let moves = signal(false);
+        view()
+            .file_drop_effect(move || match moves.get() {
+                true => FileDropEffect::Move,
+                false => FileDropEffect::Copy,
+            })
+            .on_file_drag_enter(move |e: &FileDragEvent| {
+                moves.set(e.allowed_effects.contains(&FileDropEffect::Move));
+            })
+            .on_file_drop(|_: &FileDropEvent| {})
+    }
+    let mut c = core();
+    c.mount_root(&crate::element::Root::of::<DropView>());
+    let chosen = |batch: crate::MountBatch| {
+        batch.items.into_iter().find_map(|item| match item {
+            MountItem::ViewProps { id, props } => props.file_drop_effect.map(|e| (id, e)),
+            _ => None,
+        })
+    };
+    let (id, effect) = chosen(c.commit().unwrap()).expect("the choice is mounted");
+    assert_eq!(effect, FileDropEffect::Copy);
+    let uris = vec!["file:///tmp/a.txt".to_owned()];
+    let offered = |allowed: &[FileDropEffect]| {
+        let mut contents =
+            crate::FileContents::new(Vec::new(), Vec::new(), None).with_uris(uris.clone());
+        contents.allowed_effects = allowed.to_vec();
+        EventPayload::FileContents(Box::new(contents))
+    };
+    let both = offered(&[FileDropEffect::Copy, FileDropEffect::Move]);
+    c.component_event(id, EventKind::FileDragEnter, &both);
+    assert_eq!(
+        chosen(c.commit().unwrap()),
+        Some((id, FileDropEffect::Move))
+    );
+    // A platform that says nothing of it allows a copy.
+    for copies in [offered(&[]), EventPayload::FileDrop(uris.clone())] {
+        c.component_event(id, EventKind::FileDragEnter, &both);
+        c.commit();
+        c.component_event(id, EventKind::FileDragEnter, &copies);
+        assert_eq!(
+            chosen(c.commit().unwrap()),
+            Some((id, FileDropEffect::Copy))
+        );
+    }
+}
+
+#[test]
 fn mouse_ups_reach_rust_listeners_with_their_positions_and_button() {
     use crate::prelude::*;
     #[component]

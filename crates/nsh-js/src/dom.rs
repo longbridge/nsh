@@ -1946,6 +1946,7 @@ fn prop_forbids_recycle(cx: *mut JsContext, name: &str, value: JsValue) -> bool 
             | "tooltip"
             | "dragPreview"
             | "canDrop"
+            | "fileDropEffect"
             | "dragValue"
             | "ripple"
             | "sharedElement"
@@ -2052,7 +2053,8 @@ fn template_is_recyclable(template: &nsh_core::Template) -> bool {
                     | Prop::ScrollEdgeElement(Some(_))
                     | Prop::DragValue(Some(_))
                     | Prop::DragPreview(Some(_))
-                    | Prop::CanDrop(Some(_)) => true,
+                    | Prop::CanDrop(Some(_))
+                    | Prop::FileDropEffect(Some(_)) => true,
                     Prop::KeyCapture(k) => k != KeyCapture::None,
                     Prop::Accessibility(AccessibilityProp::LiveRegion(r)) => r != LiveRegion::None,
                     Prop::Accessibility(

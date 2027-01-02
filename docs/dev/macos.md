@@ -1464,7 +1464,9 @@ same file limit as a file pick. Pipes and devices are excluded because reading
 them may never end. The backend requests promised files on drop and delivers the
 event once those files and any inline pictures have been read. The drop operation
 prefers Copy and falls back to Generic if the source offers it (`drop_operation`).
-Move and Link operations are refused, including at `prepareForDragOperation:`.
+A view whose `fileDropEffect` is a move answers Generic where the source's current mask has it
+(`shown_operation`, [file drops](file-drop.md#a-move-or-a-copy)). Move is never answered, and a source that allows
+only Move or Link operations is refused, including at `prepareForDragOperation:`.
 
 ## Fast paths, startup, and memory
 

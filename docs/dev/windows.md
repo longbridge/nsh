@@ -1040,6 +1040,8 @@ for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
 `CF_HDROP` yields no readable path and promised files or an inline image format
 are also offered). Moves between destinations reuse the retained offer.
+A view's `fileDropEffect` decides the effect `DragEnter` and `DragOver` answer;
+`Drop` never answers a move ([file drops](file-drop.md#a-move-or-a-copy)).
 `onFileDragOver` and the drop's `modifiers` come from the callbacks'
 `grfKeyState` (`MK_ALT` shares its bit with the mouse messages' `MK_XBUTTON1`),
 the Windows key from `GetAsyncKeyState`. When `CF_HDROP` is not offered at

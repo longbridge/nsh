@@ -75,6 +75,7 @@ pub use crate::element::{
     EventPayload,
     Extrapolate,
     FileDragEvent,
+    FileDropEffect,
     FileDropEvent,
     FluentBuilder,
     FontAsset,

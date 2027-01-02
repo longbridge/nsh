@@ -1476,6 +1476,9 @@ pub struct FileContents {
     /// The modifier keys held as the files were let go, from backends that
     /// know them.
     pub modifiers: crate::keymap::Modifiers,
+    /// What the source allows on drag entry, when that is not a copy alone
+    /// (empty): [`FileDragEvent::allowed_effects`](crate::element::FileDragEvent::allowed_effects).
+    pub allowed_effects: Vec<crate::FileDropEffect>,
 }
 
 impl FileContents {
@@ -4686,6 +4689,15 @@ pub enum Prop {
     /// value.
     #[prop(js = "canDrop", with = crate::js::host_values::can_drop, reset = Prop::CanDrop(None), ts = "(value: unknown) => boolean")]
     CanDrop(Option<crate::drag::CanDrop>),
+    /// `fileDropEffect`: whether the cursor shows `"copy"` (default) or
+    /// `"move"` while files from another app are over this drop destination
+    /// (`onFileDrop`); when the source does not allow the one chosen, the one
+    /// it does allow. Your app copies or moves the files itself: the source
+    /// is never told that they were moved. Once set, a source that only
+    /// allows a move is taken too, on Windows; macOS refuses it. Elsewhere the
+    /// cursor shows a copy.
+    #[prop(js = "fileDropEffect")]
+    FileDropEffect(Option<crate::FileDropEffect>),
     /// `focusable`: whether the view is a stop of the keyboard focus (Tab,
     /// on the platforms that move it between views): `true` makes any view
     /// one, whether or not it takes presses (a chart or a slider in a
