@@ -144,9 +144,8 @@ struct LayoutNode<C> {
     queued: bool,
     /// A holder of the app's JSX ([`LayoutTree::set_holder`]).
     holder: bool,
-    /// Its style is a view's that nothing styles ([`unstyled`]); kept for
-    /// holders only.
-    unstyled: bool,
+    /// What is known of its style, in bits ([`note`]): in one byte, as its marks.
+    notes: u8,
     /// What the core marks it as, in bits ([`mark`]): kept in one byte,
     /// as a node is large and one more field makes it larger.
     marks: u8,
@@ -164,6 +163,19 @@ struct LayoutNode<C> {
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
+}
+
+/// What is known of a layout node's style, in bits (`LayoutNode::notes`).
+mod note {
+    /// It is a view's that nothing styles ([`super::unstyled`]); kept for
+    /// holders only.
+    pub(super) const UNSTYLED: u8 = 1;
+    /// Since it was laid out last it only got styles that leave its content
+    /// as wide as it was ([`super::keeps_widths`]), and itself no other child.
+    pub(super) const SAME_WIDTHS: u8 = 2;
+    /// It took a share of the width around it when it was laid out last, and its
+    /// style no longer does ([`super::LayoutTree::took_share`]).
+    pub(super) const TOOK_SHARE: u8 = 4;
 }
 
 /// What the core marks a layout node as, in bits (`LayoutNode::marks`).
@@ -262,7 +274,7 @@ impl<C> LayoutNode<C> {
             last: None,
             queued: false,
             holder: false,
-            unstyled: false,
+            notes: 0,
             marks: 0,
             aligned: Aligned::Edges,
             detached_children: false,
@@ -282,6 +294,29 @@ impl<C> LayoutNode<C> {
 
     fn terminal(&mut self) -> &mut Terminal {
         self.terminal.get_or_insert_with(Default::default)
+    }
+
+    fn set_unstyled(&mut self, unstyled: bool) {
+        self.notes = (self.notes & !note::UNSTYLED) | (u8::from(unstyled) * note::UNSTYLED);
+    }
+
+    /// It gets style `new`, and takes a share of the width around it in that or
+    /// `took` one in its own: what is asked of it later where that is the width of
+    /// a line of text ([`LayoutTree::same_widths`], [`LayoutTree::took_share`]).
+    #[inline(never)]
+    fn note_share(&mut self, took: bool, new: &Style) {
+        if self.parent.get().is_some() {
+            return;
+        }
+        let laid_out = !self.cache.is_empty();
+        if took && laid_out {
+            self.notes |= note::TOOK_SHARE;
+        }
+        if (laid_out || self.notes & note::SAME_WIDTHS != 0) && keeps_widths(&self.style, new) {
+            self.notes |= note::SAME_WIDTHS;
+        } else {
+            self.notes &= !note::SAME_WIDTHS;
+        }
     }
 
     /// Clears its cached layouts, and so what they were computed from.
@@ -1004,7 +1039,7 @@ impl<C> LayoutTree<C> {
             return;
         }
         n.holder = true;
-        n.unstyled = unstyled(&n.style);
+        n.set_unstyled(unstyled(&n.style));
         n.clear_cache();
         if self.baseline_nodes > 0 && self.through(node) {
             self.sync_children_aligned(node);
@@ -1159,7 +1194,10 @@ impl<C> LayoutTree<C> {
     /// out in its place is its one child.
     fn through(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.holder && n.unstyled && n.marks & mark::BOXED == 0 && n.children.len() == 1
+        n.holder
+            && n.notes & note::UNSTYLED != 0
+            && n.marks & mark::BOXED == 0
+            && n.children.len() == 1
     }
 
     /// What is laid out in `node`'s place: `node`, or the node the holders
@@ -1269,10 +1307,13 @@ impl<C> LayoutTree<C> {
         }
         let n = &mut self.nodes[key(node)];
         if n.holder {
-            n.unstyled = new_unstyled;
+            n.set_unstyled(new_unstyled);
         }
-        n.reads_parent = reads_parent(&style);
+        let took = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         self.ratios |= style.aspect_ratio.is_some();
+        if took.width == ReadsWidth::Share || n.reads_parent.width == ReadsWidth::Share {
+            n.note_share(took.width == ReadsWidth::Share, &style);
+        }
         n.style = style;
         n.clear_cache();
         if self.baseline_nodes > 0 || had_baseline {
@@ -1283,7 +1324,8 @@ impl<C> LayoutTree<C> {
             }
         }
         if let Some(parent) = self.nodes[key(node)].parent.get() {
-            self.mark_dirty(parent);
+            // They are stale with it.
+            self.clear_caches(parent);
         }
     }
 
@@ -1346,8 +1388,9 @@ impl<C> LayoutTree<C> {
                 self.sync_aligned(child);
             }
         }
-        self.mark_dirty(parent);
+        // And those above it with it.
         self.mark_stale(child);
+        self.clear_caches(parent);
         self.placed(child);
     }
 
@@ -1481,20 +1524,40 @@ impl<C> LayoutTree<C> {
     /// the root (never stopping at a node whose cache is already empty: see
     /// the module's docs), or up to the first boundary on the way, `node`
     /// included, which is queued to be laid out again on its own.
+    #[inline(never)]
     pub(crate) fn mark_dirty(&mut self, node: NodeId) {
-        self.mark_stale(node);
+        self.clear_up(node, true);
+    }
+
+    /// [`Self::mark_dirty`] of a `node` that is stale already, as are all above it.
+    fn clear_caches(&mut self, node: NodeId) {
+        self.clear_up(node, false);
+    }
+
+    /// Clears the caches from `node` up to the boundary it is in, which is queued,
+    /// and makes all above it `stale` on the way.
+    #[inline(always)]
+    fn clear_up(&mut self, node: NodeId, stale: bool) {
         let mut at = Some(node);
         while let Some(node) = at {
-            self.nodes[key(node)].clear_cache();
+            let n = &mut self.nodes[key(node)];
+            n.clear_cache();
+            n.stale |= stale;
+            at = n.parent.get();
+            if at.is_none() {
+                n.notes &= !note::SAME_WIDTHS;
+            }
             if self.is_boundary(node) {
                 let n = &mut self.nodes[key(node)];
                 if !n.queued {
                     n.queued = true;
                     self.dirty_boundaries.push(node);
                 }
+                if stale && let Some(parent) = at {
+                    self.mark_stale(parent);
+                }
                 return;
             }
-            at = self.nodes[key(node)].parent.get();
         }
     }
 
@@ -1637,6 +1700,7 @@ impl<C> LayoutTree<C> {
     /// points, or a percentage of a parent sized in fixed points that way,
     /// without an ancestor reading its baseline. What it contains, such as
     /// its text, then never changes what its parent's layout takes from it.
+    #[inline(always)]
     pub(crate) fn sized_by_style(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
         let Some(parent) = n.parent.get() else {
@@ -1971,7 +2035,7 @@ impl<C> LayoutTree<C> {
             c.role = n.role;
             let fill = n.role.fill;
             c.holder = n.holder;
-            c.unstyled = n.unstyled;
+            c.notes = n.notes;
             c.marks = n.marks & !(mark::TAKEN_OUT | mark::ROOT);
             c.aligned = n.aligned;
             // What its parent gave the root: its copy is laid out with it
@@ -2147,8 +2211,120 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
-    /// What laying out `node`, a view in a line of text, asks of it.
+    /// Whether `node` has percentages of the width around it that change it at
+    /// any such width.
     #[inline]
+    pub(crate) fn takes_share(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].reads_parent.width == ReadsWidth::Share
+    }
+
+    /// How wide `node`, a view in a line of text, is in no width, where that is the
+    /// width of the one text in it and its own padding and border: without
+    /// laying it out. `None` where only its layout tells.
+    pub(crate) fn width_in_none<M>(&mut self, node: NodeId, measure: M) -> Option<f32>
+    where
+        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+    {
+        let n = &self.nodes[key(node)];
+        let &[child] = &n.children[..] else {
+            return None;
+        };
+        let inner = &self.nodes[key(child)];
+        // A length for a width, and not none or a share of no width.
+        let says = |v: CompactLength| is_length(v) && v.value() != 0.0;
+        let (style, text) = (&n.style, &inner.style);
+        if self.ratios
+            || self.grid().is_some()
+            || inner.context.is_none()
+            || n.holder
+            || style.display != Display::Flex
+            || says(style.size.width.into_raw())
+            || says(style.min_size.width.into_raw())
+            || is_length(style.max_size.width.into_raw())
+            || style.overflow.y == Overflow::Scroll
+            || style.contain != Contain::NONE
+            || text.contain != Contain::NONE
+            || text.display == Display::None
+            || text.position.is_out_of_flow()
+            || text.margin != Rect::zero()
+            || !text.flex_basis.is_auto()
+            || inner.reads_parent.width()
+            || !text.size.width.is_auto()
+            || says(text.min_size.width.into_raw())
+            || !text.max_size.width.is_auto()
+        {
+            return None;
+        }
+        let none = |_, _| 0.0;
+        let around =
+            style.padding.resolve_or_zero(None, none) + style.border.resolve_or_zero(None, none);
+        let around = around.horizontal_axis_sum();
+        let mut view = View {
+            tree: self,
+            measure,
+            around: Around::default(),
+            reads: Cell::default(),
+            nest: 1,
+        };
+        // As its flex layout asks it in no width, so that each knows what the
+        // other measured.
+        let input = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Vertical,
+            ..LayoutInput::HIDDEN
+        };
+        let text = view.compute_child_layout(child, input, None).size.width;
+        Some(text + around)
+    }
+
+    /// Whether `node`, a view in a line of text laid out as wide as `width`, takes
+    /// all of its text's, and is the same laid out in no width and in that.
+    #[inline]
+    pub(crate) fn fills(&self, node: NodeId, width: f32) -> bool {
+        let n = &self.nodes[key(node)];
+        n.unrounded.size.width == width
+            && n.reads_parent.width == ReadsWidth::Share
+            && !n.cache.is_empty()
+            && self.takes_all(n)
+    }
+
+    /// Whether `node`, a view in a line of text, is the same laid out in no width
+    /// and in the one it then is.
+    pub(crate) fn fills_as_in_none(&self, node: NodeId) -> bool {
+        self.takes_all(&self.nodes[key(node)])
+    }
+
+    /// Whether `n` takes all of the width around it, and nothing in it depends
+    /// on that but by its own.
+    #[inline(never)]
+    fn takes_all(&self, n: &LayoutNode<C>) -> bool {
+        let width = n.style.size.width.into_raw();
+        !self.ratios
+            && n.style.display == Display::Flex
+            && is_percent(width)
+            && width.value() == 1.0
+            && n.style.box_sizing == BoxSizing::BorderBox
+            && n.style.margin == Rect::zero()
+            && reads_width(&n.style, CompactLength::auto()) == ReadsWidth::No
+            && n.children.iter().all(|&child| {
+                let child = &self.nodes[key(child)];
+                child.context.is_some() && !child.reads_parent.width()
+            })
+    }
+
+    /// Whether `node`, a view in a line of text, takes no share of the width around
+    /// it any longer but did when it was laid out last; asked once.
+    #[inline]
+    pub(crate) fn took_share(&mut self, node: NodeId) -> bool {
+        let n = &mut self.nodes[key(node)];
+        let took = n.notes & note::TOOK_SHARE != 0;
+        n.notes &= !note::TOOK_SHARE;
+        took && n.reads_parent.width != ReadsWidth::Share
+    }
+
+    /// What laying out `node`, a view in a line of text, asks of it.
+    #[inline(always)]
     pub(crate) fn inline_box(&self, node: NodeId) -> InlineBox<'_> {
         let n = &self.nodes[key(node)];
         let margined = if n.holder {
@@ -2162,6 +2338,19 @@ impl<C> LayoutTree<C> {
             reads_width: n.reads_parent.width(),
             takes_share: n.reads_parent.width == ReadsWidth::Share,
         }
+    }
+
+    /// Whether the content of `node`, a view in a line of text that takes a share
+    /// of it, is as wide as when it was laid out last, though it is dirty: only
+    /// heights of its own changed, and it holds nothing but texts.
+    pub(crate) fn same_widths(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(node)];
+        n.notes & note::SAME_WIDTHS != 0
+            && !self.ratios
+            && n.children.iter().all(|&child| {
+                let child = &self.nodes[key(child)];
+                child.context.is_some() && !child.cache.is_empty()
+            })
     }
 
     /// The margin of the box of `node`, a view in a line of text, in that
@@ -2293,6 +2482,20 @@ impl<C> LayoutTree<C> {
     /// where it is as wide as its root.
     pub(crate) fn hugs_content(&self, node: NodeId) -> bool {
         self.sized_by_content(node, false, false)
+    }
+
+    /// Whether `node` is in the flow of a column and no wider than its content.
+    pub(crate) fn hugs_in_column(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(node)];
+        let Some(parent) = n.parent.get() else {
+            return false;
+        };
+        let parent = &self.nodes[key(parent)].style;
+        parent.display == Display::Flex
+            && !is_row(parent.flex_direction)
+            && !n.style.position.is_out_of_flow()
+            && n.style.aspect_ratio.is_none()
+            && hugs(&n.style, parent)
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -3278,31 +3481,62 @@ impl ReadsParent {
 /// reads its parent's size: what it holds is laid out in its own, and where
 /// it goes, its own inset included, its parent works out.
 fn reads_parent(style: &Style) -> ReadsParent {
+    let height = around_bits(style.size.height.into_raw())
+        | around_bits(style.min_size.height.into_raw())
+        | around_bits(style.max_size.height.into_raw());
+    ReadsParent {
+        width: reads_width(style, style.size.width.into_raw()),
+        height: height != 0,
+    }
+}
+
+/// How a node styled `style` but for its `width` reads its parent's width.
+#[inline(always)]
+fn reads_width(style: &Style, width: CompactLength) -> ReadsWidth {
     let max = style.max_size.width.into_raw();
     let sides = |r: Rect<CompactLength>| {
         around_bits(r.left) | around_bits(r.right) | around_bits(r.top) | around_bits(r.bottom)
     };
     // All of them, with no branch for each: every style that is set comes here.
-    let apart_from_maximum = around_bits(style.size.width.into_raw())
+    let apart_from_maximum = around_bits(width)
         | around_bits(style.min_size.width.into_raw())
         | sides(style.padding.map(|v| v.into_raw()))
         | sides(style.border.map(|v| v.into_raw()))
         | sides(style.margin.map(|v| v.into_raw()));
-    let height = around_bits(style.size.height.into_raw())
-        | around_bits(style.min_size.height.into_raw())
-        | around_bits(style.max_size.height.into_raw());
-    ReadsParent {
-        width: if apart_from_maximum != 0 {
-            ReadsWidth::Share
-        } else if around_bits(max) == 0 {
-            ReadsWidth::No
-        } else if is_percent(max) && max.value() == 1.0 {
-            ReadsWidth::AtMost
-        } else {
-            ReadsWidth::Share
-        },
-        height: height != 0,
+    if apart_from_maximum != 0 {
+        ReadsWidth::Share
+    } else if around_bits(max) == 0 {
+        ReadsWidth::No
+    } else if is_percent(max) && max.value() == 1.0 {
+        ReadsWidth::AtMost
+    } else {
+        ReadsWidth::Share
     }
+}
+
+/// Whether a flex container that holds texts is as wide for them in style `new`
+/// as it was in `old`: nothing but heights differs.
+fn keeps_widths(old: &Style, new: &Style) -> bool {
+    let sides = |r: &Rect<LengthPercentage>| (r.left, r.right);
+    new.display == Display::Flex
+        && old.display == new.display
+        && new.size.height.is_auto()
+        && old.size.height.is_auto()
+        && new.flex_wrap == FlexWrap::NoWrap
+        && old.flex_wrap == new.flex_wrap
+        && old.flex_direction == new.flex_direction
+        && old.size.width == new.size.width
+        && old.min_size.width == new.min_size.width
+        && old.max_size.width == new.max_size.width
+        && sides(&old.padding) == sides(&new.padding)
+        && sides(&old.border) == sides(&new.border)
+        && (old.margin.left, old.margin.right) == (new.margin.left, new.margin.right)
+        && old.gap.width == new.gap.width
+        && old.box_sizing == new.box_sizing
+        && old.position == new.position
+        && old.overflow == new.overflow
+        && old.scrollbar_width == new.scrollbar_width
+        && old.contain == new.contain
 }
 
 /// 0 where `v` is not of what is around the box: a length or `auto`, whose

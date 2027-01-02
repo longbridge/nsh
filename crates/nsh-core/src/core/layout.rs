@@ -1314,7 +1314,7 @@ impl<M: TextEngine> Core<M> {
             // the text again: it is laid out with them in another round.
             if !hidden
                 && !self.nodes[key as usize].rare().attached.is_empty()
-                && self.fit_attachments(key, content.size.width.0)
+                && self.fit_attachments(key, layout, content.size.width.0)
             {
                 continue;
             }
