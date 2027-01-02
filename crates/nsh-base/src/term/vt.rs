@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -682,6 +683,13 @@ impl State {
         self.next_row(false);
     }
 
+    /// To the next row, in which the line goes on. Not inlined: each printed
+    /// character would pay for it in registers.
+    #[inline(never)]
+    fn wrap(&mut self) {
+        self.next_row(true);
+    }
+
     /// To the next row, in which the line goes on when it `wraps`.
     #[inline(always)]
     fn next_row(&mut self, wraps: bool) {
@@ -730,6 +738,27 @@ impl State {
         clear_wide_at(row, from);
         clear_wide_at(row, to);
         row[from..to].fill(cell);
+        self.check_row(y);
+    }
+
+    /// Blanks `rows` whole: the line before the first of them ends there.
+    fn erase_rows(&mut self, rows: Range<usize>) {
+        self.end_line_before(rows.start);
+        let cell = blank_cell(self.style);
+        for row in &mut self.screen[rows] {
+            fill(row, cell);
+        }
+    }
+
+    /// Blanks row `y` from column `x` on.
+    fn erase_from(&mut self, y: usize, x: usize) {
+        if x == 0 {
+            return self.erase_rows(y..y + 1);
+        }
+        let cell = blank_cell(self.style);
+        let row = &mut self.screen[y];
+        clear_wide_at(row, x);
+        row[x..].fill(cell);
         self.check_row(y);
     }
 
@@ -890,7 +919,7 @@ impl Perform for State {
                 false => Width::NarrowWrap,
             };
             self.x = 0;
-            self.next_row(true);
+            self.wrap();
         }
         if width == 2 && self.x + 1 >= self.cols && self.cols > 1 {
             // A wide character that does not fit wraps whole, the last
@@ -909,7 +938,7 @@ impl Perform for State {
             row[x] = spacer;
             self.check_row(y);
             self.x = 0;
-            self.next_row(true);
+            self.wrap();
         }
         let (x, y, style) = (self.x, self.y, self.style);
         let wide = width == 2 && x + 1 < self.cols;
@@ -1001,31 +1030,16 @@ impl Perform for State {
             ([], 'J') => {
                 let (x, y) = (self.x, self.y);
                 let mode = arg(params, 0, 0);
-                // Rows erased from the first column: the line before the
-                // first of them ends there.
-                match mode {
-                    0 if x == 0 => self.end_line_before(y),
-                    1 | 2 => self.end_line_before(0),
-                    _ => {}
-                }
                 match mode {
                     0 => {
-                        self.erase(y, x, self.cols);
-                        for r in y + 1..self.rows {
-                            self.erase(r, 0, self.cols);
-                        }
+                        self.erase_from(y, x);
+                        self.erase_rows(y + 1..self.rows);
                     }
                     1 => {
-                        for r in 0..y {
-                            self.erase(r, 0, self.cols);
-                        }
+                        self.erase_rows(0..y);
                         self.erase(y, 0, x + 1);
                     }
-                    2 => {
-                        for r in 0..self.rows {
-                            self.erase(r, 0, self.cols);
-                        }
-                    }
+                    2 => self.erase_rows(0..self.rows),
                     3 => self.scrollback.clear(),
                     _ => {}
                 }
@@ -1048,14 +1062,10 @@ impl Perform for State {
             }
             ([], 'K') => {
                 let (x, y) = (self.x, self.y);
-                let mode = arg(params, 0, 0);
-                if mode == 2 || (mode == 0 && x == 0) {
-                    self.end_line_before(y);
-                }
-                match mode {
-                    0 => self.erase(y, x, self.cols),
+                match arg(params, 0, 0) {
+                    0 => self.erase_from(y, x),
                     1 => self.erase(y, 0, x + 1),
-                    2 => self.erase(y, 0, self.cols),
+                    2 => self.erase_rows(y..y + 1),
                     _ => {}
                 }
             }
