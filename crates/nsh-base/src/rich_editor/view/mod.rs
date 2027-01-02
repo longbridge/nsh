@@ -22,6 +22,7 @@ mod geometry;
 mod geometry_handle;
 mod keys;
 mod node_view;
+mod page_map;
 mod parts;
 mod render;
 mod session;
@@ -364,7 +365,7 @@ impl RichEditorApi {
 
     /// The current offset of the editor's scroll view, in points. Its `x` is zero.
     pub fn scroll_offset(&self) -> Point<Points> {
-        Point::new(Points::ZERO, self.rv.scrolled.get())
+        Point::new(Points::ZERO, self.rv.placing.scrolled.get())
     }
 
     /// Scrolls immediately to the vertical part of `offset` in points,

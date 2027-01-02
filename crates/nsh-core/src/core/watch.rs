@@ -9,13 +9,14 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY, Positional};
+use super::{Core, Key, NO_KEY, Positional, overlay};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
-        ElementRef, ScrollEvent, caught, untracked,
+        ElementRef, RefTarget, ScrollEvent, caught, untracked,
         watch::{
-            FocusHandler, MeasureHandler, OrderElements, OrderHandler, ScrollHandler, Watches,
+            FocusHandler, MeasureHandler, OrderElements, OrderHandler, ScalePlace, ScrollHandler,
+            Watches, shown_bit,
         },
     },
     geometry::{Points, Size},
@@ -67,15 +68,135 @@ impl<M: TextEngine> Core<M> {
         let ordered = self.sync_orders();
         let focused = self.sync_focus_watches();
         let measured = self.sync_measure_watches();
-        let directed = self.sync_direction_watches();
-        self.sync_scroll_watches() || ordered || focused || measured || directed
+        let shown = self.sync_shown_watches();
+        self.sync_scroll_watches() || ordered || focused || measured || shown
+    }
+
+    /// Tells the watches of how elements show, their direction and their
+    /// scale, when one may have changed.
+    fn sync_shown_watches(&mut self) -> bool {
+        let watches = &self.components.executor.watches;
+        let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
+        if dirty == 0 {
+            #[cfg(test)]
+            {
+                self.check_scales_not_marked();
+                self.check_anchor_scales();
+            }
+            return false;
+        }
+        let directed = dirty & shown_bit::DIRECTION != 0 && self.sync_direction_watches();
+        // Until something is zoomed each scale is 1, which every watch knows.
+        let scaled = dirty & shown_bit::SCALE != 0
+            && self.components.executor.watches.borrow().scales.zoomed
+            && {
+                let watched = self.sync_scale_watches();
+                self.sync_anchor_scales() || watched
+            };
+        directed || scaled
+    }
+
+    /// The scale any watched element shows at may have changed: the scale
+    /// watches look at the end of the round.
+    pub(super) fn scales_changed(&mut self) {
+        let mut watches = self.components.executor.watches.borrow_mut();
+        // Before the first zoom each is 1, wherever it is.
+        if watches.scales.zoomed {
+            watches.shown_dirty |= shown_bit::SCALE;
+            watches.scales.mark_all();
+        }
+    }
+
+    /// `key`, with an element in it whose scale is watched, came to its
+    /// parent: what moves that parent moves the element from now on.
+    #[inline(never)]
+    pub(super) fn scale_watched_linked(&mut self, key: Key) {
+        self.note_scale_watched(self.nodes[key as usize].parent);
+        // Unless it left one before in this round, it was in none.
+        self.scale_watched_moves(key, (0, false));
+    }
+
+    /// `key`, with an element in it whose scale is watched, comes, moves or
+    /// goes, and was at `place`. Whether that changes a scale is known at the
+    /// end of the round: mostly it goes for good, as a row does, and its
+    /// watches with it, or comes back to where it was, in another order.
+    #[inline(never)]
+    pub(super) fn scale_watched_moves(&mut self, key: Key, place: ScalePlace) {
+        let mut watches = self.components.executor.watches.borrow_mut();
+        watches
+            .scales
+            .moved
+            .push((self.nodes[key as usize].id, place));
+        watches.shown_dirty |= shown_bit::SCALE;
+    }
+
+    /// Where view `key` is, as far as the scale of what is in it goes.
+    pub(super) fn scale_place(&self, key: Key) -> ScalePlace {
+        let node = &self.nodes[key as usize];
+        let around = self.nodes.get(node.parent as usize).map_or(0, |n| n.id);
+        (around, node.is_overlay() || self.own_root_view(key))
+    }
+
+    /// Whether what is in view `key`, which was at `place` as the round began,
+    /// may show at another scale by its move. Both places are compared as they
+    /// are now. What `key` was in may itself show otherwise than it did, but
+    /// then its zoom changed, or it or a view around it moved: that is noted
+    /// too, and compares unequal for the outermost of them.
+    fn scale_moved(&self, key: Key, place: ScalePlace) -> bool {
+        let now = self.scale_place(key);
+        now != place && (now.1 != place.1 || self.scale_inside(now.0) != self.scale_inside(place.0))
+    }
+
+    /// The scale a view shows at in view `id`; `None` out of the tree, where a
+    /// zoom around it counts for nothing.
+    fn scale_inside(&self, id: NodeId) -> Option<f32> {
+        let key = self.key(id).ok()?;
+        let zoom = (self.nodes[key as usize].scroll.as_ref()).map_or(1.0, |scroll| scroll.zoom);
+        self.shown_in_tree(key).map(|scale| scale * zoom)
+    }
+
+    /// Has all scale watches look when a view of `ScaleWatches::moved` is
+    /// still there, and where the scale is another: which of them are in it is
+    /// not known.
+    pub(super) fn settle_scale_moved(&mut self) {
+        let (released, mut moved) = {
+            let scales = &mut self.components.executor.watches.borrow_mut().scales;
+            (
+                std::mem::take(&mut scales.released),
+                std::mem::take(&mut scales.moved),
+            )
+        };
+        // Where each was as the round began. No node is written here: that
+        // would have the page origins of all worked out again.
+        moved.sort_by_key(|&(id, _)| id);
+        moved.dedup_by_key(|&mut (id, _)| id);
+        let elsewhere = moved.iter().any(|&(id, place)| {
+            self.key(id)
+                .is_ok_and(|key| released || self.scale_moved(key, place))
+        });
+        if elsewhere {
+            self.scales_changed();
+        }
+    }
+
+    /// Notes on `key` and on what it is in that a scale watch follows an
+    /// element there. Everything around a noted node is noted already. A
+    /// note stays when the watch ends: a later move then looks once more
+    /// than it has to.
+    pub(super) fn note_scale_watched(&mut self, mut key: Key) {
+        while key != NO_KEY && self.nodes[key as usize].overlay_watched & overlay::watch::SCALE == 0
+        {
+            let node = &mut self.nodes[key as usize];
+            node.overlay_watched |= overlay::watch::SCALE;
+            key = node.parent;
+        }
     }
 
     /// A changed signal requests another commit round, which applies the
     /// dependent component bindings before this mount batch is sent.
     fn sync_direction_watches(&mut self) -> bool {
-        let mut watches = self.components.executor.watches.borrow_mut();
-        if !std::mem::take(&mut watches.directions_dirty) || watches.directions.is_empty() {
+        let watches = self.components.executor.watches.borrow();
+        if watches.directions.is_empty() {
             return false;
         }
         let _entered = self.components.runtime.enter();
@@ -98,6 +219,81 @@ impl<M: TextEngine> Core<M> {
             signal.try_set(rtl);
         }
         changed
+    }
+
+    /// Each scale watch that has nothing to look at knows its scale.
+    #[cfg(test)]
+    fn check_scales_not_marked(&self) {
+        let watches = self.components.executor.watches.borrow();
+        for target in watches.scales.refs() {
+            if watches.scales.zoomed && !target.scale_marked() {
+                let scale = self.scale_of(target);
+                for watch in target.scales().iter() {
+                    assert_eq!(watch.last, scale, "a scale changed unmarked");
+                }
+            }
+        }
+    }
+
+    /// The scale the element carrying `target` shows at.
+    fn scale_of(&self, target: &RefTarget) -> f32 {
+        let key = target.node().and_then(|id| self.key(id).ok());
+        key.map_or(1.0, |key| self.shown_scale(key))
+    }
+
+    /// Tells the scale watches of the refs marked of a scale other than the
+    /// one they know; whether one ran. Out of line: most commits have none.
+    #[inline(never)]
+    fn sync_scale_watches(&mut self) -> bool {
+        self.settle_scale_moved();
+        #[cfg(test)]
+        self.check_scales_not_marked();
+        let watches = self.components.executor.watches.clone();
+        let marked = {
+            let mut watches = watches.borrow_mut();
+            watches.shown_dirty &= !shown_bit::SCALE;
+            watches.scales.take_marked()
+        };
+        // All first: a note makes the page origins below stale.
+        for target in &marked {
+            target.unmark_scale();
+            if !target.scales().is_empty()
+                && let Some(id) = target.node()
+                && let Ok(key) = self.key(id)
+            {
+                self.note_scale_watched(key);
+            }
+        }
+        let mut changed = Vec::new();
+        for target in &marked {
+            let scale = self.scale_of(target);
+            for watch in target.scales().iter_mut() {
+                if std::mem::replace(&mut watch.last, scale) != scale {
+                    changed.push((watch.id, watch.handler.clone(), scale));
+                }
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        // The oldest first, whatever happened to them first.
+        changed.sort_unstable_by_key(|&(id, ..)| id);
+        // A handler may end watches, its own too, and add some: none is
+        // borrowed here, and a new one is looked at in the next round.
+        let _entered = self.components.runtime.enter();
+        let mut ran = false;
+        for (id, handler, scale) in changed {
+            // Ended by an earlier handler: it hears nothing more.
+            if !watches.borrow().scales.has(id) {
+                continue;
+            }
+            if let Err(message) = caught(|| handler(scale)) {
+                log::error!(target: "js", "a scale watch failed: {message}");
+            }
+            self.apply_actions();
+            ran = true;
+        }
+        ran
     }
 
     /// Measures the measure watches' elements and tells the handlers of

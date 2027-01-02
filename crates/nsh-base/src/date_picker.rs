@@ -52,7 +52,9 @@ use crate::{
         self, CalendarEntry, CalendarMonth, Config, Date, Grid, Matcher, YearRange, iso,
         parse_date, written,
     },
-    popup::{self, DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, Presence},
+    popup::{
+        self, DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, Presence, TriggerWidth,
+    },
     roving::{Pattern, Roving, member},
     time_field::{self, FieldConfig, HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision},
 };
@@ -687,7 +689,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     // Opened by a pointer, the list gives the keyboard focus back where it
     // was as it closes, not to the trigger (`back`).
     crate::popup::note_focus_origin(shown, anchor);
-    let width = signal(None::<Points>);
+    let width = TriggerWidth::new();
     let focused = signal(false);
     // Turning disabled closes an uncontrolled popup (so re-enabling later
     // does not reopen it) and drops any keyboard focus on the trigger.
@@ -1058,7 +1060,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                             ..AccessibilityValue::default()
                         })
                 })
-                .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
+                .on_layout(move |frame: &Bounds<Points>| width.laid_out(frame.size.width))
                 .on_focus(move || {
                     if props.disabled.get_untracked() {
                         anchor.blur();

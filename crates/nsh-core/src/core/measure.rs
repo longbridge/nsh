@@ -1602,11 +1602,6 @@ impl<M: TextEngine> Core<M> {
         Some((bounds, scale))
     }
 
-    /// The scale view `key` shows at in its root view.
-    pub(super) fn shown_scale(&self, key: Key) -> f32 {
-        self.page_origin(key).scale
-    }
-
     /// The [`Self::drawn_shift`] of a view with `place` in `parent`, shown at
     /// `scale`, none where the core does not know it.
     #[inline(never)]
@@ -1689,6 +1684,21 @@ impl<M: TextEngine> Core<M> {
             scale,
             origin.place,
         ))
+    }
+
+    /// The scale view `key` shows at, laid out or not: the zoom of the
+    /// scroll views around it; 1 out of the tree. Whatever changes it says so:
+    /// [`Self::scales_changed`] when it may be that of any view,
+    /// [`Self::scale_watched_moves`] for a view that comes, moves or goes, and
+    /// `ScaleWatches::mark` for a ref on another element or a new watch.
+    pub(super) fn shown_scale(&self, key: Key) -> f32 {
+        self.shown_in_tree(key).unwrap_or(1.0)
+    }
+
+    /// [`Self::shown_scale`]; `None` out of the tree.
+    pub(super) fn shown_in_tree(&self, key: Key) -> Option<f32> {
+        let origin = self.page_origin(key);
+        origin.place.in_tree().then_some(origin.scale)
     }
 
     /// [`Self::measure`], with the size of the root view its page position
@@ -2028,10 +2038,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Completes an input's `onCaretMove` payload from its platform: adds
-    /// `pageBounds`, its `bounds` (in the input) moved by where the input is
-    /// in its root view. The platforms know the caret in their text views,
-    /// the core where the input is (`ref.measure()`'s `pagePosition`, with
-    /// the scroll views around it).
+    /// `pageBounds`, its `bounds` (in the input) as they show in its root
+    /// view. The platforms know the caret in their text views, the core where
+    /// the input is and how large it shows (the scroll views around it).
     pub fn locate_caret(&self, id: NodeId, payload: &mut EventPayload) {
         if matches!(payload, EventPayload::None) {
             *payload = EventPayload::Map(Vec::new());
@@ -2059,9 +2068,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Completes a selectable view's `onSelectionChange` payload from its
     /// platform: adds `pageBounds`, its `bounds` (the selected text in the
-    /// view) moved by where the view is in its root view, as
-    /// [`Self::locate_caret`] does for a caret. A payload without `bounds`
-    /// (nothing selected, an input's selection) stays as it is.
+    /// view) as they show in its root view, as [`Self::locate_caret`] does for
+    /// a caret. A payload without `bounds` (nothing selected, an input's
+    /// selection) stays as it is.
     pub fn locate_selection(&self, id: NodeId, payload: &mut EventPayload) {
         let EventPayload::Map(fields) = payload else {
             return;
@@ -2079,12 +2088,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// `bounds` in view `id` moved by where the view is in its root view.
+    /// Where `bounds` in view `id` show in its root view, and how large: moved
+    /// by where the view is, and zoomed with it.
     fn page_bounds(&self, id: NodeId, bounds: Bounds<Points>) -> Bounds<Points> {
-        let page = self.measure(id).map_or(Point::default(), |m| m.page);
+        let Some((shown, scale)) = self.key(id).ok().and_then(|key| self.shown(key)) else {
+            return bounds;
+        };
         Bounds {
-            origin: point(page.x + bounds.origin.x, page.y + bounds.origin.y),
-            size: bounds.size,
+            origin: shown.origin + bounds.origin * scale,
+            size: bounds.size * scale,
         }
     }
 

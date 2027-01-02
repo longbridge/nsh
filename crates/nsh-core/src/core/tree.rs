@@ -338,7 +338,12 @@ impl<M: TextEngine> Core<M> {
         let new = &mut self.nodes[new_key as usize];
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
+        // The row is new; an element that came into it may not be.
+        let scale_watched = new.overlay_watched & overlay::watch::SCALE != 0;
         self.note_arrival(parent, marked);
+        if scale_watched {
+            self.scale_watched_linked(new_key);
+        }
         self.drag_inserted(parent, new_key, NO_KEY);
         let group_readers = self.group_readers_linked(new_key, true);
         self.layout
@@ -614,11 +619,17 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
+        // Among its siblings it shows at the scale it did.
+        let scale_watched =
+            old_parent != parent && node.overlay_watched & overlay::watch::SCALE != 0;
         if old_parent == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
-        self.drag_inserted(parent, child, from);
+        if scale_watched {
+            self.scale_watched_linked(child);
+        }
+        self.drag_inserted(parent, child, old_parent);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -968,6 +979,10 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        // Not deferred, it is put back at once, and that says what changed.
+        if can_defer && self.nodes[key as usize].overlay_watched & overlay::watch::SCALE != 0 {
+            self.scale_watched_moves(key, self.scale_place(key));
+        }
         if !self.window_schemes.is_empty() {
             self.taking_out(key);
         }
@@ -1402,6 +1417,21 @@ impl<M: TextEngine> Core<M> {
                     self.taken_out_schemes.insert(c, scheme);
                 }
                 around_anchor |= self.anchor_paths.get_mut().contains(c);
+            }
+        }
+        if node.overlay_watched & overlay::watch::SCALE != 0 {
+            self.components
+                .executor
+                .watches
+                .borrow_mut()
+                .scales
+                .released = true;
+            // A child that stays is out of the tree now.
+            for &child in &node.children {
+                let watched = self.nodes.get(child as usize);
+                if watched.is_some_and(|n| n.overlay_watched & overlay::watch::SCALE != 0) {
+                    self.scale_watched_moves(child, (0, false));
+                }
             }
         }
         if around_anchor {

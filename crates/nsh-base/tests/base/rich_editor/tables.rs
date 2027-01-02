@@ -29,7 +29,7 @@ fn table(rows: &[&[&str]]) -> Value {
 }
 
 /// A paragraph, a table, and a quote holding another table.
-fn table_session() -> EditorSession {
+pub(super) fn table_session() -> EditorSession {
     session_with_content(json!([
         {"type": "paragraph", "content": [{"type": "text", "text": "above"}]},
         table(&[&["a1", "a2"], &["b1", "b2"]]),
@@ -178,7 +178,7 @@ fn table_frame(screen: &Screen) -> Bounds<Points> {
 }
 
 /// The columns' resize bands, left to right: their views and bounds.
-fn column_bands(screen: &Screen) -> Vec<(String, Bounds<Points>)> {
+pub(super) fn column_bands(screen: &Screen) -> Vec<(String, Bounds<Points>)> {
     let mut out: Vec<(String, Bounds<Points>)> = screen
         .layout_nodes()
         .iter()
@@ -196,7 +196,7 @@ fn table_edge(screen: &Screen) -> f32 {
 }
 
 /// Drags column `col`'s resize band by `dx`.
-fn drag_band(app: &mut Headless, col: usize, dx: f32) {
+pub(super) fn drag_band(app: &mut Headless, col: usize, dx: f32) {
     let (band, _) = column_bands(app.screen()).swap_remove(col);
     app.drag(&band, Point::new(px(dx), px(0.0)), DragOptions::default())
         .unwrap();
@@ -913,7 +913,7 @@ fn start_grips_on(session: EditorSession, os: Os, idiom: Idiom) -> Headless {
 
 /// The active table's column grip (24 x 12) or row grip (12 x 24), as laid
 /// out: its view and its box.
-fn grip(screen: &Screen, column: bool) -> Option<(u32, Bounds<Points>)> {
+pub(super) fn grip(screen: &Screen, column: bool) -> Option<(u32, Bounds<Points>)> {
     let (w, h) = if column { (24.0, 12.0) } else { (12.0, 24.0) };
     let found: Vec<_> = screen
         .layout_nodes()
@@ -929,7 +929,7 @@ fn grip(screen: &Screen, column: bool) -> Option<(u32, Bounds<Points>)> {
 
 /// Puts the caret in the first table's first cell, so its grips show, and
 /// waits out the double-click window so the next press is a single one.
-fn activate_first_cell(app: &mut Headless) {
+pub(super) fn activate_first_cell(app: &mut Headless) {
     app.press_at("text:a1", Point::new(px(1.0), px(1.0)))
         .unwrap();
     // The grips of that cell's column and row, not of an earlier selection.

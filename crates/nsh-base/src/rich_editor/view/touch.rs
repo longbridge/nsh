@@ -85,6 +85,8 @@ struct HandleDrag {
     /// The scroll offset at the grant (the text moves under the finger as
     /// it scrolls).
     scroll: Points,
+    /// The zoom at the grant.
+    scale: f32,
 }
 
 /// The insertion handle being dragged.
@@ -96,6 +98,8 @@ struct CaretDrag {
     origin: Point<Points>,
     /// The scroll offset at the grant.
     scroll: Points,
+    /// The zoom at the grant.
+    scale: f32,
     /// The finger went past the slop: it drags (else, lifted, it tapped).
     moved: bool,
     /// The finger went down on the caret's line, which the handle covers,
@@ -509,8 +513,8 @@ impl Rv {
         };
         let line = b.size.height - px(KNOB_ROOM);
         let on_line = self
-            .page_shift()
-            .is_some_and(|shift| (page + shift).y <= b.origin.y + line);
+            .page_map()
+            .is_some_and(|map| map.to_content(page).y <= b.origin.y + line);
         let mut inner = self.touch.inner.borrow_mut();
         if let Some(task) = inner.caret_timer.take() {
             task.cancel();
@@ -520,6 +524,7 @@ impl Rv {
             anchor: Point::new(b.origin.x + px(HANDLE_WIDTH / 2.0), b.origin.y + line / 2.0),
             origin: page,
             scroll: self.scroll_y.get_untracked(),
+            scale: self.scale(),
             moved: false,
             on_line,
             double,
@@ -541,7 +546,8 @@ impl Rv {
             self.close_edit_menu();
         }
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
+        let moved = (page - drag.origin) * drag.scale.recip();
+        let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, side)) = self.hit(at) else {
             return;
         };
@@ -582,11 +588,11 @@ impl Rv {
         }
         if let Some(modifiers) = lifted {
             if drag.double
-                && let Some(shift) = self.page_shift()
+                && let Some(map) = self.page_map()
             {
                 // On the line, also from the knob, which is over the next.
-                let at = Point::new((drag.origin + shift).x, drag.anchor.y);
-                return self.tap(at, at - shift, modifiers, 2);
+                let at = Point::new(map.to_content(drag.origin).x, drag.anchor.y);
+                return self.tap(at, map.to_page(at), modifiers, 2);
             }
             if drag.on_line {
                 self.touch.tap_at(drag.origin);
@@ -725,10 +731,10 @@ impl Rv {
         let Some(word) = self.touch.inner.borrow().sweep else {
             return;
         };
-        let Some(shift) = self.page_shift() else {
+        let Some(map) = self.page_map() else {
             return;
         };
-        let at = page + shift;
+        let at = map.to_content(page);
         let Some(Hit::Text(pos, _)) = self.hit(at) else {
             return;
         };
@@ -828,6 +834,7 @@ impl Rv {
             anchor: Point::new(caret.origin.x, caret.origin.y + caret.size.height / 2.0),
             origin: page,
             scroll: self.scroll_y.get_untracked(),
+            scale: self.scale(),
         });
         self.touch.bump();
     }
@@ -838,7 +845,8 @@ impl Rv {
             return;
         };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
+        let moved = (page - drag.origin) * drag.scale.recip();
+        let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, _)) = self.hit(at) else {
             return;
         };
@@ -911,14 +919,14 @@ impl Rv {
             };
             (Menu::Caret(s.head()), caret)
         };
-        let (Some(bounds), Some(shift)) = (bounds, self.page_shift()) else {
+        let (Some(bounds), Some(map)) = (bounds, self.page_map()) else {
             return;
         };
         let actions = menu_actions(selection, self.editable(), all_selected);
         if actions.is_empty() {
             return self.close_edit_menu();
         }
-        let page = Bounds::new(bounds.origin - shift, bounds.size);
+        let page = map.box_to_page(bounds);
         {
             let mut inner = self.touch.inner.borrow_mut();
             inner.menu = menu;

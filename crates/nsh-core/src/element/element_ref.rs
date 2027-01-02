@@ -15,7 +15,7 @@
 //! does.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell, RefMut},
     fmt,
     marker::PhantomData,
     rc::{Rc, Weak},
@@ -26,6 +26,7 @@ use super::{
     reactive::Kept,
     signal,
     task::{Action, Executor},
+    watch::{ScaleWatch, shown_bit},
 };
 use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
@@ -49,7 +50,9 @@ pub(crate) struct Target {
     /// The node, 0 while none carries it.
     node: Cell<NodeId>,
     executor: Weak<Executor>,
-    watches_direction: Cell<bool>,
+    /// What watches follow of how it shows ([`shown_bit`]).
+    watched: Cell<u8>,
+    scales: RefCell<Vec<ScaleWatch>>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -59,7 +62,7 @@ pub(crate) struct RefTarget(Rc<Target>);
 impl RefTarget {
     pub(crate) fn attach(&self, node: NodeId) {
         if self.0.node.replace(node) != node {
-            self.direction_changed();
+            self.carrier_changed();
         }
     }
 
@@ -67,7 +70,7 @@ impl RefTarget {
     pub(crate) fn detach(&self, node: NodeId) {
         if self.0.node.get() == node {
             self.0.node.set(0);
-            self.direction_changed();
+            self.carrier_changed();
         }
     }
 
@@ -75,12 +78,58 @@ impl RefTarget {
         Some(self.0.node.get()).filter(|&node| node != 0)
     }
 
-    fn direction_changed(&self) {
-        if self.0.watches_direction.get()
+    /// Another element or none carries the ref: how it shows may differ.
+    fn carrier_changed(&self) {
+        let watched = self.0.watched.get();
+        if watched != 0
             && let Some(executor) = self.0.executor.upgrade()
         {
-            executor.watches.borrow_mut().directions_dirty = true;
+            let mut watches = executor.watches.borrow_mut();
+            watches.shown_dirty |= watched & (shown_bit::DIRECTION | shown_bit::SCALE);
+            if watched & shown_bit::SCALE != 0 {
+                watches.scales.mark(self);
+            }
         }
+    }
+
+    pub(crate) fn add_scale(&self, watch: ScaleWatch) {
+        self.0.watched.update(|bits| bits | shown_bit::SCALE);
+        self.0.scales.borrow_mut().push(watch);
+    }
+
+    pub(crate) fn remove_scale(&self, id: u32) -> Option<ScaleWatch> {
+        let mut scales = self.0.scales.borrow_mut();
+        let at = scales.iter().position(|watch| watch.id == id)?;
+        let removed = scales.remove(at);
+        if scales.is_empty() {
+            self.0.watched.update(|bits| bits & !shown_bit::SCALE);
+        }
+        Some(removed)
+    }
+
+    /// Its scale watches.
+    pub(crate) fn scales(&self) -> RefMut<'_, Vec<ScaleWatch>> {
+        self.0.scales.borrow_mut()
+    }
+
+    /// Its scale is to be looked at; whether it was not already.
+    pub(crate) fn mark_scale(&self) -> bool {
+        let watched = self
+            .0
+            .watched
+            .replace(self.0.watched.get() | shown_bit::SCALE_MARKED);
+        watched & shown_bit::SCALE_MARKED == 0
+    }
+
+    pub(crate) fn unmark_scale(&self) {
+        self.0
+            .watched
+            .update(|bits| bits & !shown_bit::SCALE_MARKED);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scale_marked(&self) -> bool {
+        self.0.watched.get() & shown_bit::SCALE_MARKED != 0
     }
 }
 
@@ -117,7 +166,8 @@ impl FollowTarget {
         Self(RefTarget(Rc::new(Target {
             node: Cell::new(node),
             executor: Weak::new(),
-            watches_direction: Cell::new(false),
+            watched: Cell::new(0),
+            scales: RefCell::default(),
         })))
     }
 }
@@ -390,7 +440,8 @@ impl ElementRef {
         Self(Kept::new(Rc::new(Target {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
-            watches_direction: Cell::new(false),
+            watched: Cell::new(0),
+            scales: RefCell::default(),
         })))
     }
 
@@ -408,7 +459,7 @@ impl ElementRef {
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()
         {
-            target.0.watches_direction.set(true);
+            target.0.watched.update(|bits| bits | shown_bit::DIRECTION);
             let watches = executor.watches.clone();
             let id = watches.borrow_mut().add_direction(target, rtl);
             let weak = Rc::downgrade(&watches);
@@ -422,6 +473,39 @@ impl ElementRef {
             });
         }
         rtl.read_only()
+    }
+
+    /// Watches how large the element carrying the ref shows, as a scale of
+    /// the size it is laid out at: the zoom of the scroll views around it, 1
+    /// without an element. `on_layout` and [`Self::measure`] give the layout
+    /// size, which a zoom leaves as it is; what is made as large as the
+    /// element shows multiplies by this.
+    ///
+    /// `known` is the scale the caller goes by now. `handler` hears each one
+    /// that differs from what it knows, in the batch that changes it, until
+    /// the current owner is disposed. The ref keeps `handler` until then, so
+    /// what it captures should not keep the ref's target alive, as an element
+    /// that carries the ref does: a watch that does not end would free
+    /// neither. That is one made without an owner, and one still there when
+    /// the whole surface goes, which runs no cleanups. The ref itself is a
+    /// handle and may be captured.
+    #[doc(hidden)]
+    pub fn watch_shown_scale(&self, known: f32, handler: impl Fn(f32) + 'static) {
+        if let Some(target) = self.target()
+            && let Some(executor) = target.0.executor.upgrade()
+        {
+            let watches = executor.watches.clone();
+            let id = watches
+                .borrow_mut()
+                .add_scale(target, known, Rc::new(handler));
+            let weak = Rc::downgrade(&watches);
+            cleanup(move || {
+                if let Some(watches) = weak.upgrade() {
+                    let removed = watches.borrow_mut().remove_scale(id);
+                    drop(removed);
+                }
+            });
+        }
     }
 
     /// The mouse's moves over the element carrying the ref, as

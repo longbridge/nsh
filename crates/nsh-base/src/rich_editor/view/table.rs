@@ -23,6 +23,7 @@ use super::{
     RichEditorEvent, RichEditorTableMenu,
     controller::{BlockItem, Rv, Tree},
     geometry::{DOC, Geometry, Hit},
+    page_map::PageMap,
     parts::Part,
     render::part,
 };
@@ -120,8 +121,8 @@ impl TableDrag {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableGesture {
     pub(crate) drag: TableDrag,
-    /// The press in the content less the press in the root.
-    pub(crate) shift: Point<Points>,
+    /// The root view to the content, at the press.
+    pub(crate) map: PageMap,
     /// The scroll offset at the press.
     pub(crate) scroll: Points,
     /// A grip's press that has not dragged past `DRAG_SLOP` and was not
@@ -1188,16 +1189,16 @@ impl Rv {
         if let Some(selection) = selection {
             self.set_pointer_selection(selection, false);
         }
-        let shift = Point::new(at.x - page.x, at.y - page.y);
+        let map = self.map_at(at, page);
         if is_desktop() {
             *self.table_gesture.borrow_mut() = Some(TableGesture {
                 drag,
-                shift,
+                map,
                 scroll: self.scroll_y.get_untracked(),
                 grip_press: matches!(drag, TableDrag::MoveCol { .. } | TableDrag::MoveRow { .. }),
             });
         } else {
-            self.report_table_menu(drag, shift, px(0.0));
+            self.report_table_menu(drag, map);
         }
     }
 
@@ -1209,10 +1210,9 @@ impl Rv {
         }
     }
 
-    /// Reports `onTableMenu` for the grip `drag` pressed: `shift` is
-    /// the press in the content less the press in the root, `scrolled` the
-    /// scroll since the press.
-    fn report_table_menu(&self, drag: TableDrag, shift: Point<Points>, scrolled: Points) {
+    /// Reports `onTableMenu` for the grip `drag` pressed: `map` is
+    /// the root view to the content now.
+    fn report_table_menu(&self, drag: TableDrag, map: PageMap) {
         let (table, row, column) = match drag {
             TableDrag::MoveCol { table, from, .. } => (table, None, Some(from)),
             TableDrag::MoveRow { table, from, .. } => (table, Some(from), None),
@@ -1232,10 +1232,7 @@ impl Rv {
         else {
             return;
         };
-        let bounds = Bounds::new(
-            Point::new(grip.origin.x - shift.x, grip.origin.y - shift.y - scrolled),
-            grip.size,
-        );
+        let bounds = map.box_to_page(grip);
         self.cx
             .emit(RichEditorEvent::TableMenu(RichEditorTableMenu {
                 table: table as u32,
@@ -1256,15 +1253,14 @@ impl Rv {
             return;
         };
         let scrolled = self.scroll_y.get_untracked() - gesture.scroll;
-        let at = Point::new(
-            page.x + gesture.shift.x,
-            page.y + gesture.shift.y + scrolled,
-        );
-        // Past the slop in any direction, a grip's press is a drag.
+        let at = gesture.map.scrolled(scrolled).to_content(page);
+        // The slop is the hand's: as far in the root view at every zoom.
+        let moved = |press: Point<Points>| gesture.map.way_to_page(at - press);
+        // Past it in any direction, a grip's press is a drag.
         if gesture.grip_press
             && let TableDrag::MoveCol { press, .. } | TableDrag::MoveRow { press, .. } =
                 gesture.drag
-            && (at.x - press.x).0.hypot((at.y - press.y).0) >= DRAG_SLOP
+            && moved(press).x.0.hypot(moved(press).y.0) >= DRAG_SLOP
         {
             // Both: the stored gesture too, since the moves below may return
             // before `gesture` is written back.
@@ -1299,7 +1295,7 @@ impl Rv {
                 press,
                 to,
             } => {
-                if to.is_none() && (at.x - press.x).0.abs() < DRAG_SLOP {
+                if to.is_none() && moved(*press).x.0.abs() < DRAG_SLOP {
                     return;
                 }
                 let layout = self.table_layouts().into_iter().find(|t| t.pos == *table);
@@ -1323,7 +1319,7 @@ impl Rv {
                 press,
                 to,
             } => {
-                if to.is_none() && (at.y - press.y).0.abs() < DRAG_SLOP {
+                if to.is_none() && moved(*press).y.0.abs() < DRAG_SLOP {
                     return;
                 }
                 let layout = self.table_layouts().into_iter().find(|t| t.pos == *table);
@@ -1385,7 +1381,7 @@ impl Rv {
         }
         if gesture.grip_press {
             let scrolled = self.scroll_y.get_untracked() - gesture.scroll;
-            self.report_table_menu(gesture.drag, gesture.shift, scrolled);
+            self.report_table_menu(gesture.drag, gesture.map.scrolled(scrolled));
             return;
         }
         let command: Option<BoxCommand> = match (gesture.drag, preview) {

@@ -1175,7 +1175,8 @@ struct Node {
     /// order ([`Core::set_left_behind`]).
     left_behind: bool,
     /// What the overlays have it listen to ([`overlay::watch`]): touches
-    /// for an overlay's `onPressOutside`, the pointer for a hint's.
+    /// for an overlay's `onPressOutside`, the pointer for a hint's. Also
+    /// whether a scale watch follows something in it, which is no event.
     overlay_watched: u8,
     /// Detached children wait in [`Self::children`] until compacted in one
     /// pass ([`Core::flush_detached_node`]).
@@ -1511,10 +1512,9 @@ impl Node {
             events.set(EventKind::PressOutside, false);
         }
         // A text that can be cut only hears the pointer, a root view may
-        // only hear the back button.
-        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
-            || self.drag_source
-        {
+        // only hear the back button, a scale watch hears no touch.
+        const TOUCHED: u8 = overlay::watch::PRESS | overlay::watch::HINT | overlay::watch::HOST;
+        if self.overlay_watched & TOUCHED != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {

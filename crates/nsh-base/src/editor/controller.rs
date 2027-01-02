@@ -63,15 +63,26 @@ struct Drag {
     origin: Selection,
     /// 1: characters, 2: words, 3: lines.
     clicks: u32,
-    /// The press in the rows' box less the press in the root view: what
-    /// turns the pointer's root position into the rows' while it drags.
+    /// The press in the rows' box less the press in the root view without
+    /// the zoom: what turns the pointer's root position into the rows' while
+    /// it drags.
     shift: Point<Points>,
+    /// The zoom the rows showed at when they were pressed.
+    scale: f32,
     /// The scroll offsets at the press (the rows move under the pointer as
     /// they scroll).
     scroll: Point<Points>,
     /// Where an Alt+Shift press was in the rows' box: the drag makes a block
     /// selection from there.
     block: Option<Point<Points>>,
+}
+
+impl Drag {
+    /// Where the pointer at `page` in the root view is in the rows' box, with
+    /// the scroll views at `scroll`.
+    fn at(&self, page: Point<Points>, scroll: Point<Points>) -> Point<Points> {
+        page * self.scale.recip() + self.shift + (scroll - self.scroll)
+    }
 }
 
 /// A scroll the editor still owes, made once it is laid out
@@ -1467,6 +1478,7 @@ impl Ed {
                 st.selections = Selections::single(selection);
             }
             st.buffer.break_undo_group();
+            let scale = self.shown_scale();
             self.drag.set(Some(Drag {
                 origin: if modifiers.shift {
                     st.selections.primary()
@@ -1474,7 +1486,8 @@ impl Ed {
                     selection
                 },
                 clicks: clicks.max(1),
-                shift: at - page,
+                shift: at - page * scale.recip(),
+                scale,
                 scroll: self.scroll_offset(),
                 block: block.then_some(at),
             }));
@@ -1495,7 +1508,7 @@ impl Ed {
             return;
         }
         let Some(drag) = self.drag.get() else { return };
-        let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
+        let at = drag.at(page, self.scroll_offset());
         if let Some(from) = drag.block {
             {
                 let mut st = self.st.borrow_mut();
@@ -2355,7 +2368,7 @@ impl Ed {
             self.autoscroll.borrow_mut().stop();
             return;
         };
-        let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
+        let at = drag.at(page, self.scroll_offset());
         let viewport = self.viewport.get_untracked();
         let y = at.y + self.rows_top.get_untracked() - self.scroll_y.get_untracked();
         let dy = layout::edge_speed(y, viewport.height, layout::AUTOSCROLL_INNER_ZONE);

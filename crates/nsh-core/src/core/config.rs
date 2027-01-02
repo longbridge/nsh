@@ -278,6 +278,7 @@ impl<M: TextEngine> Core<M> {
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
+            self.scales_changed();
             if self.native_header() != native {
                 self.forget_anchor_paths();
             }

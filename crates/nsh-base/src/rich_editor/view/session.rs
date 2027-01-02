@@ -113,8 +113,10 @@ pub trait ViewGeometry: Send + Sync {
         None
     }
 
-    /// A content point less the same point in the root view, now (its
-    /// scrolling included), once the pointer has been over the content.
+    /// What added to a point of the root view gives the content point there,
+    /// the content's scrolling included, once the pointer has been over the
+    /// content. In a zoomed scroll view the root view's point is first
+    /// divided by the zoom.
     fn page_shift(&self) -> Option<Point<Points>> {
         None
     }
@@ -340,7 +342,7 @@ struct Inner {
     subscribers: Vec<(SubscriptionId, Subscriber)>,
     views: Vec<(SubscriptionId, ViewHook)>,
     listeners: Vec<(SubscriptionId, SessionEventKind, EventListener)>,
-    geometry: Vec<(SubscriptionId, Arc<dyn ViewGeometry>)>,
+    geometry: Vec<(SubscriptionId, super::geometry_handle::Shown)>,
 }
 
 struct Shared {
@@ -944,12 +946,17 @@ impl EditorSession {
     /// Registers where a view shows the session (the last registered
     /// answers the queries); [`EditorSession::unsubscribe`] removes it.
     pub fn attach_geometry(&self, geometry: Arc<dyn ViewGeometry>) -> SubscriptionId {
+        self.attach_shown(super::geometry_handle::Shown::Other(geometry))
+    }
+
+    /// [`Self::attach_geometry`] of any view.
+    pub(super) fn attach_shown(&self, geometry: super::geometry_handle::Shown) -> SubscriptionId {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         self.lock().geometry.push((id, geometry));
         id
     }
 
-    fn geometry(&self) -> Option<Arc<dyn ViewGeometry>> {
+    fn geometry(&self) -> Option<super::geometry_handle::Shown> {
         self.lock().geometry.last().map(|(_, g)| g.clone())
     }
 
@@ -989,12 +996,8 @@ impl EditorSession {
     pub fn page_coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
         let geometry = self.geometry()?;
         self.refresh_geometry();
-        let shift = geometry.page_shift()?;
-        let b = geometry.coords_at_pos(pos, 1)?;
-        Some(Bounds::new(
-            Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
-            b.size,
-        ))
+        let map = geometry.page_map()?;
+        Some(map.box_to_page(geometry.coords_at_pos(pos, 1)?))
     }
 
     /// The box of the block starting at `pos`, in points of the content box
@@ -1017,12 +1020,8 @@ impl EditorSession {
     pub fn page_node_rect(&self, pos: usize) -> Option<Bounds<Points>> {
         let geometry = self.geometry()?;
         self.refresh_geometry();
-        let shift = geometry.page_shift()?;
-        let b = geometry.node_rect(pos)?;
-        Some(Bounds::new(
-            Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
-            b.size,
-        ))
+        let map = geometry.page_map()?;
+        Some(map.box_to_page(geometry.node_rect(pos)?))
     }
 
     /// The document position at a point of the root view (page
@@ -1030,8 +1029,8 @@ impl EditorSession {
     pub fn pos_at_page_coords(&self, page: Point<Points>) -> Option<usize> {
         let geometry = self.geometry()?;
         self.refresh_geometry();
-        let shift = geometry.page_shift()?;
-        geometry.pos_at_coords(Point::new(page.x + shift.x, page.y + shift.y))
+        let map = geometry.page_map()?;
+        geometry.pos_at_coords(map.to_content(page))
     }
 
     /// Starts moving the block at `pos` from the page point `page` in the

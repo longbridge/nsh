@@ -652,6 +652,63 @@ fn a_caret_is_located_in_the_root_view() {
 }
 
 #[test]
+fn a_caret_and_a_selection_are_placed_as_a_zoomed_scroll_view_shows_them() {
+    use StyleValue::Number;
+    let size = |w: f32, h: f32| [("width", Number(w)), ("height", Number(h))];
+    // The input at (20, 30) of a scroll view in another one at (40, 60),
+    // scrolled by 10: each zoomed, by `outer` and `inner`.
+    for (outer, inner) in [(0.5, 1.0), (1.0, 1.0), (2.0, 1.0), (1.0, 2.0), (2.0, 1.5)] {
+        let mut c = core();
+        let mut page = size(240.0, 300.0).to_vec();
+        page.extend([("marginLeft", Number(40.0)), ("marginTop", Number(60.0))]);
+        add(&mut c, 2, Tag::Scroll, ROOT_ID, &page);
+        add(&mut c, 4, Tag::Scroll, 2, &size(240.0, 400.0));
+        let mut input = size(100.0, 40.0).to_vec();
+        input.extend([("marginLeft", Number(20.0)), ("marginTop", Number(30.0))]);
+        add(&mut c, 6, Tag::Input, 4, &input);
+        c.commit().unwrap();
+        c.set_scroll_offset(2, point(px(10.0), px(10.0)), u32::MAX);
+        c.set_zoom(2, outer);
+        c.set_zoom(4, inner);
+        c.commit();
+        let zoom = outer * inner;
+        let shown = |x: f32, y: f32, w: f32, h: f32| {
+            PayloadValue::Bounds(rect(
+                40.0 - 10.0 + (20.0 + x) * zoom,
+                60.0 - 10.0 + (30.0 + y) * zoom,
+                w * zoom,
+                h * zoom,
+            ))
+        };
+
+        let mut payload = EventPayload::caret(rect(25.0, 10.0, 1.0, 18.0));
+        c.locate_caret(6, &mut payload);
+        let EventPayload::Map(fields) = &payload else {
+            panic!("a map");
+        };
+        assert!(fields.contains(&("bounds", PayloadValue::Bounds(rect(25.0, 10.0, 1.0, 18.0)))));
+        assert!(
+            fields.contains(&("pageBounds", shown(25.0, 10.0, 1.0, 18.0))),
+            "{outer} x {inner}: {fields:?}"
+        );
+
+        let mut payload = EventPayload::Map(vec![(
+            "bounds",
+            PayloadValue::Bounds(rect(5.0, 2.0, 30.0, 18.0)),
+        )]);
+        c.locate_selection(6, &mut payload);
+        let EventPayload::Map(fields) = &payload else {
+            panic!("a map");
+        };
+        assert!(fields.contains(&("bounds", PayloadValue::Bounds(rect(5.0, 2.0, 30.0, 18.0)))));
+        assert!(
+            fields.contains(&("pageBounds", shown(5.0, 2.0, 30.0, 18.0))),
+            "{outer} x {inner}: {fields:?}"
+        );
+    }
+}
+
+#[test]
 fn a_culled_input_gets_its_content_box_when_it_is_made() {
     // A scroll view's content waits until the scroll view is placed, and is
     // made then with the frames it was laid out at: an input among it still

@@ -47,7 +47,7 @@ use crate::{
     MenuPresentation, SelectEntry, SelectGroup, SelectItem,
     listbox::{self, Footer, Hooks, Listbox, Move, Parts, Query, Shown},
     otp_input::utf16_len,
-    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
+    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, TriggerWidth},
     terminal::{CLEAR, SELECT_ARROW, is_terminal, mark_slot},
 };
 
@@ -448,7 +448,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // before its end: what is typed next goes over it, not after it.
     let selected_in = stored(None::<String>);
     let composing = stored(false);
-    let width = signal(None::<Points>);
+    let width = TriggerWidth::new();
     let focused = signal(false);
     // The focus a press gave opened the list (a touch screen): that
     // press's own report does not close it again.
@@ -1020,7 +1020,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .element_ref(&anchor)
         .flex_row()
         .disabled(props.disabled)
-        .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
+        .on_layout(move |frame: &Bounds<Points>| width.laid_out(frame.size.width))
         // A terminal keeps a column between the field and the app's
         // prefix and suffix (a `⌘K` after the ` ▾`).
         .child(

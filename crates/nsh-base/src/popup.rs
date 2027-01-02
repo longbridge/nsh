@@ -23,7 +23,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{element::Style, overlay::AnchorWidth, prelude::*};
 
 use crate::{MenuPresentation, roving::leave_bar};
 
@@ -955,14 +955,48 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     }
 }
 
+/// How wide a dropdown's trigger shows, for what goes at least as wide: laid
+/// out as the component says, at the zoom the core says while the popup is
+/// there ([`nsh_core::element::Overlay::sized_anchor`]).
+#[derive(Clone, Copy)]
+pub(crate) struct TriggerWidth(Signal<AnchorWidth>);
+
+impl TriggerWidth {
+    pub(crate) fn new() -> Self {
+        Self(signal(AnchorWidth {
+            laid: None,
+            scale: 1.0,
+        }))
+    }
+
+    /// The trigger is laid out this wide.
+    pub(crate) fn laid_out(self, width: Points) {
+        let laid = Some(width);
+        self.0.set(AnchorWidth {
+            laid,
+            ..self.0.get_untracked()
+        });
+    }
+
+    pub(crate) fn is_laid_out(self) -> bool {
+        self.0.with(|trigger| trigger.laid.is_some())
+    }
+
+    /// As it shows; `None` before it is laid out.
+    pub(crate) fn shown(self) -> Option<Points> {
+        let trigger = self.0.get();
+        trigger.laid.map(|width| width * trigger.scale)
+    }
+}
+
 /// A dropdown while it is open (`Select`'s and `Combobox`'s list,
 /// `DatePicker`'s calendar): a popup anchored to the trigger `anchor`
-/// names, at least `width` wide (the trigger's, once it is laid out) and as
-/// wide as its content needs up to the room on its side, unless the app's
-/// popup style sets its width; or a sheet at the bottom over a backdrop, as
-/// the frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
-/// `content` makes (`true` in a sheet). The popup comes in and goes with
-/// the app's transitions between its look and its states' looks
+/// names, at least as wide as the trigger shows (`width`, once it is laid out)
+/// and as wide as its content needs up to the room on its side, unless the
+/// app's popup style sets its width; or a sheet at the bottom over a
+/// backdrop, as the frame's `presentation` has it ([`dropdown_is_sheet`]).
+/// It holds what `content` makes (`true` in a sheet). The popup comes in
+/// and goes with the app's transitions between its look and its states' looks
 /// ([`PopupPresence`]), the sheet with its motion.
 ///
 /// A change of presentation applies at its next opening: while it is open
@@ -971,7 +1005,7 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
 /// made again the other way.
 pub(crate) fn dropdown(
     anchor: ElementRef,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -1030,7 +1064,7 @@ pub(crate) fn dropdown(
 fn presented(
     sheet: bool,
     anchor: ElementRef,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -1045,7 +1079,7 @@ fn presented(
     let popup = {
         let open = presence.open.clone();
         PopupPresence::new(
-            move || !sheet && open() && width.with(Option::is_some),
+            move || !sheet && open() && width.is_laid_out(),
             frame.looks(),
         )
     };
@@ -1165,7 +1199,7 @@ fn presented(
         let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
         let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
-            let width = width.get().unwrap_or_default();
+            let width = width.shown().unwrap_or_default();
             let width = if width > ring {
                 width - ring
             } else {
@@ -1185,7 +1219,7 @@ fn presented(
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
-            .anchor(&anchor)
+            .sized_anchor(&anchor, width.0)
             .placement(frame.placement)
             .align(frame.align)
             .offset(frame.offset)

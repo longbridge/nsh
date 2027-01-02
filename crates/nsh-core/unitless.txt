@@ -255,6 +255,7 @@ ops::TouchPoint::push_coalesced(pressure)                        # a pressure, 0
 ops::TouchPoint::push_coalesced(tilt_x)                          # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::TouchPoint::push_coalesced(tilt_y)                          # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::TouchPoint::push_coalesced(timestamp)                       # time
+overlay::AnchorWidth.scale                                       # a zoom scale factor
 platform::Environment.font_scale                                 # a font scale factor
 platform::Environment.keyboard_duration                          # time
 platform::Environment.pixel_ratio                                # device pixels per point
@@ -491,6 +492,8 @@ element::builder::ListElement::load_more_at_start_threshold(viewports) # in view
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
 element::element_ref::ElementRef::seek(seconds)                       # time
+element::element_ref::ElementRef::watch_shown_scale(handler)          # a zoom scale factor
+element::element_ref::ElementRef::watch_shown_scale(known)            # a zoom scale factor
 element::element_ref::ElementRef::zoom_to(scale)                      # a zoom scale factor
 element::env::Environment.font_scale                                  # a font scale factor
 element::env::Environment.keyboard_duration                           # time

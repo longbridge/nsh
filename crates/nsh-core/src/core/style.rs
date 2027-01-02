@@ -812,11 +812,8 @@ impl<M: TextEngine> Core<M> {
 
     #[inline]
     pub(super) fn direction_changed(&mut self, key: Key) {
-        self.components
-            .executor
-            .watches
-            .borrow_mut()
-            .directions_dirty = true;
+        self.components.executor.watches.borrow_mut().shown_dirty |=
+            crate::element::watch::shown_bit::DIRECTION;
         let children = &self.nodes[key as usize].children;
         if children.len() > 8 {
             for child in children.clone() {

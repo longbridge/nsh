@@ -25,6 +25,7 @@
 use std::time::Duration;
 
 use crate::{
+    element::Signal,
     geometry::{Bounds, Point, Points, Size, point, rect, size},
     ops::NodeId,
 };
@@ -143,6 +144,26 @@ pub enum Align {
 /// ([`crate::element::set_snap_to_window_margin`]): a menu, popover or tooltip
 /// opened near an edge, or too long for the window, never touches it.
 pub const DEFAULT_SNAP_TO_WINDOW_MARGIN: Points = Points(8.0);
+
+/// Internal (components): the view an overlay is anchored to, and how wide it
+/// shows, for a popup at least as wide ([`crate::OverlayProp::SizedAnchor`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SizedAnchor {
+    pub node: Option<NodeId>,
+    /// Its scale is the core's to say while the overlay is shown.
+    pub width: Signal<AnchorWidth>,
+}
+
+/// Internal (components): how wide a [`SizedAnchor`] shows.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorWidth {
+    /// As it is laid out, `None` before that: the component's to say.
+    pub laid: Option<Points>,
+    /// The zoom it shows at.
+    pub scale: f32,
+}
 
 /// How an overlay is placed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

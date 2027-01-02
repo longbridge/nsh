@@ -65,7 +65,7 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityValue,
+    AccessibilityValue, StyleDecl, StyleKey,
     element::{InputPartStyle, Style, TextPartStyle, input},
     keymap::{OverFocused, When},
     prelude::*,
@@ -75,7 +75,7 @@ use rustc_hash::FxHasher;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    popup::{self, DropdownFrame, OpenChangeReason, Presence},
+    popup::{self, DropdownFrame, OpenChangeReason, Presence, TriggerWidth},
     select::{SelectEntry, SelectGroup, SelectItem},
     terminal::{MENU_CHECK, MENU_UNCHECKED, is_terminal},
 };
@@ -1254,7 +1254,7 @@ pub(crate) struct Hooks {
 pub(crate) fn present(
     lb: Listbox,
     anchor: ElementRef,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     parts: Parts,
     hooks: Hooks,
 ) -> AnyElement {
@@ -1291,7 +1291,7 @@ pub(crate) fn present(
 /// the trigger's.
 fn content(
     lb: Listbox,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     sheet: bool,
     parts: Parts,
     hooks: Hooks,
@@ -1380,8 +1380,11 @@ fn content(
     // They are as wide as the popup's inside, which a margin as wide takes
     // back from what they ask of it.
     let fitted = !is_terminal() && !sheet;
-    let inside = signal(None::<Points>);
-    let given = move || inside.get().or(width.get()).unwrap_or_default();
+    let inside = signal(None::<Inside>);
+    let given = move || match inside.get() {
+        Some(inside) => inside.width,
+        None => width.shown().unwrap_or_default(),
+    };
     // While a search is under way no item showing is no answer yet, not
     // no match.
     let empty = when(
@@ -1493,6 +1496,32 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
         .map(|(_, Reverse(at))| at)
 }
 
+/// A popup's inside, as it was last laid out.
+#[derive(Clone, Copy, PartialEq)]
+struct Inside {
+    width: Points,
+    /// The popup's padding and border at both sides.
+    around: Points,
+}
+
+/// Whether the app may have set the popup's minimum width, in place of the
+/// trigger's, for any of its states: if in doubt, it has.
+fn sets_least_width(frame: DropdownFrame) -> bool {
+    // As `min-w-0` and `hover:min-w-32!` do.
+    let named =
+        |class: &Option<SharedString>| class.as_ref().is_some_and(|class| class.contains("min-w"));
+    let styled = |style: &Style| {
+        let set = |decl: &StyleDecl| matches!(decl, StyleDecl::Set(StyleKey::MinWidth, _));
+        style.is_typed() || style.decls().iter().any(set)
+    };
+    frame.popup_class.with(named)
+        || frame.popup_style.with(styled)
+        || frame.popup_starting_class.with(named)
+        || frame.popup_ending_class.with(named)
+        || frame.popup_starting_style.with(styled)
+        || frame.popup_ending_style.with(styled)
+}
+
 /// What gives a popup its width: its rows are made as they come into view,
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
@@ -1503,21 +1532,33 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 ///
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
-/// meant as one more floor): then this makes up for it, inside the popup's
-/// padding and border. `inside` is told how wide the popup's inside is.
+/// meant as one more floor): then this asks for it, inside the popup's
+/// padding and border, and again for each zoom the trigger shows at.
+/// `inside` is told how wide the popup's inside is.
 fn sizer(
     lb: Listbox,
-    width: Signal<Option<Points>>,
-    inside: Signal<Option<Points>>,
+    width: TriggerWidth,
+    inside: Signal<Option<Inside>>,
     parts: Parts,
 ) -> AnyElement {
-    let floor = signal(Points::ZERO);
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
             Some(SelectEntry::of(&items[at], at))
         })
     });
+    // What has come so far: nothing, items (`false`) or items in sections. It
+    // never goes back, so a search that finds none, then some, makes no item
+    // again.
+    let known = stored(None);
+    let came = computed(move || {
+        let now = lb
+            .items
+            .with(|items| (!items.is_empty()).then(|| items.iter().any(|i| i.group.is_some())));
+        known.replace(known.get().max(now));
+        known.get()
+    });
+    let least = computed(move || sets_least_width(parts.frame));
     view()
         .h(px(0.0))
         .overflow_hidden()
@@ -1525,68 +1566,83 @@ fn sizer(
         .accessible(false)
         .accessibility_elements_hidden(true)
         .self_stretch()
-        .min_w(move || Length::from(floor.get()))
         .on_layout(move |frame: &Bounds<Points>| {
-            inside.set(Some(frame.size.width));
-            let sides = frame.origin.x * 2.0;
-            let trigger = width.get_untracked().unwrap_or_default();
-            if frame.size.width + sides + px(0.5) < trigger {
-                floor.set(trigger - sides);
-            }
+            inside.set(Some(Inside {
+                width: frame.size.width,
+                around: frame.origin.x * 2.0,
+            }));
         })
-        .child(
-            view()
+        // One region for all that comes and goes in it: every opening pays for
+        // each.
+        .child(dynamic(move || {
+            let (least, came) = (least.get(), came.get());
+            // A view in it, not a minimum width of its own: where the popup has
+            // no room for that, it would stick out and tell its own width for
+            // the popup's.
+            let least = least.then(|| {
+                view()
+                    .w(move || {
+                        let trigger = width.shown().unwrap_or_default();
+                        let around = inside.get().map_or(Points::ZERO, |inside| inside.around);
+                        Length::from((trigger - around).max(Points::ZERO))
+                    })
+                    .into_element()
+            });
+            let widest = view()
                 .h(px(0.0))
                 .app_class(parts.list_class)
                 .inline_style(parts.list_style)
-                .child(
-                    view()
-                        .app_class(parts.item_class)
-                        .inline_style(move || parts.item_style.get())
-                        .child(dynamic(move || {
-                            match parts.render_item.with(Option::is_some) {
-                                true => drawn_item(parts, "sizer", entry),
-                                false => text(entry.with(|e| {
-                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
-                                }))
-                                .into_element(),
-                            }
-                        })),
-                )
-                .child(when(
-                    move || {
-                        lb.items
-                            .with(|items| items.iter().any(|i| i.group.is_some()))
-                    },
-                    move || {
-                        let group = computed(move || {
-                            lb.items.with(|items| {
-                                let at =
-                                    widest(items.iter().enumerate().filter_map(|(at, item)| {
-                                        let title = item.group.as_ref()?;
-                                        let first =
-                                            at == 0 || items[at - 1].group.as_ref() != Some(title);
-                                        first.then_some((at, &**title))
-                                    }))?;
-                                Some((items[at].group.clone()?, at))
-                            })
-                        });
-                        view()
-                            .app_class(parts.group_class)
-                            .inline_style(parts.group_style)
-                            .child(dynamic(move || {
-                                match parts.render_group.with(Option::is_some) {
-                                    true => drawn_group(parts, "sizer", group),
-                                    false => text(group.with(|g| {
-                                        g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
-                                    }))
-                                    .into_element(),
-                                }
-                            }))
-                    },
-                )),
-        )
+                .child(widest_item(parts, entry, came.is_some()))
+                .children((came == Some(true)).then(|| widest_group(lb, parts)))
+                .into_element();
+            least.into_iter().chain([widest]).collect::<Vec<_>>()
+        }))
         .into_element()
+}
+
+/// The item with the widest title, for [`sizer`] (tracked), with nothing in it
+/// unless `drawn`: before there are any it has the width of its style alone.
+fn widest_item(parts: Parts, entry: Memo<Option<SelectEntry>>, drawn: bool) -> AnyElement {
+    let item = view()
+        .app_class(parts.item_class)
+        .inline_style(move || parts.item_style.get());
+    match drawn.then(|| parts.render_item.with(Option::is_some)) {
+        Some(true) => item.child(drawn_item(parts, "sizer", entry)),
+        Some(false) => item.child(text(move || {
+            entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
+        })),
+        None => item,
+    }
+    .into_element()
+}
+
+/// The section's header with the widest title, for [`sizer`]: none while there
+/// are no sections.
+fn widest_group(lb: Listbox, parts: Parts) -> AnyElement {
+    let group = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
+                let title = item.group.as_ref()?;
+                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
+                first.then_some((at, &**title))
+            }))?;
+            Some((items[at].group.clone()?, at))
+        })
+    });
+    let some = computed(move || group.with(Option::is_some));
+    dynamic(move || {
+        some.get().then(|| {
+            let header = view()
+                .app_class(parts.group_class)
+                .inline_style(parts.group_style);
+            match parts.render_group.with(Option::is_some) {
+                true => header.child(drawn_group(parts, "sizer", group)),
+                false => header.child(text(move || {
+                    group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
+                })),
+            }
+        })
+    })
 }
 
 /// The row the list shows at `at`: a section's header or an item.

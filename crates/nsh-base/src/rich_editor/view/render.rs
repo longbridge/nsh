@@ -370,8 +370,8 @@ fn content(rv: Rv) -> impl IntoElement {
     .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
         let page = request.event.page;
         let on_checkbox = claim
-            .page_shift()
-            .is_some_and(|shift| claim.on_checkbox(Point::new(page.x + shift.x, page.y + shift.y)));
+            .page_map()
+            .is_some_and(|map| claim.on_checkbox(map.to_content(page)));
         if desktop && !on_checkbox {
             request.claim();
         }
@@ -392,9 +392,9 @@ fn content(rv: Rv) -> impl IntoElement {
             return;
         }
         let origin = request.event.gesture.origin;
-        let on_checkbox = move_claim.page_shift().is_some_and(|shift| {
-            move_claim.on_checkbox(Point::new(origin.x + shift.x, origin.y + shift.y))
-        });
+        let on_checkbox = move_claim
+            .page_map()
+            .is_some_and(|map| move_claim.on_checkbox(map.to_content(origin)));
         if !on_checkbox {
             from_claim.set(Some((origin, request.event.modifiers)));
             request.claim();
@@ -3099,18 +3099,26 @@ fn slot(
             if pending.replace(true) {
                 return;
             }
-            let guard = rv.begin_slot_measure();
-            let (rv, pending) = (rv.clone(), pending.clone());
+            let (measuring, pending) = (rv.begin_slot_measure(), pending.clone());
             owner.run(|| {
                 spawn(async move {
-                    let _guard = guard;
+                    let rv = measuring.rv();
                     pending.set(false);
-                    // Both asked before either is awaited: one commit's layout.
-                    let (slot, block) = (r.measure(), block.measure());
-                    let (Some(slot), Some(block)) = (slot.await, block.await) else {
-                        return;
+                    let (slot, block, scale) = loop {
+                        let scale = rv.scale();
+                        // Both asked before either is awaited: one commit's
+                        // layout.
+                        let (slot, block) = (r.measure(), block.measure());
+                        let (Some(slot), Some(block)) = (slot.await, block.await) else {
+                            return;
+                        };
+                        // Zoomed on the way, they may be of the zoom before.
+                        if rv.scale() == scale {
+                            break (slot, block, scale);
+                        }
                     };
-                    let origin = Point::new(slot.page.x - block.page.x, slot.page.y - block.page.y);
+                    // Page positions are zoomed with the editor, frames are not.
+                    let origin = (slot.page - block.page) * scale.recip();
                     rv.set_frame(sid, Some(id), Bounds::new(origin, slot.frame.size));
                 })
             });
@@ -3255,20 +3263,12 @@ fn reveal_target(rv: Rv) -> impl IntoElement {
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
+    let at = {
+        let rv = rv.clone();
+        // Most layouts leave it where it is, and it is not drawn anew then.
+        computed(move || caret_box(&rv))
+    };
     dynamic(move || {
-        rv.sel_rev.get();
-        rv.layout_rev.get();
-        rv.doc_rev.get();
-        if !rv.props.editable.get() {
-            return None;
-        }
-        let empty_text = {
-            let state = rv.st.borrow();
-            state.selection().empty() && state.selection().as_text().is_some()
-        };
-        if !empty_text {
-            return None;
-        }
         let visible = move || {
             if focused.get() && blink.get() {
                 1.0_f32
@@ -3276,38 +3276,56 @@ fn caret(rv: Rv) -> impl IntoElement {
                 0.0
             }
         };
-        // A terminal shows its own cursor at the sink, which sits on the
-        // caret's Cell (`sink`): nothing of the editor's is drawn there.
-        if crate::terminal::is_terminal() {
-            return None;
-        }
-        let b = rv.caret_glyph_rect()?;
-        if let Some(table) =
-            crate::rich_editor::tables::find_table(rv.st.borrow().selection().resolved_head())
-            && let Some(visible) = rv.session.table_viewport(table.pos)
-            && (b.origin.x < visible.origin.x || b.origin.x > visible.origin.x + visible.size.width)
-        {
-            return None;
-        }
-        // On whole device pixels: a caret between pixels is drawn smeared
-        // over two, wider or narrower as it moves (gpui-kit's fix).
-        let snap = nsh_core::element::round_to_nearest_pixel;
-        let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
-        // Untracked: a new width lays the lines out again, which builds the caret
-        // again; a new height alone must not.
-        let left = cursor_start(b.origin.x, width, rv.viewport.get_untracked().width);
         Some(part(
-            rect(Bounds::new(
-                Point::new(snap(left), snap(b.origin.y)),
-                Size::new(width, snap(b.size.height)),
-            ))
-            .test_id("rich-editor-caret")
-            .bg(move || theme().foreground)
-            .opacity(visible),
+            rect(at.get()?)
+                .test_id("rich-editor-caret")
+                .bg(move || theme().foreground)
+                .opacity(visible),
             &rv,
             Part::Caret,
         ))
     })
+}
+
+/// Where the caret is drawn in the content box, when it is (tracked).
+fn caret_box(rv: &Rv) -> Option<Bounds<Points>> {
+    rv.sel_rev.get();
+    rv.layout_rev.get();
+    rv.doc_rev.get();
+    if !rv.props.editable.get() {
+        return None;
+    }
+    let empty_text = {
+        let state = rv.st.borrow();
+        state.selection().empty() && state.selection().as_text().is_some()
+    };
+    if !empty_text {
+        return None;
+    }
+    // A terminal shows its own cursor at the sink, which sits on the
+    // caret's Cell (`sink`): nothing of the editor's is drawn there.
+    if crate::terminal::is_terminal() {
+        return None;
+    }
+    let b = rv.caret_glyph_rect()?;
+    if let Some(table) =
+        crate::rich_editor::tables::find_table(rv.st.borrow().selection().resolved_head())
+        && let Some(visible) = rv.session.table_viewport(table.pos)
+        && (b.origin.x < visible.origin.x || b.origin.x > visible.origin.x + visible.size.width)
+    {
+        return None;
+    }
+    // On whole device pixels: a caret between pixels is drawn smeared
+    // over two, wider or narrower as it moves (gpui-kit's fix).
+    let snap = nsh_core::element::round_to_nearest_pixel;
+    let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
+    // Untracked: a new width lays the lines out again, which places the caret
+    // again; a new height alone must not.
+    let left = cursor_start(b.origin.x, width, rv.viewport.get_untracked().width);
+    Some(Bounds::new(
+        Point::new(snap(left), snap(b.origin.y)),
+        Size::new(width, snap(b.size.height)),
+    ))
 }
 
 /// Where the sink is in the content box, before the scroll and the

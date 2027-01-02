@@ -879,14 +879,14 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `bounds`, a `Bounds` in the input (its border box: padding, border and the input's own scrolling applied), as wide
   as the platform draws the caret and as tall as its line, at the selection's `end` (on Windows, GPUI and Linux,
   whose editors keep a caret inside a selection, at that caret: `start` for a selection made backwards); and
-  `pageBounds`, the same in the root view, which the core adds (`Core::locate_caret`: the input's `measure()`
-  position plus `bounds`, as of the event) and an `Overlay` takes as its `anchor`. It is reported while the input
-  has the focus, whenever the caret moves: with the selection, and with the selection unchanged when the text scrolled
-  (a text area's scroll view, the desktops' wheel) or was laid out again at another size (wrapped elsewhere). A page
-  that scrolls under the input does not report it: `pageBounds` is where the caret was then. It is an event of its
-  own rather than more of `onSelectionChange`'s payload: that event's payload and when it fires are kept as they
-  shipped (`compatibility.md`). Each platform asks its editor: UIKit `caretRectForPosition:` (the shown caret's,
-  even with `caret={false}`, through the input classes' `nshCaretRectForPosition:`), converted to the input's
+  `pageBounds`, the same in the root view, which the core adds (`Core::locate_caret`: `bounds` where they show, zoomed
+  with the scroll views around the input, as of the event) and an `Overlay` takes as its `anchor`. It is reported
+  while the input has the focus, whenever the caret moves: with the selection, and with the selection unchanged when
+  the text scrolled (a text area's scroll view, the desktops' wheel) or was laid out again at another size (wrapped
+  elsewhere). A page that scrolls under the input does not report it: `pageBounds` is where the caret was then. It is
+  an event of its own rather than more of `onSelectionChange`'s payload: that event's payload and when it fires are
+  kept as they shipped (`compatibility.md`). Each platform asks its editor: UIKit `caretRectForPosition:` (the shown
+  caret's, even with `caret={false}`, through the input classes' `nshCaretRectForPosition:`), converted to the input's
   container; Android the EditText's `Layout` (`getPrimaryHorizontal`, the line's top and bottom, the total padding
   and scroll; Java reports `boundsX` / `boundsY` / `boundsWidth` / `boundsHeight`, which `Native.eventMap` folds
   into `bounds`); AppKit the editing text view's `firstRectForCharacterRange:` (the field editor while a field

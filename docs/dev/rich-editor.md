@@ -663,8 +663,9 @@ JS describes.
   in points of the editor's content box (the box that scrolls, so its scroll offset is already in them) from the
   last view that mounted the session (`ViewGeometry`, registered by the controller); with no view they answer
   nothing. `pageCoordsAtPos` / `posAtPageCoords` answer the same in page (root) points, for UI an app places
-  outside the editor (a block handle): the view keeps the content's page offset, measured after each layout of the
-  content and as a handle drag starts, and moved by the scroll since.
+  outside the editor (a block handle), as large as a zoomed scroll view around the editor shows it: the view keeps the
+  content's page offset, measured after each layout of the content and as a handle drag starts, and moved by the
+  scroll since.
   Scrolling an ancestor or a sibling's layout can move the editor on the page with every editor-local frame
   unchanged, so the view also measures its placement when its viewport lays out and after each page query
   (`Rv::place`, one measurement in flight): a query after such a move answers by the new placement a frame

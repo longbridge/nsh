@@ -61,7 +61,7 @@ use nsh_core::{
 use crate::{
     MenuPresentation,
     listbox::{self, Hooks, Listbox, Move, Parts, Query, Shown},
-    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
+    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform, TriggerWidth},
     terminal::{
         CLEAR, Tone, cell_height, is_terminal, mark_slot, tone_color, trigger_marks,
         trigger_marks_width,
@@ -570,7 +570,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
     // was as it closes, not to the trigger (`back`).
     crate::popup::note_focus_origin(shown, anchor);
     // Its width, once it is laid out.
-    let width = signal(None::<Points>);
+    let width = TriggerWidth::new();
     let focused = signal(false);
     // Turning disabled closes an uncontrolled list (so re-enabling later
     // does not reopen it) and drops any keyboard focus on the trigger.
@@ -870,7 +870,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                                 })
                         })
                 })
-                .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
+                .on_layout(move |frame: &Bounds<Points>| width.laid_out(frame.size.width))
                 .on_focus(move || {
                     if props.disabled.get_untracked() {
                         anchor.blur();

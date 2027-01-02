@@ -78,6 +78,7 @@ mod value;
 pub(crate) mod virtual_list;
 pub(crate) mod watch;
 
+pub(crate) use element_ref::RefTarget;
 #[doc(hidden)]
 pub use events::scroll_landed;
 pub(crate) use events::{

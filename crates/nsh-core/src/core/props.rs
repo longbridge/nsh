@@ -2658,6 +2658,17 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::SizedAnchor(anchor)) => {
+                if let Some(state) = self.overlay_mut(key) {
+                    state.anchor_width.0 = Some(anchor.width);
+                }
+                let node = (anchor.node).map_or(
+                    crate::overlay::OverlayAnchor::None,
+                    crate::overlay::OverlayAnchor::Node,
+                );
+                self.set_overlay_config(key, |c| c.anchor = node);
+                return Ok(());
+            }
             Prop::Overlay(crate::OverlayProp::DragPreview(mark)) => {
                 self.set_drag_preview_mark(key, mark);
                 return Ok(());
@@ -2699,6 +2710,7 @@ impl<M: TextEngine> Core<M> {
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
                     | OverlayProp::EscapeOnly(_)
+                    | OverlayProp::SizedAnchor(_)
                     | OverlayProp::DragPreview(_) => {
                         unreachable!()
                     }
@@ -2738,6 +2750,9 @@ impl<M: TextEngine> Core<M> {
                         && (root.slot == HeaderSlot::Header) != (slot == HeaderSlot::Header);
                     root.slot = slot;
                     let parent = node.parent;
+                    // Drawn in its screen or placed by the platform, in a
+                    // root view of its own.
+                    self.scales_changed();
                     if changes_boundary && !self.native_header() {
                         // A drawn header shares its screen's ancestors.
                         // A slot change can cross that boundary without layout.

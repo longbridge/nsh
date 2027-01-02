@@ -34,6 +34,7 @@ mod trackpad;
 mod typing;
 mod typing_cost;
 mod view_features;
+mod zoomed;
 
 use std::{sync::Arc, time::Duration};
 
