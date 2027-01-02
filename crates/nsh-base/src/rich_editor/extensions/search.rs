@@ -299,18 +299,37 @@ enum Part {
     Group(usize),
 }
 
-/// Try the first recurrence of the opening part. If the whole template
-/// repeats, e.g. `-$&-$&-$&`, only one copy needs expanding per match.
-fn repeating_parts(parts: &[Part]) -> (&[Part], usize) {
-    if let Some((first, rest)) = parts.split_first()
-        && let Some(i) = rest.iter().position(|part| part == first)
-    {
-        let n = i + 1;
-        if parts.len().is_multiple_of(n) && parts[n..] == parts[..parts.len() - n] {
-            return (&parts[..n], parts.len() / n);
+/// Parts to expand once per match, how often they repeat, and the parts
+/// left over: `$&-$&-$&` is `$&-` twice, then `$&`.
+#[derive(Clone, Copy)]
+struct Template<'a> {
+    parts: &'a [Part],
+    repeats: usize,
+    tail: &'a [Part],
+}
+
+impl<'a> Template<'a> {
+    /// Tries the first recurrence of the opening part.
+    fn new(parts: &'a [Part]) -> Self {
+        if let Some((first, rest)) = parts.split_first()
+            && let Some(i) = rest.iter().position(|part| part == first)
+        {
+            let n = i + 1;
+            let repeats = parts.len() / n;
+            if repeats > 1 && parts[n..] == parts[..parts.len() - n] {
+                return Self {
+                    parts: &parts[..n],
+                    repeats,
+                    tail: &parts[n * repeats..],
+                };
+            }
+        }
+        Self {
+            parts,
+            repeats: 1,
+            tail: &[],
         }
     }
-    (parts, 1)
 }
 
 /// As in `prosemirror-search`'s `parseReplacement`, a group number takes
@@ -978,7 +997,12 @@ impl ReplaceMatch {
         copy
     }
 
-    fn insert(&self, tr: &mut Transaction, parts: &[Part], repeats: usize) -> bool {
+    fn insert(&self, tr: &mut Transaction, template: Template) -> bool {
+        let Template {
+            parts,
+            repeats,
+            tail,
+        } = template;
         if let [Part::Text(text)] = parts {
             tr.insert_text(text, Some(self.from), Some(self.to));
             return true;
@@ -1001,20 +1025,27 @@ impl ReplaceMatch {
         let mut pieces = Pieces::new(tr.schema(), &marks);
         // Allow for the matched nodes and one text per template part.
         let copied = end.index(end.depth) - start.index(start.depth) + 1;
-        pieces.nodes.reserve(copied + parts.len() * repeats);
+        pieces
+            .nodes
+            .reserve(copied + parts.len() * repeats + tail.len());
         // A group is looked up once, however often the replacement names it.
         let mut copies = [None; 10];
-        for part in parts {
-            match part {
-                Part::Text(literal) => pieces.push(literal, &marks),
-                Part::Group(n) => {
-                    let copy = copies[*n]
-                        .get_or_insert_with(|| self.copy(*n, parent, start.parent_offset));
-                    pieces.push_copy(copy);
+        for (parts, repeats) in [(parts, repeats), (tail, 1)] {
+            for part in parts {
+                match part {
+                    Part::Text(literal) => pieces.push(literal, &marks),
+                    Part::Group(n) => {
+                        let copy = copies[*n]
+                            .get_or_insert_with(|| self.copy(*n, parent, start.parent_offset));
+                        pieces.push_copy(copy);
+                    }
                 }
             }
+            if repeats > 1 {
+                pieces.repeat(repeats);
+            }
         }
-        tr.insert_inline(&start, &end, pieces.finish(repeats));
+        tr.insert_inline(&start, &end, pieces.finish());
         true
     }
 }
@@ -1104,42 +1135,53 @@ impl<'a> Pieces<'a> {
         if let Some(node) = self.node.take() {
             self.nodes.push(node.clone());
         } else if !self.text.is_empty() {
-            let sorted = self.marks.is_sorted_by_key(|mark| mark.ty.rank());
-            self.reordered |= !sorted;
-            // A reference named again often makes the same text again.
-            let mut recent = self.nodes.iter().rev().skip(1).take(3);
-            let made = recent.find(|node| {
-                sorted && node.text() == Some(&self.text) && node.marks() == self.marks
-            });
-            let node = match made {
-                Some(node) => node.clone(),
-                None => self.schema.text(&self.text, self.marks.to_vec()),
-            };
+            let node = self.text_node(&self.text);
+            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
             self.nodes.push(node);
             self.text.clear();
         }
     }
 
-    fn finish(mut self, repeats: usize) -> Fragment {
-        if repeats > 1 && self.nodes.is_empty() {
-            // A single run stays one run, however many copies there are.
-            let text = self.node.and_then(Node::text).unwrap_or(&self.text);
-            let node = self.schema.text(&text.repeat(repeats), self.marks.to_vec());
-            self.nodes.push(node);
-            return Fragment::from_joined(self.nodes);
+    /// `text` with the marks of the stretch. A reference named again often
+    /// makes the same text again: it is shared.
+    fn text_node(&self, text: &str) -> Node {
+        let mut recent = self.nodes.iter().rev().skip(1).take(3);
+        recent
+            .find(|node| node.text() == Some(text) && node.marks() == self.marks)
+            .cloned()
+            .unwrap_or_else(|| self.schema.text(text, self.marks.to_vec()))
+    }
+
+    /// Repeats what was added so far. The last stretch stays open.
+    fn repeat(&mut self, repeats: usize) {
+        let open = self.node.and_then(Node::text).unwrap_or(&self.text);
+        let Some(first) = self.nodes.first() else {
+            self.text = open.repeat(repeats);
+            self.node = None;
+            return;
+        };
+        // Where two copies meet: one text if their marks are equal.
+        let count = self.nodes.len();
+        let joins = first.marks() == self.marks;
+        let seam = if joins {
+            self.text_node(&[open, first.text().unwrap_or_default()].concat())
+        } else if let Some(node) = self.node {
+            node.clone()
+        } else {
+            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
+            self.text_node(open)
+        };
+        self.nodes.reserve((count + 1) * (repeats - 1));
+        self.nodes.push(seam);
+        self.nodes.extend_from_within(usize::from(joins)..count);
+        let next = count..self.nodes.len();
+        for _ in 2..repeats {
+            self.nodes.extend_from_within(next.clone());
         }
+    }
+
+    fn finish(mut self) -> Fragment {
         self.end();
-        if repeats > 1 {
-            let count = self.nodes.len();
-            let join = self.nodes[0].same_markup(&self.nodes[count - 1]);
-            self.nodes.reserve(count * (repeats - 1));
-            for _ in 1..repeats {
-                self.nodes.extend_from_within(..count);
-            }
-            if join {
-                return Fragment::from(self.nodes);
-            }
-        }
         if self.reordered {
             Fragment::from(self.nodes)
         } else {
@@ -1211,8 +1253,7 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
             .then(|| adjacent_match(state, &search, (from, to), true, wrap))
             .flatten();
         let mut tr = state.tr();
-        let (parts, repeats) = repeating_parts(&parts);
-        if !found.insert(&mut tr, parts, repeats) {
+        if !found.insert(&mut tr, Template::new(&parts)) {
             return false;
         }
         let (anchor, head) = match after {
@@ -1278,10 +1319,10 @@ pub fn replace_all() -> BoxCommand {
         if let Some(dispatch) = dispatch {
             let mut tr = state.tr();
             let parts = search.query.replacement_parts(first.groups.len() + 1);
-            let (parts, repeats) = repeating_parts(&parts);
+            let template = Template::new(&parts);
             // From the end, so earlier positions stay valid.
             for m in matches.iter().rev() {
-                if !m.insert(&mut tr, parts, repeats) {
+                if !m.insert(&mut tr, template) {
                     return false;
                 }
             }
@@ -1753,6 +1794,40 @@ mod tests {
                 schema.text("b", vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn a_template_that_repeats_gives_what_its_parts_give_one_by_one() {
+        let mut s = state(&["ayzb"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let italic = s.schema().mark("italic", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 3, bold).unwrap();
+        tr.add_mark(3, 4, italic).unwrap();
+        s = s.apply(tr).unwrap();
+        for copy in ["$&", "-$&", "$&-", "$1", "$&$1", "$2$1", "$&$&$1", "-$1-$&"] {
+            for tail in ["", "$&", "-", "-$1", "$&$1", "$1"] {
+                for repeats in 1..5 {
+                    let replace = copy.repeat(repeats) + tail;
+                    let query = SearchQuery::new("(y)(z)").regexp(true).replace(&replace);
+                    let parts = query.replacement_parts(3);
+                    let m = &query.replacement_matches(s.doc(), 0, 6)[0];
+                    let result = |template| {
+                        let mut tr = s.tr();
+                        assert!(m.insert(&mut tr, template));
+                        tr.doc().clone()
+                    };
+                    let one_by_one = Template {
+                        parts: &parts,
+                        repeats: 1,
+                        tail: &[],
+                    };
+                    let doc = result(Template::new(&parts));
+                    assert_eq!(doc, result(one_by_one), "{replace}");
+                    doc.check().unwrap();
+                }
+            }
+        }
     }
 
     #[test]
