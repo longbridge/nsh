@@ -346,6 +346,13 @@ fn inline(block: &str) -> Cow<'_, str> {
         item
     } else if let Some(cell) = last_table_cell(lines, line) {
         cell
+    } else if !before.any(Marks::BACKSLASH)
+        // A formula with nothing in it is removed, and then a `<` or a `]` of
+        // the lines before may be last.
+        && !(before.any(Marks::LESS_THAN | Marks::BRACKET) && last.any(Marks::BACKSLASH))
+        && closes_each_line(block, line, cut)
+    {
+        cut
     } else if has_runs(block) {
         last_run(block)
     } else {
@@ -435,6 +442,137 @@ fn after_last(text: &str, mark: char) -> usize {
         false => text.rfind(mark),
     };
     at.map_or(0, |i| i + 1)
+}
+
+/// Whether each line of `block` before `cut`, in the line that starts at
+/// `last`, closes what it opens: what follows `cut` is then repaired alone,
+/// whichever lines are a run with it. There is no backslash before `cut`.
+fn closes_each_line(block: &str, last: usize, cut: usize) -> bool {
+    let bytes = &block.as_bytes()[..cut];
+    // A mark next to the last `|` reads the `|` only when that ends no cell,
+    // and so does a tag.
+    if cut > last
+        && (bytes[last..].contains(&b'<')
+            || matches!(
+                block.as_bytes().get(cut),
+                Some(b'*' | b'_' | b'~' | b'$' | b'`')
+            ))
+    {
+        return false;
+    }
+    const IS_READ: [bool; 256] = {
+        let mut read = [false; 256];
+        let marks = b"\n`[]*_~$";
+        let mut i = 0;
+        while i < marks.len() {
+            read[marks[i] as usize] = true;
+            i += 1;
+        }
+        read
+    };
+    // The markers of the line that are open, a bit for each.
+    let mut open = 0u8;
+    let mut brackets = 0usize;
+    let mut i = 0;
+    while let Some(text) = bytes[i..].iter().position(|&b| IS_READ[usize::from(b)]) {
+        i += text;
+        let b = bytes[i];
+        match b {
+            b'\n' if open != 0 || brackets != 0 => return false,
+            b'`' => {
+                let len = run(bytes, i, b'`');
+                i += len;
+                loop {
+                    match bytes.get(i) {
+                        None | Some(b'\n') => return false,
+                        Some(b'`') => {
+                            let closer = run(bytes, i, b'`');
+                            i += closer;
+                            if closer == len {
+                                break;
+                            }
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+                continue;
+            }
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => {
+                brackets -= 1;
+                // Only as far as the next parenthesis: many links in a line
+                // are read once.
+                if bytes.get(i + 1) == Some(&b'(') {
+                    let end = bytes[i + 2..]
+                        .iter()
+                        .find(|b| matches!(b, b'(' | b')' | b'\n'));
+                    if end != Some(&b')') {
+                        return false;
+                    }
+                }
+            }
+            b'*' | b'_' | b'~' | b'$' => {
+                let len = run(bytes, i, b);
+                let (can_open, can_close) = sides(block, i, len);
+                let tokens = match (b, len) {
+                    (b'*', 1) => 1,
+                    (b'*', 2) => 2,
+                    (b'*', 3) => 3,
+                    (b'_', 1) => 4,
+                    (b'_', 2) => 8,
+                    (b'_', 3) => 12,
+                    (b'~', 2) => 16,
+                    (b'$', 1) => 32,
+                    (b'$', 2) => 64,
+                    _ => 0,
+                };
+                let closed = match can_close {
+                    true => open & tokens,
+                    false => 0,
+                };
+                let opened = match can_open {
+                    true => tokens & !closed,
+                    false => 0,
+                };
+                // One that is open twice, or one that ends the line and does
+                // nothing, which goes with a last line of markers alone.
+                if opened & open != 0 || (closed | opened == 0 && ends_line(&block[i + len..cut])) {
+                    return false;
+                }
+                open = open & !closed | opened;
+                i += len;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    open == 0 && brackets == 0
+}
+
+/// Whether `rest` has nothing more in its line.
+fn ends_line(rest: &str) -> bool {
+    let end = rest.chars().find(|&c| c == '\n' || !c.is_whitespace());
+    matches!(end, None | Some('\n'))
+}
+
+/// Whether the run of `len` markers at `at` in `text` can open and can close.
+#[inline]
+fn sides(text: &str, at: usize, len: usize) -> (bool, bool) {
+    let b = text.as_bytes()[at];
+    let prev = text[..at].chars().next_back();
+    let next = text[at + len..].chars().next();
+    // A lone `*` inside a word (`a*b`, `2*3`) is as often text as
+    // emphasis: left for the rest to decide, never closed.
+    let in_word =
+        b == b'*' && len == 1 && prev.is_some_and(word_char) && next.is_some_and(word_char);
+    let can_open = next.is_some_and(|c| !c.is_whitespace())
+        && !in_word
+        && (b != b'_' || !prev.is_some_and(char::is_alphanumeric))
+        && (b != b'$' || !next.is_some_and(|c| c.is_ascii_digit()));
+    let can_close = prev.is_some_and(|c| !c.is_whitespace())
+        && (b != b'_' || !next.is_some_and(char::is_alphanumeric));
+    (can_open, can_close)
 }
 
 /// Whether a line of `block` may start a run of its own ([`last_run`]), by
@@ -1124,18 +1262,7 @@ fn close(orig: &str, mut code: Code) -> Option<String> {
             continue;
         }
         let len = run(bytes, i, b).min(scan_end - i);
-        let prev = text[..i].chars().next_back();
-        let next = text[i + len..].chars().next();
-        // A lone `*` inside a word (`a*b`, `2*3`) is as often text as
-        // emphasis: left for the rest to decide, never closed.
-        let in_word =
-            b == b'*' && len == 1 && prev.is_some_and(word_char) && next.is_some_and(word_char);
-        let can_open = next.is_some_and(|c| !c.is_whitespace())
-            && !in_word
-            && (b != b'_' || !prev.is_some_and(char::is_alphanumeric))
-            && (b != b'$' || !next.is_some_and(|c| c.is_ascii_digit()));
-        let can_close = prev.is_some_and(|c| !c.is_whitespace())
-            && (b != b'_' || !next.is_some_and(char::is_alphanumeric));
+        let (can_open, can_close) = sides(text, i, len);
         let tokens: &[&'static str] = match (b, len) {
             (b'*', 1) => &["*"],
             (b'*', 2) => &["**"],
@@ -1363,6 +1490,58 @@ mod tests {
         // Lines of a formula, whatever they look like.
         check("\\[\na\n- b^*c\n\\] is **d", "\\[\na\n- b^*c\n\\] is **d**");
         check("\\[\na\n\\] is _b\n- c", "\\[\na\n\\] is _b\n- c");
+    }
+
+    /// Lines above the last one that close their own marks leave it to be
+    /// repaired alone; one that leaves a mark open does not.
+    #[test]
+    fn lines_that_close_their_own_marks() {
+        check("- Use `a_b` here\n*em", "- Use `a_b` here\n*em*");
+        check("2. Second `cmd` step\n**bo", "2. Second `cmd` step\n**bo**");
+        check(
+            "> with **bold** in it\nA line\n| x | **y",
+            "> with **bold** in it\nA line\n| x | **y**",
+        );
+        check(
+            "## Head\nIt is $x^2$ here\n   and [a](b_c)\na `co",
+            "## Head\nIt is $x^2$ here\n   and [a](b_c)\na `co`",
+        );
+        // Open above the last line.
+        check("An **open\nline `a` b", "An **open\nline `a` b**");
+        check("A `code\nspan` and **b", "A `code\nspan` and **b**");
+        check("A [link\ntext](http://a", "A link\ntext");
+        check("**a** and **b\nc**", "**a** and **b\nc**");
+        // The last line has nothing but a mark, or an empty formula.
+        check("a **b** c\n**", "a **b** c");
+        check("a **\n**", "a");
+        check("a **\u{3000}\n**", "a");
+        check("**a** <\n\\[", "**a**");
+        check("See [b]\n\\(", "See b");
+        // Open before the last `|` of a line, or going on over it.
+        check("`a` **x | y", "`a` **x | y**");
+        check("`a` [x | y", "`a` x | y");
+        check("**a** x |**", "**a** x |**");
+        check("**a** <a x=\"| b", "**a**");
+        // A destination without an end, one that has parentheses, and a
+        // mark open twice.
+        check("[a](b\n**x", "a");
+        check("[a](b(c)\n**x", "a");
+        check("[a](b(c))\n**x", "[a](b(c))\n**x**");
+        check("**a **b** c\n*d", "**a **b** c\n*d***");
+        // Each line is counted alone, and a backslash is not read at all.
+        check("- **a\n- b**c\n*d", "- **a\n- b**c\n*d***");
+        check("- a `b\n- c` d\n**e", "- a `b\n- c` d\n**e`");
+        check("*a\\* b\n_c", "*a\\* b\n_c_*");
+    }
+
+    /// The links of a line above are read once: each looked for the line's
+    /// end, which took time by the square of their number.
+    #[test]
+    fn many_links_above_the_last_line() {
+        let links = "[a](b) ".repeat(40_000);
+        let started = std::time::Instant::now();
+        check(&format!("{links}\n**x"), &format!("{links}\n**x**"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
