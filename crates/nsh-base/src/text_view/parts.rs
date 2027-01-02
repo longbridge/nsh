@@ -257,8 +257,8 @@ impl TextViewParts {
         style
     }
 
-    /// Whether `part` has styles.
-    pub(crate) fn has(&self, part: TextViewPart) -> bool {
+    /// Whether the app refines this part.
+    pub(super) fn has(&self, part: TextViewPart) -> bool {
         self.0.iter().any(|(p, _)| *p == part)
     }
 
