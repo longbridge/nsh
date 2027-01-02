@@ -1453,13 +1453,15 @@ impl RootView {
         let Some(mounter) = slot.as_mut() else {
             return;
         };
-        let wait = !late.swap(true, Ordering::Relaxed);
-        let (done, answered) = std::sync::mpsc::sync_channel(1);
-        control.flush(move |_| {
-            late.store(false, Ordering::Relaxed);
-            let _ = done.send(());
-        });
-        let answered = wait && answered.recv_timeout(ENGINE_WAIT).is_ok();
+        // The answer still to come ends being late.
+        let answered = !late.swap(true, Ordering::Relaxed) && {
+            let (done, answer) = std::sync::mpsc::sync_channel(1);
+            control.flush(move |_| {
+                late.store(false, Ordering::Relaxed);
+                let _ = done.send(());
+            });
+            answer.recv_timeout(ENGINE_WAIT).is_ok()
+        };
         while let Some(batch) = outbox.next_batch() {
             mounter.apply(batch);
         }
