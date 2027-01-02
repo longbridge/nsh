@@ -114,7 +114,7 @@ scroll().horizontal().scrollbar(false).child(
 | `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | 鼠标滚轮带惯性：每一格立即移动，再缓缓停下；连续快滚时每格走得更远，停手后再滑行一小段，反向拨动立即停住。代替 `smoothWheel` 的滑动，生效平台相同（系统开启减弱动态效果时不生效）。触控板不受影响。 |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 保持平台默认（macOS 10，Windows 16，Linux 随视图大小）。Chrome 和 Safari 在 macOS 上每行 40 点。桌面平台生效。 |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | 显示滚动条。 |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。在 macOS、Windows 和 Linux 上，获得键盘焦点的视图会滚动到留白之外。 |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。在 macOS、Windows、Linux 和 Web 上，获得键盘焦点的视图会滚动到留白之外。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘，让内容在这段距离内渐隐（`start`：上或左，`end`：下或右）；滚动指示条不受影响。 |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | 初始位置。 |
@@ -714,7 +714,7 @@ view().on_press(move || scroller.scroll_to(point(px(0.0), px(0.0)), true))
 
 ### 把视图滚到可见处
 
-每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"nearest"` 的视口是滚动视图除去 `contentInset` 后剩下的部分，视图不会停在悬浮于那里的栏后面（Web 除外）。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
+每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"nearest"` 的视口是滚动视图除去 `contentInset` 后剩下的部分，视图不会停在悬浮于那里的栏后面。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
 
 ```tsx tabs
 let row!: ViewRef;

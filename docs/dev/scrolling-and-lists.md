@@ -27,10 +27,10 @@
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
 - **Offsets** count from the start of the content (UIKit's `contentOffset`), in what a platform reports and in what it
-  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops and Android
-  keep positions that count from the start of that room, and convert as they report and as they take a command
-  (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`). An Android host's `NshScrollHandle` keeps the position of
-  the view it wraps, 0 at the start.
+  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops, Android
+  and the web keep positions that count from the start of that room, and convert as they report and as they take a
+  command (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`, `nsh.js`'s `offsetX` / `offsetY`). An Android
+  host's `NshScrollHandle` keeps the position of the view it wraps, 0 at the start.
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
@@ -300,7 +300,7 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
   (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
   longer than the whole viewport stays when any of it shows; a mirrored list counts the view from its right, as its
-  offset does); not on the web, whose host keeps no room for it. `start` / `end` are
+  offset does). `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.

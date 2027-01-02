@@ -2241,18 +2241,38 @@ fn KeyRange() -> impl IntoElement {
         .child(text(move || format!("Chosen {}", chosen.get())))
 }
 
+fn selected_cells(app: &Headless) -> Vec<String> {
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .unwrap();
+    let mut cells: Vec<_> = grid
+        .children
+        .into_iter()
+        .flat_map(|row| row.children)
+        .filter(|cell| cell.role == Some(AccessibilityRole::Cell) && cell.selected)
+        .map(|cell| cell.name)
+        .collect();
+    cells.sort_unstable();
+    cells
+}
+
 #[test]
 fn shift_and_the_arrows_grow_and_shrink_a_range_in_display_order() {
     let mut app = start::<KeyRange>();
     app.press("text:b0").unwrap();
     app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    assert_eq!(selected_cells(&app), ["b0"]);
     app.press_key("shift+down").unwrap();
     app.wait_for("Chosen range 0,1 to 1,1").unwrap();
+    assert_eq!(selected_cells(&app), ["b0", "b1"]);
     // Right of `b` is `c`, then `a`, fixed to the right.
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,2").unwrap();
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,0").unwrap();
+    assert_eq!(selected_cells(&app), ["a0", "a1", "b0", "b1", "c0", "c1"]);
     // The last column: the end stays.
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,0").unwrap();
@@ -2262,8 +2282,10 @@ fn shift_and_the_arrows_grow_and_shrink_a_range_in_display_order() {
     app.press_key("shift+up").unwrap();
     app.press_key("shift+left").unwrap();
     app.wait_for("Chosen range 0,1 to 0,2").unwrap();
+    assert_eq!(selected_cells(&app), ["b0", "c0"]);
     app.press_key("shift+left").unwrap();
     app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    assert_eq!(selected_cells(&app), ["b0"]);
     // Shift+End and Shift+Home move the end along the row.
     app.press_key("shift+end").unwrap();
     app.wait_for("Chosen range 0,1 to 0,0").unwrap();
@@ -5455,6 +5477,22 @@ fn RangeAutoScrollTable() -> impl IntoElement {
                 }),
         )
         .child(text(move || format!("ScrollY {:.2}", offset.get().0)))
+}
+
+#[test]
+fn recycled_cells_report_the_selection_of_their_current_rows() {
+    let mut app = start::<RangeAutoScrollTable>();
+    app.press("text:r0").unwrap();
+    app.press_key("shift+down").unwrap();
+    assert_eq!(selected_cells(&app), ["r0", "r1"]);
+    app.scroll("role:grid", px(1200.0)).unwrap();
+    assert!(!app.shows("r0"));
+    assert!(selected_cells(&app).is_empty());
+    app.press_key("f8").unwrap();
+    app.wait_for("r0").unwrap();
+    assert_eq!(selected_cells(&app), ["r0", "r1"]);
+    app.press_key("escape").unwrap();
+    assert!(selected_cells(&app).is_empty());
 }
 
 #[test]
