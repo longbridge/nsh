@@ -392,7 +392,7 @@ const SHIFTED: &[(char, char)] = &[
 ];
 
 /// Named keys, by their names (lower case).
-const NAMED: &[(&str, Key)] = &[
+pub(crate) const NAMED: &[(&str, Key)] = &[
     ("enter", Key::Enter),
     ("return", Key::Enter),
     ("escape", Key::Escape),

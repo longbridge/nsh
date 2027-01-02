@@ -279,6 +279,33 @@ fn each_platform_keeps_its_conventions() {
     assert_eq!(name_of(&linux, "ctrl+y", Os::Linux, &editor), None);
 }
 
+/// The defaults packed while compiling are the bindings `load_json` reads
+/// from the same file: keystrokes, contexts and actions.
+#[test]
+fn packed_defaults_are_what_the_json_says() {
+    for (os, file, json) in TABLES {
+        let defaults = ActionKeymap::defaults(os, false);
+        let mut loaded = ActionKeymap::empty(apple_keys(os, false));
+        loaded.load_json(json).unwrap();
+        // Sorted: `load_json` takes a section's keys in the order of the file
+        // only in builds with serde_json's `preserve_order`.
+        let sorted = |keymap: &ActionKeymap| {
+            let mut out: Vec<String> = keymap
+                .bindings
+                .iter()
+                .map(|b| format!("{:?} {} {:?}", b.context, b.keystroke, b.action))
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(sorted(&defaults), sorted(&loaded), "{file}");
+        for binding in &defaults.bindings {
+            let action = binding.action.as_ref().unwrap();
+            assert_eq!(Action::new(action.name()).as_ref(), Ok(action), "{file}");
+        }
+    }
+}
+
 /// iOS takes macOS's table, Android Linux's, a browser the table of the
 /// platform it runs on.
 #[test]

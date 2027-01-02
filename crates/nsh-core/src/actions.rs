@@ -13,9 +13,9 @@
 //! after every context.
 //!
 //! The keymap starts with the platform's defaults ([`ActionKeymap::defaults`],
-//! one JSON table per platform), then the app's own tables load over them
-//! ([`ActionKeymap::load_json`]): the same keystroke in the same context
-//! rebinds it, and `null` unbinds it.
+//! one JSON table per platform, read while compiling), then the app's own
+//! tables load over them ([`ActionKeymap::load_json`]): the same keystroke in
+//! the same context rebinds it, and `null` unbinds it.
 //!
 //! ```json
 //! [
@@ -28,20 +28,20 @@
 //! ]
 //! ```
 
-use std::fmt;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use crate::{
-    keymap::{Keystroke, apple_keys},
+    keymap::{self, Key, Keystroke, Modifiers, apple_keys},
     platform::Os,
 };
 
 /// A named command, `namespace::Name`, with optional JSON arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
-    name: String,
+    name: Cow<'static, str>,
     args: Option<Value>,
 }
 
@@ -52,7 +52,7 @@ impl Action {
     pub fn new(name: &str) -> Result<Action, ActionError> {
         check_name(name)?;
         Ok(Action {
-            name: name.to_owned(),
+            name: Cow::Owned(name.to_owned()),
             args: None,
         })
     }
@@ -379,7 +379,8 @@ impl Parser<'_> {
 #[derive(Debug, Clone)]
 struct Binding {
     keystroke: Keystroke,
-    context: Option<ContextPredicate>,
+    /// Shared by the bindings of a section.
+    context: Option<Arc<ContextPredicate>>,
     /// `None`: unbound (`null`).
     action: Option<Action>,
 }
@@ -410,10 +411,31 @@ impl ActionKeymap {
     pub fn defaults(os: Os, apple_keyboard: bool) -> ActionKeymap {
         let apple = apple_keys(os, apple_keyboard);
         let mut keymap = ActionKeymap::empty(apple);
+        keymap.load_packed(default_table(os, apple));
         keymap
-            .load_json(default_table(os, apple))
-            .expect("the default keymaps are valid");
-        keymap
+    }
+
+    /// Loads a default table, [`pack`]ed.
+    fn load_packed(&mut self, table: &'static str) {
+        let mut context = None;
+        for line in table.lines() {
+            if let Some(names) = line.strip_prefix(' ') {
+                let named = |name: &str| ContextPredicate::Name(name.to_owned());
+                let both = |a, b| ContextPredicate::And(Box::new(a), Box::new(b));
+                let names = names.split(" && ").filter(|name| !name.is_empty());
+                context = names.map(named).reduce(both).map(Arc::new);
+                continue;
+            }
+            let (keys, name) = line.split_at(2);
+            self.bindings.push(Binding {
+                keystroke: unpack_keystroke(keys.as_bytes()),
+                context: context.clone(),
+                action: Some(Action {
+                    name: Cow::Borrowed(name),
+                    args: None,
+                }),
+            });
+        }
     }
 
     /// Loads a JSON table over the keymap: an array of sections, each
@@ -434,7 +456,7 @@ impl ActionKeymap {
             })?;
             let context = match section.get("context") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(text)) => Some(ContextPredicate::parse(text)?),
+                Some(Value::String(text)) => Some(Arc::new(ContextPredicate::parse(text)?)),
                 Some(_) => {
                     return Err(ActionError(
                         "a section's \"context\" must be a string".into(),
@@ -481,7 +503,10 @@ impl ActionKeymap {
         context: Option<&str>,
     ) -> Result<(), ActionError> {
         let keystroke = self.keystroke(keys)?;
-        let context = context.map(ContextPredicate::parse).transpose()?;
+        let context = context
+            .map(ContextPredicate::parse)
+            .transpose()?
+            .map(Arc::new);
         self.bindings.push(Binding {
             keystroke,
             context,
@@ -550,14 +575,181 @@ impl ActionKeymap {
     }
 }
 
-/// The default table's JSON for `os`.
+/// Writes the default table `json` to `out`, as far as it has room, as the
+/// text [`ActionKeymap::load_packed`] reads; returns its length. A line that
+/// starts with a space opens a section (then its context: names joined by
+/// `&&`, or nothing), every other line is a binding: [`pack_keystroke`]'s two
+/// bytes and the action's name.
+///
+/// This runs while compiling. Reading the JSON at run time cost a page about
+/// 1 ms at its first `keymap.bind`, half of it for compiling the JSON, context
+/// and keystroke parsers, as a browser does when a function first runs.
+///
+/// It knows only what the default tables need: bindings to a name, each
+/// modifier under its first name, `"context"` before `"bindings"`. A test
+/// holds the result to what [`ActionKeymap::load_json`] reads.
+const fn pack(json: &str, out: &mut [u8]) -> usize {
+    let json = json.as_bytes();
+    let (mut len, mut at) = (0, 0);
+    let mut context: &[u8] = b"";
+    while let Some((string, after)) = next_string(json, at) {
+        at = after;
+        if matches!(string, b"bindings") {
+            len = put(out, len, b" ");
+            len = put(out, len, context);
+            context = b"";
+        } else {
+            let Some((value, after)) = next_string(json, at) else {
+                panic!("a string without its value");
+            };
+            at = after;
+            if matches!(string, b"context") {
+                context = value;
+                continue;
+            }
+            len = put(out, len, &pack_keystroke(string));
+            len = put(out, len, value);
+        }
+        len = put(out, len, b"\n");
+    }
+    len
+}
+
+/// Writes `bytes` to `out` at `at`, as far as it has room; returns their end.
+const fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        if at + i < out.len() {
+            out[at + i] = bytes[i];
+        }
+        i += 1;
+    }
+    at + bytes.len()
+}
+
+/// The bytes `from..to` of `bytes`.
+const fn slice(bytes: &[u8], from: usize, to: usize) -> &[u8] {
+    bytes.split_at(to).0.split_at(from).1
+}
+
+/// The next string of `json` from `at` on, as written, and where it ends.
+const fn next_string(json: &[u8], mut at: usize) -> Option<(&[u8], usize)> {
+    while at < json.len() && json[at] != b'"' {
+        assert!(
+            matches!(json[at], b'[' | b']' | b'{' | b'}' | b':' | b',')
+                || json[at].is_ascii_whitespace(),
+            "a default table has only strings"
+        );
+        at += 1;
+    }
+    let start = at + 1;
+    at = start;
+    while at < json.len() {
+        match json[at] {
+            b'"' => return Some((slice(json, start, at), at + 1)),
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+// The bits of a packed keystroke's first byte: the modifiers held, and what
+// the second byte is if not the key's character. Both bytes are printable.
+const CTRL: u8 = 1;
+const ALT: u8 = 2;
+const SHIFT: u8 = 4;
+const CMD: u8 = 8;
+/// A key's place in [`keymap::NAMED`], counted from a space.
+const NAMED: u8 = 16;
+/// A function key's number, counted from a space.
+const FUNCTION: u8 = 32;
+/// Always set: no binding starts with a space.
+const BINDING: u8 = 64;
+
+/// A keystroke of a default table as two bytes.
+const fn pack_keystroke(text: &[u8]) -> [u8; 2] {
+    let mut held = BINDING;
+    let (mut start, mut at) = (0, 0);
+    while at < text.len() {
+        if text[at] == b'+' {
+            held |= match slice(text, start, at) {
+                b"ctrl" => CTRL,
+                b"alt" => ALT,
+                b"shift" => SHIFT,
+                b"cmd" => CMD,
+                _ => panic!("not a modifier of a default table"),
+            };
+            start = at + 1;
+        }
+        at += 1;
+    }
+    let key = slice(text, start, text.len());
+    let mut i = 0;
+    while i < keymap::NAMED.len() {
+        let name = keymap::NAMED[i].0.as_bytes();
+        let mut same = 0;
+        while same < name.len() && same < key.len() && name[same] == key[same] {
+            same += 1;
+        }
+        if same == name.len() && same == key.len() {
+            return [held | NAMED, b' ' + i as u8];
+        }
+        i += 1;
+    }
+    match key {
+        // A backslash, as JSON escapes it.
+        b"\\\\" => [held, b'\\'],
+        &[c] => [held, c],
+        &[b'f', n] => [held | FUNCTION, b' ' + (n - b'0')],
+        &[b'f', ten, n] => [held | FUNCTION, b' ' + (ten - b'0') * 10 + (n - b'0')],
+        _ => panic!("not a key of a default table"),
+    }
+}
+
+/// The keystroke [`pack_keystroke`] made `bytes` of.
+fn unpack_keystroke(bytes: &[u8]) -> Keystroke {
+    let (held, key) = (bytes[0], bytes[1]);
+    Keystroke {
+        modifiers: Modifiers {
+            ctrl: held & CTRL != 0,
+            alt: held & ALT != 0,
+            shift: held & SHIFT != 0,
+            cmd: held & CMD != 0,
+            ..Modifiers::default()
+        },
+        key: match held & (NAMED | FUNCTION) {
+            NAMED => keymap::NAMED[usize::from(key - b' ')].1,
+            FUNCTION => Key::F(key - b' '),
+            _ => Key::Char(char::from(key)),
+        },
+    }
+}
+
+/// The default table in a JSON file, [`pack`]ed.
+macro_rules! packed {
+    ($file:literal) => {{
+        const JSON: &str = include_str!($file);
+        const BYTES: [u8; pack(JSON, &mut [])] = {
+            let mut bytes = [0; _];
+            pack(JSON, &mut bytes);
+            bytes
+        };
+        const TEXT: &str = match std::str::from_utf8(&BYTES) {
+            Ok(text) => text,
+            Err(_) => panic!("the JSON is UTF-8"),
+        };
+        TEXT
+    }};
+}
+
+/// The default table for `os`, [`pack`]ed; `apple`: whether it follows
+/// Apple's conventions ([`apple_keys`]), which decides in a browser.
 fn default_table(os: Os, apple: bool) -> &'static str {
     match os {
-        Os::MacOs | Os::Ios => include_str!("actions/default-macos.json"),
-        Os::Windows => include_str!("actions/default-windows.json"),
-        Os::Linux | Os::Android => include_str!("actions/default-linux.json"),
-        Os::Web if apple => include_str!("actions/default-macos.json"),
-        Os::Web => include_str!("actions/default-windows.json"),
+        Os::Linux | Os::Android => packed!("actions/default-linux.json"),
+        _ if apple => packed!("actions/default-macos.json"),
+        _ => packed!("actions/default-windows.json"),
     }
 }
 

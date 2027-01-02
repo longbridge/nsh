@@ -364,7 +364,8 @@ or when the app imports one of its own Rust UI sets; split into a side module wh
 name; and left out otherwise.
 
 Named actions (`nsh_core::actions`: the action keymap, its JSON and context parsers and the default tables of macOS and
-Windows) sit behind `nsh_feature_keymap`. `browser/keymap.js` keeps the `onAction` handlers and asks Rust for the rest
+Windows) sit behind `nsh_feature_keymap`. The tables are JSON files that `actions::pack` turns into a shorter text while compiling:
+a browser compiles a function when it first runs, so parsing them made an app's first `keymap.bind` to an action slow. `browser/keymap.js` keeps the `onAction` handlers and asks Rust for the rest
 through operations 452 to 456. The gate is linked when the code reads more of `keymap` than `bind` and `label`
 (`web::uses_actions`, from `NativeUse::members`), takes `nsh` whole or uses a computed `import(name)`, so an app with
 only `keymap.bind("mod+k", handler)` does not carry the tables. `keymap.bind("mod+k", "app::Search")` alone does not
