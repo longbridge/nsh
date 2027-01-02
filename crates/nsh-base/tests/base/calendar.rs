@@ -434,6 +434,43 @@ fn a_press_picks_a_day_and_the_header_turns_the_month() {
 }
 
 #[test]
+fn todays_mark_follows_the_day_and_leaves_the_view_and_the_keyboard() {
+    let day = |n: u64| Duration::from_secs(n * 24 * 60 * 60);
+    let stops = |app: &App| app.seen.lock().unwrap().focusable_days();
+    let mut app = start(props());
+    see(&mut app, "10-28@");
+    assert_eq!(stops(&app), ["10-28@"]);
+    app.fast_forward(day(1)).unwrap();
+    see(&mut app, "10-29@");
+    see(&mut app, "10-28");
+    assert_eq!(stops(&app), ["10-29@"]);
+
+    // The keyboard stays on its day: Previous, the toggles and Next, then
+    // the days, and a day back.
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-29@^");
+    app.press_key("left").unwrap();
+    see(&mut app, "10-28^");
+    app.fast_forward(day(1)).unwrap();
+    see(&mut app, "10-30@");
+    see(&mut app, "10-28^");
+    assert_eq!(stops(&app), ["10-28"]);
+
+    // A sleep into November holds the timers, and the month stays too.
+    let slept = SystemTime::UNIX_EPOCH + Duration::from_millis(app.clock().unix_ms() as u64);
+    app.set_system_time(slept + day(3)).unwrap();
+    app.set_environment("wake", |env| env.wake_count += 1)
+        .unwrap();
+    see(&mut app, "10-30");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-28^");
+    app.press("label:Next month").unwrap();
+    see(&mut app, "11-2@");
+}
+
+#[test]
 fn a_value_the_app_sets_shows_its_month() {
     let mut app = start(HarnessProps {
         value: d(2027, 3, 9).into(),
