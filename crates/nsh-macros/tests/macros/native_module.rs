@@ -798,3 +798,79 @@ fn parts_are_named_after_the_types_registered() {
     assert_eq!(registered(set).sets[0].exports[0].name, "Tag");
     registers_as_written(case!(names, "macros-test/names"));
 }
+
+mod library {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    set!(
+        "macros-test/library",
+        fn native(registry: &mut Registry) {
+            registry
+                .native_values(&["First"])
+                .register::<Badge>()
+                .setup(|| {})
+                .register::<Chip>();
+        }
+    );
+}
+
+mod components_only {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    set!(
+        "macros-test/components-only",
+        fn native(registry: &mut Registry) {
+            registry.register::<Badge>().register::<Chip>();
+        }
+    );
+}
+
+/// The set of a crate as a Rust app's release runner makes it: the code
+/// nsh-cli writes (`rust_app/workspace.rs` `app_part_fns`).
+fn without_components(split: Option<Split>, whole: fn() -> Registry) -> Registry {
+    let Some((specifier, parts)) = split else {
+        return whole();
+    };
+    let mut set = Registry::ui_set(specifier);
+    if let Some(("__set", register)) = parts.first() {
+        register(&mut set);
+    }
+    set
+}
+
+#[test]
+fn a_rust_app_s_release_runner_registers_all_but_the_components() {
+    registers_as_written(case!(library, "macros-test/library"));
+    registers_as_written(case!(components_only, "macros-test/components-only"));
+
+    // All the function does besides them, in order.
+    let set = without_components(library::__nsh_native_module_split(), library::registry);
+    let mut written = Registry::ui_set("macros-test/library");
+    written.native_values(&["First"]).setup(|| {});
+    assert_eq!(set.native_value_names(), ["First"]);
+    assert_eq!(set.defining_crate(), library::registry().defining_crate());
+    assert_eq!(registered(set), registered(written));
+
+    // Nothing besides them: nothing.
+    let set = without_components(
+        components_only::__nsh_native_module_split(),
+        components_only::registry,
+    );
+    let empty = Registry::ui_set("macros-test/components-only");
+    assert_ne!(
+        registered(components_only::registry()),
+        registered(empty.clone())
+    );
+    assert_eq!(registered(set), registered(empty));
+
+    // A function that is not split: the whole set.
+    let set = without_components(
+        early_return::__nsh_native_module_split(),
+        early_return::registry,
+    );
+    assert_eq!(registered(set), registered(early_return::registry()));
+}

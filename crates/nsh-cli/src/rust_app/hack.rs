@@ -79,6 +79,14 @@ pub(super) fn tree_has_feature(text: &str, package: &str, feature: &str) -> bool
     })
 }
 
+/// Whether the runner `cargo tree` printed ([`tree_has_feature`]) runs TSX,
+/// on QuickJS or nshs.
+pub(super) fn runs_tsx(tree: &str) -> bool {
+    ["js-core", "nshs"]
+        .iter()
+        .any(|engine| tree_has_feature(tree, "nsh-engine", engine))
+}
+
 /// The `[target.'<triple>'.dependencies]` and `build-dependencies` of the
 /// hack, from `cargo metadata`: every package the workspace member
 /// `describe` depends on, normally or to build (`hack` itself left out),

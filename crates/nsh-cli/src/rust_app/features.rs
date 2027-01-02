@@ -271,34 +271,11 @@ pub(crate) fn may_make_web_view(app: &RustApp) -> bool {
 /// and `Video` are common in other names (`Win32_SoundDevice`, an icon
 /// set's `Icon::Video`).
 pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUse {
-    fn read(dir: &Path, found: &mut crate::native_features::RustCodeUse) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = e.file_name();
-            if path.is_dir() {
-                if name != "target" && !name.to_string_lossy().starts_with('.') {
-                    read(&path, found);
-                }
-            } else if path.extension().is_some_and(|x| x == "rs")
-                && let Ok(s) = std::fs::read_to_string(&path)
-            {
-                found.web_view |= s.contains("WebView") || s.contains("web_view");
-                for (before, name, after) in names(&s) {
-                    found.shader |= makes_shader(name);
-                    let sound = name == "load_sound";
-                    found.sound |= sound;
-                    found.media |= sound
-                        || name == "audio_player"
-                        || name == "video"
-                            && (before.ends_with("::") || after.trim_start().starts_with('('));
-                    found.prompt_for_update |= name == "prompt_for_update";
-                }
-            }
-        }
-    }
+    code_use(&code_names::app_sources(app))
+}
+
+/// [`rust_code_use`] of the files `sources`.
+pub(super) fn code_use(sources: &[String]) -> crate::native_features::RustCodeUse {
     /// The names `code` spells, each with the code before and after it.
     fn names(code: &str) -> impl Iterator<Item = (&str, &str, &str)> {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -313,8 +290,18 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
         })
     }
     let mut found = crate::native_features::RustCodeUse::default();
-    for dir in &app.watched {
-        read(dir, &mut found);
+    for s in sources {
+        found.web_view |= s.contains("WebView") || s.contains("web_view");
+        for (before, name, after) in names(s) {
+            found.shader |= makes_shader(name);
+            let sound = name == "load_sound";
+            found.sound |= sound;
+            found.media |= sound
+                || name == "audio_player"
+                || name == "video"
+                    && (before.ends_with("::") || after.trim_start().starts_with('('));
+            found.prompt_for_update |= name == "prompt_for_update";
+        }
     }
     found
 }

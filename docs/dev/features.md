@@ -153,3 +153,12 @@ A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_
 component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's
 code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the
 core asks in the system's alert, as it always does on iOS and Android.
+
+The sets of its crates (`app_sets`), its nshms' among them, are whole in `nsh run`, except on iOS, where it builds the
+package's runner. A package leaves out the components they register: the app's code makes each by type, and with no TSX
+nothing looks one up by name. With the generated feature `app-parts`, `app_part_fns` registers, of each set
+`#[native_module]` splits, only the first part of `__nsh_native_module_split()`, `__set` (the files, modules, setups and
+tokens). The list is a constant, so fat LTO drops the other parts with the components only they name. A set stays whole
+when it is not split, or when its function may read what it registered (`only_registers`: it names its registry other
+than in chains of the methods that register). So does every set of a runner that `cargo tree` says runs TSX
+(`nsh-engine` with `js-core` or `nshs`, `app_parts_args`).

@@ -635,7 +635,11 @@ impl RustApp {
             crate::runtime::other_triple(platform, triple)
         );
         let package = self.bin(dir);
-        let features = self.rust_runner_args(platform, release);
+        let mut features = self.rust_runner_args(platform, release);
+        if release {
+            let parts = self.app_parts_args(dir, &features, triple.or(platform.triple()));
+            features.extend(parts.iter().map(|arg| (*arg).to_owned()));
+        }
         let build = |features: &[String]| {
             let args: Vec<&str> = features.iter().map(String::as_str).collect();
             let built = self.build_profiled(
@@ -683,7 +687,9 @@ impl RustApp {
     /// The features [`Self::rust_runner`] builds with, as cargo arguments.
     fn rust_runner_args(&self, platform: Platform, release: bool) -> Vec<String> {
         let mut features = rust_runner_features(platform, release, || {
-            (rust_code_features(self), rust_code_use(self).sound)
+            let sources = code_names::app_sources(self);
+            let used = code_names::features_of(self, &sources);
+            (used, code_use(&sources).sound)
         });
         features.extend(
             rust_runner_web_view(platform, || may_make_web_view(self))
@@ -691,6 +697,121 @@ impl RustApp {
                 .map(str::to_owned),
         );
         features
+    }
+
+    /// The arguments with which a Rust app's release runner `dir`, built
+    /// with `args`, leaves out the components its crates' sets register
+    /// ([`app_part_fns`]), or none where it registers them: when a crate of
+    /// the app turns the platform's `js` or `nshs` on to show TSX screens,
+    /// which import them by name, and when Cargo cannot say.
+    ///
+    /// The answer is kept (`<ws>/.built/<dir>-parts…`, one per target) with
+    /// what it follows from ([`Self::runner_resolution`]): Cargo is asked
+    /// again when that changes, not at every package. The manifests are read
+    /// again only when one's size or time changed ([`manifest_stamps`]).
+    pub(super) fn app_parts_args(
+        &self,
+        dir: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        triple: Option<&str>,
+    ) -> &'static [&'static str] {
+        if !self.has_app_parts(dir) {
+            return &[];
+        }
+        let suffix = triple.map(|t| format!("-{t}")).unwrap_or_default();
+        let record = self
+            .workspace
+            .join(".built")
+            .join(format!("{dir}-parts{suffix}"));
+        let lock = || content_hash(&self.workspace.join("Cargo.lock")).unwrap_or_default();
+        let setting = runner_setting(args);
+        let now = std::time::SystemTime::now();
+        // `<answer> <manifests> <lock file>`, then the stamps, then the
+        // directories they are of.
+        let kept = fs::read_to_string(&record).unwrap_or_default();
+        let (answer, rest) = kept.split_once('\n').unwrap_or((&kept, ""));
+        let (stamps, dirs) = rest.split_once('\n').unwrap_or((rest, ""));
+        let (leaves_out, from) = answer.split_once(' ').unwrap_or_default();
+        let (manifests, locked) = from.split_once(' ').unwrap_or_default();
+        let kept: Option<bool> = leaves_out.parse().ok().filter(|_| locked == lock());
+        let leaves_out = kept.filter(|_| {
+            !stamps.is_empty()
+                && manifest_stamps(&setting, dirs.lines().map(Path::new), now).as_deref()
+                    == Some(stamps)
+        });
+        let leaves_out = leaves_out.unwrap_or_else(|| {
+            let (read, dirs) = self.runner_resolution(dir, &setting);
+            // None for a manifest that changed since `now`, and taken before
+            // Cargo is asked: a change meanwhile is seen next time.
+            let stamps = manifest_stamps(&setting, dirs.iter().map(PathBuf::as_path), now);
+            let (leaves_out, lock) = match kept.filter(|_| manifests == read) {
+                Some(kept) => (kept, locked.to_owned()),
+                None => match self.runner_tree(&self.bin(dir), args, triple) {
+                    // Cargo may have written the lock file.
+                    Some(tree) => (!runs_tsx(&tree), lock()),
+                    // Not written, the next package asks again.
+                    None => return false,
+                },
+            };
+            let dirs: Option<Vec<_>> = dirs.iter().map(|dir| dir.to_str()).collect();
+            let (stamps, dirs) = stamps.zip(dirs).unwrap_or_default();
+            if let Some(built) = record.parent()
+                && fs::create_dir_all(built).is_ok()
+            {
+                let answer = format!("{leaves_out} {read} {lock}");
+                let _ = write(&record, &format!("{answer}\n{stamps}\n{}", dirs.join("\n")));
+            }
+            leaves_out
+        });
+        if leaves_out {
+            &["--features", APP_PARTS_FEATURE]
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the code of the runner `dir`, as written, has a set that can
+    /// go without its components ([`app_part_fns`]).
+    pub(super) fn has_app_parts(&self, dir: &str) -> bool {
+        ["main.rs", "lib.rs"].iter().any(|file| {
+            fs::read_to_string(self.workspace.join(dir).join(file))
+                .is_ok_and(|code| code.contains(SPLIT))
+        })
+    }
+
+    /// A digest of what decides, beside the lock file, which features Cargo
+    /// gives the runner `dir` built in `setting`: that, and every manifest
+    /// its configuration, the runner's and the workspace's name by path, with
+    /// the workspace each inherits from. With it, the directories where a
+    /// manifest was looked for.
+    fn runner_resolution(&self, dir: &str, setting: &RunnerSetting) -> (String, Vec<PathBuf>) {
+        use sha2::Digest as _;
+        let mut hash = setting.hash.clone();
+        let mut queue = vec![self.workspace.join(dir), self.workspace.clone()];
+        queue.extend(setting.named.iter().cloned());
+        let mut manifests = Manifests::default();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(dir) = queue.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Some(text) = manifests.read(&dir) else {
+                continue;
+            };
+            for part in [dir.as_os_str().as_encoded_bytes(), text.as_bytes()] {
+                hash.update(part);
+                hash.update(b"\0");
+            }
+            // TOML takes a path in single quotes too. One in double quotes
+            // may hold an apostrophe, so both readings are followed.
+            let mut paths = toml_paths(&text);
+            if text.contains('\'') {
+                paths.extend(toml_paths(&text.replace('\'', "\"")));
+            }
+            queue.extend(paths.iter().map(|path| resolve_path(&dir, path)));
+            queue.extend(manifests.workspace_root(&dir));
+        }
+        (hex(hash), manifests.0.into_keys().collect())
     }
 
     /// Whether a Rust app's Windows release runner, built already, links
@@ -715,7 +836,7 @@ impl RustApp {
         triple: Option<&str>,
     ) -> Option<String> {
         let mut cmd = cargo_command();
-        cmd.args(["tree", "--offline", "-e", "normal", "--prefix", "none"])
+        cmd.args(["tree", "-e", "normal", "--prefix", "none"])
             .args(["-f", "{p}|{f}", "-p", package])
             .args(args)
             .arg("--manifest-path")
@@ -741,8 +862,8 @@ impl RustApp {
         }
     }
 
-    /// Says what the release runner `package`, built already (Cargo answers
-    /// offline then), goes without as `nsh.json` asks, and what a crate of the app keeps in it: Cargo builds
+    /// Says what the release runner `package`, built already, goes without
+    /// as `nsh.json` asks, and what a crate of the app keeps in it: Cargo builds
     /// `nsh-base` once, with every feature any of them turns on.
     fn note_left_out(
         &self,
@@ -866,6 +987,10 @@ impl RustApp {
             } else {
                 &trimmed
             };
+            let mut features = features.to_vec();
+            if rust && android_lib_profile(dev, development) == Some(RUNNER_PROFILE) {
+                features.extend(self.app_parts_args("rust-android", &features, Some(triple)));
+            }
             let package = self.bin(if rust { "rust-android" } else { "android" });
             let artifact = format!("lib{}.so", self.android_lib(rust));
             let what = match self.packages() {
@@ -890,7 +1015,7 @@ impl RustApp {
                 // rebuilds this library on every change) links `release`
                 // alone: minutes of LTO per edit is not worth the size there.
                 profile: android_lib_profile(dev, development),
-                extra: features,
+                extra: &features,
                 artifact: &artifact,
                 what: &what,
             };
@@ -905,7 +1030,7 @@ impl RustApp {
             }
             let lib = self.build_with(cargo, &build)?;
             if !dev && abi_index == 0 {
-                self.note_left_out(&package, features, Some(triple));
+                self.note_left_out(&package, &features, Some(triple));
             }
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;
@@ -1483,11 +1608,12 @@ impl BuiltOnce {
         let mut retargeted_manifests: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut queue = vec![member.clone(), workspace.clone()];
+        let mut manifests = Manifests::default();
         while let Some(dir) = queue.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            let Some(text) = manifests.read(&dir) else {
                 continue;
             };
             if dir.starts_with(&retargeted_dir) {
@@ -1516,7 +1642,7 @@ impl BuiltOnce {
             // crate declaring a workspace.
             if !dir.starts_with(&workspace)
                 && !installed.as_deref().is_some_and(|d| dir.starts_with(d))
-                && let Some(root) = owning_workspace_root(&dir)
+                && let Some(root) = manifests.workspace_root(&dir)
             {
                 if !workspace_roots.contains(&root) {
                     workspace_roots.push(root.clone());
@@ -1872,15 +1998,16 @@ impl DescribeCache {
                 }
             }
         }
+        let mut manifests = Manifests::default();
         while let Some(dir) = queue.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            let Some(text) = manifests.read(&dir) else {
                 continue;
             };
             if !installed.as_deref().is_some_and(|d| dir.starts_with(d))
-                && let Some(root) = owning_workspace_root(&dir)
+                && let Some(root) = manifests.workspace_root(&dir)
             {
                 if !workspace_roots.contains(&root) {
                     workspace_roots.push(root.clone());
@@ -2242,10 +2369,38 @@ pub(super) fn manifest_declares_workspace(text: &str) -> bool {
 /// a `[package]` of its own) is a workspace root too, and is returned
 /// like any other; nested workspaces resolve to the nearest one.
 pub(super) fn owning_workspace_root(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().find_map(|ancestor| {
-        let text = fs::read_to_string(ancestor.join("Cargo.toml")).ok()?;
-        manifest_declares_workspace(&text).then_some(ancestor.to_path_buf())
-    })
+    Manifests::default().workspace_root(dir)
+}
+
+/// The `Cargo.toml` of each directory a walk over crates asks for, read
+/// once: most crates of a workspace ask for its root's. None where there is
+/// none. With each, whether it declares a workspace.
+#[derive(Default)]
+struct Manifests(std::collections::HashMap<PathBuf, Option<(std::rc::Rc<str>, bool)>>);
+
+impl Manifests {
+    fn get(&mut self, dir: &Path) -> Option<&(std::rc::Rc<str>, bool)> {
+        if !self.0.contains_key(dir) {
+            let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok();
+            let manifest = manifest.map(|text| {
+                let is_root = manifest_declares_workspace(&text);
+                (text.into(), is_root)
+            });
+            self.0.insert(dir.to_path_buf(), manifest);
+        }
+        self.0.get(dir)?.as_ref()
+    }
+
+    fn read(&mut self, dir: &Path) -> Option<std::rc::Rc<str>> {
+        self.get(dir).map(|(text, _)| text.clone())
+    }
+
+    /// [`owning_workspace_root`].
+    fn workspace_root(&mut self, dir: &Path) -> Option<PathBuf> {
+        dir.ancestors()
+            .find(|ancestor| self.get(ancestor).is_some_and(|(_, is_root)| *is_root))
+            .map(Path::to_path_buf)
+    }
 }
 
 /// Extracts the original crate directory from the header written by
@@ -2256,6 +2411,111 @@ fn retargeted_source_dir(text: &str) -> Option<PathBuf> {
     let manifest = rest.strip_suffix(": do not edit.")?;
     let dir = Path::new(manifest).parent()?;
     dir.is_dir().then(|| dir.to_path_buf())
+}
+
+/// What decides, beside manifests and the lock file, how Cargo builds a
+/// runner.
+struct RunnerSetting {
+    /// Of this `nsh`, the build's arguments, and Cargo's variables and
+    /// configuration.
+    hash: sha2::Sha256,
+    /// The crates' directories that configuration may name.
+    named: Vec<PathBuf>,
+}
+
+fn runner_setting(args: &[impl AsRef<std::ffi::OsStr>]) -> RunnerSetting {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    let mut add = |part: &[u8]| {
+        hash.update(part);
+        hash.update(b"\0");
+    };
+    let exe = env::current_exe().ok().and_then(|exe| binary_stamp(&exe));
+    add(exe.unwrap_or_default().as_bytes());
+    for arg in args {
+        add(arg.as_ref().as_encoded_bytes());
+    }
+    let mut vars: Vec<_> = env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.as_encoded_bytes();
+            name.starts_with(b"CARGO") || name.starts_with(b"RUST")
+        })
+        .collect();
+    vars.sort();
+    for (name, value) in vars {
+        add(name.as_encoded_bytes());
+        add(value.as_encoded_bytes());
+    }
+    let mut named = Vec::new();
+    for (dir, text) in cargo_configs() {
+        add(dir.as_os_str().as_encoded_bytes());
+        add(text.as_bytes());
+        // A `[patch]` or `paths` in it may name a crate: any string that
+        // is the path of one counts.
+        let strings = text.split('"').chain(text.split('\''));
+        for path in strings.filter(|path| !path.contains('\n')) {
+            let crate_dir = resolve_path(&dir, path);
+            if crate_dir.join("Cargo.toml").is_file() {
+                add(crate_dir.as_os_str().as_encoded_bytes());
+                named.push(crate_dir);
+            }
+        }
+    }
+    RunnerSetting { hash, named }
+}
+
+/// A digest of `setting` and the size and time of the manifest in each of
+/// `dirs`, or that there is none. Not when one changed in the last seconds
+/// before `now` ([`STAT_CACHE_RACY_WINDOW_NANOS`]), or since: another change
+/// may leave it the same.
+fn manifest_stamps<'a>(
+    setting: &RunnerSetting,
+    dirs: impl Iterator<Item = &'a Path>,
+    now: std::time::SystemTime,
+) -> Option<String> {
+    use sha2::Digest as _;
+    let mut hash = setting.hash.clone();
+    for dir in dirs {
+        hash.update(dir.as_os_str().as_encoded_bytes());
+        hash.update(b"\0");
+        if let Ok(meta) = fs::metadata(dir.join("Cargo.toml")) {
+            let time = meta.modified().ok()?;
+            if now.duration_since(time).ok()?.as_nanos() < STAT_CACHE_RACY_WINDOW_NANOS {
+                return None;
+            }
+            let time = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+            hash.update(format!("{}:{}", meta.len(), time.as_nanos()));
+        }
+        hash.update(b"\0");
+    }
+    Some(hex(hash))
+}
+
+fn hex(hash: sha2::Sha256) -> String {
+    use sha2::Digest as _;
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The configuration files Cargo reads when run here, each with the
+/// directory its relative paths are resolved against: those in `.cargo` of
+/// this directory and its ancestors, then that of Cargo's home.
+fn cargo_configs() -> Vec<(PathBuf, String)> {
+    let here = env::current_dir().unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = here.ancestors().map(|dir| dir.join(".cargo")).collect();
+    dirs.extend(
+        env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|home| home.join(".cargo"))),
+    );
+    let mut configs = Vec::new();
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            if let Ok(text) = fs::read_to_string(dir.join(name)) {
+                configs.push((dir.parent().unwrap_or(&dir).to_path_buf(), text));
+            }
+        }
+    }
+    configs
 }
 
 /// The `path = "…"` values of a manifest.

@@ -821,11 +821,16 @@ even for its effects only. A component registered another way (in a loop, a help
 never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
 with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
 in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
-made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)).
 
-The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
-from the function as written and from its parts, and links the set whole if they register anything differently
-(components, modules, files, setups, fakes, tokens or renderers). Native runners, tests and
+A Rust app's packages for the other platforms leave out the components registered in statements of their own that its
+code does not use, and run the rest of the function. A function that gives the registry to a helper function, or reads
+it, keeps its whole set. So does a TSX app's native runner, and a Rust app's when one of its crates turns on the platform
+crate's feature `js` or `nshs` to show TSX screens.
+
+For the web, the split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set
+both ways, from the function as written and from its parts, and links the set whole if they register anything
+differently (components, modules, files, setups, fakes, tokens or renderers). Other native runners, tests and
 `registry()` run the function as written. In the web runtime the rest of the function runs before the components
 registered in statements of their own, so code that reads the set while registering (a helper function given the
 registry) sees it without them, and code that only the web target compiles (a helper function that does something

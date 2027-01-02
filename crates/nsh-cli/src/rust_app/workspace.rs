@@ -516,10 +516,7 @@ incremental = false
                 krate.name(),
             ));
         }
-        split_fns.push_str(&format!(
-            "\n// Without the entry: not split.\n\
-             {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
-        ));
+        split_fns.push_str(&split_stand_in(cfg));
         (
             format!(
                 "nsh_core::element::description::describe_split(&[{}], &[{}])",
@@ -613,9 +610,10 @@ incremental = false
     pub(super) fn write_rust_runners(&self, ws: &Path, root: &RootConfig) -> anyhow::Result<()> {
         self.write_rust_dev_dylib(ws)?;
         let prompts = rust_code_use(self).prompt_for_update;
+        let crates = part_crates(&self.crates);
         for dir in ["rust-linux", "rust-macos", "rust-windows", "rust-ios"] {
             let update_window = prompts && dir != "rust-ios";
-            self.write_rust_runner(ws, dir, root, update_window)?;
+            self.write_rust_runner(ws, dir, root, update_window, &crates)?;
         }
         let app = self.dependencies();
         let sets = self.rust_sets(false);
@@ -625,6 +623,7 @@ incremental = false
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
                  [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
+                 [features]\n{APP_PARTS_FEATURE} = []\n\n\
                  [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg(target_os = \"android\")'.dependencies]\n\
                  nsh-platform-android = {}\n",
@@ -647,7 +646,7 @@ incremental = false
                  // Off Android it is empty, as nsh-platform-android is.\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_base as _;\n{}{}{}",
-                self.app_sets(android),
+                self.rust_app_sets(android, &crates),
                 self.app_components(android, "nsh", "android"),
                 self.root_fn(android, root),
             ),
@@ -874,6 +873,7 @@ incremental = false
         dir: &str,
         root: &RootConfig,
         update_window: bool,
+        crates: &PartedCrates<'_>,
     ) -> anyhow::Result<()> {
         let app = self.dependencies();
         let sets = self.rust_sets(update_window);
@@ -902,7 +902,7 @@ incremental = false
         let dylib_pkg = self.bin("rust-dev-dylib");
         let dylib_lib = dylib_pkg.replace('-', "_");
         let dylib_feature = if supports_dylib {
-            format!("\n[features]\ndev-dylib = [\"dep:{dylib_pkg}\"]\n")
+            format!("dev-dylib = [\"dep:{dylib_pkg}\"]\n")
         } else {
             String::new()
         };
@@ -920,7 +920,8 @@ incremental = false
             &ws.join(dir).join("Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n{dylib_feature}\n\
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n\
+                 [features]\n{APP_PARTS_FEATURE} = []\n{dylib_feature}\n\
                  [dependencies]\n{dylib_dep}{lib} = {}\n\
                  nsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg({os})'.dependencies]\n{platform} = {}\n",
@@ -963,7 +964,7 @@ incremental = false
                  {platform}::set_ui_sets({sets});{set_components}\n        \
                  {lib}::run_rust(app_root()){tail}\n    }}\n    \
                  #[cfg(not({os}))]\n    {lib}::main(){tail}\n}}\n{}{components_fn}{}",
-                self.app_sets(&cfg),
+                self.rust_app_sets(&cfg, crates),
                 self.root_fn(&cfg, root),
             ),
         )?;
@@ -1912,6 +1913,16 @@ opt-level = \"s\"
         set_fns(cfg, &self.crates.iter().collect::<Vec<_>>())
     }
 
+    /// [`Self::app_sets`] of a Rust app's native runner: whole for
+    /// development, and [`app_part_fns`] with the feature
+    /// [`APP_PARTS_FEATURE`], which a release build turns on
+    /// ([`Self::app_parts_args`]).
+    fn rust_app_sets(&self, cfg: &str, crates: &PartedCrates<'_>) -> String {
+        let feature = format!("feature = {APP_PARTS_FEATURE:?}");
+        self.app_sets(&format!("{cfg}#[cfg(not({feature}))]\n"))
+            + &app_part_fns(&format!("{cfg}#[cfg({feature})]\n"), crates)
+    }
+
     /// `app_components()`, for the generated code of the platform `key`
     /// (`windows`; its crate `platform`, `nsh_platform_windows`), under
     /// `cfg`: the native components each crate registers there, with the
@@ -1985,11 +1996,77 @@ pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate]) -> String {
             krate.origin(),
         ));
     }
-    code.push_str(&format!(
+    code.push_str(&entry_stand_in(cfg));
+    code
+}
+
+/// The feature of a Rust app's generated native runners that leaves the
+/// components out of the sets of its crates ([`app_part_fns`]).
+pub(super) const APP_PARTS_FEATURE: &str = "app-parts";
+
+/// The app's crates whose function [only registers](only_registers), and the
+/// others.
+pub(super) type PartedCrates<'a> = (Vec<&'a AppCrate>, Vec<&'a AppCrate>);
+
+/// [`PartedCrates`] of `crates`, which reads their sources.
+pub(super) fn part_crates(crates: &[AppCrate]) -> PartedCrates<'_> {
+    crates.iter().partition(|krate| only_registers(&krate.dir))
+}
+
+/// The functions of [`set_fns`] for a runner that runs no TSX. Nothing looks
+/// a component up by name there, and the app's code makes each by type, so a
+/// set `#[native_module]` split ([`SPLIT`]) registers only its first part,
+/// `__set`: what the function does besides registering components (files,
+/// modules, a setup, tokens). The runner then links only the components the
+/// app uses: the list of the parts is a constant, which the optimizer reads
+/// and drops. A set that is not split, or whose function may read what it
+/// registered ([`only_registers`]), is whole.
+pub(super) fn app_part_fns(cfg: &str, (parted, whole): &PartedCrates<'_>) -> String {
+    let mut code = set_fns(cfg, whole);
+    if parted.is_empty() {
+        return code;
+    }
+    for krate in parted {
+        code.push_str(&format!(
+            "\n/// The UI set of the crate {package} without the components its function registers.\n\
+             {cfg}fn {set}() -> nsh_core::element::Registry {{\n    \
+             let split = {{\n        \
+             #[allow(unused_imports)]\n        use {name}::*;\n        {SPLIT}()\n    }};\n    \
+             let Some((specifier, parts)) = split else {{\n        \
+             #[allow(unused_imports)]\n        use {name}::*;\n        \
+             return {ENTRY}(); // the crate {package} ({origin})\n    }};\n    \
+             let mut set = nsh_core::element::Registry::ui_set(specifier);\n    \
+             if let Some((\"__set\", register)) = parts.first() {{\n        \
+             register(&mut set);\n    }}\n    \
+             set\n}}\n",
+            package = krate.package,
+            set = set_fn(krate),
+            name = krate.name(),
+            origin = krate.origin(),
+        ));
+    }
+    if whole.is_empty() {
+        code.push_str(&entry_stand_in(cfg));
+    }
+    code.push_str(&split_stand_in(cfg));
+    code
+}
+
+/// nsh's stand-in for [`ENTRY`], which a glob import of a crate that has the
+/// entry shadows.
+fn entry_stand_in(cfg: &str) -> String {
+    format!(
         "\n// Without the entry: nsh's stand-in, which fails the build saying what to add.\n\
          {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {ENTRY};\n"
-    ));
-    code
+    )
+}
+
+/// nsh's stand-in for [`SPLIT`], as [`entry_stand_in`].
+fn split_stand_in(cfg: &str) -> String {
+    format!(
+        "\n// Without the entry: not split.\n\
+         {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
+    )
 }
 
 /// The parts of `krate`'s UI set, as `described` (the app's sets) has

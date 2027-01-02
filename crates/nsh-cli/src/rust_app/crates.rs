@@ -1033,6 +1033,114 @@ pub(crate) fn specifier_of(dir: &Path) -> Option<String> {
     })
 }
 
+/// The methods that register into a `Registry` and return it: those
+/// `#[native_module]` splits a function at (`nsh-macros`
+/// `native_module.rs` `CHAIN`).
+pub(super) const REGISTERS: &[&str] = &[
+    "register",
+    "module",
+    "class",
+    "reexport",
+    "submodule",
+    "native_values",
+    "assets",
+    "assets_for",
+    "tokens_from",
+    "scrollbars_from",
+    "setup",
+    "gpu_renderer_source",
+    "fake",
+    "defined_by",
+    "provides",
+    "gpu_renderer",
+    "rich_extension",
+];
+
+/// Whether the `#[native_module]` function at the root of the crate in
+/// `dir` only registers: it names its registry only in statements that are
+/// chains of [`REGISTERS`] on it
+/// (`registry.assets(assets!()).register::<Button>();`). What it registers
+/// then does not depend on what it registered before. Not when it may read
+/// the registry, by a helper function it gives it to, a method or a format
+/// string, nor when there is no such function there.
+pub(super) fn only_registers(dir: &Path) -> bool {
+    lib_source(dir).is_some_and(|code| only_registers_in(&code))
+}
+
+pub(super) fn only_registers_in(code: &str) -> bool {
+    let tokens = code_names::tokens(code);
+    // More than one where a `#[cfg]` chooses.
+    let mut attrs = tokens
+        .windows(3)
+        .enumerate()
+        .filter(|(_, t)| matches!(t[0], "[" | "::") && t[1] == "native_module" && t[2] == "(")
+        .map(|(at, _)| &tokens[at..])
+        .peekable();
+    attrs.peek().is_some()
+        && attrs.all(|function| {
+            function_only_registers(function).is_some_and(|param| {
+                // `tokens` leaves the strings out: `"{registry:?}"`.
+                !code.contains(&format!("{{{param}:")) && !code.contains(&format!("{{{param}}}"))
+            })
+        })
+}
+
+/// The parameter of the function `tokens` start with, after its attribute,
+/// when it only registers ([`only_registers`]).
+fn function_only_registers<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    // `fn <name> ( <param> : … ) {`
+    let function = &tokens[tokens.iter().position(|t| *t == "fn")?..];
+    let (&"(", &param, &":") = (function.get(2)?, function.get(3)?, function.get(4)?) else {
+        return None;
+    };
+    let body = &function[function.iter().position(|t| *t == "{")?..];
+    let end = after_group(body, 0)?;
+    for at in (1..end).filter(|at| body[*at] == param) {
+        if !matches!(body[at - 1], "{" | "}" | ";" | "]") {
+            return None;
+        }
+        let mut next = at + 1;
+        while body.get(next) == Some(&".") {
+            if !REGISTERS.contains(body.get(next + 1)?) {
+                return None;
+            }
+            next += 2;
+            if body.get(next) == Some(&"::") {
+                next = after_group(body, next + 1)?;
+            }
+            next = after_group(body, next)?;
+        }
+        if next == at + 1 || body.get(next) != Some(&";") {
+            return None;
+        }
+    }
+    Some(param)
+}
+
+/// The index after the group (`(…)`, `{…}`, `[…]`, `<…>`) that opens at
+/// `open` in `tokens`; none when none does, or it does not close.
+fn after_group(tokens: &[&str], open: usize) -> Option<usize> {
+    let (opening, closing) = match *tokens.get(open)? {
+        "(" => ("(", ")"),
+        "{" => ("{", "}"),
+        "[" => ("[", "]"),
+        "<" => ("<", ">"),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate().skip(open) {
+        if *token == opening {
+            depth += 1;
+        } else if *token == closing && !(closing == ">" && tokens[at - 1] == "-") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at + 1);
+            }
+        }
+    }
+    None
+}
+
 /// The source of the root of the crate in `dir`: its `[lib] path`, or
 /// `src/lib.rs`.
 pub(super) fn lib_source(dir: &Path) -> Option<String> {

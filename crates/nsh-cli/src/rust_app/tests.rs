@@ -1254,6 +1254,19 @@ fn a_tree_line_tells_a_package_s_features() {
     assert!(!super::tree_has_feature(tree, "app", "shader"));
 }
 
+#[test]
+fn a_tree_tells_whether_a_runner_runs_tsx() {
+    let tree = |engine: &str| {
+        format!(
+            "app v0.0.0 (/a/app)|js-core\nnsh-platform-macos v0.12.0|webview\n\
+             nsh-engine v0.12.0|{engine}\n"
+        )
+    };
+    assert!(super::runs_tsx(&tree("js-core,packages")));
+    assert!(super::runs_tsx(&tree("nshs,packages")));
+    assert!(!super::runs_tsx(&tree("net,packages")));
+}
+
 /// The features the files `sources` of a Rust app's code need.
 fn code_features(sources: &[&str]) -> Vec<&'static str> {
     let sources: Vec<String> = sources.iter().map(|s| (*s).to_owned()).collect();
@@ -4207,6 +4220,501 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_rust_app_s_release_runners_leave_out_the_components_of_its_crates() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-app-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(
+        &dir,
+        &[
+            ("app-native", dir.join("native")),
+            ("ui", dir.join("ui")),
+            ("charts", dir.join("charts")),
+        ],
+        Some(super::RootConfig {
+            component: "App".into(),
+            theme: None,
+            appearance: None,
+            app_id: None,
+            status_bar: None,
+            url_schemes: Vec::new(),
+            links: None,
+            window: None,
+            application: None,
+            capabilities: None,
+            translations: None,
+            app_info: "{}".into(),
+        }),
+    );
+    for (krate, body) in [
+        ("native", "registry.register::<App>();"),
+        ("ui", "registry.register::<Button>().assets(assets!());"),
+        ("charts", "add_charts(registry);"),
+    ] {
+        std::fs::create_dir_all(dir.join(krate).join("src")).unwrap();
+        std::fs::write(
+            dir.join(krate).join("src/lib.rs"),
+            format!(
+                "#[native_module(\"{krate}\")]\nfn native(registry: &mut Registry) {{\n    {body}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let manifest = dir.join(krate).join("Cargo.toml");
+        if !manifest.exists() {
+            std::fs::write(manifest, "[package]\nname = \"x\"\n").unwrap();
+        }
+    }
+    app.write_workspace().unwrap();
+    for runner in [
+        "rust-linux",
+        "rust-macos",
+        "rust-windows",
+        "rust-ios",
+        "rust-android",
+    ] {
+        let read = |file: &str| {
+            std::fs::read_to_string(app.workspace.join(runner).join(file)).unwrap_or_default()
+        };
+        let manifest = read("Cargo.toml");
+        assert!(manifest.contains("\napp-parts = []\n"), "{manifest}");
+        assert_eq!(manifest.matches("[features]").count(), 1, "{manifest}");
+        let main = format!("{}{}", read("main.rs"), read("lib.rs"));
+        assert!(app.has_app_parts(runner), "{runner}");
+        let item = |cfg: &str, item: &str| {
+            main.split_once(&format!("#[cfg({cfg})]\n{item}"))
+                .unwrap_or_else(|| panic!("no {item:?} under {cfg:?} in\n{main}"))
+                .1
+                .split("\n}\n")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let (development, release) = ("not(feature = \"app-parts\")", "feature = \"app-parts\"");
+        for krate in ["app_app_native", "app_ui", "app_charts"] {
+            let function = format!("fn set_{krate}()");
+            let whole = item(development, &function);
+            assert!(whole.contains("    __nsh_native_module() //"), "{whole}");
+            assert!(!whole.contains("split"), "{whole}");
+            let set = item(release, &function);
+            if krate == "app_charts" {
+                // Its function gives the registry to another, which may
+                // read what is registered.
+                assert_eq!(set, whole);
+                continue;
+            }
+            assert!(set.contains(&format!(
+                "use {krate}::*;\n        __nsh_native_module_split()\n"
+            )));
+            assert!(set.contains("if let Some((\"__set\", register)) = parts.first() {"));
+            // Not split: whole.
+            assert!(
+                set.contains("        return __nsh_native_module(); //"),
+                "{set}"
+            );
+        }
+        // No component by name, which would link it.
+        assert!(!main.contains("__nsh_native_part_"), "{main}");
+        for cfg in [development, release] {
+            item(
+                cfg,
+                "#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as",
+            );
+        }
+        item(
+            release,
+            "#[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as",
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_release_runner_s_sets_link_no_component_they_leave_out() {
+    // `set_…()` as the runners have them, built by `rustc` as a package is
+    // (optimized, linked as one) with stand-ins for nsh-core and the crates.
+    let dir = std::env::temp_dir().join(format!("nsh-rust-release-sets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let names = ["ui", "charts", "kit", "plain", "reader"];
+    let crates: Vec<(&str, PathBuf)> = names.iter().map(|n| (*n, dir.join(n))).collect();
+    let app = app(&dir, &crates, None);
+    for name in names {
+        let body = if name == "reader" {
+            "add(registry)"
+        } else {
+            ""
+        };
+        std::fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        std::fs::write(dir.join(name).join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(
+            dir.join(name).join("src/lib.rs"),
+            format!(
+                "#[native_module(\"{name}\")]\nfn native(registry: &mut Registry) {{ {body} }}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let generated = super::app_part_fns("", &super::part_crates(&app.crates));
+    // What `#[native_module]` makes of each: with a setup, with components
+    // only, the same in a crate that also exports another's, not split, and
+    // split but linked whole, as its function may read the registry.
+    let part = |name: &str, adds: &str| {
+        format!(
+            "#[inline(never)] pub fn __nsh_native_part_{name}(set: &mut Registry) {{ set.0.push(std::hint::black_box(\"{adds}\")); }}\n"
+        )
+    };
+    let krate = |name: &str, code: String, listed: &str, whole: &str| {
+        format!(
+            "pub mod app_{name} {{\nuse crate::nsh_core::element::{{Registry, description::Split}};\n{code}\
+             pub fn __nsh_native_module_split() -> Option<Split> {{ {listed} }}\n\
+             pub fn __nsh_native_module() -> Registry {{ Registry(vec![std::hint::black_box(\"{whole}\")]) }}\n}}\n"
+        )
+    };
+    let source = format!(
+        "pub mod nsh_core {{ pub mod element {{\n\
+         pub struct Registry(pub Vec<&'static str>);\n\
+         impl Registry {{ pub fn ui_set(specifier: &'static str) -> Self {{ Self(vec![specifier]) }} }}\n\
+         pub mod description {{ pub type Split = (&'static str, &'static [(&'static str, fn(&mut super::Registry))]); }}\n\
+         pub mod __private {{ pub fn no_native_module() -> super::Registry {{ unreachable!() }}\n\
+         pub fn native_module_unsplit() -> Option<super::description::Split> {{ None }} }}\n}} }}\n\
+         {}{}{}{}{}{generated}\nfn main() {{\n    \
+         let sets = [set_app_ui(), set_app_charts(), set_app_kit(), set_app_plain(), set_app_reader()];\n    \
+         println!(\"{{}}\", sets.map(|s| s.0.join(\"+\")).join(\" \"));\n}}\n",
+        krate(
+            "ui",
+            part("__set", "ui-setup") + &part("Button", "LEFT-OUT-button"),
+            "const PARTS: &[(&str, fn(&mut Registry))] = &[(\"__set\", __nsh_native_part___set), (\"Button\", __nsh_native_part_Button)]; Some((\"ui\", PARTS))",
+            "LEFT-OUT-ui",
+        ),
+        krate(
+            "charts",
+            part("Chart", "LEFT-OUT-chart"),
+            "const PARTS: &[(&str, fn(&mut Registry))] = &[(\"Chart\", __nsh_native_part_Chart)]; Some((\"charts\", PARTS))",
+            "LEFT-OUT-charts",
+        ),
+        krate(
+            "kit",
+            "pub use crate::app_ui::*;\n".to_owned() + &part("Kit", "LEFT-OUT-kit"),
+            "const PARTS: &[(&str, fn(&mut Registry))] = &[(\"Kit\", __nsh_native_part_Kit)]; Some((\"kit\", PARTS))",
+            "LEFT-OUT-kits",
+        ),
+        krate("plain", String::new(), "None", "plain-whole"),
+        krate(
+            "reader",
+            part("Read", "LEFT-OUT-read"),
+            "const PARTS: &[(&str, fn(&mut Registry))] = &[(\"Read\", __nsh_native_part_Read)]; Some((\"reader\", PARTS))",
+            "reader-whole",
+        ),
+    );
+    let file = dir.join("sets.rs");
+    let exe = dir.join(format!("sets{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&file, &source).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = std::process::Command::new(rustc)
+        .args(["--edition", "2024", "--crate-type", "bin", "-A", "warnings"])
+        .args(["-C", "opt-level=3", "-C", "codegen-units=1", "-o"])
+        .arg(&exe)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}\n{source}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "ui+ui-setup charts kit plain-whole reader-whole"
+    );
+    let binary = std::fs::read(&exe).unwrap();
+    let has = |text: &str| binary.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(has("ui-setup") && has("reader-whole"));
+    assert!(!has("LEFT-OUT-"), "the runner links a component left out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_set_function_that_only_registers_is_told_from_one_that_may_read_the_registry() {
+    let function = |body: &str| {
+        format!(
+            "use nsh_core::element::native_module;\nfn other(registry: u8) {{ drop(registry) }}\n\
+             #[nsh_core::element::native_module(\"a/b\")]\n#[allow(dead_code)]\n\
+             pub fn native(registry: &mut Registry) {{\n{body}\n}}\nfn later(registry: u8) {{ drop(registry) }}\n"
+        )
+    };
+    for body in [
+        "registry\n  .register::<Button>()\n  .assets(assets!());",
+        "use crate::Button; registry.register::<Button>(); log::info!(\"registry\"); registry.setup(|| { install(); });",
+        "// gives registry to nobody\n#[cfg(windows)]\nregistry.module::<Tray>();",
+        "if beta() { registry.register::<Button>(); }",
+        "registry.class::<Map<fn(u8) -> u8, Vec<u8>>>().native_values(&[\"A\"]);",
+        "",
+    ] {
+        assert!(super::only_registers_in(&function(body)), "{body}");
+    }
+    for body in [
+        "add(registry);",
+        "let n = registry.specs().len();",
+        "if registry.specs().is_empty() { return; }",
+        "let r = registry; r.register::<Button>();",
+        "registry.specs().iter().for_each(|s| catalog::add(s.name));",
+        "registry.register::<Button>().specs().iter().for_each(add);",
+        "let n = { registry.specs().len() };",
+        "let r = { registry.register::<Button>() };",
+        "registry.add_all();",
+        "registry.setup({ assert!(format!(\"{registry:?}\").contains(\"Badge\")); || {} });",
+        "registry.setup(move || keep(registry.specs()));",
+    ] {
+        assert!(!super::only_registers_in(&function(body)), "{body}");
+    }
+    // None at the root, or in a form not read.
+    for code in ["", "mod ui;", "#[native_module(\"a\")]\nui!(native);"] {
+        assert!(!super::only_registers_in(code), "{code}");
+    }
+    // A second function, which `#[cfg]` may choose.
+    let both = function("registry.register::<Button>();") + &function("add(registry);");
+    assert!(!super::only_registers_in(&both));
+}
+
+/// [`super::REGISTERS`] are the methods `#[native_module]` splits at.
+#[test]
+fn the_registry_s_methods_are_those_the_macro_splits_at() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-macros/src/native_module.rs");
+    let source = std::fs::read_to_string(file).unwrap();
+    let list = source.split_once("const CHAIN: &[&str] = &[").unwrap().1;
+    let list = list.split_once("];").unwrap().0;
+    let names: Vec<&str> = list
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+        .collect();
+    assert_eq!(names, super::REGISTERS);
+}
+
+#[test]
+fn a_release_runner_is_built_without_the_components_unless_it_runs_tsx() {
+    use crate::runtime::Platform;
+    let (platform, os) = match std::env::consts::OS {
+        "macos" => (Platform::MacOs, "macos"),
+        "windows" => (Platform::Windows, "windows"),
+        _ => (Platform::Linux, "linux"),
+    };
+    let dir = std::env::temp_dir().join(format!("nsh-rust-built-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let write = |file: &str, text: &str| {
+        let file = app.workspace.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
+    let (runner, system) = (format!("rust-{os}"), format!("nsh-platform-{os}"));
+    write(
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [{runner:?}, \"system\", \"engine\"]\n\n\
+             [profile.runner]\ninherits = \"release\"\n"
+        ),
+    );
+    // The features a runner may be built with, of a platform crate with no
+    // code.
+    let features: String = super::rust_app_platform_features(&system)
+        .into_iter()
+        .chain((os != "macos").then_some("webview"))
+        .map(|feature| format!("{feature} = []\n"))
+        .collect();
+    write(
+        "system/Cargo.toml",
+        &package(&system, &format!("[features]\n{features}")),
+    );
+    write("system/src/lib.rs", "");
+    write(
+        "engine/Cargo.toml",
+        &package("nsh-engine", "[features]\njs-core = []\n"),
+    );
+    write("engine/src/lib.rs", "");
+    write(
+        &format!("{runner}/main.rs"),
+        "// __nsh_native_module_split\nfn main() { print!(\"{}\", cfg!(feature = \"app-parts\")) }\n",
+    );
+    let name = app.bin(&runner);
+    let built = |engine: &str| {
+        write(
+            &format!("{runner}/Cargo.toml"),
+            &package(
+                &name,
+                &format!(
+                    "[features]\napp-parts = []\n\n[[bin]]\nname = {name:?}\npath = \"main.rs\"\n\n\
+                     [dependencies]\n{system} = {{ path = \"../system\" }}\n\
+                     nsh-engine = {{ path = \"../engine\", features = [{engine}] }}\n"
+                ),
+            ),
+        );
+        let path = app.rust_runner(platform, true, None).unwrap();
+        let output = std::process::Command::new(path).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(built(""), "true");
+    assert_eq!(built("\"js-core\""), "false");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust's-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[("app-native", dir.clone())], None);
+    let write = |file: std::path::PathBuf, text: &str| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    // A workspace of a runner, the app's crate and an engine, with no other
+    // package. The app's crate is the app's directory, which holds the
+    // workspace too, as `nsh init` makes it.
+    let ws = app.workspace.clone();
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"rust-macos\", \"engine\"]\n",
+    );
+    write(
+        ws.join("engine/Cargo.toml"),
+        &package(
+            "nsh-engine",
+            "[features]\njs-core = []\njs-none = []\nnshs = []\n",
+        ),
+    );
+    write(ws.join("engine/src/lib.rs"), "");
+    write(dir.join("src/lib.rs"), "");
+    let features = |features: &str| {
+        let engine = ws.join("engine");
+        write(
+            dir.join("Cargo.toml"),
+            &package(
+                "app-native",
+                &format!(
+                    "[workspace]\n\n[dependencies]\n\
+                     nsh-engine = {{ path = {engine:?}, features = [{features}] }}\n"
+                ),
+            ),
+        );
+    };
+    write(
+        ws.join("rust-macos/Cargo.toml"),
+        &package(
+            &app.bin("rust-macos"),
+            &format!(
+                "[features]\napp-parts = []\n\n[[bin]]\nname = \"runner\"\npath = \"main.rs\"\n\n\
+                 [dependencies]\napp-native = {{ path = {:?} }}\n",
+                dir
+            ),
+        ),
+    );
+    let main = ws.join("rust-macos/main.rs");
+    // The path above has an apostrophe.
+    write(main.clone(), "// __nsh_native_module_split\nfn main() {}\n");
+    let record = ws.join(".built/rust-macos-parts");
+    let args = || app.app_parts_args("rust-macos", &[] as &[&str], None);
+    let (without, whole): (&[&str], &[&str]) = (&["--features", "app-parts"], &[]);
+    // The next answer is the one kept, not Cargo's: the other one, put in
+    // its place, comes back.
+    let assert_kept = |other: &[&str]| {
+        let kept = std::fs::read_to_string(&record).unwrap();
+        let (_, from) = kept.split_once(' ').unwrap();
+        let planted = format!("{} {from}", !other.is_empty());
+        std::fs::write(&record, planted).unwrap();
+        assert_eq!(args(), other);
+        std::fs::write(&record, &kept).unwrap();
+    };
+    features("");
+    assert_eq!(args(), without);
+    assert_kept(whole);
+    // Nor does a change to the app's code, or what a build writes in the
+    // app's directory.
+    write(dir.join("src/lib.rs"), "pub fn changed() {}\n");
+    write(dir.join("out/app"), "built");
+    assert_kept(whole);
+    // The app's crate turns TSX on, and off again.
+    for engine in ["\"js-core\"", "\"nshs\""] {
+        features(engine);
+        assert_eq!(args(), whole);
+        assert_kept(without);
+        features("");
+        assert_eq!(args(), without);
+    }
+    // Another version of a dependency may turn it on.
+    let lock = std::fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+    std::fs::write(
+        &record,
+        std::fs::read_to_string(&record)
+            .unwrap()
+            .replace("true", "false"),
+    )
+    .unwrap();
+    write(ws.join("Cargo.lock"), &format!("{lock}\n"));
+    assert_eq!(args(), without);
+    // Manifests that are not new are told by their size and time: with those
+    // the same, what the record says of their text does not count.
+    let manifests = [
+        ws.join("Cargo.toml"),
+        ws.join("engine/Cargo.toml"),
+        ws.join("rust-macos/Cargo.toml"),
+        dir.join("Cargo.toml"),
+    ];
+    let age = |seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        for manifest in &manifests {
+            let file = std::fs::File::options().write(true).open(manifest);
+            file.unwrap().set_modified(time).unwrap();
+        }
+    };
+    let stamps = || {
+        let kept = std::fs::read_to_string(&record).unwrap();
+        kept.lines().nth(1).unwrap().to_owned()
+    };
+    features("\"js-none\"");
+    assert_eq!(args(), without);
+    assert_eq!(stamps(), "");
+    age(60);
+    assert_eq!(args(), without);
+    assert_ne!(stamps(), "");
+    let kept = std::fs::read_to_string(&record).unwrap();
+    let (answer, rest) = kept.split_once('\n').unwrap();
+    let [_, from, lock] = answer.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{answer}");
+    };
+    let planted = kept.replace(from, "other");
+    std::fs::write(&record, &planted).unwrap();
+    assert_eq!(args(), without);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), planted);
+    // Only the time differs: the text is read, and Cargo is not asked.
+    std::fs::write(&record, format!("false {from} {lock}\n{rest}")).unwrap();
+    age(30);
+    assert_eq!(args(), whole);
+    // A change that keeps the size.
+    std::fs::write(&record, &kept).unwrap();
+    features("\"js-core\"");
+    age(30);
+    assert_eq!(args(), whole);
+    assert_ne!(stamps(), "");
+    features("");
+    assert_eq!(args(), without);
+    // A manifest Cargo cannot read: whole, which is not kept as its answer.
+    let _ = std::fs::remove_file(&record);
+    features("no feature");
+    assert_eq!(args(), whole);
+    assert!(!record.exists());
+    // No set of the runner can go without.
+    features("");
+    write(main, "fn main() {}\n");
+    assert_eq!(args(), whole);
+    assert!(!record.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What `nsh package`, `nsh build` and `nsh check` build a Rust app in has
 /// no member that depends on the JS engine, so Cargo resolves none of its
 /// crates (#9079). `nsh test` runs TypeScript, and an app with a TSX entry
@@ -6280,10 +6788,17 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
             );
             assert!(code.contains(&set), "{dir}: no {set:?} in\n{code}");
         }
+        // A Rust app's native runners have another for their release build.
+        let release = code.contains("#[cfg(feature = \"app-parts\")]");
+        assert_eq!(
+            release,
+            dir.starts_with("rust-") && !matches!(dir, "rust-web" | "rust-app"),
+            "{dir}"
+        );
         assert_eq!(
             code.matches("no_native_module as __nsh_native_module;")
                 .count(),
-            1,
+            1 + usize::from(release),
             "{dir}"
         );
         // The root is a component of the first crate listed.
