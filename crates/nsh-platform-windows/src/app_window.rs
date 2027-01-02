@@ -1861,6 +1861,21 @@ pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> 
     enter(surface, id)
 }
 
+/// [`enter_any`] only while window `id` is still open (`ROOT_ID` always is
+/// while the surface lives; an app window stops being open once closed or
+/// removed).
+#[cfg(feature = "dev")]
+pub(crate) fn enter_open(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
+    if id == ROOT_ID {
+        return Some(enter_main(surface));
+    }
+    let window = get(surface, id)?;
+    (!window.closed.get()).then(|| {
+        let outer = surface.input_root.replace(Some(window.view.clone()));
+        InputRoot { surface, outer }
+    })
+}
+
 /// A synchronous message to the main HWND can interrupt an app window.
 /// Clear its input root for the duration of the main window's handling.
 pub(crate) fn enter_main(surface: &Surface) -> InputRoot<'_> {
