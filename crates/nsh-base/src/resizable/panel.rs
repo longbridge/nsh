@@ -208,7 +208,7 @@ pub fn ResizablePanelGroup(
                 };
                 band(axis, None, props.disabled, state, move |drag| match drag {
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
-                    Drag::Move(by) => dragged.edit(|m| m.drag(by)),
+                    Drag::Move(by) => dragged.edit(|m| m.pointer_drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
                 })
                 // A press listener would otherwise add a Tab stop on macOS.
@@ -310,6 +310,9 @@ pub struct ResizablePanelProps {
     /// panels' minimums together, they share it in proportion to them.
     #[prop(default = PANEL_MIN_SIZE)]
     pub min_size: Prop<Points>,
+    /// With a zero minimum, snap a pointer drag below this size to zero.
+    /// Drag back to the threshold to reopen. Keyboard steps stay continuous.
+    pub collapse_below: Prop<Option<Points>>,
     /// The largest it gets (default: no limit).
     pub max_size: Prop<Option<Points>>,
     /// It keeps its size when the group grows or shrinks (a sidebar, an
@@ -357,6 +360,7 @@ pub fn ResizablePanel(
     let read = move || PanelProps {
         size: props.size.get(),
         min: props.min_size.get(),
+        collapse_below: props.collapse_below.get(),
         max: props.max_size.get(),
         fixed: props.fixed.get(),
         visible: props.visible.get(),
@@ -474,6 +478,7 @@ impl GroupContext {
 /// A panel as the app describes it.
 #[derive(Debug, Clone, PartialEq)]
 struct PanelProps {
+    collapse_below: Option<Points>,
     size: Option<Points>,
     min: Points,
     max: Option<Points>,
@@ -1055,6 +1060,36 @@ impl Model {
         });
     }
 
+    // Only the two panels touching this divider can snap. Use the
+    // press snapshot so reversing the drag (or cancelling it) restores
+    // the same sizes. The normal solver still enforces all limits.
+    fn pointer_drag(&mut self, by: Points) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let mut offset = by;
+        if by != Points::ZERO && by.is_finite() {
+            for (index, direction) in [(drag.ix, 1.0), (drag.ix + 1, -1.0)] {
+                let props = &self.entries[index].props;
+                let Some(limit) = props.collapse_below else {
+                    continue;
+                };
+                let start = drag.before[index];
+                let target = start + by * direction;
+                if props.min == Points::ZERO
+                    && limit.is_finite()
+                    && target > Points::ZERO
+                    && target < limit
+                    && (target < start || start == Points::ZERO)
+                {
+                    offset = (Points::ZERO - start) * direction;
+                    break;
+                }
+            }
+        }
+        self.drag(offset);
+    }
+
     /// The drag moved by `by`: the panels it resizes want their new
     /// sizes, evaluated from the drag-start snapshot, and the others are
     /// pinned where they show, so that the sizes add up to the group's and
@@ -1266,6 +1301,7 @@ mod tests {
             ..Model::default()
         };
         let props = |size, min, max| PanelProps {
+            collapse_below: None,
             size,
             min,
             max,
@@ -1305,6 +1341,7 @@ mod tests {
             size(px(900.0), px(100.0)),
         ));
         let props = |size, min, max, fixed| PanelProps {
+            collapse_below: None,
             size,
             min,
             max,
@@ -1424,6 +1461,7 @@ mod tests {
     #[test]
     fn inverted_or_non_finite_panel_bounds_are_normalized() {
         let props = |size, min, max| PanelProps {
+            collapse_below: None,
             size,
             min,
             max,
@@ -1493,6 +1531,7 @@ mod tests {
 
     fn panel(size: Option<f32>, min: f32, max: Option<f32>, visible: bool) -> PanelProps {
         PanelProps {
+            collapse_below: None,
             size: size.map(px),
             min: px(min),
             max: max.map(px),
@@ -1892,6 +1931,7 @@ mod tests {
         fixed.register(
             1,
             PanelProps {
+                collapse_below: None,
                 size: Some(px(200.0)),
                 min: px(100.0),
                 max: None,
@@ -2019,5 +2059,52 @@ mod tests {
         // The sidebar leaves the inspector the room for its 300.
         m.set_props(0, panel(Some(300.0), 100.0, None, false));
         assert_eq!(bases(&m), [None, None, Some(px(300.0))]);
+    }
+
+    #[test]
+    fn pointer_collapse_reverses_and_respects_the_opposite_maximum() {
+        let mut m = model();
+        m.entries[0].props.min = Points::ZERO;
+        m.entries[0].props.collapse_below = Some(px(60.0));
+        m.start_drag(0, None);
+        m.pointer_drag(px(-141.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(0.0), px(600.0)]);
+        m.pointer_drag(px(-140.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(60.0), px(540.0)]);
+        m.pointer_drag(Points::ZERO);
+        assert!(m.end_drag().is_none());
+
+        m.entries[1].props.max = Some(px(570.0));
+        m.start_drag(0, None);
+        m.pointer_drag(px(-150.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(30.0), px(570.0)]);
+    }
+
+    #[test]
+    fn a_new_drag_reopens_at_the_threshold_and_steps_can_move_less() {
+        let mut m = model();
+        m.entries[0].props.min = Points::ZERO;
+        m.entries[0].props.collapse_below = Some(px(60.0));
+        m.start_drag(0, None);
+        m.pointer_drag(px(-170.0));
+        m.end_drag().expect("collapsed");
+        m.start_drag(0, None);
+        m.pointer_drag(px(59.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(0.0), px(600.0)]);
+        m.pointer_drag(px(60.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(60.0), px(540.0)]);
+        m.end_drag().expect("reopened");
+        let (sizes, _) = m.step(0, px(-10.0)).expect("keyboard step");
+        assert_eq!(sizes, [px(50.0), px(550.0)]);
+    }
+
+    #[test]
+    fn the_trailing_panel_can_snap_shut_too() {
+        let mut m = model();
+        m.entries[0].props.max = None;
+        m.entries[1].props.collapse_below = Some(px(60.0));
+        m.start_drag(0, None);
+        m.pointer_drag(px(350.0));
+        assert_eq!(m.expected.as_deref().unwrap(), [px(600.0), px(0.0)]);
     }
 }
