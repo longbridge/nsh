@@ -41,7 +41,7 @@ pub(crate) use self::syntect_syntaxes::install;
 pub(crate) use self::syntect_syntaxes::load_async;
 #[cfg(feature = "highlight")]
 pub(crate) use self::syntect_syntaxes::{
-    Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes,
+    Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes, without_loops,
 };
 
 /// What a span of code is, colored alike (as Allsum's `--hl-*` tokens
@@ -241,6 +241,7 @@ impl Token {
 #[cfg(feature = "highlight")]
 mod syntect_syntaxes {
     use std::{
+        borrow::Cow,
         cell::RefCell,
         collections::HashMap,
         sync::{LazyLock, OnceLock},
@@ -358,6 +359,43 @@ mod syntect_syntaxes {
         ) -> Option<Operations> {
             (SYNTECT.get()?.parse_line)(state, line, set)
         }
+    }
+
+    /// `line` as [`parse_line`] reads it: as long, and without what it would
+    /// never leave in `syntax` (#9771). In a type, Scala's syntax takes `@`
+    /// before an operator for an annotation, which it then does not find,
+    /// and syntect 5.3.0 tries the two for good. `~` is an operator's
+    /// character too, and starts no annotation. To be removed with a syntect
+    /// that ends such lines (trishume/syntect#705, not released yet).
+    pub(crate) fn without_loops<'a>(syntax: &SyntaxReference, line: &'a str) -> Cow<'a, str> {
+        let mut read = Cow::Borrowed(line);
+        if syntax.name == "Scala" {
+            for (at, _) in line.match_indices('@') {
+                if starts_scala_operator(&line[at + 1..]) {
+                    read.to_mut().replace_range(at..at + 1, "~");
+                }
+            }
+        }
+        read
+    }
+
+    /// Whether `text` starts with an operator that is not one of Scala's
+    /// reserved ones (`=`, `=>`, `<-`, ...).
+    fn starts_scala_operator(text: &str) -> bool {
+        let mut operator = text.chars().take_while(|c| match c {
+            '_' | '`' | '\'' | '"' | '.' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' => false,
+            // Letters in circles: symbols to the syntax.
+            '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}' => true,
+            c => !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control(),
+        });
+        // `$` starts a word, and goes on with an operator.
+        !matches!(
+            (operator.next(), operator.next(), operator.next()),
+            (None | Some('$'), ..)
+                | (Some('=' | ':' | '@' | '#' | '←' | '⇒'), None, _)
+                | (Some('='), Some('>'), None)
+                | (Some('<'), Some('-'), None)
+        )
     }
 
     /// bat's syntaxes once [`load_async`] has them, else none (every
