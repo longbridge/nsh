@@ -299,7 +299,9 @@ pub(crate) fn decode_host_prop<V: HostInput>(
     let decoded = if name == "captureKeys" {
         let apple = nsh_core::keymap::apple_keys(s.env.os, s.env.apple_keyboard);
         let keys = nsh_core::js::host::decode_capture_keys(value, &mut cx, apple);
-        Some(keys.map(Prop::KeyCapture))
+        // (A value that names no keys gives back those named before.)
+        let keys = keys.unwrap_or(nsh_core::KeyCapture::None);
+        Some(Some(Prop::KeyCapture(keys)))
     } else {
         <Prop as HostProps>::decode(name, value, &mut cx)
     };
@@ -308,20 +310,11 @@ pub(crate) fn decode_host_prop<V: HostInput>(
     }
     match decoded {
         Some(Some(mut prop)) => {
-            if name == "captureKeys" {
-                s.key_captures.insert(id);
-            }
             // A `blob:` URL's bytes are here: they go with the source.
             s.web.resolve_image_source(&mut prop);
             if tag == Some(Tag::Video) {
                 s.web.resolve_video_source(&mut prop);
             }
-            s.ops.push(Op::SetProp { id, prop });
-        }
-        // Keys that are named no longer are given back. (A view starts with
-        // none captured.)
-        Some(None) if name == "captureKeys" && s.key_captures.contains(&id) => {
-            let prop = Prop::KeyCapture(nsh_core::KeyCapture::None);
             s.ops.push(Op::SetProp { id, prop });
         }
         Some(None) => {}

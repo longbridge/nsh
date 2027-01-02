@@ -148,9 +148,6 @@ impl App {
             if !s.bound_props.is_empty() {
                 s.bound_props.retain(|(id, _), _| !released.contains(id));
             }
-            if !s.key_captures.is_empty() {
-                s.key_captures.retain(|id| !released.contains(id));
-            }
             s.forget.take()
         };
         out.extend(released.iter().map(|&id| Op::Release { id }));
