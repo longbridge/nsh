@@ -93,10 +93,62 @@ pub struct ListDiff {
 enum Pairing {
     /// Full (or lazy over key slices) pairing.
     Matched(Matched),
-    /// Sparse pairing of only the live rows (`(old_index, new_index)`, sorted
-    /// by `old_index`), produced by [`crate::element::List::key_at`] on large
-    /// lists without allocating or hashing every row.
-    Sparse(Vec<(u32, u32)>),
+    /// Sparse pairing of only the live rows, produced by
+    /// [`crate::element::List::key_at`] on large lists without allocating or
+    /// hashing every row.
+    Sparse(Sparse),
+}
+
+/// The live rows of a [`Pairing::Sparse`]. The others were not looked for.
+#[derive(Debug, Clone)]
+struct Sparse {
+    /// `(old_index, new_index)` of the rows found, sorted by `old_index`.
+    pairs: Vec<(u32, u32)>,
+    /// How many were looked for and not found near where they were: they
+    /// went, or moved further than the search.
+    unfound: u32,
+}
+
+impl Sparse {
+    /// Whether the row paired as `(old, to)`, with no row beside it found,
+    /// kept its place. Its neighbors went, and it stayed; or the list was
+    /// put in another order, and it landed near where it was by chance.
+    /// The old rows' keys are not kept, so only the rows found and the
+    /// change of the length can tell, and a lone row that stayed while the
+    /// list changed above and below it as well reads as moved.
+    fn alone_stayed(&self, old: u32, to: u32, old_len: u32, new_len: u32) -> bool {
+        if old == to || self.unfound == 0 {
+            return true;
+        }
+        let grown = i64::from(new_len) - i64::from(old_len);
+        let unfound = i64::from(self.unfound);
+        let moved = |&(from, to): &(u32, u32)| i64::from(to) - i64::from(from);
+        let pairs = &self.pairs;
+        let (first, last) = match pairs.as_slice() {
+            [first, .., last] => (first, last),
+            // The only one found: the rows that came or went did so above
+            // it, or the list lost enough rows for the others to be gone.
+            _ => {
+                let by = moved(&(old, to));
+                return by == grown || (grown <= -unfound && (grown..=0).contains(&by));
+            }
+        };
+        // Beside the next row found: the rows between them went.
+        if let Ok(n) = pairs.binary_search_by_key(&old, |&(from, _)| from)
+            && (n.checked_sub(1).is_some_and(|n| pairs[n].1 + 1 == to)
+                || pairs.get(n + 1).is_some_and(|&(_, next)| next == to + 1))
+        {
+            return true;
+        }
+        // Others took the place of the rows between them: all found are in
+        // order and about as far apart as before.
+        if grown == 0 {
+            pairs.iter().all(|pair| moved(pair) == moved(first))
+        } else {
+            pairs.is_sorted_by_key(|&(_, to)| to)
+                && moved(last) - moved(first) <= grown.clamp(0, unfound)
+        }
+    }
 }
 
 /// [`ListDiff::new`]'s pairing: the first `start` and the last `end` rows
@@ -230,13 +282,19 @@ impl ListDiff {
     }
 
     /// A sparse diff that pairs only the live old rows in `pairs`
-    /// (`(old_index, new_index)`), without hashing or storing every row.
-    pub(crate) fn from_sparse(old_len: u32, new_len: u32, mut pairs: Vec<(u32, u32)>) -> Self {
+    /// (`(old_index, new_index)`), without hashing or storing every row;
+    /// `unfound` more live rows were looked for and not found.
+    pub(crate) fn from_sparse(
+        old_len: u32,
+        new_len: u32,
+        mut pairs: Vec<(u32, u32)>,
+        unfound: u32,
+    ) -> Self {
         pairs.sort_unstable_by_key(|&(old, _)| old);
         Self {
             old_len,
             new_len,
-            matched: Some(Pairing::Sparse(pairs)),
+            matched: Some(Pairing::Sparse(Sparse { pairs, unfound })),
             runs: OnceLock::new(),
         }
     }
@@ -297,7 +355,7 @@ impl ListDiff {
             }
             Some(Pairing::Matched(_)) => false,
             // Only the live rows are paired: any other reads as new.
-            Some(Pairing::Sparse(pairs)) => {
+            Some(Pairing::Sparse(Sparse { pairs, .. })) => {
                 self.new_len > 0 && pairs.iter().all(|&(_, to)| to != 0)
             }
             None => matches!(self.runs().first(), Some(DiffRun::Inserted { .. })),
@@ -345,7 +403,7 @@ impl ListDiff {
                     });
                     diff.runs.take().unwrap_or_default()
                 }
-                Pairing::Sparse(pairs) => {
+                Pairing::Sparse(Sparse { pairs, .. }) => {
                     let mut sources = vec![NONE; self.new_len as usize];
                     for &(from, to) in pairs {
                         if let Some(slot) = sources.get_mut(to as usize) {
@@ -437,12 +495,18 @@ impl ListDiff {
             Some(Pairing::Matched(_) | Pairing::Sparse(_)) => {}
         }
         // A neighbor still beside it on its side, or one still in the list
-        // at all (when none is, nothing says the row moved).
+        // at all (when none is, nothing says the row moved; a sparse diff
+        // may only not have found them).
         let neighbor = |n: Option<u32>| n.and_then(&indices);
         let (before, after) = (neighbor(old.checked_sub(1)), neighbor(Some(old + 1)));
         let stays = (before.is_some() && before == to.checked_sub(1))
             || after == Some(to + 1)
-            || (before.is_none() && after.is_none());
+            || (before.is_none()
+                && after.is_none()
+                && match &self.matched {
+                    Some(Pairing::Sparse(s)) => s.alone_stayed(old, to, self.old_len, self.new_len),
+                    _ => true,
+                });
         stays.then_some(to)
     }
 
@@ -482,7 +546,7 @@ impl ListDiff {
                     runs: OnceLock::new(),
                 };
             }
-            Some(Pairing::Sparse(pairs)) => {
+            Some(Pairing::Sparse(Sparse { pairs, unfound })) => {
                 let mut widened =
                     Vec::with_capacity(before as usize + pairs.len() + after as usize);
                 widened.extend((0..before).map(|i| (i, i)));
@@ -497,7 +561,10 @@ impl ListDiff {
                 return Self {
                     old_len,
                     new_len,
-                    matched: Some(Pairing::Sparse(widened)),
+                    matched: Some(Pairing::Sparse(Sparse {
+                        pairs: widened,
+                        unfound,
+                    })),
                     runs: OnceLock::new(),
                 };
             }
@@ -681,7 +748,7 @@ impl ListDiff {
                 }
                 return out;
             }
-            Some(Pairing::Sparse(pairs)) => {
+            Some(Pairing::Sparse(Sparse { pairs, .. })) => {
                 for &(from, to) in pairs {
                     if let Some(slot) = out.get_mut(from as usize) {
                         *slot = Some(to);
@@ -730,7 +797,7 @@ impl ListDiff {
             return out;
         }
         match &self.matched {
-            Some(Pairing::Sparse(pairs)) => {
+            Some(Pairing::Sparse(Sparse { pairs, .. })) => {
                 for (n, &old) in olds.iter().enumerate() {
                     if let Ok(idx) = pairs.binary_search_by_key(&old, |&(o, _)| o) {
                         out[n] = Some(pairs[idx].1);
@@ -1513,10 +1580,10 @@ mod tests {
 
     #[test]
     fn sparse_pairing_answers_lookup_stayed_and_widening() {
-        let sparse = ListDiff::from_sparse(100, 105, vec![(22, 27), (20, 25), (21, 26)]);
+        let sparse = ListDiff::from_sparse(100, 105, vec![(22, 27), (20, 25), (21, 26)], 0);
         assert!(sparse.is_lazy());
         assert!(sparse.first_row_is_new());
-        assert!(!ListDiff::from_sparse(3, 3, vec![(2, 0)]).first_row_is_new());
+        assert!(!ListDiff::from_sparse(3, 3, vec![(2, 0)], 0).first_row_is_new());
         assert_eq!(sparse.as_trivial_splice(), None);
         assert_eq!(sparse.as_splice(), None);
         assert_eq!(
@@ -1534,6 +1601,49 @@ mod tests {
             widened.new_indices_of(&[0, 1, 22, 23, 102]),
             vec![Some(0), Some(1), Some(27), Some(28), Some(107)]
         );
+    }
+
+    #[test]
+    fn a_sparse_diff_tells_a_row_left_alone_from_one_that_landed_near() {
+        // Old row `old` of 10,000, the neighbors of which were not found.
+        let stayed = |new_len: u32, pairs: &[(u32, u32)], unfound: u32, old: u32| {
+            let d = ListDiff::from_sparse(10_000, new_len, pairs.to_vec(), unfound);
+            d.stayed(|i| d.new_indices_of(&[i])[0], old).is_some()
+        };
+        // Another order of the same rows.
+        assert!(!stayed(10_000, &[(500, 640)], 40, 500));
+        assert!(!stayed(10_000, &[(500, 640), (510, 700)], 40, 500));
+        assert!(!stayed(10_000, &[(500, 640), (510, 420)], 40, 510));
+        // And a few rows fewer or more.
+        assert!(!stayed(9_990, &[(500, 640)], 40, 500));
+        assert!(!stayed(9_000, &[(500, 640), (510, 420)], 40, 500));
+        assert!(!stayed(10_001, &[(500, 640)], 40, 500));
+        assert!(!stayed(9_900, &[(500, 640)], 39, 500));
+        assert!(!stayed(9_900, &[(500, 540), (510, 640)], 39, 500));
+        assert!(!stayed(10_300, &[(500, 640), (510, 700)], 39, 500));
+        // The rows around it went.
+        assert!(stayed(9_900, &[(500, 460)], 40, 500));
+        assert!(stayed(
+            3_334,
+            &[(500, 300), (503, 301), (506, 302)],
+            40,
+            503
+        ));
+        // Others took their place: where it was, or below new rows.
+        assert!(stayed(10_000, &[(500, 500)], 40, 500));
+        assert!(stayed(10_007, &[(500, 507)], 40, 500));
+        assert!(stayed(10_100, &[(500, 520), (510, 540)], 40, 500));
+        // The same below a page that came while as many rows went.
+        assert!(stayed(
+            10_000,
+            &[(500, 507), (502, 509), (506, 513)],
+            40,
+            502
+        ));
+        // Every row looked for was found.
+        assert!(stayed(10_010, &[(500, 503)], 0, 500));
+        // The same length, but side by side: what was between them went.
+        assert!(stayed(10_000, &[(500, 480), (510, 481)], 40, 500));
     }
 
     /// `cargo test -p nsh-core --release bench_sparse_new_indices_1m -- --ignored --nocapture`
@@ -1560,7 +1670,7 @@ mod tests {
         black_box((first, second));
 
         let t3 = Instant::now();
-        let sparse = ListDiff::from_sparse(N, N, Vec::new());
+        let sparse = ListDiff::from_sparse(N, N, Vec::new(), 0);
         let res = sparse.new_indices_of(&live);
         let t4 = t3.elapsed();
         black_box(res);

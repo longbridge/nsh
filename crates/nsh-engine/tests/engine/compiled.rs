@@ -1352,6 +1352,62 @@ fn refs_reach_variables_signals_fields_and_functions() {
     );
 }
 
+const REFS_NOT_PASSED: &str = r#"
+import { mount, signal, Text, View, type InputRef, type ViewRef } from "nsh";
+import { Input } from "nsh/base";
+import { Stepper, type StepperRef } from "test/ui";
+
+function Box(props: { ref?: (node: ViewRef) => void; label: string }) {
+  return <View ref={props.ref}><Text>{props.label}</Text></View>;
+}
+function Field(props: { ref?: (node: InputRef) => void }) {
+  return <Input ref={props.ref} />;
+}
+function Steps(props: { ref?: (stepper: StepperRef) => void }) {
+  return <Stepper ref={props.ref} />;
+}
+
+const given: string[] = [];
+const report = signal("");
+
+mount(() => (
+  <View>
+    <Box label="a box" />
+    <Field />
+    <Steps />
+    <Box label="another" ref={(node) => given.push(node ? "box" : "no box")} />
+    <Field ref={(node) => given.push(node ? "field" : "no field")} />
+    <Steps ref={(stepper) => given.push(stepper ? "steps" : "no steps")} />
+    <Text onPress={() => report.set(`given: ${given.join(" ")}`)}>check</Text>
+    <Text>{report()}</Text>
+  </View>
+));
+"#;
+
+/// Components giving an optional `ref` on, to an element, a Rust component
+/// and one with methods: those no one passed do nothing, the others are
+/// called.
+#[test]
+fn refs_no_one_passed_do_nothing() {
+    let (engine, rx) = start_app(REFS_NOT_PASSED);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    for label in ["a box", "another"] {
+        assert!(text_id(&first, label).is_some(), "{:?}", texts(&first));
+    }
+    let check = text_id(&first, "check").expect("the check text");
+    engine
+        .control()
+        .dispatch_event(check, EventKind::Press, EventPayload::None);
+    let batch = next(&rx, |b| texts(b).iter().any(|t| t.contains("given")));
+    assert!(
+        texts(&batch).contains(&"given: box field steps".to_owned()),
+        "{:?}",
+        texts(&batch)
+    );
+}
+
 const CONTENT_SIZE: &str = r#"
 import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
@@ -2836,7 +2892,9 @@ Promise.all([
 fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (An array of nshs's has every element it is long.)
     let (_engine, rx) = start_app(&match crate::vm::nshs() {
-        true => DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"),
+        // (The call itself throws what is not of an argument's type.)
+        true => (DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"))
+            .replace("  start().then(", "  (async () => await start())().then("),
         false => DECODED_VALUES.to_owned(),
     });
     // The results are mounted once the starts settled: a start that did not
@@ -2852,7 +2910,10 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (On nshs what a native component and `clamp` are given is refused as
     // any other.)
     let (native, clamp) = match crate::vm::nshs() {
-        true => ("RangeError", "RangeError"),
+        true => (
+            "RangeError",
+            "TypeError(2097152 elements given for a tuple of 2)",
+        ),
         false => (
             "RangeError(a native component value is nested deeper than 64 or has more than \
              1048576 entries)",
@@ -2872,4 +2933,39 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
         "{:?}",
         shown
     );
+}
+
+const COMPUTED_THAT_THREW: &str = r#"
+import { computed, linkedSignal, mount, signal, Text, View } from "nsh";
+
+const missing = signal(true);
+const open = signal(false);
+function Part() {
+  const read = () => {
+    if (missing()) throw new Error("nothing to show yet");
+    return "shown";
+  };
+  const value = computed(read);
+  const linked = linkedSignal(read);
+  return <Text>{`value ${value()} ${linked()}`}</Text>;
+}
+setTimeout(() => open.set(true), 0);
+setTimeout(() => missing.set(false), 50);
+mount(() => <View><If when={open()}><Part /></If></View>);
+"#;
+
+/// What reads a `computed` or a `linkedSignal` whose first run threw follows
+/// it once it gives a value.
+#[test]
+fn a_computed_whose_first_run_threw_is_followed() {
+    let (_engine, rx) = start_app(COMPUTED_THAT_THREW);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut shown = Vec::new();
+    while let Ok(batch) = rx.recv_deadline(deadline) {
+        shown.extend(texts(&batch));
+        if shown.iter().any(|t| t == "value shown shown") {
+            return;
+        }
+    }
+    panic!("the text does not follow it: {shown:?}");
 }

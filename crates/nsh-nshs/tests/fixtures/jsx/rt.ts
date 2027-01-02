@@ -59,8 +59,16 @@ export function handler(n: Node, name: string, v: any): void {
 export function bindProp(n: Node, name: string, f: () => any, made?: boolean): void {
   n.props.push(name + (made === true ? "=made:" : "=bound:") + show(f()));
 }
-export function spread(n: Node, source: any, skip?: any): void {
+export function spread(n: Node, source: any, skip?: any, fixed?: (name: string) => any): void {
   n.props.push("spread:" + show(source));
+}
+export function bindUnder(n: Node, name: string, f: () => any, made: boolean, before: string | null): string {
+  n.props.push(name + (made ? "=made:" : "=bound:") + show(f()));
+  return name;
+}
+export function spreadOver(n: Node, source: any, skip: any, before: string | null, fixed: ((name: string) => any) | null, last: boolean): string {
+  n.props.push("spread over " + before + ":" + show(source));
+  return "spread";
 }
 export function component<R>(render: () => R): R {
   return render();
@@ -98,6 +106,12 @@ export function ref(target: any, node: Node, name?: string): boolean {
     return true;
   }
   return false;
+}
+export function refField<T>(error: any, field: () => T): void {
+  const held = { field: 0 };
+  // (Known when this is compiled for `T`.)
+  const calls = { [K in keyof held as NonNullable<T> extends never ? never : NonNullable<T> extends Function ? K : never]: true };
+  if (!("field" in calls)) throw error;
 }
 export function list(props: any): any {
   return "list";

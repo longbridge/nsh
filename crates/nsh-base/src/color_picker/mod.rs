@@ -29,7 +29,10 @@ use nsh_core::{
 
 pub use self::model::{ColorChannel, ColorFormat, ColorSpace};
 use self::model::{Model, Spec, parse, resolve, segments, spec};
-use crate::keys::{bind_while, bind_while_directed};
+use crate::{
+    keys::{bind_while, bind_while_directed},
+    slider::focus_by_track,
+};
 
 /// The most straight gradients a slider's track is drawn with
 /// ([`model::segments`]).
@@ -407,11 +410,12 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             Nudge::Max => (s, 100.0),
         };
         let h = channel(ColorChannel::Hue);
-        picker.set(now.with_triple(
+        if picker.set(now.with_triple(
             ColorSpace::Hsb,
             [h, s.clamp(0.0, 100.0), b.clamp(0.0, 100.0)],
-        ));
-        picker.end();
+        )) {
+            picker.end();
+        }
     };
     let cancel_drag = move || {
         if let Some(active) = drag.replace(None)
@@ -439,7 +443,9 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             cancel_drag();
             return;
         }
-        if drag.replace(None).is_some() {
+        if let Some(active) = drag.replace(None)
+            && active.changed
+        {
             picker.end();
         }
     };
@@ -487,7 +493,9 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 s
             }
         })
-        .pointer_events(PointerEvents::None)
+        // The area takes its presses. Not `None`: what the pointer cannot
+        // reach at all is no stop of the focus on Windows and Linux.
+        .pointer_events(PointerEvents::BoxNone)
         .disabled(disabled)
         .accessible(true)
         .role(AccessibilityRole::Adjustable)
@@ -547,6 +555,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 active.changed = true;
                 drag.replace(Some(active));
             }
+            focus_by_track(thumb_ref);
         })
         .on_responder_move(move |e: &ResponderEvent| {
             if untracked(disabled) {
@@ -781,7 +790,9 @@ impl SliderCtl {
             self.cancel_drag();
             return;
         }
-        if self.drag.replace(None).is_some() {
+        if let Some(drag) = self.drag.replace(None)
+            && drag.changed
+        {
             self.picker.end();
         }
     }
@@ -797,8 +808,9 @@ impl SliderCtl {
             Nudge::Min => spec.min,
             Nudge::Max => spec.max,
         };
-        self.set(to);
-        self.picker.end();
+        if self.set(to) {
+            self.picker.end();
+        }
     }
 }
 
@@ -1005,7 +1017,12 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
             }
         }))
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| ctl.press_track(e))
+        .on_responder_grant(move |e: &ResponderEvent| {
+            ctl.press_track(e);
+            if !untracked(|| ctl.disabled()) {
+                focus_by_track(focus_ref);
+            }
+        })
         .on_responder_move(move |e: &ResponderEvent| ctl.drag_to(ctl.offset(e)))
         .on_responder_release(move |_: &ResponderEvent| ctl.release())
         .on_responder_terminate(move |_: &ResponderEvent| ctl.release())
@@ -1096,18 +1113,23 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         }
     };
     let commit = move || {
+        let published = live.get();
         let Some(text) = take() else {
             return;
         };
         if untracked(disabled) {
             return;
         }
-        if untracked(pair).is_none()
+        let changed = if untracked(pair).is_none()
             && let Some(color) = parse(&text)
         {
-            picker.set(color.apply(&picker.now()));
+            picker.set(color.apply(&picker.now()))
+        } else {
+            false
+        };
+        if published || changed {
+            picker.end();
         }
-        picker.end();
     };
     input()
         .element_ref(&field)
@@ -1241,8 +1263,9 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
             let Some(color) = props.color.get_untracked() else {
                 return;
             };
-            if let Some(picker) = picker {
-                picker.set(picker.now().follow(color));
+            if let Some(picker) = picker
+                && picker.set(picker.now().follow(color))
+            {
                 picker.end();
             }
             cx.emit(ColorSwatchEvent::Press(color));

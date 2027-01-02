@@ -31,6 +31,7 @@ use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
     ListScrollPosition, Measurement, MouseEvent, NodeId, WheelEvent,
     geometry::{Bounds, Percentage, Point, Points},
+    ops::Prop,
 };
 
 /// An element of a view: made with [`super::element_ref`], put on
@@ -517,10 +518,12 @@ impl ElementRef {
         self.send(Command::Focus);
     }
 
-    /// [`Self::focus`] for a view the pointer moved onto, without
+    /// [`Self::focus`] for a view the pointer gives it to (a menu's item it
+    /// moved onto, a slider's thumb its track's press moves), without
     /// scrolling it into view: it is where the pointer is, and a list
     /// scrolled under a still pointer would otherwise go on scrolling as
-    /// the pointer meets the next row (a menu's items).
+    /// the pointer meets the next row. A `focusable(false)` view around it
+    /// keeps the focus where it is, as for a press on the view itself.
     #[doc(hidden)]
     pub fn focus_in_place(&self) {
         self.send(Command::FocusInPlace);
@@ -647,6 +650,16 @@ impl ElementRef {
     /// this way once the app allows it (or what the app made of it).
     pub fn insert_text(&self, text: impl Into<String>) {
         self.send(Command::InsertText(text.into()));
+    }
+
+    /// For an editor's sink: whether a touch elsewhere has the keyboard make
+    /// the correction it has pending, before a press acts (iOS; yes until
+    /// set). Not a prop to bind: what is bound to a sink is read again at
+    /// every key, and this changes seldom.
+    #[doc(hidden)]
+    pub fn __correct_on_press(&self, on: bool) {
+        let prop = Prop::CorrectOnPress(on);
+        self.reach(|node, executor| executor.act(Action::SetProp(node, prop)));
     }
 
     /// Ends the input method's composition in an input as the user's

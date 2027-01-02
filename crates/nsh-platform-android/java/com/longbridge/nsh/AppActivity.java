@@ -34,7 +34,10 @@ public final class AppActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        Intent intent = getIntent();
+        // Made again (a configuration change, its process killed), it is the one that runs the app, whatever opened it.
+        if (state == null && AppTask.leavesToFirst(this)) return;
+        Intent intent = AppTask.opened(getIntent());
+        setIntent(intent);
         DevActivity.edgeToEdge(this);
         // Made again for a configuration change it does not take as it runs (an overlay changing its resources, such as
         // the navigation mode or the wallpaper's colors): the app keeps running, its views, dialogs and state as they
@@ -90,7 +93,7 @@ public final class AppActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (view != null) handleIntent(intent, true);
+        if (view != null) handleIntent(AppTask.opened(intent), true);
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
@@ -121,9 +124,9 @@ public final class AppActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (isChangingConfigurations() && view.canMove()) {
+        if (view != null && isChangingConfigurations() && view.canMove()) {
             view.leaveActivity();
-        } else {
+        } else if (view != null) {
             shares.destroy();
             view.destroy();
         }

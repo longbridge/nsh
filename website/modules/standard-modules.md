@@ -116,7 +116,52 @@ Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the
 
 Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `ELOOP`, `EACCES`, `EPERM`, ...; `EILSEQ` for text that is not UTF-8, `ERR_FS_FILE_TOO_LARGE` past the read limit), `syscall` and `path`, so `error.code === "ENOENT"` tells a missing file apart. A path outside the grants rejects with `ERR_ACCESS_DENIED`, a call in a browser without OPFS with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and a wrong argument (an unknown encoding or option) with a `TypeError`.
 
-`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB as text and up to 2 GiB as bytes (2 GiB less one byte, [large files](#large-files)). `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB as text and up to 2 GiB as bytes (2 GiB less one byte, [large files](#large-files)). `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. Like Node's, it also takes an async iterable of them, such as a `fetch` response's `body`, and writes each chunk as it comes, so a download of any size goes to disk without being held in memory ([below](#large-downloads)). `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes. The chunks of an iterable are counted apart, up to another 64 MiB.
+
+### Large downloads
+
+```tsx
+import { rename, writeFile } from "fs/promises";
+
+async function download(url: string, path: string) {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  await writeFile(`${path}.part`, response.body);
+  await rename(`${path}.part`, path);
+}
+```
+
+The next chunk is read once the one before is written. Any async iterable works, so an `async function*` can report progress, or go on with a `Range` request when the connection drops. This one is for a file the server sends as it is, without a `Content-Encoding`; `If-Range` makes it fail, not mix two versions, when the file changed meanwhile:
+
+```tsx
+async function* resumable(url: string, onProgress: (bytes: number) => void) {
+  let at = 0;
+  let etag = "";
+  for (let tries = 0; ; tries++) {
+    try {
+      const response = await fetch(url, { headers: at > 0 ? { Range: `bytes=${at}-`, "If-Range": etag } : {} });
+      if (response.status !== (at > 0 ? 206 : 200) || !response.body) {
+        await response.body?.cancel();
+        tries = 5; // The server answered: asking again does not help.
+        throw new Error(`HTTP ${response.status}`);
+      }
+      etag = response.headers.get("etag") ?? "";
+      for await (const chunk of response.body) {
+        yield chunk;
+        onProgress((at += chunk.length));
+      }
+      return;
+    } catch (error) {
+      if (tries === 5 || (at > 0 && !etag)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** tries));
+    }
+  }
+}
+
+await writeFile(path, resumable(url, setProgress));
+```
+
+When the iterable fails, `writeFile` rejects with its error (the message, `name` and `code`) and the file keeps the chunks written so far. When a write fails, the iterable is ended, which stops a download. When the file does not open, the iterable is not used: give it to another call, or `cancel()` a response's body. Each chunk is at most 64 MiB, except a part of a [large file](#large-files), which has no limit. The file is emptied before the first chunk is asked for, so to rewrite a file from its own bytes, write another one and `rename` it. In a browser the chunks are gathered and stored at the end, at most 64 MiB for all such writes together, so a failed one leaves the file empty.
 
 ### Large files
 
@@ -133,7 +178,7 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-Given to `fetch`, `Request`, `Response`, `Blob`, `FormData` or `writeFile`, a part goes from the file to where it is needed a little at a time, whatever its length: not on the app's thread, and with a `Content-Length` in a request. `writeFile` has no limit for one. As a chunk of your own `ReadableStream`, a part is read whole and on the app's thread (and not taken by a `type: "bytes"` stream), so give it to `fetch` itself.
+Given to `fetch`, `Request`, `Response`, `Blob`, `FormData` or `writeFile`, a part goes from the file to where it is needed a little at a time, whatever its length: not on the app's thread, and with a `Content-Length` in a request. `writeFile` has no limit for one. As a chunk of your own `ReadableStream` that is a body, a part is read whole and on the app's thread (and not taken by a `type: "bytes"` stream), so give it to `fetch` itself.
 
 The bytes are used like those of any `Uint8Array`, with these differences:
 

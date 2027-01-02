@@ -17,8 +17,10 @@
 //! follows (`bindProp`, `insert`). An expression changes when it calls
 //! something or reads a member (outside nested functions), as in Solid.
 //! Event handlers are set once when they are a function or a name, else
-//! followed. Consecutive dynamic children share one `insert`, placed
-//! before the next static child.
+//! followed. Of the attributes and spreads giving a prop the last one counts,
+//! whenever they change: those a later spread may give it over, and that
+//! spread, are layers (`bindUnder`, `spreadOver`). Consecutive dynamic
+//! children share one `insert`, placed before the next static child.
 //!
 //! **The static parts** of a host element (its props that are literals, the
 //! views and texts written in it with theirs, and text) are packed into one
@@ -132,7 +134,9 @@ pub const HELPERS: &[&str] = &[
     "prop",
     "handler",
     "bindProp",
+    "bindUnder",
     "spread",
+    "spreadOver",
     "component",
     "bare",
     "cond",
@@ -141,6 +145,7 @@ pub const HELPERS: &[&str] = &[
     "merge",
     "metaUrl",
     "ref",
+    "refField",
     "template",
     "clone",
     "part",

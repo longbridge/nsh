@@ -17,15 +17,16 @@ nsh-core.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
 
-# The web (`src/web.rs`): wgpu's WebGPU backend on the page's main thread.
+# The web (`src/web.rs`): wgpu's WebGPU backend on the page's main thread,
+# and its WebGL 2 one where WebGPU gives no adapter.
 # `fragile-send-sync-non-atomic-wasm` keeps wgpu's types `Send + Sync` on
 # the single-threaded web, so `GpuRenderer: Send` and the wakers' bounds
 # stay as they are everywhere. Only apps whose crate makes GPU renderers
 # link it (and take wasm-bindgen's glue).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+wgpu = { workspace = true, features = ["webgpu", "webgl", "fragile-send-sync-non-atomic-wasm"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "0.4.79"
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "HtmlCanvasElement"] }
+web-sys = { workspace = true, features = ["Window", "HtmlCanvasElement", "CanvasRenderingContext2d", "Document", "WebGl2RenderingContext"] }
 log.workspace = true

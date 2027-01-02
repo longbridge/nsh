@@ -495,8 +495,9 @@ impl Node {
         if !two.valid_end() {
             return false;
         }
-        (start..end.min(replacement.child_count()))
-            .all(|i| self.ty().allows_marks(replacement.child(i).marks()))
+        let nodes = replacement.nodes();
+        let added = nodes.get(start..end.min(nodes.len())).unwrap_or_default();
+        self.ty().allows_marks_of(added)
     }
 
     /// Whether replacing the children `from..to` with a node of `ty` (and
@@ -735,10 +736,7 @@ fn replace_outer(
         let content = parent.content();
         close(
             parent,
-            content
-                .cut(0, from.parent_offset)
-                .append(&slice.content)
-                .append(&content.cut(to.parent_offset, content.size())),
+            content.splice(from.parent_offset, to.parent_offset, &slice.content),
         )
     } else {
         let (start, end) = prepare_slice_for_replace(slice, from)?;
