@@ -216,8 +216,6 @@ pub(crate) struct RowContent {
 pub(crate) struct GutterRow {
     /// The line number to show (from 1), on a row that starts its line.
     pub(crate) number: Option<usize>,
-    /// The line has a caret.
-    pub(crate) active: bool,
     /// A fold can start on the line: `Some(folded)`.
     pub(crate) fold: Option<bool>,
     /// The most serious diagnostic on the line.
@@ -1163,13 +1161,46 @@ impl State {
     /// Where `offset` is drawn ([`Self::caret_point`]) and its row's
     /// height: the caret's box.
     pub(crate) fn caret_box(&self, offset: usize) -> (Pt<Points>, Points) {
+        let (point, height, _) = self.caret_place(offset);
+        (point, height)
+    }
+
+    /// [`Self::caret_box`], and its display row.
+    pub(crate) fn caret_place(&self, offset: usize) -> (Pt<Points>, Points, usize) {
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         let (row, x) = layout.locate(offset);
         (
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
+            row,
         )
+    }
+
+    /// The width of the rows' box for the primary caret's row as the platform
+    /// draws it, where that is not within `room`: its text can end past its
+    /// measured width.
+    pub(crate) fn drawn_width(&self, room: Points) -> Option<Points> {
+        let row = self.display.row_of(&self.buffer, self.primary_head());
+        if self.is_short(row, room) {
+            return None;
+        }
+        let end = self.display.drawn_end(&self.buffer, row)?;
+        Some(end + self.display.space_width() * 2.0)
+    }
+
+    /// Whether display row `row` is within `room` however the platform draws
+    /// it, which is at most a quarter wider than measured; also when it is not
+    /// measured.
+    pub(crate) fn is_short(&self, row: usize, room: Points) -> bool {
+        let width = self.display.measured_width(row);
+        width.is_none_or(|width| width * 1.25 < room.0)
+    }
+
+    /// Whether carets on display row `row` are where the platform draws its
+    /// text.
+    pub(crate) fn is_placed(&self, row: usize) -> bool {
+        self.display.is_placed(&self.buffer, row)
     }
 
     /// Where `line` is at the top of the viewport: the top of its first
@@ -1868,13 +1899,6 @@ impl State {
             return GutterRow::default();
         }
         let line = info.line;
-        let start = self.buffer.line_start(line);
-        let end = self.buffer.line_end(line);
-        let active = self
-            .selections
-            .all()
-            .iter()
-            .any(|s| s.head >= start && s.head <= end);
         let folded = self
             .display
             .folds()
@@ -1897,10 +1921,37 @@ impl State {
         };
         GutterRow {
             number: Some(line + 1),
-            active,
             fold,
             severity,
         }
+    }
+
+    /// Whether display row `row` starts a line that has a caret. Apart from
+    /// [`Self::gutter_row`]: every row in view asks this with every move of a
+    /// caret, and no such move changes where a fold can start, which takes
+    /// reading the line and the next.
+    pub(crate) fn row_is_active(&self, row: usize) -> bool {
+        if row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        // The rows know where the lines start: the text would look each up.
+        let start = info.range.start;
+        let next = self.display.line_row(line + 1);
+        let end = match next < self.display.row_count() {
+            true if self.display.row(next).line == line + 1 => {
+                self.display.row(next).range.start - 1
+            }
+            _ => self.buffer.line_end(line),
+        };
+        self.selections
+            .all()
+            .iter()
+            .any(|s| s.head >= start && s.head <= end)
     }
 
     /// Whether a decoration has a gutter mark: the strip of marks is
@@ -2225,7 +2276,7 @@ impl State {
                 columns.push(None);
                 continue;
             }
-            columns.push(Some(self.indent_columns(info.line)));
+            columns.push(Some(self.indent_columns(info.range.start)));
         }
         // Blank lines take the indentation around them.
         for i in 0..columns.len() {
@@ -2290,11 +2341,12 @@ impl State {
         out
     }
 
-    /// The columns of `line`'s indentation, `usize::MAX` for a blank line.
-    fn indent_columns(&self, line: usize) -> usize {
+    /// The columns of the indentation of the line that starts at `start`,
+    /// `usize::MAX` for a blank line.
+    fn indent_columns(&self, start: usize) -> usize {
         let tab = self.options.tab_size.max(1) as usize;
         let mut columns = 0;
-        for ch in self.buffer.chars_at(self.buffer.line_start(line)) {
+        for ch in self.buffer.chars_at(start) {
             match ch {
                 ' ' => columns += 1,
                 '\t' => columns = (columns / tab + 1) * tab,
@@ -4474,6 +4526,27 @@ mod tests {
             let _ = st.gutter_row(row);
         }
         assert!(st.fold_candidates.is_none());
+    }
+
+    #[test]
+    fn the_active_line_is_the_one_the_caret_is_on() {
+        for folded in [false, true] {
+            let mut st = state(TEXT);
+            if folded {
+                assert!(st.set_fold(1, Some(true)));
+            }
+            for at in 0..=TEXT.len() {
+                st.selections = Selections::single(Selection::caret(at));
+                let line = st.buffer.line_of(st.primary_head());
+                let active: Vec<usize> = (0..st.display.row_count())
+                    .filter(|&row| st.row_is_active(row))
+                    .filter_map(|row| st.gutter_row(row).number)
+                    .collect();
+                // A hidden line has no row.
+                let shown = (!st.display.is_hidden(line)).then_some(line + 1);
+                assert_eq!(active, Vec::from_iter(shown), "at {at}, folded {folded}");
+            }
+        }
     }
 
     type LineTokens = (usize, Vec<(Range<usize>, crate::editor::EditorToken)>);

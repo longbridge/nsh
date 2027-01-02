@@ -489,6 +489,7 @@ fn handle(ed: Ed, edge: Edge) -> impl IntoElement {
         computed(move || {
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             ed.touch.rev.get();
             let (start, end) = ed.touch_range()?;
             let offset = match edge {
