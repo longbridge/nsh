@@ -614,6 +614,39 @@ impl State {
         JsError::Error("the player was closed".into())
     }
 
+    fn surface_last_error(&self) -> bool {
+        if self.error_surfaced.get() {
+            return false;
+        }
+        let Some((error, message)) = self.last_error.borrow().clone() else {
+            return false;
+        };
+        if !self.dispatched_load.get() {
+            self.queued
+                .borrow_mut()
+                .retain(|q| !matches!(q, Queued::Play | Queued::Preload));
+        }
+        self.os_paused.set(false);
+        self.error_surfaced.set(true);
+        self.state.set(Some(AudioPlayerState::Idle));
+        self.settle(Err(thrown(
+            AudioFailure {
+                error,
+                message: message.clone(),
+                permission: None,
+            },
+            &self.src,
+        )));
+        self.post(
+            AudioPlayerEvent::Error,
+            Payload::Error(AudioErrorInfo {
+                code: error.as_str().into(),
+                message,
+            }),
+        );
+        true
+    }
+
     fn finish_stream_eof(&self) {
         if self.closed.get() || self.stream_ended.get() {
             return;
@@ -629,27 +662,7 @@ impl State {
         self.backend_buffering.set(false);
         self.sent_play_active.set(false);
         self.dispatched_load.set(false);
-        if !self.error_surfaced.get()
-            && let Some((error, message)) = self.last_error.borrow().clone()
-        {
-            self.error_surfaced.set(true);
-            self.state.set(Some(AudioPlayerState::Idle));
-            self.settle(Err(thrown(
-                AudioFailure {
-                    error,
-                    message: message.clone(),
-                    permission: None,
-                },
-                &self.src,
-            )));
-            self.post(
-                AudioPlayerEvent::Error,
-                Payload::Error(AudioErrorInfo {
-                    code: error.as_str().into(),
-                    message,
-                }),
-            );
-        } else if !self.plays.borrow().is_empty() {
+        if !self.surface_last_error() && !self.plays.borrow().is_empty() {
             self.state.set(Some(AudioPlayerState::Idle));
             let err = self.terminal_play_error();
             self.settle(Err(err));
@@ -872,6 +885,14 @@ impl State {
                         self.zombie_play_possible.set(false);
                     }
                     dispatch(Queued::Pause);
+                    if !expect_ack
+                        && !self.closed.get()
+                        && !self.stream_ended.get()
+                        && !((self.has_unsent_play() && self.dispatched_load.get())
+                            || self.has_queued_pause())
+                    {
+                        self.surface_last_error();
+                    }
                 }
             }
         }
@@ -963,6 +984,9 @@ impl State {
                     self.release_pending_pause(pending);
                     if pending == 1 {
                         self.zombie_play_possible.set(false);
+                        if !((unsent_play && self.dispatched_load.get()) || queued_pause) {
+                            self.surface_last_error();
+                        }
                     }
                 } else {
                     self.backend_unpaused.set(false);
@@ -1038,42 +1062,17 @@ impl State {
                 }
             }
             AudioEvent::Failed { error, message } => {
-                *self.last_error.borrow_mut() = Some((error, message.clone()));
-                if self.pending_pauses.get() > 0 {
-                    self.error_surfaced.set(false);
-                } else {
+                *self.last_error.borrow_mut() = Some((error, message));
+                self.error_surfaced.set(false);
+                if self.pending_pauses.get() == 0 {
                     if self.sent_play_active.get() {
                         self.zombie_play_possible.set(true);
                     }
                     self.backend_playing.set(false);
                     self.backend_buffering.set(false);
                     self.sent_play_active.set(false);
-                    if (unsent_play && self.dispatched_load.get()) || queued_pause {
-                        self.error_surfaced.set(false);
-                    } else {
-                        if !self.dispatched_load.get() {
-                            self.queued
-                                .borrow_mut()
-                                .retain(|q| !matches!(q, Queued::Play | Queued::Preload));
-                        }
-                        self.os_paused.set(false);
-                        self.error_surfaced.set(true);
-                        self.state.set(Some(AudioPlayerState::Idle));
-                        self.settle(Err(thrown(
-                            AudioFailure {
-                                error,
-                                message: message.clone(),
-                                permission: None,
-                            },
-                            &self.src,
-                        )));
-                        self.post(
-                            AudioPlayerEvent::Error,
-                            Payload::Error(AudioErrorInfo {
-                                code: error.as_str().into(),
-                                message,
-                            }),
-                        );
+                    if !((unsent_play && self.dispatched_load.get()) || queued_pause) {
+                        self.surface_last_error();
                     }
                 }
             }
@@ -3527,6 +3526,154 @@ mod tests {
                 assert_eq!(state.pending_pauses.get(), 0);
             } else {
                 assert_eq!(state.pending_pauses.get(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failure_during_pending_pause_surfaces_error_and_idles_on_paused_ack() {
+        // (a) Play -> flush -> Pause -> flush (pending_pauses == 1) -> Failed(Network) -> Paused
+        //     with no queued retry Play: w1 rejects with AbortError, Paused ack drains the
+        //     barrier, transitions state to Idle, and posts the network error once.
+        for always_acks_pause in [false, true] {
+            let state = State::default();
+            let w1: PlayWait = Rc::default();
+            assert!(state.begin_play_with(w1.clone(), || {}));
+            let mut initial = Vec::new();
+            state.flush_queued_with(always_acks_pause, || Poll::Pending, |cmd| initial.push(cmd));
+            assert_eq!(initial, vec![Queued::Play]);
+            assert!(state.dispatched_load.get());
+
+            assert!(state.pause_turn_with(|| {}));
+            assert!(is_abort_error(
+                w1.borrow().0.as_ref().unwrap().as_ref().unwrap_err()
+            ));
+            assert_eq!(state.state(), AudioPlayerState::Paused);
+
+            let mut paused = Vec::new();
+            state.flush_queued_with(always_acks_pause, || Poll::Pending, |cmd| paused.push(cmd));
+            assert_eq!(paused, vec![Queued::Pause]);
+            assert_eq!(state.pending_pauses.get(), 1);
+
+            state.apply_event(AudioEvent::Failed {
+                error: AudioError::Network,
+                message: "connection reset".into(),
+            });
+            assert_eq!(state.pending_pauses.get(), 1);
+            assert!(!state.error_surfaced.get());
+            assert_eq!(state.state(), AudioPlayerState::Paused);
+            assert!(state.posted_errors.borrow().is_empty());
+
+            state.apply_event(AudioEvent::Paused);
+            assert_eq!(state.pending_pauses.get(), 0);
+            assert!(!state.os_paused.get());
+            assert!(state.error_surfaced.get());
+            assert_eq!(state.state(), AudioPlayerState::Idle);
+            assert_eq!(*state.posted_errors.borrow(), vec!["network"]);
+
+            // Subsequent EOF does not re-post the already surfaced error.
+            state.finish_stream_eof();
+            assert_eq!(*state.posted_errors.borrow(), vec!["network"]);
+        }
+
+        // (b) Same sequence with a queued retry Play_2 (unsent_play && dispatched_load):
+        //     Paused ack must not prematurely surface Play_1's stale failure or reject w2,
+        //     so Play_2 flushes and resolves cleanly.
+        for always_acks_pause in [false, true] {
+            let state = State::default();
+            let w1: PlayWait = Rc::default();
+            assert!(state.begin_play_with(w1.clone(), || {}));
+            state.flush_queued_with(always_acks_pause, || Poll::Pending, |_| {});
+            assert!(state.dispatched_load.get());
+
+            assert!(state.pause_turn_with(|| {}));
+            assert!(is_abort_error(
+                w1.borrow().0.as_ref().unwrap().as_ref().unwrap_err()
+            ));
+            state.flush_queued_with(always_acks_pause, || Poll::Pending, |_| {});
+            assert_eq!(state.pending_pauses.get(), 1);
+
+            state.apply_event(AudioEvent::Failed {
+                error: AudioError::Network,
+                message: "connection reset".into(),
+            });
+            assert!(!state.error_surfaced.get());
+            assert!(state.posted_errors.borrow().is_empty());
+
+            let w2: PlayWait = Rc::default();
+            assert!(state.begin_play_with(w2.clone(), || {}));
+            assert_eq!(state.state(), AudioPlayerState::Loading);
+            assert_eq!(*state.queued.borrow(), vec![Queued::Play]);
+            assert!(w2.borrow().0.is_none());
+
+            state.apply_event(AudioEvent::Paused);
+            assert_eq!(state.pending_pauses.get(), 0);
+            assert!(!state.error_surfaced.get());
+            assert_eq!(state.state(), AudioPlayerState::Loading);
+            assert!(w2.borrow().0.is_none());
+            assert!(state.posted_errors.borrow().is_empty());
+
+            let mut retried = Vec::new();
+            state.flush_queued_with(always_acks_pause, || Poll::Pending, |cmd| retried.push(cmd));
+            assert_eq!(retried, vec![Queued::Play]);
+            assert!(state.last_error.borrow().is_none());
+
+            state.apply_event(AudioEvent::Playing);
+            assert_eq!(state.state(), AudioPlayerState::Playing);
+            assert!(matches!(w2.borrow().0, Some(Ok(()))));
+            assert!(state.posted_errors.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_pause_deferred_failure_converges_across_native_android_and_web() {
+        let traces: [(&str, [Op; 6]); 2] = [
+            (
+                "os-pause-before-js-pause",
+                [
+                    Op::JsPlay,
+                    Op::CommitJsTurn,
+                    Op::BeOsPause,
+                    Op::JsPause,
+                    Op::BeFail,
+                    Op::CommitJsTurn,
+                ],
+            ),
+            (
+                "os-pause-after-js-pause",
+                [
+                    Op::JsPlay,
+                    Op::CommitJsTurn,
+                    Op::JsPause,
+                    Op::BeOsPause,
+                    Op::BeFail,
+                    Op::CommitJsTurn,
+                ],
+            ),
+        ];
+        for (label, trace) in traces {
+            let mut native = Harness::new(BackendKind::NativeAsync);
+            let mut android = Harness::new(BackendKind::AndroidOrHeadless);
+            let mut web = Harness::new(BackendKind::Web);
+            for &op in &trace {
+                native.step(op, false);
+                android.step(op, false);
+                web.step(op, false);
+            }
+            native.drain();
+            android.drain();
+            web.drain();
+            assert_pair_converged(label, &trace, &native, &android);
+            assert_pair_converged(label, &trace, &android, &web);
+            for (name, h) in [("native", &native), ("android", &android), ("web", &web)] {
+                assert_eq!(h.state.state(), AudioPlayerState::Idle, "{label} ({name})");
+                assert!(h.state.error_surfaced.get(), "{label} ({name})");
+                assert_eq!(
+                    *h.state.posted_errors.borrow(),
+                    vec!["network"],
+                    "{label} ({name})"
+                );
+                assert_eq!(h.outcomes(), vec![Outcome::Abort], "{label} ({name})");
             }
         }
     }
