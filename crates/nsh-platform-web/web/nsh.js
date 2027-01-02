@@ -2221,6 +2221,53 @@ function runEdge(run, end) {
   return end ? [last, last.data.length] : [first, 0];
 }
 
+/** Effective CSS zoom factor on `el` (accumulated through ancestors). */
+function cssZoom(el) {
+  if (el && typeof el.currentCSSZoom === "number" && el.currentCSSZoom > 0) return el.currentCSSZoom;
+  if (typeof getComputedStyle !== "function") return 1;
+  let z = 1;
+  for (let node = el; node; node = node.parentElement) {
+    const v = parseFloat(getComputedStyle(node).zoom);
+    if (v > 0) z *= v;
+  }
+  return z;
+}
+
+/** Whether the browser's client rectangles leave out CSS zoom (Safari before
+ * 27), measured at the first `clientRect`. */
+let rectsUnzoomed = null;
+
+function measureRectsUnzoomed() {
+  const body = globalThis.document?.body;
+  if (!body?.appendChild || typeof document.createElement !== "function") return null;
+  const outer = document.createElement("div"), inner = document.createElement("div");
+  const box = "all:initial!important;display:block!important;height:0!important;";
+  outer.style.cssText = `${box}position:fixed!important;visibility:hidden!important;width:100px!important`;
+  inner.style.cssText = `${box}width:10px!important;zoom:2!important`;
+  outer.appendChild(inner);
+  body.appendChild(outer);
+  // Against a box without the zoom: the page around may be zoomed itself.
+  const width = outer.getBoundingClientRect().width;
+  const unzoomed = inner.getBoundingClientRect().width < width * 0.15;
+  outer.remove();
+  // A page that is not shown has no boxes: it is measured again later.
+  return width > 0 ? unzoomed : null;
+}
+
+/**
+ * The box of `node` (an element, or a range in `el`) in the coordinates of a
+ * pointer's `clientX` and `clientY`. Safari before 27 divides an element's
+ * client rectangle by its CSS zoom, and a pointer's position not: what
+ * compares the two reads the box here. A link in a text (`linkPress`) is no
+ * element, and has the zoom of its view.
+ */
+function clientRect(node, el = node._view ?? node) {
+  const r = node.getBoundingClientRect();
+  if (!(rectsUnzoomed ??= measureRectsUnzoomed())) return r;
+  const z = cssZoom(el);
+  return z === 1 ? r : new DOMRect(r.x * z, r.y * z, r.width * z, r.height * z);
+}
+
 /** Where a caret at viewport point (`x`, `y`) lands inside `run` (whose rect
  * is `box`). Falls back to the nearer logical edge when caret hit-testing
  * misses the run. */
@@ -2255,7 +2302,7 @@ function nearestLineRuns(text, y) {
     const boxes = [];
     for (const child of text.children) {
       if (child.classList.contains("nsh-run") && child.textContent) {
-        boxes.push([child, child.getBoundingClientRect()]);
+        boxes.push([child, clientRect(child)]);
       }
     }
     return pickLine(boxes);
@@ -2272,9 +2319,9 @@ function nearestLineRuns(text, y) {
   if (first < 0) return null;
   let last = first;
   for (let i = n - 1; i > first; i--) if (isRun(i)) { last = i; break; }
-  const firstBox = children[first].getBoundingClientRect();
+  const firstBox = clientRect(children[first]);
   if (first === last) return [[children[first], firstBox]];
-  const lastBox = children[last].getBoundingClientRect();
+  const lastBox = clientRect(children[last]);
   if (firstBox.top > lastBox.bottom) return fullScan();
   // Spot-check quartile points (and the run before the midpoint) so a
   // multi-column or out-of-order layout falls back to a full scan immediately.
@@ -2282,9 +2329,9 @@ function nearestLineRuns(text, y) {
   for (const frac of [0.25, 0.5, 0.75]) {
     const idx = first + Math.floor((last - first) * frac);
     if (idx <= first || idx >= last || !isRun(idx)) continue;
-    const box = children[idx].getBoundingClientRect();
+    const box = clientRect(children[idx]);
     if (box.bottom < prevTop - 1) return fullScan();
-    if (idx > first && isRun(idx - 1) && children[idx - 1].getBoundingClientRect().top > box.bottom + 1) return fullScan();
+    if (idx > first && isRun(idx - 1) && clientRect(children[idx - 1]).top > box.bottom + 1) return fullScan();
     prevTop = Math.max(prevTop, box.top);
   }
   if (lastBox.bottom < prevTop - 1) return fullScan();
@@ -2301,7 +2348,7 @@ function nearestLineRuns(text, y) {
       if (k < 0) break;
       lo = k;
     }
-    const box = children[k].getBoundingClientRect();
+    const box = clientRect(children[k]);
     if (box.bottom < loTop - 1 || box.top > hiBottom + 1) return fullScan();
     if (box.bottom <= y) {
       lo = k + 1;
@@ -2323,7 +2370,7 @@ function nearestLineRuns(text, y) {
   // Expand left and right from `pivot` across full line bands so a short run
   // on a mixed-font-size line never stops the scan before a taller run of the
   // same line (or a touching / equidistant sibling line) is seen.
-  const pivotBox = children[pivot].getBoundingClientRect();
+  const pivotBox = clientRect(children[pivot]);
   let bestAway = away(pivotBox);
   const expand = (start, step, limit) => {
     const out = [];
@@ -2332,7 +2379,7 @@ function nearestLineRuns(text, y) {
     let crossed = 0;
     for (let i = start; step > 0 ? i <= limit : i >= limit; i += step) {
       if (!isRun(i)) continue;
-      const box = children[i].getBoundingClientRect();
+      const box = clientRect(children[i]);
       if (step < 0 ? box.top > curBottom + 1 : box.bottom < curTop - 1) return null;
       const d = away(box);
       const nextBand = step < 0 ? box.bottom <= curTop : box.top >= curBottom;
@@ -2801,7 +2848,7 @@ function frameViewport(frame, colorScheme) {
     return { rect: state.rect, release: () => state.release() };
   }
   const doc = frame.ownerDocument, win = doc.defaultView;
-  const bounds = frame.getBoundingClientRect();
+  const bounds = clientRect(frame);
   const sx = bounds.width / (frame.offsetWidth || bounds.width);
   const sy = bounds.height / (frame.offsetHeight || bounds.height);
   let rect = { left: bounds.left + frame.clientLeft * sx, top: bounds.top + frame.clientTop * sy, sx, sy };
@@ -3597,7 +3644,7 @@ class Player {
         // (the DevTools protocol's) takes.
         const el = this.views.get(query.id);
         if (!el?.isConnected) return null;
-        const r = el.getBoundingClientRect();
+        const r = clientRect(el);
         if (r.width === 0 && r.height === 0) return null;
         return [r.left, r.top, r.width, r.height];
       }
@@ -3619,7 +3666,7 @@ class Player {
           const range = document.createRange();
           range.setStart(...runPoint(run, lead + from));
           range.setEnd(...runPoint(run, lead + to));
-          const r = range.getBoundingClientRect();
+          const r = clientRect(range, run);
           return [r.left, r.top, r.width, r.height];
         }
         return null;
@@ -3638,12 +3685,12 @@ class Player {
         if (!backdrop) throw new Error("no dialog is shown");
         if (query.button == null) {
           // Outside its card: the backdrop's corner.
-          const r = backdrop.getBoundingClientRect();
+          const r = clientRect(backdrop);
           return [r.left + 2, r.top + 2];
         }
         const button = [...backdrop.querySelectorAll("button")].find((b) => b.textContent.trim() === query.button);
         if (!button) throw new Error(`the dialog has no button ${JSON.stringify(query.button)}`);
-        const r = button.getBoundingClientRect();
+        const r = clientRect(button);
         return [r.left + r.width / 2, r.top + r.height / 2];
       }
     }
@@ -4616,7 +4663,7 @@ class Player {
 
   /** The page's insets covered by system UI, where they overlap the root
    * (or the client rectangle `r`). */
-  safeArea(r = this.root.getBoundingClientRect()) {
+  safeArea(r = clientRect(this.root)) {
     const cs = getComputedStyle(this.safeProbe);
     const px = (v) => parseFloat(v) || 0;
     return [
@@ -4634,7 +4681,7 @@ class Player {
   keyboardHeight() {
     const vv = visualViewport;
     if (!vv || vv.scale > 1.01) return 0;
-    const bottom = this.root.getBoundingClientRect().bottom;
+    const bottom = clientRect(this.root).bottom;
     return Math.max(0, Math.round(bottom - (vv.offsetTop + vv.height)));
   }
 
@@ -6521,7 +6568,7 @@ class Player {
     let position = this.mousePoint(el, e);
     if (!position) {
       if (!always) return null;
-      const r = el.getBoundingClientRect();
+      const r = clientRect(el);
       const z = this.cssZoom(el);
       position = [(e.clientX - r.left) / z, (e.clientY - r.top) / z];
     }
@@ -10557,7 +10604,7 @@ class Player {
     if (!this.barShown(el)) return false;
     const thumb = this.barThumb(el);
     if (!thumb) return false;
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const z = this.cssZoom(el);
     const [x, y] = [(e.clientX - r.left) / z, (e.clientY - r.top) / z];
     const [along, across] = el._horizontal ? [x, y] : [y, x];
@@ -10938,7 +10985,7 @@ class Player {
   wheelZoom(e) {
     const el = this.ancestors(this.viewOf(e.target)).find((v) => this.zooms(v) && v._behavior.pinch);
     if (!el) return false;
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const fx = e.clientX - r.left;
     const fy = e.clientY - r.top;
     // A mouse wheel's notches are large deltas, a touchpad pinch's small ones.
@@ -10979,7 +11026,7 @@ class Player {
       return false;
     }
     if (p.takes) e.preventDefault();
-    const r = p.el.getBoundingClientRect();
+    const r = clientRect(p.el);
     const z = this.cssZoom(p.el);
     const [pageX, pageY] = this.point(e);
     // Nothing changes at the end, as on the native backends.
@@ -11003,7 +11050,7 @@ class Player {
       : this.gesture;
     if (!el) return;
     e.preventDefault();
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const fx = (e.clientX ?? r.left + r.width / 2) - r.left;
     const fy = (e.clientY ?? r.top + r.height / 2) - r.top;
     if (phase === 0) {
@@ -12036,8 +12083,8 @@ class Player {
     if (selected && length && !field.selectionStart && (field.selectionEnd ?? length) === length) return;
     // In the page (`el` may be scaled), and in the field: a press beside its
     // text, on the input's padding, takes the nearest line.
-    const outer = el.getBoundingClientRect();
-    const inner = field.getBoundingClientRect();
+    const outer = clientRect(el);
+    const inner = clientRect(field);
     const px = outer.left + x * (outer.width / el.offsetWidth || 1);
     const py = outer.top + y * (outer.height / el.offsetHeight || 1);
     const left = Math.min(Math.max(px, inner.left + 1), inner.right - 1);
@@ -14212,7 +14259,7 @@ class Player {
       // The page's coordinates are the frame's own, which a transform
       // around it scales.
       const frame = el._frameEl;
-      const rect = frame.getBoundingClientRect();
+      const rect = clientRect(frame);
       const sx = frame.offsetWidth ? rect.width / frame.offsetWidth : 1;
       const sy = frame.offsetHeight ? rect.height / frame.offsetHeight : 1;
       this.pressOnPage(el, rect.left + x * sx, rect.top + y * sy);
@@ -14244,7 +14291,7 @@ class Player {
     if (given && given === frame) return;
     const el = frame?.parentNode;
     if (!el || el._frameEl !== frame || el._reports || !this.root.contains(frame)) return;
-    const rect = frame.getBoundingClientRect();
+    const rect = clientRect(frame);
     this.pressOnPage(el, rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
@@ -16299,7 +16346,7 @@ class Player {
         break;
       }
     }
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const det = a * d - b * c;
     if (!det) return null;
     const style = getComputedStyle(el);
@@ -16744,7 +16791,7 @@ class Player {
         let at = e;
         let position = pointerType === null ? null : this.mousePoint(el, e);
         if (!position) {
-          const r = el.getBoundingClientRect();
+          const r = clientRect(el);
           if (pointerType === null) {
             const rtl = getComputedStyle(el).direction === "rtl";
             at = { clientX: rtl ? r.right : r.left, clientY: r.bottom, target: e.target };
@@ -18011,7 +18058,7 @@ class Player {
     if (!heard) return false;
     heard.t = now;
     const { el, takes } = heard;
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const z = this.cssZoom(el);
     const [pageX, pageY] = this.point(e);
     const page = e.deltaMode === 2 ? this.size[1] : 1;
@@ -18591,14 +18638,7 @@ class Player {
 
   /** Effective CSS zoom factor on `el` (accumulated through ancestors). */
   cssZoom(el) {
-    if (el && typeof el.currentCSSZoom === "number" && el.currentCSSZoom > 0) return el.currentCSSZoom;
-    if (typeof getComputedStyle !== "function") return 1;
-    let z = 1;
-    for (let node = el; node; node = node.parentElement) {
-      const v = parseFloat(getComputedStyle(node).zoom);
-      if (v > 0) z *= v;
-    }
-    return z;
+    return cssZoom(el);
   }
 
   /** The scale layer `layer` is drawn at (`scaleLayer`), including external CSS zoom. */
@@ -18610,7 +18650,7 @@ class Player {
 
   /** The top left of `el` in the coordinates `point` gives for `layer`. */
   corner(el, layer) {
-    const r = el.getBoundingClientRect();
+    const r = clientRect(el);
     const [left, top, sx, sy] = this.pointTransform(layer);
     return [r.left / sx - left, r.top / sy - top];
   }
@@ -18630,7 +18670,7 @@ class Player {
   pointTransform(layer) {
     const [sx, sy] = this.layerScale(layer);
     if (layer) return [0, 0, sx, sy];
-    const r = this.root.getBoundingClientRect();
+    const r = clientRect(this.root);
     return [r.left / sx, r.top / sy, sx, sy];
   }
 
@@ -18826,7 +18866,7 @@ class Player {
         drag.formula = null;
         return null;
       }
-      const box = child.getBoundingClientRect();
+      const box = clientRect(child);
       return this._copyOnlyCaretForChild(el, child, box, box.left + relX, drag.to[0], drag.to[1]);
     }
     if (!("anchor" in drag)) {
@@ -18945,7 +18985,7 @@ class Player {
       const run = single.querySelector?.(":scope > .nsh-run");
       if (run?._copyOnly) {
         if (!this.selectableText(run)) return null;
-        const box = single.getBoundingClientRect();
+        const box = clientRect(single);
         return y >= box.top - 8 && y <= box.bottom + 8 ? single : null;
       }
       cur = single;
@@ -18991,7 +19031,7 @@ class Player {
     if (!el && wasMending && !drag.synthetic) {
       const run = document.elementFromPoint(x, y)?.closest?.(".nsh-run");
       if (run && this.root.contains(run) && this.selectableText(run)) {
-        const focus = runCaretAt(run, run.getBoundingClientRect(), x, y);
+        const focus = runCaretAt(run, clientRect(run), x, y);
         if (!focus) return;
         const [a, ao] = this.dragAnchor(drag) ?? [sel.anchorNode, sel.anchorOffset];
         const [f, fo] = focus;
@@ -19011,7 +19051,7 @@ class Player {
     let best = null;
     let bestDist = Infinity;
     for (const child of children) {
-      const box = child.getBoundingClientRect();
+      const box = clientRect(child);
       const dx = x < box.left ? box.left - x : x > box.right ? x - box.right : 0;
       const dy = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
       const d = dy * 1e6 + dx;
@@ -19074,7 +19114,7 @@ class Player {
       ?? (sel.rangeCount ? [sel.anchorNode, sel.anchorOffset] : null);
     const copyOnlyFocus = (targetEl, tx, ty) => {
       if (drag.formula && drag.formula.el === targetEl && drag.formula.child?.isConnected) {
-        const fBox = drag.formula.child.getBoundingClientRect();
+        const fBox = clientRect(drag.formula.child);
         return this._copyOnlyCaretAt(targetEl, tx, ty, fBox.left + drag.formula.relX, (fBox.top + fBox.bottom) / 2);
       }
       if (anchor?.[0] && !targetEl.contains(anchor[0]) && typeof anchor[0].compareDocumentPosition === "function") {
@@ -19764,7 +19804,7 @@ class Player {
       const canRelease = !cancelled && this.canReleasePress(p.press);
       let inside = false;
       if (canRelease) {
-        const rect = p.press.getBoundingClientRect();
+        const rect = clientRect(p.press);
         // A release counts 8 points past the view's hit slop, which a press may have gone down in.
         const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
         const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;

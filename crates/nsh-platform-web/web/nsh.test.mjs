@@ -17187,3 +17187,63 @@ test("pointerUp suppresses onPress and onLongPress when target becomes disabled,
     }
   });
 });
+
+// Safari before 27 leaves CSS zoom out of an element's client rectangle, and not out of a pointer's position (#9917).
+for (const unzoomed of [true, false]) {
+  test(`a release inside a zoomed button presses it where client rectangles ${unzoomed ? "leave out" : "include"} the zoom`, async (t) => {
+    const ZOOM = 0.85;
+    const probe = (zoom) => ({
+      style: {}, children: [],
+      appendChild(child) { this.children.push(child); },
+      remove() {},
+      getBoundingClientRect: () => ({ width: zoom ? (unzoomed ? 10 : 20) : 100 }),
+    });
+    const made = [];
+    const globals = {
+      document: { body: { appendChild() {} }, createElement: () => (made.push(probe(made.length % 2)), made.at(-1)) },
+      getComputedStyle: (el) => {
+        if (!("parentElement" in el)) throw new TypeError("not an element");
+        return { zoom: el.zoom ?? "1" };
+      },
+      DOMRect: class {
+        constructor(x, y, width, height) {
+          Object.assign(this, { x, y, width, height, left: x, top: y, right: x + width, bottom: y + height });
+        }
+      },
+    };
+    const before = Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    for (const [k, value] of Object.entries(globals)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+    t.after(() => {
+      for (const [k, d] of before) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+    });
+    // A module of its own: what the browser does is measured once.
+    const { Player, clientRect } = await import(
+      `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, clientRect }; // ${unzoomed}`)}`
+    );
+    // The button is at 733,342 and 102 x 34 in the window.
+    const [x, y, width, height] = [733, 342, 102, 34].map((v) => (unzoomed ? v / ZOOM : v));
+    const press = {
+      parentElement: { zoom: `${ZOOM}`, parentElement: null },
+      getBoundingClientRect: () => new globals.DOMRect(x, y, width, height),
+    };
+    const r = clientRect(press);
+    assert.deepEqual([r.left, r.top, r.right, r.bottom].map(Math.round), [733, 342, 835, 376]);
+    assert.equal(made.length, 2);
+    // A link in a text is no element: its view has the zoom.
+    const link = { _view: press, getBoundingClientRect: () => press.getBoundingClientRect() };
+    assert.equal(Math.round(clientRect(link).left), 733);
+
+    const player = Object.create(Player.prototype);
+    const released = [];
+    Object.assign(player, { pointers: new Map(), point: (e) => [e.clientX, e.clientY], releaseStates() {}, canReleasePress: () => true, pressOut: (p, inside) => released.push(inside) });
+    const release = (clientX, clientY) => {
+      player.pointers.set(1, { press, states: [], touchPath: [], pointerType: "touch" });
+      player.pointerUp({ pointerId: 1, pointerType: "touch", button: 0, buttons: 0, clientX, clientY, target: press }, false);
+    };
+    release(784, 359);
+    release(784, 320);
+    release(700, 359);
+    assert.deepEqual(released, [true, false, false]);
+    assert.equal(made.length, 2, "measured once");
+  });
+}
