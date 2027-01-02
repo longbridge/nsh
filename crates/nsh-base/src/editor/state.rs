@@ -1161,12 +1161,20 @@ impl State {
     /// Where `offset` is drawn ([`Self::caret_point`]) and its row's
     /// height: the caret's box.
     pub(crate) fn caret_box(&self, offset: usize) -> (Pt<Points>, Points) {
+        let (point, height, _) = self.caret_place(offset);
+        (point, height)
+    }
+
+    /// [`Self::caret_box`], and whether that is where the platform draws the
+    /// text.
+    pub(crate) fn caret_place(&self, offset: usize) -> (Pt<Points>, Points, bool) {
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         let (row, x) = layout.locate(offset);
         (
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
+            self.display.is_placed(&before, row),
         )
     }
 

@@ -1443,6 +1443,14 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             // than measured goes on past the content's end. Wrapped and cut
             // to one line, it would lose its last word.
             .whitespace_nowrap()
+            // Only a line break the buffer keeps inside a line (U+2028) would
+            // put a part of it over the next row: that part is not drawn.
+            .number_of_lines(move || {
+                u32::from(
+                    content.with(|c| c.spans.iter().any(|s| super::display::breaks_row(&s.text))),
+                )
+            })
+            .text_overflow(nsh_core::EllipsizeMode::Clip)
             // Only a folded row's text takes presses (its placeholder
             // unfolds): over the hit tree, any other row's glyphs would keep
             // presses and drags on them from the rows' box below.

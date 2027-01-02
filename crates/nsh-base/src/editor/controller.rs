@@ -140,6 +140,11 @@ pub(crate) struct Ed {
     /// [`Self::placed_rev`] changes once every row of this update is laid
     /// out.
     placing: Rc<Cell<bool>>,
+    /// The primary caret [`Self::show_offset`] scrolled to before the
+    /// platform laid out its row (and the buffer's version then): shown again
+    /// once it has, which may draw it further on, unless something else
+    /// scrolls first.
+    unplaced: Rc<Cell<Option<(usize, u64)>>>,
     /// The selections changed.
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
@@ -274,6 +279,7 @@ impl Ed {
             hl_rev: signal(0),
             placed_rev: signal(0),
             placing: Rc::default(),
+            unplaced: Rc::default(),
             sel_rev: signal(0),
             marks_rev: signal(0),
             current_match_rev: signal(0),
@@ -1955,11 +1961,42 @@ impl Ed {
         if self.held_press.is_held() {
             return;
         }
-        let (point, height) = {
+        let head = self.st.borrow().primary_head();
+        self.show_offset(head);
+    }
+
+    /// Scrolls the caret box at `offset` into view, and returns it.
+    fn show_offset(&self, offset: usize) -> (Point<Points>, Points) {
+        let (point, height, again) = {
             let st = self.st.borrow();
-            st.caret_box(st.primary_head())
+            let (point, height, placed) = st.caret_place(offset);
+            let again = !placed && offset == st.primary_head();
+            (point, height, again.then(|| (offset, st.buffer.version())))
         };
+        // Where lines wrap, nothing scrolls sideways, and before the first
+        // layout nothing scrolls at all.
+        let again = again.filter(|_| !self.props.soft_wrap.get_untracked() && self.laid_out());
+        self.unplaced.set(again);
         self.scroll_into_view(point, height);
+        (point, height)
+    }
+
+    /// Shows the caret of [`Self::unplaced`] again, if its row is laid out.
+    fn show_placed(&self) {
+        let Some((offset, version)) = self.unplaced.get() else {
+            return;
+        };
+        let (point, height, placed) = {
+            let st = self.st.borrow();
+            if offset != st.primary_head() || version != st.buffer.version() {
+                return;
+            }
+            st.caret_place(offset)
+        };
+        if placed {
+            self.unplaced.set(None);
+            self.scroll_into_view(point, height);
+        }
     }
 
     /// Scrolls the caret box at `offset` into view (`center`: to the
@@ -1975,8 +2012,7 @@ impl Ed {
             return;
         }
         self.owed.set(None);
-        let (point, height) = self.st.borrow().caret_box(offset);
-        self.scroll_into_view(point, height);
+        let (point, height) = self.show_offset(offset);
         if center {
             self.center_vertically(point, height);
         }
@@ -2029,6 +2065,7 @@ impl Ed {
     /// Places the line once the viewport and rows have been laid out.
     pub(crate) fn reveal_line_at_top(&self, line: usize) {
         let version = self.st.borrow().buffer.version();
+        self.unplaced.set(None);
         self.owed.set(Some(Owed::Top {
             line,
             version,
@@ -2070,6 +2107,7 @@ impl Ed {
             y: Some(target),
         }));
         if target != scrolled {
+            self.unplaced.set(None);
             self.scroll_y.set(target);
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
@@ -2083,6 +2121,7 @@ impl Ed {
         }
         // Not one the editor made, which it follows at once.
         if self.scroll_y.get_untracked() != y {
+            self.unplaced.set(None);
             self.scrolling.moved();
         }
         self.scroll_y.set(y);
@@ -2091,6 +2130,7 @@ impl Ed {
     /// The horizontal scroll view is at `x`.
     pub(crate) fn on_scroll_x(&self, x: Points) {
         if self.scroll_x.get_untracked() != x {
+            self.unplaced.set(None);
             self.scrolling.moved();
         }
         self.scroll_x.set(x);
@@ -2105,6 +2145,7 @@ impl Ed {
     /// Forgets the scroll owed: a request of the app (the last one wins).
     pub(crate) fn drop_owed(&self) {
         self.owed.set(None);
+        self.unplaced.set(None);
     }
 
     /// The rows' box is laid out.
@@ -2221,6 +2262,7 @@ impl Ed {
             after_answer(move || {
                 ed.placing.set(false);
                 ed.placed_rev.update(|r| *r += 1);
+                ed.show_placed();
             });
         });
     }

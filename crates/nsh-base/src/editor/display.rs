@@ -1686,6 +1686,12 @@ impl DisplayMap {
         read(placed, text.as_ref()?)
     }
 
+    /// Whether carets on row `index` are where the platform draws its text
+    /// ([`Self::place_row`]).
+    pub(crate) fn is_placed(&self, buffer: &Buffer, index: usize) -> bool {
+        self.placed(buffer.rope(), index, |_, _| Some(())).is_some()
+    }
+
     /// How wide the text of a wrapped row can be: what it draws past that is
     /// cut off, and a caret there stands at the edge.
     fn room_of(&self, row: &Row) -> f32 {
@@ -1905,6 +1911,14 @@ fn has_spaced(text: &str) -> bool {
 /// has it in the same one.
 fn breaks_line(c: char) -> bool {
     matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether the platform would draw a part of the row `text` under the rest:
+/// a character in it [`breaks_line`].
+pub(crate) fn breaks_row(text: &str) -> bool {
+    text.bytes()
+        .any(|byte| matches!(byte, 0x0b | 0x0c | 0xc2 | 0xe2))
+        && text.contains(breaks_line)
 }
 
 /// Whether any character of `text` is of a right-to-left script or breaks a
