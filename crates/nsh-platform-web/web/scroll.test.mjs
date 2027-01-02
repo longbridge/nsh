@@ -1248,6 +1248,7 @@ test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   const sent = [];
   p.event = (id, name, payload) => sent.push([id, name, payload]);
   p.point = (e) => [e.clientX, e.clientY];
+  p.pointers = new Map();
   const canvas = {
     _id: 2, _kind: 'view', _events: new Set(['onPinch']), parentNode: el, isConnected: true,
     getBoundingClientRect: () => ({ left: 10, top: 20 }),
@@ -1267,6 +1268,18 @@ test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   assert.deepEqual(sent[1][2].position, { x: 5, y: 10 });
   // Over no listener the scroll view's own zoom handles it.
   assert.ok(!p.pinchEvent(gesture(other, 1), 0));
+  // iOS Safari sends the same events for two fingers on the screen, which
+  // the view hears as touches: not one more pinch, up to their end.
+  sent.length = 0;
+  p.pointers = new Map([[1, { pointerType: 'touch' }], [2, { pointerType: 'touch' }]]);
+  assert.ok(!p.pinchEvent(gesture(canvas, 1), 0));
+  assert.ok(!p.pinchEvent(gesture(canvas, 1.5), 1));
+  p.pointers.clear();
+  assert.ok(!p.pinchEvent(gesture(canvas, 1.5), 2));
+  assert.deepEqual(sent, []);
+  // The touchpad's next one is heard again.
+  p.pinchEvent(gesture(canvas, 1), 0);
+  assert.equal(sent.length, 1);
 });
 
 test('a refreshable scroll view pulls only touches that go down, leaving sideways swipes to the browser', () => {

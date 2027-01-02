@@ -10952,16 +10952,24 @@ class Player {
     return true;
   }
 
+  /** Whether a finger is on the screen. */
+  touched() {
+    for (const p of this.pointers.values()) if (p.pointerType === "touch") return true;
+    return false;
+  }
+
   /** `onPinch` of Safari's touchpad pinches (gesture events, `phase` 0 /
    * 1 / 2): the nearest view around the target that listens hears the
    * pinch from its start to its end; true when it takes it: no view that
    * pinches natively (a zoomable scroll view, `pinch` values) is nearer,
    * nor is it one (`input::wheel_listener`). Other browsers send a pinch
-   * as Ctrl + wheel, which `onWheel` hears. */
+   * as Ctrl + wheel, which `onWheel` hears. iOS Safari sends these for two
+   * fingers on the screen too, which `onTouch` and `onPinchStart` hear. */
   pinchEvent(e, phase) {
     let p = this.pinching;
     if (phase === 0) {
       p = this.pinching = null;
+      if (this.touched()) return false;
       const view = this.viewOf(e.target);
       let nearer = false;
       for (const el of view ? this.ancestors(view) : []) {
@@ -11027,7 +11035,7 @@ class Player {
     if (phase === 0) {
       this.gesturePinchState = p = null;
       if (this.gesture) return;
-      for (const q of this.pointers.values()) if (q.pointerType === "touch") return;
+      if (this.touched()) return;
       const view = this.viewOf(e.target);
       const el = view && this.ancestors(view).find((v) => v._gestures?.pinch);
       if (!el) return;
