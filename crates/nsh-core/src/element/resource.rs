@@ -38,6 +38,10 @@ pub struct Resource<T: 'static, E: 'static> {
     trigger: Signal<u64>,
     refetching: Stored<bool>,
     runs: Stored<Runs>,
+    /// Nearest [`LoadingScope`] and whether this resource's first load is
+    /// currently counted in it (`None` outside a boundary or with an initial
+    /// value).
+    loading: Option<(LoadingScope, Stored<Rc<Cell<bool>>>)>,
 }
 
 impl<T, E> Clone for Resource<T, E> {
@@ -103,6 +107,11 @@ impl<T: 'static, E: 'static> Resource<T, E> {
             self.value.set(Some(value));
             self.error.set(None);
             self.state.set(state);
+            if let Some((scope, counted)) = self.loading
+                && counted.with(|c| c.replace(false))
+            {
+                scope.pending.update(|n| *n = n.saturating_sub(1));
+            }
         });
     }
 }
@@ -203,6 +212,16 @@ where
     } else {
         Runs::default()
     });
+    // A first load counts in the nearest loading boundary until it ends
+    // (or the resource goes); a resource made with a value has none.
+    let scope = initial
+        .is_none()
+        .then(use_context::<LoadingScope>)
+        .flatten();
+    // Shared by the owner's cleanup, the load's task, and `Resource::mutate`.
+    // The boundary's count is still there for all of them: it was made before
+    // the boundary's content, and what an owner made goes last made first.
+    let counted = Rc::new(Cell::new(false));
     let resource = Resource {
         value: signal_with(initial, SignalEquals::Never),
         error: signal_with(None, SignalEquals::Never),
@@ -210,20 +229,10 @@ where
         trigger: signal(0),
         refetching: stored(false),
         runs,
+        loading: scope.map(|scope| (scope, stored(counted.clone()))),
     };
     let task = stored(None::<Spawned<()>>);
     let fetcher = Rc::new(fetcher);
-    // A first load counts in the nearest loading boundary until it ends
-    // (or the resource goes); a resource made with a value has none.
-    let scope = resource
-        .value
-        .with_untracked(Option::is_none)
-        .then(use_context::<LoadingScope>)
-        .flatten();
-    // Shared by the owner's cleanup and the load's task. The boundary's
-    // count is still there for both: it was made before the boundary's
-    // content, and what an owner made goes last made first.
-    let counted = Rc::new(Cell::new(false));
     let uncount = {
         let counted = counted.clone();
         move || {
@@ -250,6 +259,7 @@ where
                         resource.error.set(None);
                     }
                     resource.state.set(resource.runs.with(Runs::skip));
+                    uncount();
                 });
                 return;
             };
