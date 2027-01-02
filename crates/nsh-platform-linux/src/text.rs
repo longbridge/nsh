@@ -16,6 +16,7 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::VecDeque,
     ffi::c_void,
     path::PathBuf,
     rc::Rc,
@@ -2992,16 +2993,16 @@ pub(crate) struct DrawnText {
     pub(crate) content: Bounds<Points>,
     /// The engine's layout of it.
     pub(crate) layout: TextLayout,
-    /// The render node, built on first draw.
-    node: OnceCell<Option<gsk::RenderNode>>,
+    /// The render node, built on first draw ([`kept`]).
+    node: OnceCell<gsk::RenderNode>,
     /// The `node` with room ([`with_room`]), built when first drawn into an
     /// image: under an animated color, or clipped to continuous corners.
     roomy: OnceCell<gsk::RenderNode>,
     /// Where a `node` with a shadow paints ([`draw_shadowed`]).
     shadowed: OnceCell<Box<Shadowed>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
-    /// built on first draw.
-    mask: OnceCell<Option<gsk::RenderNode>>,
+    /// built on first draw ([`kept`]).
+    mask: OnceCell<gsk::RenderNode>,
     /// Where it was last in a frame, which every draw asks for.
     placed: Cell<Placed>,
     /// Selection geometry reused across redraws, including selectable views.
@@ -3014,20 +3015,20 @@ pub(crate) struct DrawnText {
 /// with that frame.
 #[derive(Clone, Copy)]
 struct Placed {
-    /// The top of the text in the frame, and the frame's height.
-    frame: (f32, f32),
+    /// The height of the frame. Where the text is in it goes with the content.
+    height: f32,
     /// [`layout_vertical_overflow`].
     overflow: (f32, f32),
-    /// [`edge_lines`].
-    edges: EdgeLines,
+    /// The lines at the top and the bottom edge of the frame ([`edge_lines`]).
+    edges: [EdgeLine; 2],
 }
 
 impl Default for Placed {
     fn default() -> Self {
         Self {
-            frame: (f32::NAN, f32::NAN),
+            height: f32::NAN,
             overflow: (0.0, 0.0),
-            edges: EdgeLines::NONE,
+            edges: [EdgeLine::Free; 2],
         }
     }
 }
@@ -3036,13 +3037,13 @@ impl DrawnText {
     /// Its [`Placed`] in a frame `height` tall.
     #[inline]
     fn placed(&self, layout: &LinuxLayout, height: f32) -> Placed {
-        let top = self.content.origin.y.0;
         let placed = self.placed.get();
-        if placed.frame == (top, height) {
+        if placed.height == height {
             return placed;
         }
+        let top = self.content.origin.y.0;
         let placed = Placed {
-            frame: (top, height),
+            height,
             overflow: layout_vertical_overflow(&self.text, layout, top, height),
             edges: edge_lines(&self.text, layout, top, height),
         };
@@ -3151,68 +3152,58 @@ pub(crate) fn background_overflow(state: &ViewState) -> (f32, f32, f32) {
 pub(crate) fn clip_room(state: &ViewState) -> Option<(f32, f32)> {
     let drawn = state.text.as_ref()?;
     let layout = drawn.layout.downcast::<LinuxLayout>()?;
-    let EdgeLines { above, below, size } = drawn.placed(layout, state.frame.size.height.0).edges;
-    // Glyphs are about as tall as their font size: from a quarter more on, a line
-    // holds what hinting adds. The room goes on to half more, where the clip then
-    // holds the whole text node and GSK can drop it. Continuous corners are drawn
-    // in pieces, which it would only make larger.
-    let most = if state.style.continuous_corners {
-        1.25 * size
+    let [above, below] = drawn.placed(layout, state.frame.size.height.0).edges;
+    // Continuous corners are drawn in pieces, which the room only makes larger:
+    // only a line that needs it has it there.
+    let least = if state.style.continuous_corners {
+        EdgeLine::Tight
     } else {
-        1.5 * size
+        EdgeLine::Close
     };
-    if above >= most && below >= most {
-        return None;
-    }
     let widths = state.style.borders.widths.to_array();
-    let room = |line: f32, side: usize| {
-        let free = line < most && widths[side].0 <= 0.0;
+    let room = |line: EdgeLine, side: usize| {
+        let free = line >= least && widths[side].0 <= 0.0;
         if free { HINTED_INK } else { 0.0 }
     };
     let (above, below) = (room(above, 0), room(below, 2));
     (above > 0.0 || below > 0.0).then_some((above, below))
 }
 
-/// The lines at the top and the bottom edge of a frame, for [`clip_room`].
-#[derive(Clone, Copy)]
-struct EdgeLines {
-    /// Their heights: infinite for none there, and for a text that shows
-    /// something other than glyphs past the frame.
-    above: f32,
-    below: f32,
-    /// The largest font size of the text.
-    size: f32,
+/// A line at an edge of a frame, for [`clip_room`]. Glyphs are about as tall as
+/// their font size.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum EdgeLine {
+    /// None, one with air around its glyphs, or a text that shows something other
+    /// than glyphs past the frame.
+    Free,
+    /// Less than half higher than the largest font size of the text. It holds what
+    /// hinting adds; with room the clip holds the whole text node, and GSK can
+    /// drop it.
+    Close,
+    /// Less than a quarter higher: hinting may take its glyphs past it.
+    Tight,
 }
 
-impl EdgeLines {
-    const NONE: Self = Self {
-        above: f32::INFINITY,
-        below: f32::INFINITY,
-        size: 0.0,
-    };
-}
-
-fn edge_lines(text: &AttributedText, layout: &LinuxLayout, top: f32, height: f32) -> EdgeLines {
+fn edge_lines(text: &AttributedText, layout: &LinuxLayout, top: f32, height: f32) -> [EdgeLine; 2] {
     let (Some(first), Some(last)) = (layout.lines.first(), layout.lines.last()) else {
-        return EdgeLines::NONE;
+        return [EdgeLine::Free; 2];
     };
     let above = top + first.info.y.0;
     let below = height - (top + last.info.y.0 + last.info.height.0);
     if above < -1.0 || below < -1.0 || (above >= 1.0 && below >= 1.0) || text.has_backgrounds() {
-        return EdgeLines::NONE;
+        return [EdgeLine::Free; 2];
     }
-    let edge = |gap: f32, line: &Line| {
-        if gap < 1.0 {
-            line.info.height.0
+    let size = (text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0));
+    [(above, first), (below, last)].map(|(gap, line)| {
+        let line = line.info.height.0;
+        if gap >= 1.0 || line >= 1.5 * size {
+            EdgeLine::Free
+        } else if line >= 1.25 * size {
+            EdgeLine::Close
         } else {
-            f32::INFINITY
+            EdgeLine::Tight
         }
-    };
-    EdgeLines {
-        above: edge(above, first),
-        below: edge(below, last),
-        size: (text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0)),
-    }
+    })
 }
 
 /// No less than the most of [`overflow`], for a view that may be skipped.
@@ -3323,6 +3314,22 @@ pub(crate) fn shadow_overflow(state: &ViewState) -> Option<[f32; 4]> {
     Some([blur - dy, blur + dx, blur + dy, blur - dx].map(|v| v.max(0.0)))
 }
 
+/// The node in `cell`, made by `build` at first. `None` for one that shows nothing,
+/// as that of a transparent text: the cell then has an empty node, one for all,
+/// and no room for an `Option`.
+fn kept(
+    cell: &OnceCell<gsk::RenderNode>,
+    build: impl FnOnce() -> Option<gsk::RenderNode>,
+) -> Option<&gsk::RenderNode> {
+    thread_local! {
+        static NOTHING: gsk::RenderNode = gsk::ContainerNode::new(&[]).upcast();
+    }
+    let node = cell.get_or_init(|| build().unwrap_or_else(|| NOTHING.with(Clone::clone)));
+    NOTHING
+        .with(|n| n.as_ptr() != node.as_ptr())
+        .then_some(node)
+}
+
 /// Paints the view's background (`paint`) inside its text's glyphs only,
 /// as CSS `background-clip: text` does.
 pub(crate) fn draw_clipped_background(
@@ -3331,7 +3338,7 @@ pub(crate) fn draw_clipped_background(
     paint: impl FnOnce(&gtk::Snapshot),
 ) {
     let Some(drawn) = &state.text else { return };
-    let mask = drawn.mask.get_or_init(|| {
+    let mask = kept(&drawn.mask, || {
         let layout = drawn.layout.downcast::<LinuxLayout>()?;
         // The glyphs' coverage, whatever their color: the usual
         // `color: transparent` would leave nothing of them.
@@ -3394,7 +3401,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
             );
         }
     }
-    let node = drawn.node.get_or_init(|| {
+    let node = kept(&drawn.node, || {
         let layout = drawn.layout.downcast::<LinuxLayout>()?;
         let room = drawn.text.shadow.is_some();
         build(&drawn.text, layout, drawn.content, room)
@@ -3455,7 +3462,7 @@ fn draw_shadowed(
     };
     let glyphs = glyphs.get_or_init(|| {
         let [x0, y0, x1, y1] = edges(&shadowed.child().bounds());
-        // [`roomy_bounds`] are so above and below.
+        // [`roomy_edges`] are so above and below.
         [(x0 - 1.0).floor(), y0, (x1 + 1.0).ceil(), y1]
     });
     // Only the edges that hide about a point of the glyphs or more: a view its
@@ -3490,16 +3497,36 @@ fn draw_shadowed(
 /// a mask, a shadow). A text node's bounds may miss a row of a hinted glyph on
 /// a fractional baseline: a clear node beside it makes room.
 fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
-    let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&node.bounds()));
-    gsk::ContainerNode::new(&[room.upcast(), node.clone()]).upcast()
+    gsk::ContainerNode::new(&[room_around(&node.bounds()), node.clone()]).upcast()
 }
 
-/// The left edge of `bounds`, a point longer above and below, out to whole points:
-/// a fractional baseline may take a row a part of one further. Without a width it
+/// The clear node for a text of these bounds. Texts of a height at the same place
+/// in their views, as the labels of a list, share one.
+fn room_around(bounds: &graphene::Rect) -> gsk::RenderNode {
+    const ROOMS: usize = 16;
+    thread_local! {
+        static LAST: RefCell<VecDeque<(Edges, gsk::RenderNode)>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+    let place = roomy_edges(bounds);
+    LAST.with_borrow_mut(|last| {
+        if let Some((_, room)) = last.iter().find(|(at, _)| *at == place) {
+            return room.clone();
+        }
+        let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &rect(place)).upcast();
+        last.truncate(ROOMS - 1);
+        last.push_front((place, gsk::RenderNode::clone(&room)));
+        room
+    })
+}
+
+/// The left edge of `bounds`, a point longer above and below, at whole points: a
+/// fractional baseline may take a row a part of one further. Without a width it
 /// counts in the bounds of a container, and GSK draws nothing for it.
-fn roomy_bounds(bounds: &graphene::Rect) -> graphene::Rect {
+fn roomy_edges(bounds: &graphene::Rect) -> Edges {
     let [x, y0, _, y1] = edges(bounds);
-    rect([x, (y0 - HINTED_INK).floor(), x, (y1 + HINTED_INK).ceil()])
+    let x = x.floor();
+    [x, (y0 - HINTED_INK).floor(), x, (y1 + HINTED_INK).ceil()]
 }
 
 /// Appends the text's node in the color it has now. `roomy` keeps the node
@@ -3735,8 +3762,7 @@ fn build(
         nodes.extend(snapshot.to_node());
     }
     if let Some(ink) = ink {
-        let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&ink));
-        nodes.push(room.upcast());
+        nodes.push(room_around(&ink));
     }
     let node = match nodes.len() {
         0 => return None,
@@ -5946,6 +5972,23 @@ mod tests {
                 assert!(opaque.iter().any(|p| p[3] == 255), "the emoji is drawn");
                 assert!(drawn(0, clip) == opaque, "clip {clip}");
             }
+        });
+    }
+
+    /// Texts at the same place share the clear node that gives them room, and few
+    /// stay when none does.
+    #[test]
+    fn texts_at_one_place_share_their_room() {
+        crate::gtk_test::run(|| {
+            let at = |x: f32, y: f32| room_around(&graphene::Rect::new(x, y, 40.0, 13.5));
+            let room = at(0.4, 3.2);
+            assert_eq!(room.bounds(), graphene::Rect::new(0.0, 2.0, 0.0, 16.0));
+            assert_eq!(at(0.7, 3.4).as_ptr(), room.as_ptr());
+            assert_ne!(at(0.4, 20.0).as_ptr(), room.as_ptr());
+            for y in 0..16 {
+                at(0.0, 100.0 + y as f32);
+            }
+            assert_ne!(at(0.4, 3.2).as_ptr(), room.as_ptr());
         });
     }
 
