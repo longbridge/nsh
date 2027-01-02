@@ -7,7 +7,7 @@ const second = signal(false);
 function Page(props: { width: number }) {
   return (
     <View>
-      <Each of={Array.from({ length: 400 }, (_, i) => i)}>
+      <Each of={Array.from({ length: 1200 }, (_, i) => i)}>
         {(i) => <View style={{ width: props.width + i() }} />}
       </Each>
     </View>

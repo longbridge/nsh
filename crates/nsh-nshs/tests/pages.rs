@@ -31,7 +31,7 @@ fn a_page_taken_out_is_freed_while_idle() {
         most = most.max(tree.alive.len());
     }
     let shown = tree.count(1);
-    assert!(shown > 400, "{shown} shown");
+    assert!(shown > 1200, "{shown} shown");
     // (At most the page before is left beside the one shown.)
     assert!(most <= 2 * shown + 12, "{most} alive, {shown} shown");
 }

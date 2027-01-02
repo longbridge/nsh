@@ -53,6 +53,14 @@ pub(crate) const READY_CALLS_ONCE_STARTED: u32 = 2;
 /// moment frees them ([`App::work_while_idle`]).
 pub(crate) const MANY_REMOVED: usize = 256;
 
+/// By how many more elements than were left last time the next idle moment
+/// frees those taken out, when they went with few views.
+const MANY_MORE: usize = 1024;
+
+/// About what an element takes in the core, with its style and layout: what
+/// freeing some is worth, next to marking all the app holds.
+const ELEMENT_BYTES: usize = 1500;
+
 impl App {
     /// What ran of the modules of [`Options::coverage`](crate::Options::coverage) by now.
     pub fn coverage(&self) -> Result<Vec<Covered>, String> {
@@ -413,7 +421,9 @@ impl App {
             // of another shows in how many elements there are.)
             let more = s.tags.len().saturating_sub(s.kept);
             if s.removed >= MANY_REMOVED.max(s.tags.len() / 4)
-                || s.removed > 0 && more >= MANY_REMOVED.max(s.kept / 2)
+                || s.removed > 0
+                    && more >= MANY_MORE.max(s.kept / 2)
+                    && more * ELEMENT_BYTES >= self.vm.gc_stats().bytes_in_use / 4
             {
                 s.removed = 0;
                 s.kept = s.tags.len();
