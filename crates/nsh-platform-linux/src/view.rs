@@ -218,6 +218,35 @@ pub(crate) fn turns(transform: &nsh_core::Transform) -> bool {
     })
 }
 
+/// A node with these bounds that draws nothing, where GSK fills a clear color with
+/// a shader on every frame: one empty tile of that size. GTK damages both bounds when
+/// they change. Texts at one place in their views share it.
+fn blank(at: crate::text::Edges) -> gsk::RenderNode {
+    const MOST: usize = 256;
+    thread_local! {
+        static MADE: RefCell<FxHashMap<[u32; 4], gsk::RenderNode>> =
+            RefCell::new(FxHashMap::default());
+        static EMPTY: gsk::RenderNode = gsk::ContainerNode::new(&[]).upcast();
+    }
+    MADE.with_borrow_mut(|made| {
+        let key = at.map(f32::to_bits);
+        if let Some(node) = made.get(&key) {
+            return node.clone();
+        }
+        let [left, top, right, bottom] = at;
+        let (width, height) = (right - left, bottom - top);
+        let bounds = graphene::Rect::new(left, top, width, height);
+        // The tile reaches past the node: GSK would repeat it otherwise, in cairo with an
+        // image of its size.
+        let tile = graphene::Rect::new(left - 2.0, top - 2.0, width + 4.0, height + 4.0);
+        let node = EMPTY.with(|empty| gsk::RepeatNode::new(&bounds, empty, Some(&tile)));
+        if made.len() >= MOST {
+            made.clear();
+        }
+        made.entry(key).or_insert(node.upcast()).clone()
+    })
+}
+
 impl ViewState {
     fn new(id: NodeId, kind: ViewKind) -> Self {
         ViewState {
@@ -299,9 +328,9 @@ impl ViewState {
         r
     }
 
-    /// Widens the damage of its text by [`TEXT_OVERHANG`] with a clear
-    /// node: GTK damages the bounds of the nodes that differ between frames
-    /// and of the subtrees that moved, and this node is in both whenever
+    /// Widens the damage of its text by [`TEXT_OVERHANG`] with a node that
+    /// draws nothing: GTK damages the bounds of the nodes that differ between
+    /// frames and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
     /// [`NshView::changed`]). The glyphs stay in `content`, their shadow
     /// reaches past it by `shadow` ([`crate::text::shadow_overflow`]).
@@ -322,11 +351,7 @@ impl ViewState {
             (left, top) = (left - before, top - above);
             (right, bottom) = (right + after, bottom + below);
         }
-        let (width, height) = (right - left + 2.0 * m, bottom - top + 2.0 * m);
-        snapshot.append_color(
-            &gtk::gdk::RGBA::TRANSPARENT,
-            &graphene::Rect::new(left - m, top - m, width, height),
-        );
+        snapshot.append_node(blank([left - m, top - m, right + m, bottom + m]));
     }
 
     /// Whether `style` in place of its own leaves it drawing over the same
@@ -424,7 +449,7 @@ impl ViewState {
     /// True if a filter on this view samples outside a child's own box
     /// (blur or drop-shadow), so GTK's overflow clip or viewport culling
     /// must not cut pixels before the filter runs.
-    fn has_spatial_filter(&self) -> bool {
+    pub(crate) fn has_spatial_filter(&self) -> bool {
         self.style.effects.as_deref().is_some_and(|e| {
             e.filters.iter().any(|f| {
                 matches!(f, Filter::Blur(r) if r.0 > 0.0)
@@ -529,14 +554,6 @@ impl ViewState {
             m = m.translate_3d(&graphene::Point3D::new(0.0, 0.0, -oz));
         }
         Some(m.translate(&graphene::Point::new(-ox, -oy)))
-    }
-
-    /// The rounded rectangle of its bounds.
-    pub(crate) fn rounded_bounds(&self) -> gsk::RoundedRect {
-        rounded(
-            graphene::Rect::new(0.0, 0.0, self.frame.size.width.0, self.frame.size.height.0),
-            self.radii(),
-        )
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -1121,7 +1138,15 @@ mod imp {
                 snapshot.push_opacity(opacity as f64);
             }
             // Masked after the filters, as CSS does.
-            let masked = crate::decor::push_mask(snapshot, &state);
+            let clip = state.clips();
+            let hides =
+                clip || (state.style.effects.as_deref()).is_some_and(|e| !e.mask_images.is_empty());
+            let room = if hides && !has_children {
+                crate::text::clip_room(&state).unwrap_or_default()
+            } else {
+                (0.0, 0.0)
+            };
+            let masked = crate::decor::push_mask(snapshot, &state, room);
             // `clipPath`: everything below is drawn inside it, the view's
             // shadows, border and children included.
             let clipped = state.style.clip_path().is_some();
@@ -1152,7 +1177,6 @@ mod imp {
             let (above, below, beside) = crate::text::overflow(&state);
             let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
             let content = [-beside, -above, width + beside, height + below];
-            let clip = state.clips();
             let shadow = if clip {
                 None
             } else {
@@ -1165,7 +1189,7 @@ mod imp {
             // what it clips ([`crate::decor::append_clipped`]), not as a
             // path mask over all of it.
             let piecewise = if clip {
-                crate::decor::piecewise_clip(obj.upcast_ref(), &state)
+                crate::decor::piecewise_clip(obj.upcast_ref(), &state, room)
             } else {
                 None
             };
@@ -1173,7 +1197,7 @@ mod imp {
             let inner = piecewise.as_ref().map(|_| gtk::Snapshot::new());
             let snapshot = inner.as_ref().unwrap_or(outer);
             if clip && piecewise.is_none() {
-                crate::decor::push_clip(snapshot, &state);
+                crate::decor::push_clip(snapshot, &state, room);
             }
             // A plain container still draws its decoration and children.
             let has_own_content = state.text.is_some()
@@ -2541,6 +2565,27 @@ mod tests {
         assert_eq!(snap(10.4, 1.0), 10.0);
         assert_eq!(snap(10.3, 2.0), 10.5);
         assert_eq!(snap(-3.2, 1.0), -3.0);
+    }
+
+    #[test]
+    fn a_blank_node_has_bounds_and_draws_nothing() {
+        use gtk::prelude::*;
+        crate::gtk_test::run(|| {
+            let at = [-2.0, -3.0, 40.0, 21.5];
+            let node = super::blank(at);
+            let bounds = node.bounds();
+            let (x, y) = (bounds.x(), bounds.y());
+            assert_eq!([x, y, x + bounds.width(), y + bounds.height()], at);
+            assert_eq!(node.as_ptr(), super::blank(at).as_ptr(), "shared");
+            let window = gtk::Window::new();
+            WidgetExt::realize(&window);
+            let all = gtk::graphene::Rect::new(-8.0, -8.0, 64.0, 64.0);
+            let texture = window.renderer().unwrap().render_texture(&node, Some(&all));
+            let mut pixels = vec![0; 64 * 64 * 4];
+            texture.download(&mut pixels, 64 * 4);
+            assert!(pixels.iter().all(|p| *p == 0));
+            window.destroy();
+        });
     }
 
     #[test]

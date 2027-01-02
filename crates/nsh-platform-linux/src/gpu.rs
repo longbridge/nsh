@@ -374,7 +374,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     if size.width.0 <= 0.0 || size.height.0 <= 0.0 {
         return;
     }
-    crate::decor::push_clip(snapshot, state);
+    crate::decor::push_clip(snapshot, state, (0.0, 0.0));
     snapshot.append_texture(
         texture,
         &gtk4::graphene::Rect::new(0.0, 0.0, size.width.0, size.height.0),

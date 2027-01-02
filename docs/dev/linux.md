@@ -111,8 +111,9 @@ log carries too.
   new configuration; configurations already used by shaping threads stay immutable.
   The final layout is plain data, per glyph run the font's
   description, glyph ids and positions; the main thread loads the same fonts by description from GTK's font map and
-  draws `gsk::TextNode`s where the engine put them. Hinted metrics and rounded positions are off on both sides, so
-  what was measured is what is drawn (`text.rs`). A line without a `lineHeight` is its font's ascent,
+  draws `gsk::TextNode`s where the engine put them. By default layout has neither hinted metrics nor
+  rounded positions, and the glyphs are drawn at its positions, so what was measured is what is drawn (`text.rs`).
+  A line without a `lineHeight` is its font's ascent,
   descent and line gap tall, the gap half above and half below, as a browser's `line-height: normal` is. Pango's own
   lines leave the gap out, so `natural_line_heights` sets the height on each span; a `lineHeight` does not count it.
   Lines without characters (an empty text's, the one after a final break) take their height from attributes that

@@ -1576,8 +1576,16 @@ Things that were found the hard way. Read the section of the area you change bef
   not with `shot`, which renders a fresh frame; `GSK_DEBUG=full-redraw` tells a damage bug from a drawing one.
 - **GSK's cairo renderer paints text outside its node's bounds**: a text node is bounded by the unhinted ink, cairo
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
-  adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
-  that (`ViewState::draw_overhang`).
+  adds a node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
+  that (`ViewState::draw_overhang`). It is an empty tile (`gsk::RepeatNode`), which GSK skips; a clear color it fills
+  with a shader on every frame.
+- **GSK cuts hinted glyphs whose metrics are not hinted**: its GPU renderers keep of a glyph what its extents hold, and
+  cairo reports the unhinted ones with `HintMetrics::Off`, GTK's automatic font rendering included. FreeType's hinter
+  moves the strokes of CFF fonts (Noto Sans CJK) out of them, so characters lose their top or bottom row. Fonts that
+  draw hinted glyphs have hinted metrics (`text::font_options`). A text node's bounds may miss a row of
+  a glyph on a fractional baseline: where GSK draws a text into an image of them (color matrix, mask, shadow),
+  `text::with_room` makes room. That row also passes the frame of a line about as high as its font size: a view that
+  clips or masks only such a text does so a point further out (`text::clip_room`).
 - **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
   frame that rounding made a pixel shorter than the text. A browser draws them, so `text::overflow` widens the
   view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.

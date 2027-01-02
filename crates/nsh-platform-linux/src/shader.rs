@@ -678,7 +678,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     if size.width.0 <= 0.0 || size.height.0 <= 0.0 {
         return;
     }
-    crate::decor::push_clip(snapshot, state);
+    crate::decor::push_clip(snapshot, state, (0.0, 0.0));
     let o = shader.view.overflow().0;
     let rect = graphene::Rect::new(-o, -o, size.width.0 + 2.0 * o, size.height.0 + 2.0 * o);
     snapshot.append_texture(texture, &rect);
