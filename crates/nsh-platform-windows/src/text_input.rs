@@ -3293,6 +3293,12 @@ fn can_focus(surface: &Surface, view: &NshView) -> bool {
 /// Moves the surface's focus to `view` (or nowhere), reporting the blur of
 /// the field that had it, then the focus of the new one.
 fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
+    set_focus_with(surface, view, true);
+}
+
+/// [`set_focus`], the scroll views around `view` bringing it into view only
+/// with `reveal`.
+fn set_focus_with(surface: &Rc<Surface>, view: Option<&NshView>, reveal: bool) {
     if let Some(target) = view
         && !can_focus(surface, target)
     {
@@ -3353,7 +3359,9 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
-        crate::scroll::reveal(surface, view);
+        if reveal {
+            crate::scroll::reveal(surface, view);
+        }
         crate::access::focus_changed(surface, view);
         process(surface, view, &input);
         view.changed();
@@ -4846,14 +4854,14 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
 /// Focuses the field once it is on screen (a later batch may insert it).
 pub(crate) fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
     if view.attached() {
-        return focus_selecting(surface, view);
+        return focus_selecting(surface, view, true);
     }
     let view = view.clone();
     let mut frames = 0;
     surface.on_draw_frame(move |surface, _| {
         frames += 1;
         if view.attached() {
-            focus_selecting(surface, &view);
+            focus_selecting(surface, &view, true);
             return false;
         }
         frames < 30 && view.state().input.is_some()
@@ -4989,30 +4997,34 @@ fn surface_of(view: &NshView) -> Option<Rc<Surface>> {
 /// `focus()`.
 pub(crate) fn focus(view: &NshView) {
     if let Some(surface) = surface_of(view) {
-        focus_selecting(&surface, view);
+        focus_selecting(&surface, view, true);
     }
 }
 
-/// `Command::FocusInPlace`: `focus()`, its text left scrolled as it was
-/// ([`pointer`]): the press the focus is for lands on what shows.
+/// `Command::FocusInPlace`: `focus()`, its text and the scroll views around
+/// it left scrolled as they were ([`pointer`]): the press the focus is for
+/// lands on what shows.
 pub(crate) fn focus_in_place(view: &NshView) {
     let Some(input) = input_of(view) else {
         return;
     };
     let mut scroll = windows::Win32::Foundation::POINT::default();
     input.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-    focus(view);
+    let surface = surface_of(view);
+    if let Some(surface) = &surface {
+        focus_selecting(surface, view, false);
+    }
     input.send(EM_SETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-    if let Some(surface) = surface_of(view) {
-        report_caret(&surface, view, &input);
+    if let Some(surface) = &surface {
+        report_caret(surface, view, &input);
     }
 }
 
 /// Focuses `view` without a press (`focus()`, `autoFocus`): with
 /// `selectTextOnFocus`, its whole text selected as the focus arrives. A
 /// press's own handling decides after it ([`pointer`]); Tab selects all
-/// anyway ([`tab_to`]).
-fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
+/// anyway ([`tab_to`]). `reveal` is [`set_focus_with`]'s.
+fn focus_selecting(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
     let arrives = focused(surface).as_ref() != Some(view);
     if arrives && crate::access::is_editor_sink(&view.state()) {
         // The user goes on in the editor: Copy and Select All are about its
@@ -5020,7 +5032,7 @@ fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
         crate::text::clear_selected();
         crate::selectable_view::clear();
     }
-    set_focus(surface, Some(view));
+    set_focus_with(surface, Some(view), reveal);
     if arrives
         && let Some(input) = input_of(view)
         && input.focused.get()
@@ -7280,6 +7292,43 @@ mod tests {
         assert_eq!(scrolled(&input), 0);
         place_caret(&view, Point::new(Points(100.0), Points(10.0)));
         assert_eq!(input.selection(), (1, 1));
+        destroyed(&surface);
+    }
+
+    /// A focus in place leaves the scroll view around the field where it is;
+    /// `focus()` brings the field clear of the viewport's edge.
+    #[test]
+    fn a_focus_in_place_leaves_the_scroll_view_around_where_it_is() {
+        let surface = Surface::new(Default::default());
+        surface.resized((800, 600), 1.0);
+        let scroll = NshView::new(4, nsh_core::ViewKind::Scroll);
+        {
+            let mut state = scroll.state_mut();
+            state.frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+            let s = state.scroll.as_mut().expect("scroll");
+            s.content = Size::new(Points(300.0), Points(900.0));
+            s.behavior.enabled = true;
+        }
+        scroll.insert_before(&surface.root, None);
+        // Wholly in view, 8 points above the bottom edge.
+        let view = NshView::new(5, nsh_core::ViewKind::Input);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(160.0)),
+            Size::new(Points(200.0), Points(32.0)),
+        );
+        view.insert_before(&scroll, None);
+        create(&surface, &view);
+        super::config(&surface, &view, &InputConfig::default());
+        resize(&view, (200.0, 32.0));
+        let offset = || crate::scroll::settle_key_scroll(&surface, &scroll);
+
+        focus_in_place(&view);
+        assert_eq!(focused(&surface).as_ref(), Some(&view));
+        assert_eq!(offset(), Points(0.0));
+
+        blur(&view);
+        focus(&view);
+        assert_eq!(offset(), Points(8.0));
         destroyed(&surface);
     }
 
@@ -11316,7 +11365,7 @@ mod tests {
             check_clean("tab_to");
 
             set_focus(&surface, None);
-            focus_selecting(&surface, &view);
+            focus_selecting(&surface, &view, true);
             input.active.set(true);
             check_clean("focus_selecting");
 

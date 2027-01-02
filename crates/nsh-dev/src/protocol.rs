@@ -857,6 +857,12 @@ pub struct AccessibilityNode {
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,
+    /// Its `accessibilityState.required`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// Its `accessibilityState.invalid`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     #[serde(default)]
     pub value: Option<String>,

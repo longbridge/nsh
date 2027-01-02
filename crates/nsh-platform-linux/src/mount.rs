@@ -733,7 +733,9 @@ impl Mounter {
                 None => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::scroll::in_place(|| crate::text_input::focus(view));
+                }
                 Some(view) => crate::scroll::in_place(|| crate::key_focus::focus(view)),
                 None => {}
             },
