@@ -4539,15 +4539,21 @@ impl Rv {
         modifiers: Modifiers,
         clicks: u32,
     ) {
+        let table = self.editable().then(|| self.table_target(at)).flatten();
+        // A table's handle only resizes, whatever the click count: the focus
+        // and the selection stay where they are, as prosemirror-tables'
+        // `columnResizing` leaves them.
+        if let Some(handle) = table.filter(|drag| drag.resizes()) {
+            self.start_table_drag(handle, at, page);
+            return;
+        }
         self.focus();
         self.goal_x.set(None);
-        // A table's handle or grip: resizing, or selecting and moving a
-        // row or column.
-        if self.editable()
-            && clicks == 1
-            && let Some(target) = self.table_target(at)
+        // A table's grip: selecting and moving a row or column.
+        if clicks == 1
+            && let Some(grip) = table
         {
-            self.start_table_drag(target, at, page);
+            self.start_table_drag(grip, at, page);
             return;
         }
         let Some(hit) = self.hit(at) else { return };
@@ -5439,9 +5445,10 @@ impl Rv {
             resize.viewport = viewport;
             if !first {
                 resize.resizing = true;
+                if let Some(old) = resize.settle.take() {
+                    old.cancel();
+                }
                 let rv = self.clone();
-                // Replacing the task cancels the last one: the resize ends
-                // a settle time after its last step.
                 resize.settle = Some(self.scroll_owner.run(|| {
                     set_timeout(RESIZE_SETTLE, move || {
                         rv.window_resize.borrow_mut().resizing = false;
