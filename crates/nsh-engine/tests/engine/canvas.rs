@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, Size,
     canvas::{CanvasOp, Drawing, LineCap, Num, PathOp},
-    geometry::px,
+    geometry::{point, px},
 };
 use nsh_engine::{Engine, EngineConfig};
 
@@ -146,6 +146,59 @@ fn a_drawing_records_what_the_context_was_told() {
     assert!(matches!(ops[13], CanvasOp::FillRect([_, _, w, h]) if w == c(100.0) && h == c(50.0)));
     assert!(matches!(ops[14], CanvasOp::Fill(Some(_), _)));
     assert_eq!(ops.len(), 15, "{ops:?}");
+}
+
+/// A gap in a chart's data (NaN) is no point: the line joins its neighbors.
+/// `null` is 0, as in HTML Canvas, and an offset left undefined keeps the
+/// other one. An image without a size keeps its own.
+#[test]
+fn a_number_that_is_not_finite_drops_its_operation() {
+    let (_engine, rx) = start(
+        r#"import { Canvas, mount } from "nsh";
+const data: number[] = [3, NaN, 5];
+const image = "https://example.com/a.png";
+mount(() => <Canvas style={{ width: 100, height: 50 }} draw={cx => {
+  cx.translate(Infinity, 0);
+  cx.lineWidth = NaN;
+  cx.shadowBlur = NaN;
+  cx.moveTo(0, data[0]);
+  cx.lineTo(10, data[1]);
+  cx.lineTo(20, data[2]);
+  cx.lineTo(30, null as any);
+  cx.shadowOffsetX = undefined as any;
+  cx.shadowOffsetY = 5;
+  cx.drawImage(image, 1, NaN);
+  cx.drawImage(image, NaN, 0, 4, 4, 1, 2, 3, 4);
+  cx.drawImage(image, 1, 2);
+  // Finite, though their sum is not.
+  cx.fillRect(3e38, 3e38, 1, 1);
+}} />);
+"#,
+    );
+    let ops = drawings(&rx, 1).pop().expect("a drawing").ops;
+    let [
+        start,
+        end,
+        null,
+        _,
+        offset,
+        CanvasOp::DrawImage { dest, .. },
+        CanvasOp::FillRect(_),
+    ] = &ops[..]
+    else {
+        panic!("{ops:?}");
+    };
+    let c = Num::Const;
+    assert_eq!(*start, CanvasOp::Path(PathOp::MoveTo(c(0.0), c(3.0))));
+    assert_eq!(*end, CanvasOp::Path(PathOp::LineTo(c(20.0), c(5.0))));
+    assert_eq!(*null, CanvasOp::Path(PathOp::LineTo(c(30.0), c(0.0))));
+    let offset_y = point(px(0.0), px(5.0));
+    assert_eq!(*offset, CanvasOp::ShadowOffset(offset_y));
+    assert_eq!(dest[..2], [c(1.0), c(2.0)]);
+    assert!(
+        matches!(dest[2..], [Num::Const(w), Num::Const(h)] if w.is_nan() && h.is_nan()),
+        "{dest:?}"
+    );
 }
 
 /// A drawing using every hand-written part of the context: the paints, the
