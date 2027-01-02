@@ -382,7 +382,8 @@ impl<M: TextEngine> Core<M> {
                     self.forget_whole_selection(id);
                 }
                 if event == EventKind::Drop && enabled != before.contains(event) {
-                    self.drop_listened(id, enabled);
+                    // The node's own id: the one it is released and asked by.
+                    self.drop_listened(self.nodes[key as usize].id, enabled);
                 }
                 if event == EventKind::ContentSizeChange {
                     let node = &mut self.nodes[key as usize];

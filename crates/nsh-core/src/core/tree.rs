@@ -339,6 +339,7 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
+        self.drag_inserted(parent, new_key, NO_KEY);
         let group_readers = self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
@@ -617,6 +618,7 @@ impl<M: TextEngine> Core<M> {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
+        self.drag_inserted(parent, child, from);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -1264,7 +1266,7 @@ impl<M: TextEngine> Core<M> {
             self.tooltip_released(id);
         }
         self.hide_cut_text(id);
-        // So does its drag preview; a drag of it ends.
+        // So does its drag preview; a drag of it goes on.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);
         }
