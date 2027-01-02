@@ -156,21 +156,24 @@ fn bounded_options<'js>(cx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Ob
     let mut limit = ceiling(cx);
     if let Some(options) = options.and_then(Value::into_object) {
         // Keys stay atoms: a `String` of one need not be its whole name, nor
-        // UTF-8.
-        let skipped = [
-            Atom::from_str(cx.clone(), "__proto__")?,
-            Atom::from_str(cx.clone(), "maxOutputLength")?,
-        ];
-        for key in options.keys::<Atom>() {
-            let key = key?;
-            if skipped.contains(&key) {
-                continue;
+        // UTF-8. Without keys no name to compare them with is made.
+        let mut keys = options.keys::<Atom>().peekable();
+        if keys.peek().is_some() {
+            let skipped = [
+                Atom::from_str(cx.clone(), "__proto__")?,
+                Atom::from_str(cx.clone(), "maxOutputLength")?,
+            ];
+            for key in keys {
+                let key = key?;
+                if skipped.contains(&key) {
+                    continue;
+                }
+                let value: Value = options.get(key.clone())?;
+                bounded.prop(
+                    key,
+                    Property::from(value).enumerable().writable().configurable(),
+                )?;
             }
-            let value: Value = options.get(key.clone())?;
-            bounded.prop(
-                key,
-                Property::from(value).enumerable().writable().configurable(),
-            )?;
         }
         let requested: Value = options.get("maxOutputLength")?;
         if !requested.is_undefined() {
