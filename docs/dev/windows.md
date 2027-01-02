@@ -807,6 +807,13 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   scroll snapping does, rather than moving on in the scroll's direction.
 - **`mixBlendMode` and `backdropFilter`** are drawn (unlike Linux), except inside a view that is itself drawn
   offscreen (a filtered or 3D-transformed ancestor): there the blend is normal and the backdrop unfiltered.
+  When Windows transparency effects are off (`EnableTransparency` is `0` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`) or High Contrast mode is on
+  (`SPI_GETHIGHCONTRAST`, cached in `system::reduced_transparency` and refreshed on `WM_SETTINGCHANGE` /
+  `WM_THEMECHANGED`), a backdrop-filtered view over a plain solid `backgroundColor` of at least 40% opacity
+  (and without `backgroundImage`, `maskImage`, or `backgroundClip: "text"`) drops its backdrop filter and paints
+  that same color at full opacity (`decor::solid_backdrop_fill`); fainter tints, fill-less blurs, gradients,
+  masked blurs, and `backgroundClip: "text"` keep their blur so underlying content never clashes or disappears.
   Android's `elevation` is not drawn.
 - **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); color emoji come from COLR fonts only (Segoe UI Emoji is
   one); small caps are not synthesized (only fonts with the `smcp` feature have them).

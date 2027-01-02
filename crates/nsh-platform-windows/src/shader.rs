@@ -1437,10 +1437,14 @@ pub(crate) fn backdrop_areas_in(surface: &Surface, root: &NshView) -> Vec<D2D_RE
         // A `backdropFilter` reads what is behind the view and the
         // blur's reach around it: drawn again only in part, it would
         // read its own earlier output there and draw over it twice.
-        let filter = s.style.effects.as_deref().and_then(|e| {
-            crate::decor::layer::filters_visible(&e.backdrop_filters)
-                .then(|| crate::decor::layer::filters_outset(&e.backdrop_filters))
-        });
+        let filter = if crate::decor::solid_backdrop_fill(&s).is_some() {
+            None
+        } else {
+            s.style.effects.as_deref().and_then(|e| {
+                crate::decor::layer::filters_visible(&e.backdrop_filters)
+                    .then(|| crate::decor::layer::filters_outset(&e.backdrop_filters))
+            })
+        };
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
         drop(s);
         let reads = shader_overflow.is_some() || filter.is_some();
