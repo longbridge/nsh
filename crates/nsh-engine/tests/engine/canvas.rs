@@ -170,6 +170,8 @@ mount(() => <Canvas style={{ width: 100, height: 50 }} draw={cx => {
   cx.drawImage(image, 1, NaN);
   cx.drawImage(image, NaN, 0, 4, 4, 1, 2, 3, 4);
   cx.drawImage(image, 1, 2);
+  // Finite, though their sum is not.
+  cx.fillRect(3e38, 3e38, 1, 1);
 }} />);
 "#,
     );
@@ -181,6 +183,7 @@ mount(() => <Canvas style={{ width: 100, height: 50 }} draw={cx => {
         _,
         offset,
         CanvasOp::DrawImage { dest, .. },
+        CanvasOp::FillRect(_),
     ] = &ops[..]
     else {
         panic!("{ops:?}");

@@ -45,9 +45,9 @@ pub struct OpReader<'a, L> {
     list: &'a L,
     pos: usize,
     end: usize,
-    /// 0 while the numbers read since [`OpReader::finite`] are finite, else
-    /// NaN: one addition for each, and one test for an operation.
-    rest: f32,
+    /// The sum of the numbers read: not finite once one of them is not
+    /// ([`OpReader::finite`]).
+    sum: f32,
 }
 
 impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
@@ -57,7 +57,7 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
             list,
             pos: start,
             end,
-            rest: 0.0,
+            sum: 0.0,
         }
     }
 
@@ -94,21 +94,41 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
 
     /// `n`, read as an argument: one that is not finite drops the operation
     /// ([`OpReader::finite`]).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn number(&mut self, n: f64) -> f32 {
         let n = n as f32;
-        self.rest += n - n;
+        self.sum += n;
         n
     }
 
-    /// Whether the numbers of the operation just read are finite.
+    /// Passes over the item [`OpReader::peek`] gave.
     #[inline]
-    pub(crate) fn finite(&mut self) -> bool {
-        let finite = self.rest == 0.0;
-        if !finite {
-            self.rest = 0.0;
-        }
-        finite
+    pub(crate) fn skip(&mut self) {
+        self.pos += 1;
+    }
+
+    /// Where the next item is.
+    #[inline]
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Whether the numbers of the operation just read, whose arguments start
+    /// at `start`, are finite: one addition for each number, and one test for
+    /// an operation.
+    #[inline]
+    pub(crate) fn finite(&mut self, start: usize) -> bool {
+        self.sum.is_finite() || self.each_finite(start)
+    }
+
+    /// [`OpReader::finite`] once the sum is not finite, which large numbers
+    /// reach too.
+    #[cold]
+    fn each_finite(&mut self, start: usize) -> bool {
+        self.sum = 0.0;
+        (start..self.pos)
+            .filter_map(|i| self.list.item(i)?.as_number())
+            .all(|n| (n as f32).is_finite())
     }
 
     /// The next item as an operation's code.
@@ -257,6 +277,7 @@ impl<Cx> OpArg<Cx> for Arc<str> {
 impl<Cx, T: OpArg<Cx> + Copy + Default, const N: usize> OpArg<Cx> for [T; N] {
     const ARITY: usize = N * T::ARITY;
 
+    #[inline(always)]
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         cx: &mut Cx,
