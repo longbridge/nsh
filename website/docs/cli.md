@@ -270,6 +270,7 @@ It writes:
 | `bundle.nshc` | The bundle as compiled bytecode: what apps load |
 | `<Chunk>.js`, `<Chunk>.js.map`, `<Chunk>.nshc` | With `--split`: each chunk, its source map and its bytecode (`Screen.js` for `import("./Screen")`) |
 | `capabilities.json` | The `capabilities` of `nsh.json`, if declared (removed otherwise) |
+| `app.json` | What the host reads beside the bundle: the app's `id`, which names where it keeps its data, and its `schemes`, `links`, `fileTypes`, `dataDir` and `logDir`. They come from the app's `nsh.json` whichever module you build: the file the bundle's `appInfo()` reads too. `window` and `application` are written only for an entry beside `nsh.json` or the one its `"entry"` names. |
 | `assets/` | Every imported image and font, at its path relative to the app root |
 
 ## nsh package

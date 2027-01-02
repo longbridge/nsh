@@ -118,6 +118,10 @@ use crate::{
     view::{NshView, ns_rect},
 };
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The first configuration determines whether AppKit needs a field,
 /// a secure field or a text view. A command that needs the editor first
 /// gets the default field, just as an unconfigured input always has.
@@ -1003,8 +1007,11 @@ impl Ctx {
             // The scroll views around show the field, as on phones (an
             // offset still showing as a layer transform goes to the bounds
             // first: the caret and the input method's window follow
-            // AppKit's geometry from here on).
-            crate::scroll::reveal(&surface, &view);
+            // AppKit's geometry from here on), but for a focus that leaves
+            // them where they are (`Command::FocusInPlace`).
+            if !crate::input::focusing_in_place() {
+                crate::scroll::reveal(&surface, &view);
+            }
         }
         if focused {
             // `selectTextOnFocus`: a click selects once its `mouseDown:`
@@ -3544,6 +3551,9 @@ fn allows(cx: Option<&Ctx>, selector: Sel) -> Option<bool> {
     } else if selector == sel!(setAccessibilityFocused:) {
         let (surface, view, _) = cx?.get()?;
         crate::navigation::is_behind_modal(&surface, view.ns()).then_some(false)
+    } else if selector == sel!(isAccessibilityExpanded) {
+        let (_, view, _) = cx?.get()?;
+        Some(crate::access::combobox_field(&view).is_some())
     } else {
         None
     }
@@ -4829,7 +4839,11 @@ impl InputState {
 
     /// JS's text, unless the user typed since JS saw `count`.
     fn apply_value(&self, text: &str, count: u32) {
-        if count < self.count.get() || self.editor.borrow().text() == text {
+        if count & EDITS < self.count.get() & EDITS {
+            return;
+        }
+        self.count.set(count);
+        if self.editor.borrow().text() == text {
             return;
         }
         if self.untouched_focus.get() {
@@ -4958,7 +4972,7 @@ impl InputState {
         let untouched = newly_focused
             && self.focused.get()
             && !self.pressing.get()
-            && self.count.get() == 0
+            && self.count.get() & EDITS == 0
             && matches!(&*self.editor.borrow(), Editor::Line { field, secure: false }
                 if field.currentEditor().is_some_and(|editor| editor.string().length() == 0))
             && self.composition.borrow().is_none()
@@ -7284,7 +7298,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         return false;
     }
     *input.pending_value.borrow_mut() = None;
-    let stale = count < input.count.get();
+    let stale = count & EDITS < input.count.get() & EDITS;
     input.apply_value(text, count);
     stale
 }
@@ -7327,7 +7341,7 @@ pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
         return;
     };
     let editor = input.editor.borrow();
-    if input.count.get() == count
+    if input.count.get() & EDITS == count & EDITS
         && let Editor::Area { scroller, view, .. } = &*editor
         && view.frame().size.height > scroller.contentSize().height
         && editor.focused()

@@ -109,6 +109,13 @@ type LeftClose = (Rc<()>, Rc<dyn Fn()>);
 #[derive(Clone, Copy)]
 pub(crate) struct InContextMenu;
 
+/// Marker a `TextView` provides on iOS: what the app renders in it can be in
+/// a link that has a menu (an image). UIKit asks at once which menu a held
+/// finger opens, so a [`ContextMenu`] there has told it beforehand that the
+/// hold is its own.
+#[derive(Clone, Copy)]
+pub(crate) struct InTextView;
+
 /// Whether the finger that goes down in `e` is held for `me`: alone, no
 /// mouse, and not for a trigger or link inside `me`. So one hold opens one
 /// menu, as the secondary click does.
@@ -3252,17 +3259,24 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     if matches!(os(), Os::Ios | Os::Android) {
         provide_context(InContextMenu);
     }
+    // On the web a right click or a keyboard menu on a link inside the
+    // trigger is the trigger's too, as on the other backends, where a link of
+    // the app's has no menu of its own. On iOS a `TextView`'s link around the
+    // trigger has one, and leaves the held finger to the trigger.
+    let marked = match os() {
+        Os::Web => true,
+        Os::Ios => use_context::<InTextView>().is_some(),
+        _ => false,
+    };
     let opener = change.clone();
     let disabled = props.disabled;
     view()
         .child(props.trigger.place(move |trigger| {
             let on_menu = opener.clone();
             let on_hold = opener.clone();
-            // On the web a right click or a keyboard menu on a link inside
-            // the trigger is the trigger's too, as on the other backends,
-            // where no link has a menu of its own; an enabled trigger only,
-            // so a disabled one leaves the browser's link menu.
-            let trigger = if os() == Os::Web {
+            // An enabled trigger only: a disabled one leaves the link its
+            // menu.
+            let trigger = if marked {
                 trigger.__context_menu_trigger(move || !disabled.get())
             } else {
                 trigger

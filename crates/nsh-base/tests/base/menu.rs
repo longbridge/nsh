@@ -3518,8 +3518,8 @@ fn LinkTriggers() -> impl IntoElement {
 #[test]
 fn the_web_marks_an_enabled_context_menus_trigger_only() {
     // The web's `contextMenu` gives the trigger the menu of a link inside
-    // it; the other backends have no link menu, so no mark is sent.
-    for (os, marked) in [(Os::Web, 1), (Os::MacOs, 0)] {
+    // it; the other backends have no link menu there, so no mark is sent.
+    for (os, marked) in [(Os::Web, 1), (Os::MacOs, 0), (Os::Ios, 0)] {
         let mut config = EngineConfig::new(nsh_testing::windowed_root::<LinkTriggers>());
         config.environment.os = os;
         let mut app = Headless::start(config).unwrap();

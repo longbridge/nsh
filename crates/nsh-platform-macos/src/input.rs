@@ -1984,8 +1984,8 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
 }
 
 thread_local! {
-    /// A focus moving without scrolling its view into view
-    /// ([`focus_control_in_place`]), read by `becomeFirstResponder`.
+    /// A focus moving without scrolling its view into view ([`in_place`]),
+    /// read as the view or the field takes it.
     static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1996,9 +1996,17 @@ pub(crate) fn focus_control_in_place(surface: &Surface, view: &NshView) {
 }
 
 /// Whether the first responder moving now leaves the scroll views where
-/// they are ([`focus_control_in_place`]).
+/// they are ([`in_place`]).
 pub(crate) fn focusing_in_place() -> bool {
     IN_PLACE.get()
+}
+
+/// Runs `focus`, which moves the first responder, leaving the scroll views
+/// where they are (`Command::FocusInPlace`).
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {

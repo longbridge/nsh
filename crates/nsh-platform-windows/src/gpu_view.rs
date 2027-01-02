@@ -503,14 +503,21 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
 
     use nsh_core::{MountItem, ROOT_ID, ViewKind};
     use nsh_gpu::{GpuFrame, GpuRenderer, wgpu};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId},
+    };
 
     use super::*;
 
-    /// Clears its frame to opaque red and says so.
+    /// Clears its frame to opaque red and says so, and whether OpenGL draws.
     struct Red;
 
     impl GpuRenderer for Red {
@@ -534,7 +541,11 @@ mod tests {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+            let backend = frame.device().adapter_info().backend;
             frame.emit("drawn", JsonValue::from(true));
+            if backend == wgpu::Backend::Gl {
+                frame.emit("opengl", JsonValue::from(true));
+            }
             frame.emit("error", JsonValue::from(false));
         }
     }
@@ -550,6 +561,29 @@ mod tests {
         let pixels = crate::render::snapshot(surface, 1.0, None).expect("a snapshot");
         let at = ((y * pixels.width + x) * 4) as usize;
         pixels.data[at..at + 4].try_into().expect("a pixel")
+    }
+
+    /// Whether the process has the window wgpu opens for OpenGL.
+    fn has_wgpu_window() -> bool {
+        unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+            let mut process = 0;
+            let mut class = [0; 32];
+            // SAFETY: plain reads into local buffers.
+            let n = unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                GetClassNameW(hwnd, &mut class)
+            };
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            if process == std::process::id() && class.starts_with("wgpu") {
+                // SAFETY: the `Cell` below, alive during the call.
+                unsafe { &*(found.0 as *const Cell<bool>) }.set(true);
+            }
+            true.into()
+        }
+        let found = Cell::new(false);
+        // SAFETY: `each` only uses `found`, which outlives the enumeration.
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw const found as isize)) };
+        found.get()
     }
 
     /// A GPU view's frame is drawn in its box (on a shared texture where
@@ -608,6 +642,7 @@ mod tests {
         let mut t = 1.0;
         let mut emitted = false;
         let mut custom_error = false;
+        let mut opengl = false;
         let center = loop {
             reveal();
             surface.step_frame_clients_at(t);
@@ -618,6 +653,7 @@ mod tests {
             let events = surface.take_events();
             emitted |= native_event(&events, "drawn");
             custom_error |= native_event(&events, "error");
+            opengl |= native_event(&events, "opengl");
             let center = pixel(&surface, (30, 25));
             if (center == red && emitted && custom_error)
                 || start.elapsed() > Duration::from_secs(10)
@@ -638,6 +674,17 @@ mod tests {
             "clipped to the view's rounded corners"
         );
         assert_ne!(pixel(&surface, (60, 25)), red, "nothing outside its box");
+        // That window answers no messages before wgpu 31: while it is there,
+        // an installer asks the app to quit in vain. A device that another
+        // test opens meanwhile tries OpenGL too.
+        let start = Instant::now();
+        while !opengl && has_wgpu_window() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the devices of shaders and GPU views keep OpenGL's window"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         apply(&surface, &[MountItem::Delete { id }]);
         assert!(!has(&surface, id));

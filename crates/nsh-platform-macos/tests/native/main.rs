@@ -59,6 +59,8 @@ mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
 #[cfg(target_os = "macos")]
+mod focus_in_place;
+#[cfg(target_os = "macos")]
 mod focus_selection;
 #[cfg(target_os = "macos")]
 mod fps_collapse;
@@ -216,6 +218,8 @@ mod scroll_indicator_layout;
 mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
+#[cfg(target_os = "macos")]
+mod scroll_to_held;
 #[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
@@ -522,6 +526,8 @@ fn main() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
                 blur_focus::run();
+            } else if std::env::var_os("NSH_FOCUS_IN_PLACE_CHECK_ONLY").is_some() {
+                focus_in_place::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -592,6 +598,8 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_SCROLL_TO_HELD_CHECK_ONLY").is_some() {
+                scroll_to_held::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
             } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
@@ -823,6 +831,7 @@ fn main() {
                 scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
+                focus_in_place::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
@@ -845,6 +854,7 @@ fn main() {
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 wheel_momentum::run();
+                scroll_to_held::run();
                 fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
