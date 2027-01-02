@@ -162,9 +162,27 @@ define_class!(
             interaction: &AnyObject,
             session: &AnyObject,
         ) -> Option<Retained<AnyObject>> {
-            let offered = drop_listener(interaction)
-                .is_some_and(|view| crate::file_drop::offer(session, view.events()).is_some());
-            crate::file_drop::proposal(offered)
+            let Some(view) = drop_listener(interaction) else {
+                return crate::file_drop::proposal(false);
+            };
+            let events = view.events();
+            let offer = crate::file_drop::offer(session, events);
+            if offer == Some(crate::file_drop::Offer::Files) {
+                if view.file_drag_entered(session) {
+                    let id = view.id();
+                    self.with_mounter(move |m| m.file_drag(id, true));
+                }
+                if events.contains(EventKind::FileDragOver)
+                    && let (Some(drag), Some(in_window)) = (
+                        view.active_file_drag(session),
+                        crate::file_drop::location(interaction, session),
+                    )
+                {
+                    let id = view.id();
+                    self.with_mounter(move |m| m.file_drag_over(id, drag, in_window));
+                }
+            }
+            crate::file_drop::proposal(offer.is_some())
         }
 
         #[unsafe(method(dropInteraction:sessionDidExit:))]

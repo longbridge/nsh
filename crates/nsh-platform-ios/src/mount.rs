@@ -4744,6 +4744,30 @@ impl Mounter {
         }
     }
 
+    /// A drag of files moved over listener `id`, at `in_window` (the window's
+    /// coordinates): reports `onFileDragOver` while `drag` is still active on
+    /// the view and its position changed since the last report.
+    pub(crate) fn file_drag_over(
+        &mut self,
+        id: NodeId,
+        drag: crate::native_view::FileDrop,
+        in_window: CGPoint,
+    ) {
+        let Some(slot) = self
+            .slot(id)
+            .filter(|s| s.events.contains(EventKind::FileDragOver))
+        else {
+            return;
+        };
+        let Some(nsh) = slot.native.nsh() else { return };
+        let (position, page_position) = self.pointer_positions(slot.native.view(), in_window);
+        let event = nsh_core::MouseEvent::new(position, page_position, Default::default(), None);
+        if nsh.file_drag_moved(&drag, event) {
+            self.control
+                .dispatch_event(id, EventKind::FileDragOver, EventPayload::Mouse(event));
+        }
+    }
+
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
