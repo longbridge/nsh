@@ -11,7 +11,7 @@ use super::{Error, MAX_DEPTH, nesting::Copies};
 
 mod lots;
 
-use lots::{Powers, has_brief_arcs, has_few_curves, has_small_numbers};
+use lots::{Powers, has_brief_arcs, has_few_curves, has_middle_numbers, has_small_numbers};
 
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
@@ -802,13 +802,23 @@ pub(super) fn may_have_many(data: &str) -> bool {
 
 #[inline(always)]
 fn has_arc(data: Data<'_>) -> bool {
-    match data.bytes.len() > SEARCHED {
-        true => find::<0x20>(data.bytes, b'a').is_some(),
-        false => lots::has_arc(data),
+    if data.bytes.len() <= SEARCHED {
+        return lots::has_arc(data);
     }
+    // Most that have one start with it.
+    let (near, far) = data.bytes.split_at(LOT);
+    find_near(near, b'a', 0x20).is_some() || has_arc_most(far)
 }
 
+/// The same for much data.
+#[inline(always)]
+fn has_arc_far(data: &[u8]) -> bool {
+    find_far::<0x20>(data, b'a').is_some()
+}
+
+with_avx2!(has_arc_most, has_arc_far(data: &[u8]) -> bool);
 with_avx2!(has_small_numbers_most, has_small_numbers::<WIDE>(data: Data<'_>) -> bool);
+with_avx2!(has_middle_numbers_most, has_middle_numbers::<WIDE>(data: Data<'_>) -> bool);
 with_avx2!(has_brief_arcs_most, has_brief_arcs::<WIDE>(data: Data<'_>) -> bool);
 with_avx2!(has_few_curves_most, has_few_curves::<WIDE>(data: Data<'_>) -> bool);
 
@@ -829,7 +839,7 @@ pub(super) fn more_vertices_or(data: &str, may_be_few: bool) -> Option<u32> {
     if !has_arc(bytes) {
         return Some(0);
     }
-    if has_small_numbers_most(bytes) {
+    if has_small_numbers_most(bytes) || has_middle_numbers_most(bytes) {
         return Some(0);
     }
     // One radius is less than 10,000 times the other, and the ends of an arc are less than
@@ -2264,7 +2274,7 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % count
         };
-        let (mut few, mut many, mut brief, mut small) = (0, 0, 0, 0);
+        let (mut few, mut many, mut brief, mut small, mut middle) = (0, 0, 0, 0, 0);
         for _ in 0..60_000 {
             // Most have short numbers only, and a few of all kinds.
             let kinds = [14, 17, NUMBERS.len()][any(3)];
@@ -2303,6 +2313,11 @@ mod tests {
             let is_small = look_padded!(data, has_small_numbers);
             assert!(!(is_small && is_large), "{data}");
             small += usize::from(is_small);
+            let is_middle = look_padded!(data, has_middle_numbers);
+            // `any_arc` takes the ends to be up to two times as far apart as half of that is.
+            let is_far = is_middle && any_arc(&data, |radius| radius > 4.0 * 708_000.0);
+            assert!(!is_far, "{data}");
+            middle += usize::from(is_middle && !is_small);
             assert!(is_large || more_vertices(&data) == 0, "{data}");
             few += usize::from(told);
             many += usize::from(is_large);
@@ -2316,8 +2331,8 @@ mod tests {
             }
         }
         assert!(
-            few > 20_000 && many > 5_000 && brief > 3_000 && small > 5_000,
-            "{few} {many} {brief} {small}"
+            few > 20_000 && many > 5_000 && brief > 1_000 && small > 5_000 && middle > 1_000,
+            "{few} {many} {brief} {small} {middle}"
         );
         for (data, is_brief) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
@@ -2334,6 +2349,37 @@ mod tests {
                 assert_eq!(look_padded!(data, has_brief_arcs), is_brief, "{data}");
             }
         }
+        for (data, is_middle) in [
+            ("M110 110a125.5 125.05 0 0 1 112.5 107.25", true),
+            ("M110 110a125.5-125.05 30 01-112.5-107.25h100v0", true),
+            (
+                "M110 110A125.5 125 0 0 1 112.5 107.25V999A4,4 0 1 1 9 9z",
+                true,
+            ),
+            (
+                "M110 110A125.5 125 0 0 1 112.5 107.25V-9A4,4 0 1 1 9 9z",
+                false,
+            ),
+            (
+                "M110 110a125.5 125 0 0 1 112.5 107.25V9A4,4 0 1 1 9 9z",
+                false,
+            ),
+            ("M110 110a1255 125 0 0 1 112.5 107.25", false),
+            ("M110 110a125.5 0.5 0 0 1 112.5 107.25", false),
+            ("M110 110a125.5 00.5 0 0 1 112.5 107.25", false),
+            ("M110 110a125.5.5 0 0 1 112.5 107.25", false),
+            ("M110 110a125 .5 0 0 1 112.5 107.25", false),
+            ("M110 110a125.5-.5 0 0 1 112.5 107.25", false),
+            ("M110 110a125 1e2 0 0 1 112.5 107.25", false),
+            ("M110 110a125 1E2 0 0 1 112.5 107.25", false),
+        ] {
+            for before in 0..70 {
+                let data = format!("{}{data}", " ".repeat(before));
+                assert_eq!(look_padded!(data, has_middle_numbers), is_middle, "{data}");
+            }
+        }
+        // The fewest bytes for the largest radius that it is true for.
+        assert_eq!(arc_vertices(708_000.0) as usize, " 224 1 1 00112 0".len());
         for (data, is_small) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25", true),
             ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),

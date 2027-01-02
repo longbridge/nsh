@@ -897,6 +897,56 @@ pub(super) fn has_brief_arcs<const WIDE: bool>(data: Data<'_>) -> bool {
     !any_lot::<WIDE>(data, &mut brief) && (brief.places == 0 || brief.distances == 0)
 }
 
+/// Whether each number of `data` is less than 1,000, and zero or 1 and more, so that no arc has
+/// more vertices than bytes. It is false for some where that is so too, as
+/// [`has_small_numbers`] is.
+///
+/// Half of how far the ends of an arc are apart is less than 708 then, and so is a radius less
+/// than 708,000, which makes 16 vertices. One over [`FEW_CURVES`] takes two numbers of
+/// three digits, one of the radii and one of the end, which makes 16 bytes at least.
+#[inline(always)]
+pub(super) fn has_middle_numbers<const WIDE: bool>(data: Data<'_>) -> bool {
+    let mut middle = Middle::default();
+    // Places are less than 1,000 apart too if none is negative.
+    !any_lot::<WIDE>(data, &mut middle)
+        && (middle.places == 0 || !has_distance(data) && !data.bytes.contains(&b'-'))
+}
+
+/// What the lot before has, for [`has_middle_numbers`].
+#[derive(Default)]
+struct Middle {
+    digits: u64,
+    starts: u64,
+    points: u64,
+    /// The arcs that end at a place.
+    places: u64,
+    zeros: Ends,
+    parts: Ends,
+}
+
+impl<const WIDE: bool> Look<WIDE> for &mut Middle {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let (digits, points) = (lot.digits(), lot.equal(b'.'));
+        let parts = digits & after(points, self.points, 1);
+        let starts = digits & !after(digits | points, self.digits | self.points, 1);
+        // The fourth digit before a point. Flags that are written together count as some.
+        let fourth = digits
+            & after(digits, self.digits, 1)
+            & after(digits, self.digits, 2)
+            & after(starts, self.starts, 3);
+        // A point after no digit, after zeros only, or after another point and its digits.
+        let bare = points & !after(digits, self.digits, 1);
+        let zeros = lot.equal(b'0');
+        let less = self.zeros.after(zeros, starts & zeros) & !zeros;
+        let second = self.parts.after(digits, parts) & !digits;
+        let powers = lot.equal_but(0x20, b'E');
+        self.places |= lot.equal(b'A');
+        (self.digits, self.starts, self.points) = (digits, starts, points);
+        fourth | bare | (less | second) & points | powers != 0
+    }
+}
+
 /// Whether each number of `data` is less than 100, and each radius zero or 0.1 and more, so that
 /// no arc has a radius over [`FEW_CURVES`]. It is false for some where that is so too, as for
 /// all with an exponent. It stops at the first number that is larger.
