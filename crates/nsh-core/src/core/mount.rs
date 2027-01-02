@@ -75,7 +75,17 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return node.created;
+            let created = node.created;
+            let bits = node.prop_bits;
+            if bits & (prop_bit::WAITS_APART | prop_bit::HOLDS_CULLED) != 0 {
+                if bits & prop_bit::WAITS_APART != 0 {
+                    self.rejoin_paced(key);
+                }
+                if bits & prop_bit::HOLDS_CULLED != 0 {
+                    self.culled_moved(key);
+                }
+            }
+            return created;
         }
         let has_attachments = self.attachment_blocks.contains(&key);
         let was_opaque_overlay = node.is_overlay();
@@ -85,6 +95,8 @@ impl<M: TextEngine> Core<M> {
             node.reclaim_nodes as i32,
         );
         node.created = true;
+        // What it holds is held back again below.
+        node.prop_bits &= !prop_bit::HOLDS_CULLED;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
@@ -106,6 +118,7 @@ impl<M: TextEngine> Core<M> {
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
             .filter(|f| !f.origin.x.0.is_nan());
+        let follows = node.rare().follow.is_some();
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if node.kind == Kind::Modal {
@@ -119,7 +132,7 @@ impl<M: TextEngine> Core<M> {
         // `laid_follower` of it, so `place_follower` has nothing to place:
         // lay it out again, which does.
         if culled_frame.is_some()
-            && self.nodes[key as usize].rare().follow.is_some()
+            && follows
             && let Some(layout) = self.nodes[key as usize].layout
         {
             self.layout.mark_dirty(layout);
@@ -138,6 +151,7 @@ impl<M: TextEngine> Core<M> {
             scroll.target = None;
             scroll.landing = None;
             scroll.pending.clear();
+            scroll.ahead = 0.0;
         }
         // A list in its parent's viewport is a plain view clipping its
         // cells.
@@ -147,7 +161,7 @@ impl<M: TextEngine> Core<M> {
         let keep_emitted = culled_frame.is_some()
             && node.emitted.is_some()
             && !matches!(kind, Kind::Input | Kind::Scroll)
-            && node.rare().follow.is_none()
+            && !follows
             && self.layout.grid().is_none();
         let mut flags = self.mount_state_inner(key, keep_emitted);
         let node = &mut self.nodes[key as usize];
@@ -157,6 +171,12 @@ impl<M: TextEngine> Core<M> {
                 rare.attached.clear();
             }
             flags |= dirty::TEXT_BUILD;
+            // What is around it may have got wider while it was culled.
+            if let Some(layout) = node.layout
+                && self.text_cx(layout).cut != Cut::Around
+            {
+                self.queue_widened(key, layout);
+            }
         }
         self.mount.push(MountItem::Create {
             id,

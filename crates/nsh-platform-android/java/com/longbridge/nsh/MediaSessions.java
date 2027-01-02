@@ -113,6 +113,8 @@ final class MediaSessions {
         if (model.canPlay) actions |= PlaybackState.ACTION_PLAY;
         if (model.canPause) actions |= PlaybackState.ACTION_PAUSE;
         if (model.canStop) actions |= PlaybackState.ACTION_STOP;
+        if (model.canSkipNext) actions |= PlaybackState.ACTION_SKIP_TO_NEXT;
+        if (model.canSkipPrevious) actions |= PlaybackState.ACTION_SKIP_TO_PREVIOUS;
         if (model.canPlay && model.canPause) actions |= PlaybackState.ACTION_PLAY_PAUSE;
 
         int state;
@@ -158,6 +160,16 @@ final class MediaSessions {
                 @Override
                 public void onStop() {
                     dispatch("stop");
+                }
+
+                @Override
+                public void onSkipToNext() {
+                    dispatch("nexttrack");
+                }
+
+                @Override
+                public void onSkipToPrevious() {
+                    dispatch("previoustrack");
                 }
             }, new Handler(Looper.getMainLooper()));
             PendingIntent launch = launchIntent();
@@ -216,8 +228,10 @@ final class MediaSessions {
                     .setMediaSession(current.getSessionToken());
             if (actions.length == 1) {
                 style.setShowActionsInCompactView(0);
-            } else if (actions.length >= 2) {
+            } else if (actions.length == 2) {
                 style.setShowActionsInCompactView(0, 1);
+            } else if (actions.length >= 3) {
+                style.setShowActionsInCompactView(0, 1, 2);
             }
             builder.setStyle(style);
 
@@ -274,9 +288,8 @@ final class MediaSessions {
     }
 
     private PendingIntent launchIntent() {
-        Intent launch = appContext.getPackageManager().getLaunchIntentForPackage(appContext.getPackageName());
+        Intent launch = Notifications.launch(mounter);
         if (launch == null) return null;
-        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return PendingIntent.getActivity(
                 appContext,
                 instanceId * 8,
@@ -293,12 +306,16 @@ final class MediaSessions {
     private static int actionCode(String action) {
         if ("play".equals(action)) return 1;
         if ("pause".equals(action)) return 2;
+        if ("nexttrack".equals(action)) return 4;
+        if ("previoustrack".equals(action)) return 5;
         return 3;
     }
 
     private static String actionLabel(String action) {
         if ("play".equals(action)) return "Play";
         if ("pause".equals(action)) return "Pause";
+        if ("nexttrack".equals(action)) return "Next";
+        if ("previoustrack".equals(action)) return "Previous";
         return "Stop";
     }
 
@@ -310,6 +327,8 @@ final class MediaSessions {
             pauseIcon = drawIcon(size, "pause");
             stopIcon = drawIcon(size, "stop");
         }
+        if ("nexttrack".equals(action)) return Icon.createWithResource("android", android.R.drawable.ic_media_next);
+        if ("previoustrack".equals(action)) return Icon.createWithResource("android", android.R.drawable.ic_media_previous);
         if ("play".equals(action)) return playIcon;
         if ("pause".equals(action)) return pauseIcon;
         return stopIcon;

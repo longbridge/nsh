@@ -216,8 +216,9 @@ TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 
 | Alt+Left、Back 键、鼠标的后退键 | 返回上一页（在输入框中也是） |
 | Ctrl+方向键、Home / End，加 Shift；Ctrl+Backspace / Delete | 在输入框中按词和行移动、选择、删除，与其他 GTK 应用一致 |
 | Ctrl+Z、Ctrl+Shift+Z、Ctrl+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Ctrl+A / Ctrl+C 选择并复制 可选择的文本 |
+| Shift + 方向键、Home / End（可加 Ctrl） | 扩展可选择视图的选区：按字符或按行，到行的开头 / 结尾；加 Ctrl 则按词或按段落，到视图的开头 / 结尾；外围的滚动视图随之滚动 |
 | 方向键；Page Up / Down、Space、Shift+Space；Home / End | 滚动有焦点的视图所在或鼠标下方的滚动视图：一行、一页、到开头 / 结尾（输入框有焦点时不滚动） |
-| Ctrl+W、F11、Ctrl+Q | 关闭窗口、全屏、退出（`nsh package` 和 `nsh run` 的应用） |
+| Ctrl+W 或 Alt+F4、F11、Ctrl+Q | 关闭窗口、全屏、退出（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R | 重新加载最新的构建（`nsh run`） |
 
 应用自己的快捷键（[`keymap`](../modules/nsh.md#keymap)）是一个窗口范围的快捷键控制器；Ctrl+Q 和 F11 不能被绑定。
@@ -236,7 +237,7 @@ Web 视图是绘制在 NSH 视图之内的 WebKitGTK 页面：sheet、对话框�
 - **`mixBlendMode` 和 `backdropFilter`**（背景色仍会绘制）。背景模糊尚未实现；使用 GTK 4.22 copy 和 paste 节点的实验不属于当前渲染实现。
 - **窗口的 `backdrop`**：不绘制系统材质，窗口保留自身的背景。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
-- **无障碍**：`accessible` 分组、自定义 `accessibilityActions`；实时区域改为播报。
+- **无障碍**：`accessible` 分组；实时区域改为播报。自定义 `accessibilityActions` 通过 `GAction` 名称暴露且不包含 `label`（仅含 ASCII 字母、数字、`-` 和 `.` 且不以 `x-` 开头的名称原样暴露；其他名称会按十六进制编码为 `x-<hex>`，例如 `move_up` 变为 `x-6d6f76655f7570`，因此在 Linux 上建议使用 ASCII 字母、数字、`-` 和 `.` 命名）。
 
 ## 另见
 

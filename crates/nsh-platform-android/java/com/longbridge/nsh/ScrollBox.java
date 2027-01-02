@@ -266,7 +266,7 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         // The new one has no edge effect yet, and a zoomed one never.
         stretching = false;
-        deferredScroll = false;
+        stepped = -1;
         scroller = zooms ? new ZScroll(getContext()) : horizontal ? new HScroll(getContext()) : new VScroll(getContext());
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
@@ -302,6 +302,9 @@ final class ScrollBox extends FrameLayout implements Node {
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
             if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
+            // Last: sticky cells and values that follow the offset have moved what is in them.
+            // Backdrop needs API 31; checking first keeps older systems from loading it.
+            if (Build.VERSION.SDK_INT >= 31) Backdrop.moved();
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place
@@ -584,33 +587,57 @@ final class ScrollBox extends FrameLayout implements Node {
     /**
      * Whether a backdrop is recording the window ({@link Backdrop#recording}). A recording draws this view
      * before the frame's own draw; stepping {@code computeScroll()} during it would advance a fling once per
-     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw.
+     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw. It runs once after
+     * them ({@link #step}).
      */
     private static boolean recordingBackdrop() {
         // Backdrop needs API 31; checking first keeps older systems from loading it.
         return Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
     }
 
-    /** {@code computeScroll()} was skipped for a backdrop recording and must run on the frame's own draw. */
-    private boolean deferredScroll;
+    /** While {@link #step} runs {@code computeScroll()}. */
+    private boolean stepping;
+    /** Whether the scroller asked for the next frame meanwhile, as it does for as long as something moves it. */
+    private boolean moving;
+    /** The frame whose {@code computeScroll()} already ran ({@link #step}), or -1. Its draw may be cancelled. */
+    private long stepped = -1;
+
+    /** Whether {@code computeScroll()} must do nothing now: a backdrop records, or it already ran for this frame. */
+    private boolean skipsScroll() {
+        if (recordingBackdrop()) return true;
+        if (stepped == -1) return false;
+        boolean ran = stepped == android.view.animation.AnimationUtils.currentAnimationTimeMillis();
+        stepped = -1;
+        return ran;
+    }
 
     /**
-     * Skips {@code computeScroll()} while a backdrop is recording ({@link #recordingBackdrop}), deferring
-     * an active scroll or dirty view to the frame's own draw ({@link #flushDeferredScroll}).
+     * Runs the {@code computeScroll()} that the backdrops recording the scroller skipped. Whether the frame must draw
+     * the scroller again: it moved, or goes on moving.
      */
-    private boolean deferBackdropScroll(View view, boolean active) {
-        if (!recordingBackdrop()) return false;
-        if (active || view.isDirty()) deferredScroll = true;
+    boolean step() {
+        int x = scroller.getScrollX(), y = scroller.getScrollY();
+        stepped = -1;
+        moving = false;
+        stepping = true;
+        try {
+            scroller.computeScroll();
+        } finally {
+            stepping = false;
+        }
+        if (!moving && x == scroller.getScrollX() && y == scroller.getScrollY()) return false;
+        stepped = android.view.animation.AnimationUtils.currentAnimationTimeMillis();
         return true;
     }
 
-    /** Only recording a render node consumes the invalidation needed for the frame's own draw. */
-    private void flushDeferredScroll(View view, Canvas canvas) {
-        if (!deferredScroll) return;
-        deferredScroll = false;
-        // A software picture leaves PFLAG_INVALIDATED set. Invalidating again when only a
-        // descendant changed (which also sets isDirty) would schedule a second traversal.
-        if (canvas.isHardwareAccelerated()) view.invalidate();
+    /**
+     * The scroller was drawn on `canvas`. Recording its render node for a backdrop took the invalidation that the
+     * frame's own draw needs to run the skipped {@code computeScroll()} ({@link Backdrop#owe}), whatever
+     * {@code isDirty()} says, which an earlier backdrop's recording may have cleared (#9262). A software picture
+     * leaves the invalidation, and is drawn when only a descendant changed too.
+     */
+    private void drawn(Canvas canvas) {
+        if (recordingBackdrop() && canvas.isHardwareAccelerated()) Backdrop.owe(this);
     }
 
     /**
@@ -1056,7 +1083,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, glide.running())) return;
+            if (skipsScroll()) return;
             super.computeScroll();
             int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
@@ -1096,13 +1123,14 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
             frames++;
         }
 
         @Override
         public void postInvalidateOnAnimation() {
             if (drawing) stretching = true;
+            if (stepping) moving = true;
             super.postInvalidateOnAnimation();
         }
 
@@ -1194,7 +1222,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, glide.running())) return;
+            if (skipsScroll()) return;
             super.computeScroll();
             int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
@@ -1231,13 +1259,14 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
             frames++;
         }
 
         @Override
         public void postInvalidateOnAnimation() {
             if (drawing) stretching = true;
+            if (stepping) moving = true;
             super.postInvalidateOnAnimation();
         }
 
@@ -1535,11 +1564,12 @@ final class ScrollBox extends FrameLayout implements Node {
     private int rescaledX, rescaledY;
 
     void rescale(float scale) {
-        rescaledX = Math.round((rescaling ? rescaledX : offsetX() + owedX) * scale);
-        rescaledY = Math.round((rescaling ? rescaledY : offsetY() + owedY) * scale);
+        rescaledX = Math.round((rescaling ? rescaledX + carry.x : offsetX() + owedX + carry.x) * scale);
+        rescaledY = Math.round((rescaling ? rescaledY + carry.y : offsetY() + owedY + carry.y) * scale);
         rescaling = true;
         rescaledContent = false;
         owedX = owedY = 0;
+        carry.reset();
         removeCallbacks(settled);
         // Native motion also uses pixels: end it before restoring the
         // position, so an old fling cannot move it back on the next frame.
@@ -1572,6 +1602,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // position, rather than writing its pre-rescale position next frame.
         stopMotion();
         rescaling = false;
+        carry.reset();
         pinSticky();
         report();
         postDelayed(settled, 120);
@@ -1590,24 +1621,90 @@ final class ScrollBox extends FrameLayout implements Node {
     private int owedX, owedY;
     /** Some of it is a {@code scrollToPx}'s, which may wait for content to come. */
     private boolean owedToCommand;
+    /** Fractional pixel remainders across incremental {@link #scrollByPx} calls. */
+    private final Carry carry = new Carry();
 
-    void scrollByPx(int dx, int dy) {
+    /**
+     * Keeps sub-pixel fractional remainders across incremental {@code ScrollBy}
+     * commands so small repeated steps accumulate instead of rounding to zero
+     * each frame. Plain arithmetic for JDK tests.
+     */
+    static final class Carry {
+        float x, y;
+
+        int stepX(float dx) {
+            float s = dx + x;
+            int px = Math.round(s);
+            x = s - px;
+            return px;
+        }
+
+        int stepY(float dy) {
+            float s = dy + y;
+            int px = Math.round(s);
+            y = s - px;
+            return px;
+        }
+
+        void reset() {
+            x = 0;
+            y = 0;
+        }
+    }
+
+    /**
+     * Tracks cumulative {@code ScrollBy} shifts while {@link ZScroll}'s
+     * {@code OverScroller} glide is active so subsequent {@code computeScroll()}
+     * frames continue from the shifted offset instead of snapping back. Plain
+     * arithmetic for JDK tests.
+     */
+    static final class GlideShift {
+        int x, y;
+
+        void shift(int dx, int dy, boolean active) {
+            if (!active) return;
+            x += dx;
+            y += dy;
+        }
+
+        void reset() {
+            x = 0;
+            y = 0;
+        }
+
+        int applyX(int currX, int maxX, boolean bounces) {
+            int pos = currX + x;
+            return bounces && x == 0 ? pos : Math.max(0, Math.min(maxX, pos));
+        }
+
+        int applyY(int currY, int maxY, boolean bounces) {
+            int pos = currY + y;
+            return bounces && y == 0 ? pos : Math.max(0, Math.min(maxY, pos));
+        }
+    }
+
+    void scrollByPx(float dx, float dy) {
         applied++;
+        int ix = carry.stepX(dx), iy = carry.stepY(dy);
         if (rescaling) {
-            rescaledX += dx;
-            rescaledY += dy;
+            rescaledX += ix;
+            rescaledY += iy;
             return;
         }
         if (owedX == 0 && owedY == 0) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
-        int x = fromX + dx + owedX, y = fromY + dy + owedY;
-        scroller.scrollTo(x, y);
+        int x = fromX + ix + owedX, y = fromY + iy + owedY;
+        if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollByTo(x, y);
+        else scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
         capOwed();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
+        else if (scroller instanceof ZScroll) {
+            ((ZScroll) scroller).shiftGlide(scroller.getScrollX() - fromX, scroller.getScrollY() - fromY);
+        }
     }
 
     /**
@@ -1770,7 +1867,8 @@ final class ScrollBox extends FrameLayout implements Node {
     private void payOwed() {
         if (rescaling || (owedX == 0 && owedY == 0)) return;
         int x = scroller.getScrollX() + owedX, y = scroller.getScrollY() + owedY;
-        scroller.scrollTo(x, y);
+        if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollByTo(x, y);
+        else scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
         capOwed();
@@ -1779,6 +1877,7 @@ final class ScrollBox extends FrameLayout implements Node {
     /** `scrollTo` ({@link #offsetX}): a zoomable view goes to both, any other along its axis. */
     void scrollToPx(int x, int y, boolean animated) {
         applied++;
+        carry.reset();
         if (rescaling) {
             if (scrollsAlong(true)) rescaledX = x;
             if (scrollsAlong(false)) rescaledY = y;
@@ -1873,6 +1972,11 @@ final class ScrollBox extends FrameLayout implements Node {
 
     boolean horizontal() {
         return horizontal;
+    }
+
+    /** Whether the user can scroll it ({@code scrollEnabled}). */
+    boolean scrollEnabled() {
+        return scroller != null && enabled;
     }
 
     /** `sign` along this view's axis: Left and Right follow what a mirrored (right-to-left) list shows. */
@@ -2024,6 +2128,7 @@ final class ScrollBox extends FrameLayout implements Node {
         private float rawScale = 1;
         private final ScaleGestureDetector detector;
         private final OverScroller glide;
+        private final GlideShift glideShift = new GlideShift();
         private VelocityTracker velocity;
         private final int slop, minFling, maxFling;
         private float downX, downY, lastX, lastY;
@@ -2109,7 +2214,7 @@ final class ScrollBox extends FrameLayout implements Node {
         @Override
         protected void dispatchDraw(Canvas canvas) {
             drawFaded(this, canvas, horizontal ? maxX() : maxY(), () -> super.dispatchDraw(canvas));
-            flushDeferredScroll(this, canvas);
+            drawn(canvas);
         }
 
         @Override
@@ -2234,7 +2339,17 @@ final class ScrollBox extends FrameLayout implements Node {
             }
         }
 
+        void scrollByTo(int x, int y) {
+            if (panning && bounces) scrollTo(x, y);
+            else scrollTo(clamp(x, maxX()), clamp(y, maxY()));
+        }
+
+        void shiftGlide(int dx, int dy) {
+            glideShift.shift(dx, dy, !glide.isFinished());
+        }
+
         private void stop() {
+            glideShift.reset();
             if (!glide.isFinished()) glide.forceFinished(true);
             if (zoomAnimation != null) {
                 zoomAnimation.cancel();
@@ -2270,7 +2385,10 @@ final class ScrollBox extends FrameLayout implements Node {
         private void comeToRest() {
             panning = false;
             if (scale > maxZoom || scale < minZoom) zoomBack();
-            else if (glide.springBack(getScrollX(), getScrollY(), 0, maxX(), 0, maxY())) postInvalidateOnAnimation();
+            else {
+                glideShift.reset();
+                if (glide.springBack(getScrollX(), getScrollY(), 0, maxX(), 0, maxY())) postInvalidateOnAnimation();
+            }
         }
 
         private void startPan() {
@@ -2407,11 +2525,13 @@ final class ScrollBox extends FrameLayout implements Node {
             restSoon();
             int x = getScrollX(), y = getScrollY(), mx = maxX(), my = maxY();
             if (x < 0 || y < 0 || x > mx || y > my) {
+                glideShift.reset();
                 glide.springBack(x, y, 0, mx, 0, my);
                 postInvalidateOnAnimation();
             } else if (Math.hypot(vx, vy) > minFling) {
                 int over = bounces ? Math.round(48 * mounter.density) : 0;
                 // Overscroll only along an axis with room, as the drag.
+                glideShift.reset();
                 glide.fling(x, y, Math.round(-vx), Math.round(-vy), 0, mx, 0, my,
                         mx > 0 ? over : 0, my > 0 ? over : 0);
                 flung = true;
@@ -2438,10 +2558,12 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
-            if (deferBackdropScroll(this, !glide.isFinished())) return;
+            if (skipsScroll()) return;
             if (glide.computeScrollOffset()) {
-                scrollTo(glide.getCurrX(), glide.getCurrY());
+                scrollTo(glideShift.applyX(glide.getCurrX(), maxX(), bounces),
+                        glideShift.applyY(glide.getCurrY(), maxY(), bounces));
                 postInvalidateOnAnimation();
+                if (stepping) moving = true;
             }
         }
 
@@ -2496,6 +2618,7 @@ final class ScrollBox extends FrameLayout implements Node {
         if (action == MotionEvent.ACTION_DOWN) {
             // The user scrolls now: what was owed no longer applies.
             owedX = owedY = 0;
+            carry.reset();
             dragging = false;
             tapMode = tapMode(e);
             // "never": the touch goes on as usual; a tap only dismisses the keyboard (Mounter.keyboardTap).
@@ -2525,7 +2648,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
         forwardPress(e, handled, gliding);
-        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
+        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved && !mounter.longPressed()
                 && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
         }
@@ -2720,12 +2843,21 @@ final class ScrollBox extends FrameLayout implements Node {
             } else if (lx < 0 || ly < 0 || lx >= c.getWidth() || ly >= c.getHeight()) {
                 continue;
             }
-            if (c.isClickable() || c.isLongClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar) {
-                return true;
-            }
+            if (takesTap(c, lx, ly)) return true;
             return c instanceof ViewGroup && handlesTap((ViewGroup) c, downTime, lx, ly);
         }
         return false;
+    }
+
+    /**
+     * Whether {@code c} itself handles a tap at ({@code x}, {@code y}) of it. NSH's views do where they listen to
+     * taps: a long press alone leaves the tap to the views around, though it makes a text or an image clickable.
+     */
+    private static boolean takesTap(View c, float x, float y) {
+        if (c instanceof Box) return ((Box) c).mounter.handlesTap(((Box) c).id);
+        if (c instanceof ImageBox) return ((ImageBox) c).mounter.handlesTap(((ImageBox) c).id);
+        if (c instanceof TextBox) return ((TextBox) c).takesTap(x, y);
+        return c.isClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar;
     }
 
     private static float localX(ViewGroup group, View child, float x) {

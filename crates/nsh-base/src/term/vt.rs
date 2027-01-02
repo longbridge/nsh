@@ -5,7 +5,13 @@
 //! the alternate screen, cursor visibility, bracketed paste, application
 //! cursor keys, titles, the bell and the device queries programs wait on.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -241,8 +247,31 @@ impl Charsets {
 struct Saved {
     x: usize,
     y: usize,
+    /// [`State::wrap_pending`], as DECSC saves it.
+    wrap_pending: bool,
     style: TerminalStyle,
     charsets: Charsets,
+}
+
+/// The cursor style the program asked for (DECSCUSR), 0 when it left that to
+/// the terminal. Shared with the terminal, which has the emulator as a
+/// [`TerminalEmulator`] only.
+#[derive(Clone, Default)]
+pub(super) struct CursorStyle(Arc<AtomicU8>);
+
+impl CursorStyle {
+    fn set(&self, style: u8) {
+        self.0.store(style, Ordering::Relaxed);
+    }
+
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say.
+    pub(super) fn blinks(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            style => Some(style % 2 == 1),
+        }
+    }
 }
 
 struct State {
@@ -264,6 +293,7 @@ struct State {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    cursor_style: CursorStyle,
     /// The character printed last, which REP repeats.
     last: Option<char>,
     auto_wrap: bool,
@@ -302,6 +332,7 @@ impl VtEmulator {
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
+                cursor_style: CursorStyle::default(),
                 last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
@@ -309,6 +340,11 @@ impl VtEmulator {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// The cursor style the program asks for, as it changes.
+    pub(super) fn cursor_style(&self) -> CursorStyle {
+        self.state.cursor_style.clone()
     }
 }
 
@@ -381,6 +417,7 @@ fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
     TerminalLine::new(out)
 }
 
+#[inline(always)]
 fn push_scrollback_row(scrollback: &mut VecDeque<Row>, max_scrollback: usize, row: Row) -> Row {
     if max_scrollback == 0 {
         return row;
@@ -496,6 +533,7 @@ impl State {
 
     /// Keeps the departing row and returns a spare one for the screen.
     /// While history is growing there is no spare yet.
+    #[inline(always)]
     fn push_scrollback(&mut self, row: Row) -> Row {
         if self.primary.is_some() {
             return row;
@@ -505,6 +543,7 @@ impl State {
 
     /// A line feed at the lower margin. Only a region starting at the
     /// top of the primary screen can add a line to history.
+    #[inline(always)]
     fn scroll_up(&mut self) {
         self.screen[self.top..=self.bottom].rotate_left(1);
         if self.top == 0 {
@@ -655,6 +694,8 @@ impl State {
         let cursor = Saved {
             x: self.x,
             y: self.y,
+            // Cleared below, on either screen.
+            wrap_pending: false,
             style: self.style,
             charsets: self.charsets,
         };
@@ -935,7 +976,7 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
-            ([], 'S') => self.scroll_up_no_scrollback(n),
+            ([], 'S') => self.scroll_up_lines(n),
             ([], 'T') => self.scroll_down(n),
             ([], 'r') => {
                 let top = arg(params, 0, 1) - 1;
@@ -964,6 +1005,16 @@ impl Perform for State {
             }
             ([], 's') => self.save(),
             ([], 'u') => self.restore(),
+            // DECSCUSR: a block, an underline and a bar, each blinking (odd)
+            // or steady (even), or the terminal's own. Mode 12 says it too,
+            // but terminfo's `cnorm` turns that off to show the cursor
+            // (`CSI ? 12 l CSI ? 25 h`): the cursor would stop blinking
+            // after most programs, so it is ignored, as in xterm.js.
+            ([b' '], 'q') => {
+                if let style @ 0..=6 = arg(params, 0, 0) {
+                    self.cursor_style.set(style as u8);
+                }
+            }
             _ => {}
         }
     }
@@ -993,8 +1044,11 @@ impl Perform for State {
             ([], b'c') => {
                 let (cols, rows, max) = (self.cols, self.rows, self.max_scrollback);
                 let events = std::mem::take(&mut self.events);
+                let cursor_style = std::mem::take(&mut self.cursor_style);
+                cursor_style.set(0);
                 *self = VtEmulator::new(TerminalSize::new(cols as u16, rows as u16), max).state;
                 self.events = events;
+                self.cursor_style = cursor_style;
             }
             _ => {}
         }
@@ -1002,6 +1056,27 @@ impl Perform for State {
 }
 
 impl State {
+    /// Scrolls the region up `n` lines (`CSI S`). From the top of the primary
+    /// screen they are history, as those line feeds scroll off.
+    #[inline(never)]
+    fn scroll_up_lines(&mut self, n: usize) {
+        if self.top > 0 || self.primary.is_some() || self.max_scrollback == 0 {
+            return self.scroll_up_no_scrollback(n);
+        }
+        let n = n.min(self.bottom + 1);
+        self.screen[..=self.bottom].rotate_left(n);
+        for row in &mut self.screen[self.bottom + 1 - n..=self.bottom] {
+            let departing = std::mem::take(row);
+            *row = push_scrollback_row(&mut self.scrollback, self.max_scrollback, departing);
+            if row.len() == self.cols {
+                row.fill(blank_cell(self.style));
+            } else {
+                // A row from before a resize may be much wider than the screen.
+                *row = blank(self.cols, self.style);
+            }
+        }
+    }
+
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
         let region = &mut self.screen[self.top..=self.bottom];
@@ -1017,6 +1092,7 @@ impl State {
         self.saved = Saved {
             x: self.x,
             y: self.y,
+            wrap_pending: self.wrap_pending,
             style: self.style,
             charsets: self.charsets,
         };
@@ -1025,6 +1101,8 @@ impl State {
     fn restore(&mut self) {
         let saved = self.saved;
         self.goto(saved.x, saved.y);
+        // In the last column only: a resize may have moved that.
+        self.wrap_pending = saved.wrap_pending && saved.x + 1 == self.cols;
         self.style = saved.style;
         self.charsets = saved.charsets;
     }
@@ -1179,6 +1257,50 @@ mod tests {
         let mut t = term(8, 1);
         t.feed(b"\x1b[5b");
         assert_eq!(screen(&t), [""]);
+    }
+
+    #[test]
+    fn lines_scrolled_off_the_top_go_to_the_scrollback() {
+        // How Ratatui puts lines above an inline view: the rows over it
+        // are a region scrolled by `CSI S`.
+        let mut t = term(4, 4);
+        t.feed(b"a\r\nb\r\nc\r\nview\x1b[1;3r\x1b[2S\x1b[r");
+        assert_eq!(screen(&t), ["c", "", "", "view"]);
+        assert_eq!(t.line_count(), 6);
+        assert_eq!([t.line(0).text(), t.line(1).text()], ["a", "b"]);
+        // The region's rows at most, and they are blank in the style of now.
+        t.feed(b"\x1b[44m\x1b[1;2r\x1b[99S\x1b[r\x1b[0m");
+        assert_eq!(screen(&t), ["    ", "    ", "", "view"]);
+        assert_eq!(t.line_count(), 8);
+        assert_eq!(t.line(2).text(), "c");
+        // Not from a region below the top, nor by deleting lines, nor from
+        // the alternate screen.
+        t.feed(b"\x1b[2;4r\x1b[S\x1b[r\x1b[H\x1b[2M\x1b[?1049hx\x1b[S\x1b[?1049l");
+        assert_eq!(t.line_count(), 8);
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_pending_wrap() {
+        // A status line redrawn on the last row, as `apt` does, while a line
+        // of output has just filled its row.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b7\x1b[3;1Hbar\x1b8ef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[s\x1b[3;1Hbar\x1b[uef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        // Saved without one, it drops the one of now.
+        let mut t = term(4, 2);
+        t.feed(b"abc\x1b7d\x1b8ef");
+        assert_eq!(screen(&t), ["abce", "f"]);
+        // In another width the cell it waited after is not the last.
+        for cols in [3, 6] {
+            let mut t = term(4, 2);
+            t.feed(b"abcd\x1b7");
+            t.resize(TerminalSize::new(cols, 2));
+            t.feed(b"\x1b8X");
+            assert_eq!(screen(&t)[1], "", "{cols} columns");
+        }
     }
 
     #[test]
@@ -1585,6 +1707,30 @@ mod tests {
         t.feed(b"\x1b[u");
         assert_eq!(t.cursor(), saved);
         assert_eq!(t.state.style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn a_program_asks_for_a_blinking_or_a_steady_cursor() {
+        let mut t = term(5, 2);
+        assert_eq!(t.cursor_style().blinks(), None);
+        for (bytes, blink) in [
+            ("\x1b[2 q", Some(false)),
+            ("\x1b[5 q", Some(true)),
+            // No such style.
+            ("\x1b[7 q", Some(true)),
+            ("\x1b[4 q", Some(false)),
+            // Showing the cursor, as terminfo's `cvvis` and `cnorm` do.
+            ("\x1b[?12;25h", Some(false)),
+            ("\x1b[0 q", None),
+            ("\x1b[?12l\x1b[?25h", None),
+            ("\x1b[1 q", Some(true)),
+            ("\x1b[ q", None),
+            ("\x1b[6 q", Some(false)),
+            ("\x1bc", None),
+        ] {
+            t.feed(bytes.as_bytes());
+            assert_eq!(t.cursor_style().blinks(), blink, "{bytes:?}");
+        }
     }
 
     #[test]

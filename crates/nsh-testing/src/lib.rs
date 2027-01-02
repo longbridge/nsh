@@ -31,6 +31,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent;
+mod bound;
 #[cfg(feature = "js")]
 mod data_dir;
 mod drag;
@@ -38,6 +39,8 @@ mod drag;
 mod driver;
 mod duration;
 mod failure;
+#[cfg(any(test, feature = "agent"))]
+mod followed;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +48,8 @@ mod headless;
 pub mod menu;
 #[cfg(feature = "js")]
 mod module;
+#[cfg(feature = "nshs")]
+pub mod nshs;
 #[cfg(feature = "js")]
 mod page_host;
 #[cfg(any(feature = "agent", feature = "js"))]
@@ -121,7 +126,7 @@ pub fn test_sets() -> Vec<Registry> {
 /// once for several tests and clone it.
 #[cfg(feature = "bundle")]
 pub fn compile_tsx(entry: impl AsRef<Path>, ui_sets: &[Registry]) -> Result<Bundle, String> {
-    let (app, map, _) = build(entry.as_ref(), ui_sets, None)?;
+    let (app, map, _) = build(entry.as_ref(), Entry::App, ui_sets)?;
     Ok(match map {
         Some(map) => app.with_source_map(map),
         None => app,
@@ -129,20 +134,26 @@ pub fn compile_tsx(entry: impl AsRef<Path>, ui_sets: &[Registry]) -> Result<Bund
 }
 
 /// `entry` built against `ui_sets`: its bytecode, its source map and the
-/// directory its assets are named from (`nsh_bundler::Bundle::asset_root`:
-/// the app's of `asset_root_from` when given, else the entry's).
+/// directory its assets are named from (`nsh_bundler::Bundle::asset_root`).
 #[cfg(feature = "bundle")]
 fn build(
     entry: &Path,
+    kind: Entry,
     ui_sets: &[Registry],
-    asset_root_from: Option<std::path::PathBuf>,
 ) -> Result<(Bundle, Option<String>, std::path::PathBuf), String> {
+    let asset_root_from = match kind {
+        Entry::App => None,
+        // The entry is in the run's work directory, which may be outside the
+        // app: what the test file imports is named from the test file's app.
+        Entry::TestFile => run::test_file_of(entry),
+    };
     let sets: Vec<SetDescription> = ui_sets
         .iter()
         .flat_map(Registry::sets)
         .map(SetDescription::from)
         .collect();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    #[cfg_attr(not(feature = "nshs"), allow(unused_mut))]
+    let mut bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: entry.to_path_buf(),
         minify: false,
         split: false,
@@ -157,7 +168,22 @@ fn build(
     // Under what its nsh.json declares, as on a device.
     let capabilities = bundle.capabilities.map(|c| c.to_json().to_string());
     // SAFETY: compiled by this runtime just now, from the app's sources.
-    let app = unsafe { Bundle::bytecode(bytecode) }
+    let app = unsafe { Bundle::bytecode(bytecode) };
+    #[cfg(feature = "nshs")]
+    let app = match std::env::var_os("NSH_TEST_VM") {
+        // (This crate's own tests on nshs, as `nsh-engine`'s. Its
+        // positions are the sources' own.)
+        Some(vm) if vm == "nshs" => {
+            bundle.source_map = None;
+            let own: Vec<Registry> = match kind {
+                Entry::App => ui_sets.to_vec(),
+                Entry::TestFile => ui_sets[..ui_sets.len() - test_sets().len()].to_vec(),
+            };
+            nshs::bundle(entry, kind, &own, &bundle.asset_root, None)?
+        }
+        _ => app,
+    };
+    let app = app
         .with_capabilities_json(capabilities.as_deref())
         .map_err(|e| format!("{}: {e}", entry.display()))?
         // The links it claims and its main window's launch options, as a
@@ -184,14 +210,11 @@ pub fn compiler(ui_sets: Vec<Registry>) -> Compile {
             entry.to_owned()
         };
         let (bundle, source_map, asset_root) = match kind {
-            Entry::App => build(entry, &ui_sets, None)?,
+            Entry::App => build(entry, kind, &ui_sets)?,
             Entry::TestFile => {
                 let mut sets = ui_sets.clone();
                 sets.extend(test_sets());
-                // The entry is in the run's work directory, which may be
-                // outside the app: what the test file imports is named
-                // from the test file's app.
-                build(entry, &sets, run::test_file_of(entry))?
+                build(entry, kind, &sets)?
             }
         };
         Ok(Built::Js {

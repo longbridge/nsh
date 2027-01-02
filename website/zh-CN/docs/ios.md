@@ -25,7 +25,7 @@ Rust 应用在自己的目录里运行，TSX 应用写明入口：
 nsh run --target ios                                  # Rust 应用
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # TSX 应用
-nsh run --target ios --background                     # 模拟器窗口留在你正在用的应用后面
+nsh run --target ios --silent                         # 模拟器窗口留在你正在用的应用后面
 ```
 
 `nsh` 会使用已启动的模拟器，或者启动最新的 iPhone。对 Rust 应用，它用你的 crate 构建应用自己的 runner 并安装，在终端显示日志；
@@ -57,9 +57,15 @@ impl ForeignNotificationHandler for Chats {
         }
     }
 
-    // 用户点击了它，应用可能因此启动。
+    // 用户点击了它或它的某个按钮，应用可能因此启动。
     fn pressed(&self, notification: &ForeignNotification) {
-        open_chat(&notification.user_info["chat"]);
+        let chat = &notification.user_info["chat"];
+        match notification.action.as_deref() {
+            None => open_chat(chat),
+            Some("reply") => send(chat, notification.text.as_deref().unwrap_or_default()),
+            Some("read") => mark_read(chat),
+            Some(_) => {}
+        }
     }
 }
 
@@ -68,7 +74,8 @@ set_foreign_handler(Chats);
 
 `ForeignNotification` 带有请求的 `id`、所属分组 `thread_id`，以及转成 JSON 的 `userInfo`（`user_info`）。处理者的方法在主线程运行，
 在其他线程调用 `set_foreign_handler` 会 panic。处理者只有一个，所以由应用 crate 持有，再转给它使用的模块；之后的调用会替换它。没有处理者时，
-这些通知和应用自己的通知一样显示，点击被丢弃。只报告点击通知本身，不报告其类别的操作。嵌入 NSH 且自己设置了通知中心 delegate 的应用，
+这些通知和应用自己的通知一样显示，点击会留到设置处理者之后。`action` 是用户点击的类别操作（`UNNotificationAction`）的标识，点击通知本身时为 `None`；`text` 是用户在可输入文字的操作里输入的内容。
+划掉通知不会报告。系统可能为某个操作在后台启动应用。iOS 上 NSH 会让它在后台最多继续运行 20 秒，`pressed` 发起的请求可以在这段时间内完成。嵌入 NSH 且自己设置了通知中心 delegate 的应用，
 所有通知都留在自己的 delegate。macOS 上同样如此。
 
 开启 `nsh-extra` 的 [`push`](./nshm.md#push) feature 的应用，独立运行的应用启动后由这个模块设置处理者，它把通知交给 `Push.on`，并通过

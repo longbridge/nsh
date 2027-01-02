@@ -868,6 +868,13 @@ fn focus_stop(
     activation: Activation,
 ) {
     let window = window_of(surface, &target.view);
+    // A window that is not `focusable` only notes which of its stops has the
+    // focus, as an inactive one: the keyboard stays where it is.
+    let keyboard = crate::app_window::hwnd_showing(surface, &target.view);
+    let activation = match activation {
+        Activation::Request if !crate::window::takes_keyboard(keyboard) => Activation::Defer,
+        _ => activation,
+    };
     if surface
         .keyboard
         .focus
@@ -3645,6 +3652,121 @@ mod tests {
         assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
     }
 
+    /// A press gives the focus to the stop it is on, as Win32's buttons and
+    /// trackbars take it, and one on no stop leaves it where it is, as a
+    /// dialog's background, a static text and a disabled control do. A text
+    /// to select takes it, as a read-only edit control does.
+    #[test]
+    fn a_press_focuses_the_stop_it_is_on_and_leaves_the_focus_otherwise() {
+        use crate::input::{PointerEvent, PointerKind};
+
+        let surface = surface();
+        // A table (2), a button (3), a plain view (4), a disabled control
+        // (5), a control (7) in a disabled region (6), and a text to select
+        // (8); blank space below them.
+        let add = |id: NodeId, parent: NodeId, y: f32| {
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: rect(0.0, y, 100.0, 30.0),
+                    },
+                ],
+            );
+            surface.view(id).unwrap()
+        };
+        let table = add(2, ROOT_ID, 0.0);
+        table.state_mut().props.focusable = Some(true);
+        let button = add(3, ROOT_ID, 40.0);
+        button.state_mut().events.set(EventKind::Press, true);
+        add(4, ROOT_ID, 80.0);
+        for (id, parent, y) in [(5, ROOT_ID, 120.0), (6, ROOT_ID, 160.0), (7, 6, 0.0)] {
+            let view = add(id, parent, y);
+            view.state_mut().events.set(EventKind::Press, id != 6);
+            view.state_mut().props.accessibility.state.disabled = id != 7;
+        }
+        let quote = text_under(
+            &surface,
+            ROOT_ID,
+            8,
+            rect(0.0, 200.0, 300.0, 30.0),
+            link_text("Quoted passage", Vec::new()),
+        );
+        quote.state_mut().props.selectable_view = true;
+        // A view to select (9) with a disabled control in it (10).
+        add(9, ROOT_ID, 240.0).state_mut().props.selectable_view = true;
+        let copy = add(10, 9, 0.0);
+        copy.state_mut().events.set(EventKind::Press, true);
+        copy.state_mut().props.accessibility.state.disabled = true;
+        // A text to select that is a link (12).
+        let link = text_under(
+            &surface,
+            ROOT_ID,
+            12,
+            rect(0.0, 280.0, 300.0, 30.0),
+            link_text(
+                "Linked passage",
+                vec![nsh_core::TextLink {
+                    start: 0,
+                    end: 14,
+                    node: 102,
+                    events: link_events_mask(true, false, false),
+                    focus_stop: true,
+                }],
+            ),
+        );
+        link.state_mut().props.selectable_view = true;
+
+        let click = |y: f32| {
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                crate::input::pointer(
+                    &surface,
+                    PointerEvent {
+                        kind,
+                        x: 10.0,
+                        y,
+                        button: 0,
+                        buttons: u8::from(kind == PointerKind::Down),
+                        pointer: 1,
+                        touch: false,
+                        pen: false,
+                        time: 0.0,
+                        modifiers: Modifiers::default(),
+                        clicks: 1,
+                    },
+                );
+            }
+        };
+        let focused = || focused_in(&surface, ROOT_ID);
+        click(50.0);
+        assert_eq!(focused().as_ref(), Some(&button));
+        click(10.0);
+        assert_eq!(focused().as_ref(), Some(&table));
+        for (y, on) in [
+            (90.0, "a plain view"),
+            (130.0, "a disabled control"),
+            (170.0, "a control in a disabled region"),
+            (250.0, "a disabled control in a text to select"),
+            (290.0, "a link in a text to select"),
+            (340.0, "blank space"),
+        ] {
+            click(y);
+            assert_eq!(focused().as_ref(), Some(&table), "a press on {on}");
+        }
+        click(210.0);
+        assert_eq!(focused(), None, "a text to select takes it from the table");
+    }
+
     /// A `zIndex` that raises a view moves it among its siblings' paint
     /// order only: Tab and Shift+Tab keep the tree order (#6276).
     #[test]
@@ -5924,7 +6046,8 @@ mod tests {
             vec![(401, EventKind::Blur), (stop_text.id(), EventKind::Focus)]
         );
 
-        // Clicking plain text (not a stop) or blank space blurs a focused link.
+        // Clicking plain text (not a stop) or blank space leaves the focus on a
+        // link, as a dialog's static text and background do.
         assert!(focus_link(&surface, &plain_text, 403));
         assert_eq!(crate::text::focused_link(&plain_text.state()), Some(403));
         let _ = surface.take_events();
@@ -5944,15 +6067,13 @@ mod tests {
                 clicks: 1,
             },
         );
-        assert!(focused_stop_in(&surface, ROOT_ID).is_none());
-        assert_eq!(crate::text::focused_link(&plain_text.state()), None);
-        let blurs: Vec<_> = surface
-            .take_events()
-            .into_iter()
-            .filter(|(_, k, _)| *k == EventKind::Blur)
-            .map(|(id, k, _)| (id, k))
-            .collect();
-        assert_eq!(blurs, vec![(403, EventKind::Blur)]);
+        assert_eq!(crate::text::focused_link(&plain_text.state()), Some(403));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .all(|(_, k, _)| *k != EventKind::Blur)
+        );
 
         // Focusing a link near the bottom of a tall Text inside a Scroll view
         // scrolls directly to the link via `scroll::reveal_rect`.

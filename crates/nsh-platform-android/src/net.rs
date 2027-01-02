@@ -14,7 +14,7 @@ use jni::{
     signature::{Primitive, ReturnType},
     sys::{jboolean, jint, jlong},
 };
-use nsh_core::ImageData;
+use nsh_core::pieces::Pieces;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
@@ -26,10 +26,10 @@ use crate::java::{java, with_env};
 static PENDING: Mutex<Option<FxHashMap<i64, FetchEvents>>> = Mutex::new(None);
 static NEXT: AtomicI64 = AtomicI64::new(1);
 
-/// Bodies Java asks for in parts as it sends them ([`HttpBody::Shared`]), by
-/// the key of their request: a Java array of a whole one would have to fit
-/// the app's heap, which a video does not.
-static BODIES: Mutex<Option<FxHashMap<i64, ImageData>>> = Mutex::new(None);
+/// Bodies Java asks for in parts as it sends them ([`HttpBody::Shared`] and
+/// [`HttpBody::Pieces`]), by the key of their request: a Java array of a whole
+/// one would have to fit the app's heap, which a video does not.
+static BODIES: Mutex<Option<FxHashMap<i64, Pieces>>> = Mutex::new(None);
 
 /// A shared body up to this long goes to Java as one array: one part.
 const BODY_PART: usize = 64 * 1024;
@@ -144,13 +144,18 @@ impl Network for JavaNetwork {
         }
         // The length of a body Java asks for in parts, or -1.
         let mut length = -1;
-        if let HttpBody::Shared(bytes) = &request.body
-            && bytes.len() > BODY_PART
-        {
-            length = bytes.len() as i64;
+        let parts = match &request.body {
+            HttpBody::Shared(bytes) if bytes.len() > BODY_PART => {
+                Some(Pieces::memory(bytes.clone()))
+            }
+            HttpBody::Pieces(pieces) => Some(pieces.clone()),
+            _ => None,
+        };
+        if let Some(parts) = parts {
+            length = parts.len() as i64;
             (BODIES.lock().expect("bodies"))
                 .get_or_insert_with(FxHashMap::default)
-                .insert(key, bytes.clone());
+                .insert(key, parts);
         }
         let started = with_env(|env| {
             let j = java();
@@ -292,9 +297,9 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeBodyWanted(
     report(key, FetchEvent::BodyWanted);
 }
 
-/// `Net.nativeBodyPart`: copies the bytes at `at` of the request's shared
-/// body into `into`, as many as fit. How many, or -1 without the body: the
-/// request was cancelled.
+/// `Net.nativeBodyPart`: copies the bytes at `at` of the request's body into
+/// `into`, as many as fit and are in one place. How many, or -1 without the
+/// body: the request was cancelled, or it failed as the bytes could not be read.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Net_nativeBodyPart(
     env: JNIEnv<'_>,
@@ -306,10 +311,22 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeBodyPart(
     // Held while copying, without the lock: a cancel does not wait for it.
     let body = (BODIES.lock().expect("bodies").as_ref()).and_then(|map| map.get(&key).cloned());
     let Some(body) = body else { return -1 };
-    let rest = body.get(at as usize..).unwrap_or_default();
+    let (at, mut read) = (at as u64, Vec::new());
     let copied = (|| -> jni::errors::Result<usize> {
         let fits = env.get_array_length(&into)? as usize;
-        let part = &rest[..rest.len().min(fits)];
+        let part = match body.memory_at(at) {
+            Some(rest) => &rest[..rest.len().min(fits)],
+            None => {
+                read.resize(fits, 0);
+                match body.read_at(at, &mut read) {
+                    Ok(n) => &read[..n],
+                    Err(e) => {
+                        report(key, FetchEvent::Failed(e.to_string()));
+                        &[]
+                    }
+                }
+            }
+        };
         // SAFETY: `i8` and `u8` have the same size and alignment.
         let part = unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<i8>(), part.len()) };
         env.set_byte_array_region(&into, 0, part)?;

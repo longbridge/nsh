@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, EventKind, MountBatch, MountItem, Points, Size, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -20,7 +20,7 @@ fn start() -> (Engine, Receiver<MountBatch>) {
 /// The counter example, bundled and compiled.
 fn config() -> EngineConfig {
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/App.tsx");
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -31,7 +31,7 @@ fn config() -> EngineConfig {
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,

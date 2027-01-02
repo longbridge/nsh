@@ -169,7 +169,7 @@ input()
     })
 ```
 
-组字在用户确认上屏或离开输入框时结束，按下按钮并不会结束它：发送后清空自己的聊天输入框，会留下仍在组的字（例如用中文键盘输入的英文单词），并在下一条消息中再次发出。输入框 ref 的 `commitComposition()`（Rust 的 `commit_composition()`）像用户确认上屏那样结束组字，并让期间设置的值立即生效。在 iOS、Android、macOS 和 Web 上，正在组的字已经在应用读到的值里；在 Windows 和 Linux 上，组字期间应用设置的值会替换它，没有这样的值时，输入法会像输入框失去焦点时那样上屏或丢弃它。
+组字在用户确认上屏或离开输入框时结束，按下按钮并不会结束它：发送后清空自己的聊天输入框，会留下仍在组的字（例如用中文键盘输入的英文单词），并在下一条消息中再次发出。输入框 ref 的 `commitComposition()`（Rust 的 `commit_composition()`）像用户确认上屏那样结束组字，并让期间设置的值立即生效。在 iOS、Android、macOS 和 Web 上，正在组的字已经在应用读到的值里；在 Windows 和 Linux 上，组字期间应用设置的值会替换它，没有这样的值时，输入法会上屏或丢弃它；在 Linux 上，如果输入法仍在继续组字（Wayland 上的 Fcitx 5），已组的字会直接输入。
 
 ```tsx tabs
 const draft = signal("");
@@ -220,7 +220,7 @@ input()
 | `keyboardType` | `KeyboardType` | `"default"` | 键盘布局。 |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | 回车键上的文字。 |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换；在 iOS 上还包括系统在剪切或粘贴处增删的空格。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
 | `spellCheck` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 由系统决定，`autoCorrect` 关闭时不绘制下划线。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。 |
 | `autoComplete` | `AutoComplete` | | 输入框内容的类型，用于自动填充。 |
 | `multiline` | `boolean` | `false` | 多行；回车插入换行（`submitBehavior` 另有设置时除外）。 |
@@ -427,7 +427,9 @@ pub fn sign_in() -> impl IntoElement {
 
 在 macOS 和 Windows 上，对 [`WebView`](./web-view-and-video.md) 的 ref 调用 `focus()` 会把键盘交给其中的页面，用户可以接着页面光标处继续输入（例如页面上方的应用对话框关闭之后）；`blur()` 再把键盘收回。
 
-Rust 中的 `dismiss_keyboard()` 和 TSX 中 `nsh` 的 `Keyboard.dismiss()` 让当前拥有焦点的输入框失去焦点：
+在 macOS、Windows 和 Linux 上，点击按系统自己的窗口的规则移动焦点。点击空白处、文本（包括可选中的文本）或禁用的控件时，输入框继续编辑。在 macOS 上点击按钮也是这样，因为控件不会因鼠标点击获得焦点；在 Windows 和 Linux 上，按钮会获得焦点。点击另一个输入框或 `focusable` 视图时，焦点移到那里；输入框在弹出框里时，点击弹出框之外会结束编辑。在浏览器中，点击输入框之外会结束编辑，与网页一致。
+
+不要只靠 `onBlur` 保存输入的内容，应保留 `onChange` 报告的值。如果某次点击应当结束编辑（例如列表的行有自己的键盘快捷键），就在这一行的按压事件里结束它。Rust 中的 `dismiss_keyboard()` 和 TSX 中 `nsh` 的 `Keyboard.dismiss()` 让当前拥有焦点的输入框失去焦点：
 
 ```tsx tabs
 import { View, Keyboard } from "nsh";

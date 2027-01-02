@@ -228,6 +228,21 @@ let area!: DockAreaRef;
 
 停靠区打开和关闭时不会丢失它的面板和尺寸：关闭时保留它的树，打开时以同样的尺寸显示同样的组。停靠区与中心区域之间的边缘是一个手柄，用户拖动它调整停靠区的大小；停靠区至少 100 点，中心区域至少保留 100 点，可折叠的停靠区在小于 50 点时松手会关闭，并保留尺寸供下次打开。区域从不超出自己的边界：停靠区按它的 `size` 显示，但不超过区域给它留下的空间；空间连这些都不够时，停靠区和其他部分一起缩小，分栏的最小尺寸也会让步。`renderDock` 在停靠区的布局之前绘制它自己的装饰（标题栏、折叠按钮），它会得到 `placement`、`open`、`size` 和 `collapsible`；`dockClass` 为它的框架设置样式。
 
+默认情况下，底部停靠区只位于中心区域下方，在左右停靠区之间。`bottomDockSpan` 选择其他排列：
+
+| `bottomDockSpan` | 底部停靠区位于谁的下方 | 保持完整高度 |
+|---|---|---|
+| `"center"`（默认） | 中心区域 | 左右停靠区 |
+| `"leftAndCenter"` | 左停靠区和中心区域 | 右停靠区 |
+| `"centerAndRight"` | 中心区域和右停靠区 | 左停靠区 |
+| `"full"` | 整个区域 | 无 |
+
+```tsx
+<DockArea bottomDockSpan="leftAndCenter" defaultLayout={layout} renderPanel={(panel) => <Editor file={panel.id} />} />
+```
+
+在从右到左的布局中，排列随左右停靠区一起镜像。应用可以随时改变它：布局保持不变，每个面板都保留它的内容。
+
 应用可以通过 ref 打开、关闭停靠区和调整它的大小（`toggleDock`、`setDockOpen`、`setDockSize`），这些方法在两种呈现方式中都可用；也可以在传入的布局中写停靠区的 `open` 和 `size`（`open` 属于完整方式）。停靠区每次显示或隐藏时，`onDockOpenChange` 都会报告，以布局的 `open` 为基准（一开始就是紧凑方式的区域会把布局中打开的每个停靠区报告为隐藏），所以从布局的 `open` 开始、只跟随 `onDockOpenChange` 的切换按钮总能显示停靠区的状态：
 
 ```tsx
@@ -326,6 +341,7 @@ const terminalOpen = signal(true);
 | `defaultLayout` | `.default_layout(..)` | `DockAreaLayout` | 空的中心区域 | 没有设置 `layout` 时的初始布局；此后区域自己保存布局。 |
 | `locked` | `.locked(..)` | `boolean` | `false` | 不能拖动、放下或关闭标签页。 |
 | `compact` | `.compact(..)` | `boolean` | 按宽度 | 手机呈现方式（`true`）或完整方式（`false`）；不设置时，区域宽度小于 600 点为紧凑方式。 |
+| `bottomDockSpan` | `.bottom_dock_span(..)` | `"center" \| "leftAndCenter" \| "centerAndRight" \| "full"` | `"center"` | 完整方式中底部停靠区位于哪些区域下方。 |
 | `panels` | `.panels(..)` | `DockPanelOptions[]` | `[]` | 按键设置每个面板允许什么：`closable`、`zoomable`、`visible`。 |
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | 无 | 面板的内容，按它的键（`panel.id`）。 |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | 面板的键 | 标签页显示的内容。 |
@@ -391,7 +407,8 @@ const terminalOpen = signal(true);
 
 - 每个标签页对屏幕阅读器来说是带选中状态的标签页，和 [`Tab`](./tabs.md) 一样，激活它就会选中。它的标签是 `renderTab` 绘制的文字。
 - 每个组的内容是一个标签页面板，组里的标签页都把它标为自己控制的元素：屏幕阅读器进入时会说这是选中标签页的面板。
-- 每个手柄（分栏之间和停靠区边缘的）都是 `"splitter"` 元素，标签是 `handleAccessibilityLabel`。分栏中组之间的手柄就是 [Resizable](./resizable.md) 的手柄：屏幕阅读器每次把它移动 10 点，通过 `onLayoutChange` 报告。
+- 每个手柄（分栏之间和停靠区边缘的）都是 `"splitter"` 元素，标签是 `handleAccessibilityLabel`。屏幕阅读器每次调整 10 点，通过 `onLayoutChange` 报告。在停靠区边缘，增加操作扩大停靠区，减少操作缩小停靠区，达到最小尺寸时不会关闭。
+- 在 Windows、Linux 和桌面浏览器中，用 Tab 聚焦停靠区边缘。左右键移动竖直边缘，上下键移动水平边缘，每次 10 点。原生 macOS 的 Tab 顺序跳过分隔条。
 - 在紧凑方式中，Escape 和返回会收起显示的抽屉或底部面板。
 
 标签、角色和播报的一般用法见[无障碍](../docs/accessibility.md)。

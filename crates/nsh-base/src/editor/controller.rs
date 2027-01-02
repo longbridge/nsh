@@ -12,6 +12,7 @@ use nsh_core::{element::Os, keymap::When, platform::FontScaling, prelude::*};
 use super::{
     EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
     EditorPosition, EditorProps, EditorSelection,
+    buffer::Change,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -117,6 +118,10 @@ struct Sink {
     /// What the sink reported while composing: the text takes it when the
     /// composition ends.
     held: Option<String>,
+    /// The app's new text ended the composition (`end_composition_for_app`)
+    /// and the platform has not reported its end yet: what it commits before
+    /// that is not typed.
+    ending: bool,
 }
 
 /// The editor's controller. Cloned into the closures that need it.
@@ -421,6 +426,8 @@ impl Ed {
             ed.bump_text();
         });
         let ed = self.clone();
+        // The language the widths measured so far are in.
+        let measured_in = Cell::new(untracked(nsh_core::element::shaping_locale));
         effect(move || {
             // The user's text size (`fontScale`) too: the texts grow with it.
             let font = drawn_font(
@@ -429,10 +436,15 @@ impl Ed {
                 ed.props.line_height.get(),
             );
             let scaling = font_scaling();
+            let language = nsh_core::element::shaping_locale();
+            let language_changed = measured_in.replace(language) != language;
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font || st.font_scaling != scaling {
+            if st.font != font || st.font_scaling != scaling || language_changed {
                 st.display.set_measure(measurer(&font));
+                if language_changed {
+                    st.display.forget_face_widths();
+                }
                 st.font = font;
                 st.font_scaling = scaling;
                 st.relayout();
@@ -555,7 +567,7 @@ impl Ed {
     /// The app's `value`: taken as an edit unless it is the text already
     /// (the app passing back what `onChange` reported).
     fn take_value(&self, value: &str) {
-        let changes = {
+        let (changes, ended) = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st
@@ -587,24 +599,45 @@ impl Ed {
                 }
             }
             st.unechoed.clear();
-            let state = &mut *st;
-            let changes = state.buffer.set_text(value, &mut state.selections);
+            let (changes, ended) = self.replace_text(&mut st, value);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
             let st = &mut *st;
             st.edit_log.reset(&st.buffer);
-            changes
+            (changes, ended)
         };
         if !changes.is_empty() {
-            untracked(|| self.after_text_replaced(false));
+            untracked(|| self.after_text_replaced(false, ended));
         }
+    }
+
+    /// Makes `text` the whole text: what changed, and whether that ends what
+    /// an input method composes. It does when it touches the line composed
+    /// in; a change further up or down leaves the composition going.
+    fn replace_text(&self, st: &mut State, text: &str) -> (Vec<Change>, bool) {
+        let line = self.sink.borrow().composing.then(|| {
+            let line = st.buffer.line_of(st.primary_head());
+            (st.buffer.line_start(line), st.buffer.line_end(line))
+        });
+        let changes = st.buffer.set_text(text, &mut st.selections);
+        // One change at most, so its range is the old text's, as the line is.
+        let ended = line.is_some_and(|(start, end)| {
+            changes
+                .iter()
+                .any(|c| c.range.start <= end && c.range.end >= start)
+        });
+        if ended {
+            st.composition = None;
+        }
+        (changes, ended)
     }
 
     /// Resets transient sessions and publishes view revisions and derived
     /// state after a programmatic full-text replacement (`set_text` or a
-    /// controlled `value` update).
-    fn after_text_replaced(&self, report_text: bool) {
+    /// controlled `value` update). `ended`: it ends the composition under
+    /// way (`replace_text`).
+    fn after_text_replaced(&self, report_text: bool, ended: bool) {
         {
             let st = self.st.borrow();
             self.sel_history.borrow_mut().reset(&st.selections);
@@ -612,8 +645,15 @@ impl Ed {
         self.hide_completions();
         self.hide_inline_completion();
         self.end_snippet();
+        if ended {
+            self.end_composition_for_app();
+        }
         self.empty_sink();
         self.bump_text();
+        if ended {
+            // Once the rows follow the new text, as in `type_text`.
+            self.composition_rev.update(|r| *r += 1);
+        }
         self.bump_selection();
         self.marks_rev.update(|r| *r += 1);
         if report_text {
@@ -623,6 +663,11 @@ impl Ed {
         self.report_search();
         self.report_folds();
         self.schedule_highlight();
+        // Last, as `composition` reports it: an observer can unmount the
+        // editor.
+        if ended {
+            self.cx.emit(EditorEvent::CompositionChange(false));
+        }
     }
 
     // Revisions.
@@ -1019,6 +1064,13 @@ impl Ed {
     /// The sink's text changed to `text`: what was typed (or replaced by an
     /// input method, or autocorrected) at the caret.
     pub(crate) fn sink_changed(&self, text: &str) {
+        // A composition the app's new text ended, committed by the platform
+        // after all: the sink is emptied of it (its value is set again after
+        // each edit), and nothing is typed.
+        if self.sink.borrow().ending {
+            self.sink.borrow_mut().emptied = Some(text.to_owned());
+            return;
+        }
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
         // while it lasts; the text takes only the commit.
         if self.sink.borrow().composing {
@@ -1199,9 +1251,10 @@ impl Ed {
     /// the text waits for the commit, which asks for no completions (the
     /// input method offers its own candidates).
     pub(crate) fn composition(&self, composing: bool, text: &str, start: Option<usize>) {
-        let (started, held) = {
+        let (started, ended, held) = {
             let mut sink = self.sink.borrow_mut();
             let started = composing && !sink.composing;
+            let ended = !composing && sink.composing;
             if started && let Some(start) = start {
                 // Assumes the sink caret sits at the end of any retained
                 // emptied text (macOS does not place it mid-text).
@@ -1209,7 +1262,11 @@ impl Ed {
                     .take_if(|old| old.encode_utf16().count() != start);
             }
             sink.composing = composing;
-            (started, if composing { None } else { sink.held.take() })
+            // Platforms report a commit before the composition's end: text
+            // after it is typed.
+            sink.ending = false;
+            let held = if composing { None } else { sink.held.take() };
+            (started, ended, held)
         };
         if started {
             self.hide_completions();
@@ -1233,6 +1290,30 @@ impl Ed {
         if !composing && let Some(turn) = self.held_press.turn() {
             self.held_press.make(self, &turn);
         }
+        // Last, once the text, the selections and the sink are what they stay:
+        // an observer can replace the text or unmount the editor.
+        if started || ended {
+            self.cx.emit(EditorEvent::CompositionChange(composing));
+        }
+    }
+
+    /// The app replaced the text an input method composes in
+    /// (`replace_text`): the composition ends there, as a platform's text
+    /// field ends it when its text is set. What it composed was never in the
+    /// text the app replaced, so it is not typed into the new one: the
+    /// platform is told to end it, and what it commits then is dropped.
+    fn end_composition_for_app(&self) {
+        {
+            let mut sink = self.sink.borrow_mut();
+            sink.composing = false;
+            sink.ending = true;
+            // What the platform holds, which `empty_sink` replaces.
+            if let Some(held) = sink.held.take() {
+                sink.text = held;
+                sink.caret = None;
+            }
+        }
+        self.input.commit_composition();
     }
 
     /// Makes `press` once what an input method composes, if anything, has
@@ -1572,17 +1653,16 @@ impl Ed {
     }
 
     pub(crate) fn set_text(&self, text: &str) {
-        let changes = {
+        let (changes, ended) = {
             let mut st = self.st.borrow_mut();
-            let state = &mut *st;
-            let changes = state.buffer.set_text(text, &mut state.selections);
+            let (changes, ended) = self.replace_text(&mut st, text);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
-            changes
+            (changes, ended)
         };
         if !changes.is_empty() {
-            self.after_text_replaced(true);
+            self.after_text_replaced(true, ended);
         }
     }
 
@@ -1612,20 +1692,15 @@ impl Ed {
     pub(crate) fn find(&self, forward: bool) {
         {
             let mut st = self.st.borrow_mut();
-            if st.matches.is_empty() {
-                return;
-            }
-            let primary = st.selections.primary();
-            let index = if forward {
-                // Advance past the match the selection is already on (including
-                // a zero-length one, whose end equals its start); otherwise
-                // take the first match at or after the selection.
-                match st.current_match() {
-                    Some(current) => Some((current + 1) % st.matches.len()),
-                    None => search::next_match(&st.matches, primary.start()),
-                }
-            } else {
-                search::previous_match(&st.matches, primary.start())
+            // At the boundary of touching selections an empty match and a
+            // non-empty one can start together. Step by index in both directions.
+            let start = st.selections.primary().start();
+            let index = match (st.current_match(), forward) {
+                (Some(i), true) => Some((i + 1) % st.matches.len()),
+                (Some(0), false) => Some(st.matches.len() - 1),
+                (Some(i), false) => Some(i - 1),
+                (None, true) => search::next_match(&st.matches, start),
+                (None, false) => search::previous_match(&st.matches, start),
             };
             let Some(index) = index else { return };
             let range = st.matches[index].clone();
@@ -2411,12 +2486,18 @@ const COPIES: usize = 64;
 /// The width of `text` in `css` (a CSS `font`), exact enough to sum: text
 /// engines round a measured width up to a whole point, so a char measured
 /// alone is up to a point wider than it draws, and a row of them drifts
-/// right of the text. A short text is measured as `COPIES` copies of it.
+/// right of the text. A short text is measured as `COPIES` copies of it,
+/// shaped in the app's resolved text locale so widths match drawn `Text`.
+///
+/// Reads the language untracked: the font effect measures again when it
+/// changes. An effect that happens to measure a char for the first time, as
+/// the one setting the app's decorations does, must not run again for it.
 pub(crate) fn text_width(css: &str, text: &str) -> Points {
+    let measure = |text: &str| untracked(|| nsh_core::element::measure_text_in_locale(css, text));
     if text.is_empty() || text.len() > 8 {
-        return measure_text(css, text);
+        return measure(text);
     }
-    measure_text(css, &text.repeat(COPIES)) / COPIES as f32
+    measure(&text.repeat(COPIES)) / COPIES as f32
 }
 
 /// The app's fold range as the editor's lines.

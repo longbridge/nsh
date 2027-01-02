@@ -58,14 +58,27 @@ Without `schema` an editor uses the starter schema (`starterSchema()`); without 
 `onCompositionChange({ composing })` reports `true` when this view starts input-method composition and `false`
 when it ends, including cancellation. Updates to the text being composed keep the current state. The callback
 observes the session's updated `composing` value and any committed text, so an app can retain the editor view
-while composition is active and release it when it ends. Starting or canceling composition can keep the document
-and its revision unchanged; `onChange` reports document edits.
+while composition is active and release it when it ends.
 
-When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
-`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
-there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
-being composed is dropped rather than typed into the new content later. Text the input method already committed is in
-the document as usual, and a change elsewhere in the document leaves the composition going.
+The text being composed is part of the document when you read it, underlined until it is committed: `getText()`,
+`getJSON()` and `isEmpty` give what the user sees. `onChange` does not fire for every key of a composition. It fires
+when the text is committed, and when the first composed text fills an empty editor or its removal empties it again,
+so a Send button can follow `isEmpty`. Undo takes back a composition and its commit in one step. A composition over
+selected text replaces it when it is committed; canceled, it leaves the selection as it was. Input rules read the
+text once the composition ends. An app that must not act on unfinished text, such as saving a draft, can check
+`editor.composing`.
+
+When the app changes the text an input method composes into while it composes in a view
+(`setContent("")` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and nothing
+of it is typed into the new content later. So a Send button that reads `getText()` and then calls `setContent("")`
+sends the word still being composed and starts the next message empty. Moving the caret elsewhere from the app ends the
+composition too and leaves its text; a change elsewhere in the document leaves the composition going.
+
+A transaction the app starts from the state it read during a composition was made for a document with the composed text,
+so dispatching it puts that text in the document and fires `onChange`, also when it only sets a meta (a collaborator's
+cursor). If the user then cancels the composition, the text goes out again, `onChange` fires once more, and a selected
+text it had replaced is back and selected.
 
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
@@ -208,6 +221,10 @@ With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`,
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
 or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
 the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
+On iOS a touch elsewhere first corrects the word the keyboard has a correction for, as it does beside an `Input`, so a
+Send button or an item of a menu reads the corrected text. While the list of a
+[suggestion](#links-character-counts-and-suggestions) is open the word stays as typed, so a press on a row picks that
+row.
 
 ### Bubble menu
 
@@ -333,6 +350,7 @@ The first line stays bold when you import the Markdown again.
 
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+To keep a soft break at the end of a paragraph, RichEditor writes a line feed as `&#10;` and a carriage return as `&#13;`.
 
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
@@ -364,7 +382,7 @@ For example, `## &#32;# Plan&#9;` preserves the space before `# Plan` and the ta
 Multiline headings stay together when you export and reimport Markdown.
 RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
-A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+A hard break at the end of a paragraph or heading, or anywhere in levels three to six, reads back as a newline in the text.
 
 If a list item starts with a heading, quote, code block or nested list, that block stays inside the item
 when you export and reimport Markdown.
@@ -623,6 +641,12 @@ first. Input rules come from `markdownRules()` (headings, quotes, lists, code fe
 `typographyRules()` (smart quotes, ellipsis, em dash), `textRule(match, replacement)`, `markRule(match, mark)`,
 `wrappingRule(match, node)` and `textblockRule(match, node)`. A rule's `match` is a regular expression ending in `$`,
 matched against the text before the cursor.
+
+A shortcut that neither a plugin nor the editor uses goes on to the app's [`keymap`](../modules/nsh.md#keymap) bindings,
+then to its [menu shortcuts](../modules/nsh-desktop.md#menu-items). Enter, Backspace, Delete, the arrows, Page Up and
+Page Down stay in the editor whatever modifiers are held: for Command+Enter, give a `keymap` plugin `"Mod-Enter"`.
+The starter kit's `Subscript` uses `Mod-,`: `StarterKit.configure({ subscript: false })` leaves the key to a Settings
+item.
 
 ### The app's plugins
 
@@ -883,9 +907,12 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
-  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash.
+  `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
+- In `replace`, `$&` copies the whole match and `$1`..`$9` copy a regular expression's groups.
+  Both keep the original formatting. For example, replacing Read **more** with `[$&]` keeps **more** bold.
+  Use `$$` for a dollar sign.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
 - `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
@@ -1018,11 +1045,12 @@ While the document can be edited:
 
 - On desktops, the right border of each column and the bottom border of each row resize them: the pointer shows the
   resize cursor and the `tableResizeHandle` line, the table follows the drag, and the release sets `colwidth` or
-  `height` in one step that undo takes back. `resizable: false` turns this off, `lastColumnResizable: false` keeps the
-  last column's width.
+  `height` in one step that undo takes back. The focus and the caret stay where they are. `resizable: false`
+  turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
-  (`tableDropIndicator`) and moves it there on release.
+  (`tableDropIndicator`) and moves it there on release. The part is the bar in the grip; `group-hover:` styles it while
+  the pointer is anywhere on the grip.
 - A grip pressed and let go without dragging (a tap on touch screens) calls `onTableMenu` after it selected its
   column or row, with `{ table, row, column, bounds }`: `table` is the position before the table, `row` is set for a
   row's grip and `column` for a column's, and `bounds` is the grip's box in the root view, where the app opens its own
@@ -1044,7 +1072,7 @@ While the document can be edited:
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```
@@ -1064,7 +1092,8 @@ The commands, each a helper of `nsh/base`:
 
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
 

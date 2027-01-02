@@ -472,7 +472,10 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
     let run = move |value: T| {
         crate::surface::run_on_main(move || {
-            let f = WAITING.with_borrow_mut(|w| w.remove(&id));
+            let f = WAITING
+                .try_with(|w| w.borrow_mut().remove(&id))
+                .ok()
+                .flatten();
             if let Some(f) = f.and_then(|f| f.downcast::<Box<dyn FnOnce(T)>>().ok()) {
                 f(value);
             }
@@ -501,9 +504,21 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            forget(&WAITING, self.ids.0);
+            forget(&PROGRESS, self.ids.1);
         }
+    }
+}
+
+/// Drops callback `id` of `table`, outside the table's borrow: what it holds
+/// may drop another [`Load`]. Never panics, as [`Load`]'s and [`Refresh`]'s
+/// drops must not: a thread that is ending may have dropped the table and its
+/// callbacks already, and one dropped while the table is borrowed goes on the
+/// next main-loop turn.
+fn forget<T: 'static>(table: &'static std::thread::LocalKey<Waiting<T>>, id: u64) {
+    let callback = table.try_with(|t| t.try_borrow_mut().map(|mut t| t.remove(&id)));
+    if let Ok(Err(_)) = callback {
+        gtk4::glib::idle_add_once(move || forget(table, id));
     }
 }
 
@@ -525,7 +540,7 @@ impl Drop for Refresh {
     fn drop(&mut self) {
         self.active
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        WAITING.with_borrow_mut(|w| w.remove(&self.id));
+        forget(&WAITING, self.id);
     }
 }
 
@@ -541,9 +556,7 @@ impl Drop for RefreshGuard {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             let id = self.id;
-            crate::surface::run_on_main(move || {
-                WAITING.with_borrow_mut(|w| w.remove(&id));
-            });
+            crate::surface::run_on_main(move || forget(&WAITING, id));
         }
     }
 }
@@ -591,7 +604,7 @@ fn fetch_inner(
         PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
             crate::surface::run_on_main(move || {
-                if let Some(p) = PROGRESS.with_borrow(|m| m.get(&listener).cloned()) {
+                if let Ok(Some(p)) = PROGRESS.try_with(|m| m.borrow().get(&listener).cloned()) {
                     p(loaded, total);
                 }
             });
@@ -613,7 +626,7 @@ fn fetch_inner(
         return (None, check);
     }
     let (id, done) = on_main(move |result| {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        forget(&PROGRESS, listener);
         done(result);
     });
     let ticket = images().load_keyed(
@@ -756,6 +769,23 @@ struct Fade {
     duration: i64,
 }
 
+/// A picture an image view shows in place of its source's, and the source it
+/// came from.
+struct Previous {
+    picture: Picture,
+    _lease: Lease,
+    source: Option<ImageSource>,
+}
+
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// What an image view shows.
 #[derive(Default)]
 pub(crate) struct ImageState {
@@ -767,6 +797,11 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The pixel buffer shown before this one, until this one is ready.
+    previous: Option<Box<Previous>>,
+    /// The first load of an earlier pixel buffer, and its generation: when
+    /// buffers come faster than they load, it still gets to its end.
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
@@ -787,6 +822,55 @@ pub(crate) struct ImageState {
     /// The view's map / unmap handlers (start and pause playback) are
     /// connected.
     hooked: bool,
+}
+
+impl ImageState {
+    /// The source changes to `next`: from one pixel buffer to another, what
+    /// shows stays until the new one is ready, and so does the first load
+    /// that would show something newer.
+    fn keep_pixels(&mut self, next: Option<&ImageSource>) {
+        if !is_pixels(next) || !is_pixels(self.source.as_ref()) {
+            self.previous = None;
+            self.earlier = None;
+            return;
+        }
+        // Only its size is read from here on: the app's pixels go now.
+        if let Some(source) = self.source.as_mut() {
+            source.data = None;
+        }
+        if let Some(picture) = self.image.take() {
+            self.previous = Some(Box::new(Previous {
+                picture,
+                _lease: std::mem::take(&mut self.lease),
+                source: self.source.take(),
+            }));
+        } else if self.earlier.is_none()
+            && let (Some(source), Some(load)) = (self.source.take(), self.load.take())
+        {
+            self.earlier = Some(Box::new((self.generation, source, load)));
+        }
+    }
+
+    /// The load of an earlier source ended: its picture shows until the
+    /// source's is ready. Returns whether it does.
+    fn loaded_earlier(
+        &mut self,
+        generation: u64,
+        result: Result<(Picture, Lease), String>,
+    ) -> bool {
+        let Some(earlier) = self.earlier.take_if(|e| e.0 == generation) else {
+            return false;
+        };
+        let Ok((picture, lease)) = result else {
+            return false;
+        };
+        self.previous = Some(Box::new(Previous {
+            picture,
+            _lease: lease,
+            source: Some(earlier.1),
+        }));
+        true
+    }
 }
 
 /// Where an animation is in its timeline: pure bookkeeping, in monotonic
@@ -968,11 +1052,12 @@ pub(crate) fn set(
     mode: ResizeMode,
     options: &ImageOptions,
 ) {
-    {
+    let stays = {
         let mut s = view.state_mut();
         let image = s.image.get_or_insert_with(Box::default);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_look = image.mode == mode && image.options == *options && image.fade.is_none();
         image.mode = mode;
         image.options = options.clone();
         if same_source && same_placeholder {
@@ -983,6 +1068,7 @@ pub(crate) fn set(
             return;
         }
         if !same_source {
+            image.keep_pixels(source);
             image.generation += 1;
             image.source = source.cloned();
             image.image = None;
@@ -1001,8 +1087,12 @@ pub(crate) fn set(
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
         }
+        same_look && image.image.is_none() && image.previous.is_some()
+    };
+    // The buffer before this one still shows as it did: nothing to draw yet.
+    if !stays {
+        view.changed();
     }
-    view.changed();
     let laid_out = {
         let frame = view.state().frame.size;
         frame.width.0 > 0.0 || frame.height.0 > 0.0
@@ -1381,9 +1471,20 @@ fn loaded(
     let (events, id, fades, hook) = {
         let mut s = view.state_mut();
         let (events, id) = (s.events, s.id);
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        if image.generation != generation {
+            let changed = image.loaded_earlier(generation, result);
+            drop(s);
+            if changed {
+                view.changed();
+            }
+            return;
+        }
+        // A buffer replaces the one on screen at once, with no fade.
+        let replaces = image.previous.take().is_some();
+        image.earlier = None;
         image.load = None;
         let mut hook = false;
         match &result {
@@ -1403,7 +1504,7 @@ fn loaded(
                 let ms = image.options.fade_ms.unwrap_or(0.0);
                 image.alpha = 1.0;
                 image.fade = None;
-                if waited && ms > 0.0 {
+                if waited && !replaces && ms > 0.0 {
                     image.alpha = 0.0;
                     image.fade = Some(Fade {
                         start: None,
@@ -1667,6 +1768,18 @@ fn draw_one(
 /// `scale`: the surface's, fractional ones included.
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
     let Some(image) = &state.image else { return };
+    if let (None, Some(previous)) = (&image.image, &image.previous) {
+        let shown = (&previous.picture.texture, previous.picture.natural);
+        draw_one(
+            snapshot,
+            state,
+            image,
+            shown,
+            previous.source.as_ref(),
+            scale,
+        );
+        return;
+    }
     let fading = image.fade.is_some();
     if let Some(placeholder) = &image.placeholder
         && (image.image.is_none() || fading)
@@ -2592,6 +2705,174 @@ mod tests {
         assert_eq!(scaling_filter((724.0, 362.0), (153.0, 140.0), 2.0), Linear);
     }
 
+    /// The source an `image()` of a buffer of one `pixel` repeated mounts.
+    fn pixels_source(pixel: [u8; 4]) -> ImageSource {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem,
+            element::{ImageSrc, Root},
+            prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.set(Some(ImageSrc::rgba(4, 4, pixel.repeat(16))));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        let batch = core.commit().unwrap();
+        batch
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("an image")
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        let _ = crate::gtk_test::run(a_pixel_buffer_shows_until_the_next_one_is_ready_inner);
+    }
+
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready_inner() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        const NONE: [u8; 4] = [0; 4];
+
+        let surface = crate::gtk_test::surface();
+        crate::gtk_test::apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 16.0, 16.0),
+                },
+            ],
+        );
+        let view = crate::gtk_test::view(&surface, 2);
+        let window = crate::gtk_test::show(&surface);
+        assert!(crate::gtk_test::wait_until(|| view.width() == 16));
+        // What the view draws in its middle: red, green, blue, alpha.
+        // Drawn here and now: GTK keeps what a widget drew until its next frame.
+        let center = || {
+            let snapshot = gtk::Snapshot::new();
+            draw(&snapshot, &view.state(), 1.0);
+            let Some(node) = snapshot.to_node() else {
+                return NONE;
+            };
+            let texture = window
+                .renderer()
+                .unwrap()
+                .render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, 16.0, 16.0)));
+            let mut downloader = gdk::TextureDownloader::new(&texture);
+            downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            let (bytes, stride) = downloader.download_bytes();
+            let at = 8 * stride + 8 * 4;
+            <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            assert!(crate::gtk_test::wait_until(done), "the buffer never showed");
+        };
+
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let show = |source: &ImageSource, fade_ms: Option<f32>| {
+            let options = ImageOptions {
+                fade_ms,
+                ..Default::default()
+            };
+            set(&surface, &view, Some(source), ResizeMode::Stretch, &options);
+        };
+        let generation = || view.state().image.as_ref().unwrap().generation;
+        let settled = || {
+            let s = view.state();
+            let i = s.image.as_ref().unwrap();
+            i.image.is_some() && i.previous.is_none() && i.earlier.is_none()
+        };
+
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        assert_eq!(center(), RED);
+
+        // The next buffer loads on another thread: the last one stays, and
+        // the new one takes its place at once.
+        show(&pixels_source(GREEN), Some(10_000.0));
+        assert_eq!(center(), RED);
+        wait(&settled);
+        assert_eq!(center(), GREEN);
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it.
+        show(&pixels_source(RED), None);
+        let first = generation();
+        show(&pixels_source(GREEN), None);
+        show(&pixels_source(BLUE), None);
+        assert_eq!(center(), GREEN);
+        loaded(
+            &surface,
+            &view,
+            first,
+            Ok((
+                Picture::still(texture(image::RgbaImage::from_pixel(
+                    4,
+                    4,
+                    image::Rgba(RED),
+                ))),
+                Lease::none(),
+            )),
+            true,
+        );
+        assert_eq!(center(), RED);
+        assert!(view.state().image.as_ref().unwrap().earlier.is_none());
+        wait(&settled);
+        assert_eq!(center(), BLUE);
+
+        // One that fails leaves nothing behind.
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), BLUE);
+        let failed = Err("failed".to_owned());
+        loaded(&surface, &view, generation(), failed, true);
+        assert_eq!(center(), NONE);
+
+        // Another image clears the view, as it always did.
+        show(&pixels_source(RED), None);
+        wait(&settled);
+        let other = ImageSource {
+            uri: "asset:/missing.png".into(),
+            ..Default::default()
+        };
+        show(&other, None);
+        assert_eq!(center(), NONE);
+        show(&pixels_source(GREEN), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        set(
+            &surface,
+            &view,
+            None,
+            ResizeMode::Stretch,
+            &ImageOptions::default(),
+        );
+        assert_eq!(center(), NONE);
+        window.destroy();
+    }
+
     #[test]
     fn reloads_textures_shown_larger_or_much_smaller_than_decoded() {
         // Decoded at the bucket it wants, or a little larger: kept.
@@ -2911,6 +3192,63 @@ mod tests {
             assert_eq!(asked(901), Some(true), "another in the same view");
             window.destroy();
         });
+    }
+
+    #[test]
+    fn cancelling_a_load_while_a_table_is_borrowed_does_not_panic() {
+        crate::gtk_test::run(|| {
+            let (wait_id, progress_id) = (next_id(), next_id());
+            WAITING.with_borrow_mut(|w| {
+                w.insert(wait_id, Box::new(()) as Box<dyn Any>);
+            });
+            PROGRESS.with_borrow_mut(|p| {
+                p.insert(progress_id, Rc::new(|_, _| {}));
+            });
+            let load = Load {
+                ticket: Some(Ticket::done()),
+                ids: (wait_id, progress_id),
+            };
+            WAITING.with_borrow_mut(|_| {
+                PROGRESS.with_borrow_mut(|_| {
+                    drop(load);
+                });
+            });
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+            assert!(!WAITING.with_borrow(|w| w.contains_key(&wait_id)));
+            assert!(!PROGRESS.with_borrow(|p| p.contains_key(&progress_id)));
+        });
+    }
+
+    #[test]
+    fn cancelling_a_load_as_its_thread_ends_does_not_panic() {
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<(Load, Refresh)>> = const { RefCell::new(None) };
+            }
+            // Registered before `WAITING` and `PROGRESS` on this thread, so destroyed after them.
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            let (wait_id, progress_id, refresh_id) = (next_id(), next_id(), next_id());
+            WAITING.with_borrow_mut(|w| {
+                w.insert(wait_id, Box::new(()) as Box<dyn Any>);
+                w.insert(refresh_id, Box::new(()) as Box<dyn Any>);
+            });
+            PROGRESS.with_borrow_mut(|p| {
+                p.insert(progress_id, Rc::new(|_, _| {}));
+            });
+            let load = Load {
+                ticket: Some(Ticket::done()),
+                ids: (wait_id, progress_id),
+            };
+            let refresh = Refresh {
+                _ticket: Ticket::done(),
+                id: refresh_id,
+                active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            };
+            LATE.set(Some((load, refresh)));
+        })
+        .join()
+        .expect("thread exited cleanly without TLS drop panic");
     }
 
     /// The icons of a batch, new ones each time: what the main thread takes

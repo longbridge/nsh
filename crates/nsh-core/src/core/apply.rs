@@ -356,8 +356,8 @@ impl<M: TextEngine> Core<M> {
                 }
                 result
             }
-            Op::SetListened { host, listened } => {
-                self.components.runtime.set_listened(host, listened);
+            Op::SetListened { host, events } => {
+                self.set_heard_by_js(host, events);
                 Ok(())
             }
             Op::Listen { id, event, enabled } => {
@@ -368,6 +368,13 @@ impl<M: TextEngine> Core<M> {
                 if PRESSES.contains(&event) || HANDLED.contains(&event) {
                     self.sync_grid_role(key);
                 }
+                if event == EventKind::Press && enabled != before.contains(event) {
+                    if enabled {
+                        self.note_tab_stop(key);
+                    } else {
+                        self.tab_beside.goes_stale();
+                    }
+                }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
                 }
@@ -375,7 +382,8 @@ impl<M: TextEngine> Core<M> {
                     self.forget_whole_selection(id);
                 }
                 if event == EventKind::Drop && enabled != before.contains(event) {
-                    self.drop_listened(id, enabled);
+                    // The node's own id: the one it is released and asked by.
+                    self.drop_listened(self.nodes[key as usize].id, enabled);
                 }
                 if event == EventKind::ContentSizeChange {
                     let node = &mut self.nodes[key as usize];
@@ -618,6 +626,13 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|l| l.outer)
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
+                }
+                let node = &mut self.nodes[key as usize];
+                if matches!(
+                    node.kind,
+                    Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView
+                ) {
+                    node.prop_bits |= super::prop_bit::BEYOND_PROPS;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.hold_seek(key, &command) {

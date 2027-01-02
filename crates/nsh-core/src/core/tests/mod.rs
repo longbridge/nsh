@@ -4120,13 +4120,18 @@ mod children_order;
 
 mod each_placeholder;
 
+mod culled_moves;
+
 mod canvas_draw;
 
 mod drag;
 
 mod drag_escape;
+mod drawn_items;
 
 mod ui_scale;
+
+mod window_scheme;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;
@@ -5478,7 +5483,7 @@ fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
 
 mod lazy_rows_reading_their_position;
 
-fn desktop_keys(c: &mut Core<FakeEngine>, reduce_motion: bool) {
+fn desktop_keys<M: TextEngine>(c: &mut Core<M>, reduce_motion: bool) {
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
         reduce_motion,
@@ -5626,6 +5631,7 @@ mod focus;
 mod hero_links;
 mod images;
 mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
 mod layout_flex_fraction;
@@ -5638,6 +5644,7 @@ mod shared_layout;
 mod shared_motion;
 mod shared_scope;
 mod styles;
+mod tab_beside;
 mod text_1;
 mod text_2;
 mod tree_1;

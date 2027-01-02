@@ -22,12 +22,15 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "."], ["month", "."], ["year", ""]],
+    "padDay": true,
+    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": ", ",
+    "dateTimeAt": " в ",
     "names": {
       "months": [
         "января",
@@ -57,6 +60,7 @@
         "нояб.",
         "дек."
       ],
+      "monthsStanding": "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь янв. февр. март апр. май июнь июль авг. сент. окт. нояб. дек.",
       "weekdays": ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"],
       "weekdaysShort": ["вс", "пн", "вт", "ср", "чт", "пт", "сб"]
     },

@@ -61,7 +61,8 @@ final class Pressable {
         return mounter.handlesPress(id);
     }
 
-    private boolean wants(int kind) {
+    /** Whether what the touch is on listens to {@code kind}. */
+    boolean wants(int kind) {
         if (feedbackOnly) return false;
         return span ? (nodeEvents & (1L << kind)) != 0 : mounter.wants(id, kind);
     }
@@ -72,19 +73,23 @@ final class Pressable {
 
     boolean onTouchEvent(MotionEvent e) {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            longPressed = false;
             int link = !feedbackOnly && view instanceof TextBox ? ((TextBox) view).linkAt(e.getX(), e.getY()) : -1;
             span = link >= 0;
             if (span) {
                 node = ((TextBox) view).linkNode(link);
                 nodeEvents = ((TextBox) view).linkEvents(link);
             } else {
+                nodeEvents = 0L;
                 if (!feedbackOnly && !ownWanted()) return false;
                 node = id;
             }
         }
         if (!feedbackOnly) at.track(e);
         // An input's touches are its field's: no view around hears them.
-        if (!feedbackOnly && !span && !field) longOnly.forward(e, mounter.handlesTap(id), mounter);
+        if (!feedbackOnly && !span && !field) {
+            longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), mounter);
+        }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downX = e.getX();
@@ -103,6 +108,7 @@ final class Pressable {
                 boolean inside = e.getX() >= -margin && e.getY() >= -margin
                         && e.getX() <= view.getWidth() + margin && e.getY() <= view.getHeight() + margin;
                 double moved = Math.hypot(e.getX() - downX, e.getY() - downY);
+                if (!longPressed && moved > slop) view.removeCallbacks(longPress);
                 boolean dragged = field ? moved > slop : !pressedIn && moved > slop * 4;
                 if (tracking && (!inside || dragged)) {
                     tracking = false;
@@ -125,6 +131,16 @@ final class Pressable {
                 return true;
         }
         return true;
+    }
+
+    /** Whether the current touch's hit span listens to tap events ({@code PRESS}/{@code PRESS_IN}/{@code PRESS_OUT}). */
+    boolean spanHandlesTap() {
+        return span && (wants(Native.PRESS) || wants(Native.PRESS_IN) || wants(Native.PRESS_OUT));
+    }
+
+    /** Whether a long press fired in the current touch sequence. */
+    boolean isLongPressed() {
+        return longPressed;
     }
 
     /** A responder inside took the touch: the press ends with no long press or press (`Box.cancelPress`). */
@@ -161,6 +177,7 @@ final class Pressable {
         if (!pressedIn) pressIn();
         longPressed = true;
         longOnly.longPressed();
+        if (span && view instanceof TextBox) ((TextBox) view).spanLongPressed();
         event(Native.LONG_PRESS);
     }
 

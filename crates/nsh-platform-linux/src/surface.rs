@@ -635,20 +635,27 @@ impl Surface {
 
     /// Every surface of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+        SURFACES
+            .try_with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default()
     }
 
     /// Whether `f` holds for a surface.
     pub(crate) fn any(f: impl Fn(&Surface) -> bool) -> bool {
-        SURFACES.with(|s| {
-            let surfaces = s.borrow();
-            surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
-        })
+        SURFACES
+            .try_with(|s| {
+                let surfaces = s.borrow();
+                surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
+            })
+            .unwrap_or(false)
     }
 
     /// The surface `key` names, while it exists.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+        SURFACES
+            .try_with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+            .ok()
+            .flatten()
     }
 
     /// Whether a native animation runs: the graph's (not one looping

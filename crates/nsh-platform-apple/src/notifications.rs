@@ -63,6 +63,8 @@ use std::{
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
+#[cfg(target_os = "ios")]
+use dispatch2::{DispatchTime, MainThreadBound};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, JsonValue, PayloadValue, ROOT_ID,
     canvas::render::ImageFormat,
@@ -152,6 +154,11 @@ pub struct ForeignNotification {
     /// Its `userInfo`: a remote notification's payload, the `aps`
     /// dictionary included ([`user_info_json`]).
     pub user_info: JsonValue,
+    /// The pressed action of its category, by the identifier it was
+    /// registered with; `None` for the notification itself.
+    pub action: Option<String>,
+    /// What the user typed into the pressed action, for one that takes text.
+    pub text: Option<String>,
 }
 
 /// How a notification shows while the app is in front
@@ -227,7 +234,8 @@ pub trait ForeignNotificationHandler {
         Presentation::default()
     }
 
-    /// The user pressed `notification`, which may have started the app.
+    /// The user pressed `notification` or one of its actions
+    /// ([`ForeignNotification::action`]), which may have started the app.
     fn pressed(&self, notification: &ForeignNotification);
 }
 
@@ -296,13 +304,15 @@ impl Received {
             id,
             thread_id,
             user_info: info.map_or_else(|| JsonValue::Object(Default::default()), user_info_json),
+            action: None,
+            text: None,
         })
     }
 
-    /// What the user's response `action` to it reports, if anything: a
-    /// press of the notification itself, or of a button of NSH's own. The
-    /// actions of another's category, and a dismissal, report nothing.
-    fn respond(self, action: &str) -> Option<Press> {
+    /// What the user's response `action` to it reports, with the `text`
+    /// typed into it, if anything: a press of the notification itself or of
+    /// one of its buttons. A dismissal reports nothing.
+    fn respond(self, action: &str, text: Option<String>) -> Option<Press> {
         match self {
             Self::Own(id) if action == DEFAULT_ACTION => {
                 Some(Press::Own(NotificationPress::new(id, None)))
@@ -312,6 +322,13 @@ impl Received {
             }
             Self::Foreign(notification) if action == DEFAULT_ACTION => {
                 Some(Press::Foreign(notification))
+            }
+            Self::Foreign(notification) if action != DISMISS_ACTION => {
+                Some(Press::Foreign(ForeignNotification {
+                    action: Some(action.into()),
+                    text,
+                    ..notification
+                }))
             }
             _ => None,
         }
@@ -353,6 +370,77 @@ impl Press {
             Self::Own(press) => pressed(press),
             Self::Foreign(notification) => foreign_pressed(notification),
         }
+    }
+}
+
+/// The system's block that says a response is handled.
+struct Done(RcBlock<dyn Fn()>);
+
+// SAFETY: the framework takes the call on any thread, and the block is
+// called and dropped once, on the main thread.
+unsafe impl Send for Done {}
+
+impl Done {
+    fn call(self) {
+        self.0.call(());
+    }
+}
+
+/// How long a press keeps an app in the background running: within the about
+/// 30 seconds the system gives.
+#[cfg(target_os = "ios")]
+const AWAKE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Keeps the app running for [`AWAKE`] should it be in the background, or go
+/// there, so a request the press starts (a reply sent from TSX, which hears
+/// it later) can finish. On the main thread.
+#[cfg(target_os = "ios")]
+fn stay_awake() {
+    use objc2_ui_kit::{UIApplication, UIBackgroundTaskInvalid};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = UIApplication::sharedApplication(mtm);
+    // Ended once, by whichever comes first; both run on the main thread.
+    let task = Rc::new(Cell::new(None));
+    let end = {
+        let (app, task) = (app.clone(), task.clone());
+        move || {
+            if let Some(task) = task.take() {
+                app.endBackgroundTask(task);
+            }
+        }
+    };
+    let expired = RcBlock::new(end.clone());
+    let name = NSString::from_str("nsh.notification-press");
+    let begun = app.beginBackgroundTaskWithName_expirationHandler(Some(&name), Some(&expired));
+    // SAFETY: reading an immutable UIKit constant.
+    if begun == unsafe { UIBackgroundTaskInvalid } {
+        return;
+    }
+    task.set(Some(begun));
+    let end = MainThreadBound::new(end, mtm);
+    let at = DispatchTime::NOW.time(i64::try_from(AWAKE.as_nanos()).unwrap_or(i64::MAX));
+    let _ = DispatchQueue::main().after(at, move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            (end.into_inner(mtm))();
+        }
+    });
+}
+
+/// The text of `response`, when it is a `UNTextInputNotificationResponse`.
+fn typed(response: &AnyObject) -> Option<String> {
+    let class = AnyClass::get(c"UNTextInputNotificationResponse")?;
+    // SAFETY: `isKindOfClass:` is every object's, and `userText` that
+    // class's documented property.
+    unsafe {
+        let takes_text: bool = msg_send![response, isKindOfClass: class];
+        if !takes_text {
+            return None;
+        }
+        let text: Retained<NSString> = msg_send![response, userText];
+        Some(text.to_string())
     }
 }
 
@@ -486,10 +574,21 @@ define_class!(
                 let action: Retained<NSString> = msg_send![response, actionIdentifier];
                 (notification, action)
             };
-            if let Some(press) = Received::of(&notification).respond(&action.to_string()) {
-                main(move || press.report());
-            }
-            done.call(());
+            let press = Received::of(&notification).respond(&action.to_string(), typed(response));
+            let Some(press) = press else {
+                return done.call(());
+            };
+            // The system may suspend the app once it is told the response is
+            // handled, so the handler runs first: an action may have woken
+            // the app in the background. What the handler started goes on
+            // for a while after that.
+            let done = Done(done.copy());
+            main(move || {
+                #[cfg(target_os = "ios")]
+                stay_awake();
+                press.report();
+                done.call();
+            });
         }
     }
 );
@@ -834,7 +933,7 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
 struct Show {
     control: EngineControl,
     request: u32,
-    notification: Notification,
+    notification: Box<Notification>,
 }
 
 /// A notification's icon written for the framework.
@@ -1008,6 +1107,7 @@ fn add(
     unsafe {
         let content: Retained<AnyObject> = msg_send![content, new];
         let () = msg_send![&*content, setTitle: &*NSString::from_str(&notification.title)];
+        let () = msg_send![&*content, setSubtitle: &*NSString::from_str(&notification.subtitle)];
         let () = msg_send![&*content, setBody: &*NSString::from_str(&notification.body)];
         let marker = NSString::from_str(MARKER);
         let yes = NSNumber::new_bool(true);
@@ -1383,6 +1483,7 @@ mod tests {
             id: id.into(),
             thread_id: "chat:42".into(),
             user_info: json!({ "chat": "42" }),
+            ..Default::default()
         }
     }
 
@@ -1393,7 +1494,7 @@ mod tests {
         let own = dictionary(&[MARKER], &[yes.as_ref()]);
         let received = Received::new("chat:42".into(), String::new(), Some(&own));
         assert_eq!(received, Received::Own("chat:42".into()));
-        received.respond(DEFAULT_ACTION).unwrap().report();
+        received.respond(DEFAULT_ACTION, None).unwrap().report();
         assert_eq!(app_presses(), [NotificationPress::new("chat:42", None)]);
         assert!(pressed.borrow().is_empty());
     }
@@ -1401,12 +1502,12 @@ mod tests {
     #[test]
     fn a_press_of_a_button_names_it_and_a_dismissal_is_no_press() {
         let own = || Received::Own("chat:42".into());
-        own().respond("reply").unwrap().report();
+        own().respond("reply", None).unwrap().report();
         assert_eq!(
             app_presses(),
             [NotificationPress::new("chat:42", Some("reply".into()))]
         );
-        assert_eq!(own().respond(DISMISS_ACTION), None);
+        assert_eq!(own().respond(DISMISS_ACTION, None), None);
     }
 
     #[test]
@@ -1503,9 +1604,10 @@ mod tests {
                 id: "4F1C".into(),
                 thread_id: "chat:42".into(),
                 user_info: json!({ "aps": { "alert": "Hi" }, "chat": "42" }),
+                ..Default::default()
             })
         );
-        received.respond(DEFAULT_ACTION).unwrap().report();
+        received.respond(DEFAULT_ACTION, None).unwrap().report();
         assert_eq!(*pressed.borrow(), ["4F1C"]);
         assert!(app_presses().is_empty());
     }
@@ -1514,11 +1616,29 @@ mod tests {
     fn dismissing_another_notification_reaches_no_one() {
         let pressed = record();
         let received = Received::new("4F1C".into(), String::new(), Some(&remote()));
-        assert_eq!(received.respond(DISMISS_ACTION), None);
-        let received = Received::new("4F1C".into(), String::new(), Some(&remote()));
-        assert_eq!(received.respond("reply"), None);
+        assert_eq!(received.respond(DISMISS_ACTION, None), None);
         assert!(pressed.borrow().is_empty());
         assert!(app_presses().is_empty());
+    }
+
+    #[test]
+    fn an_action_of_another_notification_reaches_the_handler_with_its_text() {
+        let press = |action, text| {
+            Received::new("4F1C".into(), String::new(), Some(&remote())).respond(action, text)
+        };
+        let of = |action: &str, text: Option<&str>| {
+            Some(Press::Foreign(ForeignNotification {
+                id: "4F1C".into(),
+                user_info: json!({ "aps": { "alert": "Hi" }, "chat": "42" }),
+                action: Some(action.into()),
+                text: text.map(Into::into),
+                ..Default::default()
+            }))
+        };
+        assert_eq!(press("read", None), of("read", None));
+        assert_eq!(press("reply", Some("Hi".into())), of("reply", Some("Hi")));
+        // An empty reply is still one.
+        assert_eq!(press("reply", Some(String::new())), of("reply", Some("")));
     }
 
     #[test]
@@ -1529,6 +1649,7 @@ mod tests {
                 id: "x".into(),
                 thread_id: String::new(),
                 user_info: json!({}),
+                ..Default::default()
             })
         );
     }

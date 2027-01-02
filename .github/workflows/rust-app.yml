@@ -18,8 +18,10 @@ on:
       - "crates/nsh-engine/**"
       - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
+      - "crates/nsh-intl/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-base/**"
       - "crates/nsh-package/**"
       - "crates/nsh-updater/**"
@@ -292,7 +294,8 @@ jobs:
           # (the hack), which adds QuickJS to `describe` on purpose, and runs
           # the TypeScript tests (`examples/gallery-rs/*.test.tsx`) in the
           # test runner (QuickJS, source maps) on entries `nsh` builds: no
-          # bundler or parser. Neither builds what only the hosts need: the
+          # bundler. Its parser, Oxc, is there for nshs alone (`nsh test
+          # --nshs`). Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
           # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
@@ -321,7 +324,7 @@ jobs:
             exit 1
           fi
           ./target/debug/nsh test examples/gallery-rs
-          check test '(nsh-bundler|rolldown|oxc_parser)([ _-]|$)' "the bundler"
+          check test '(nsh-bundler|rolldown)([ _-]|$)' "the bundler"
           for program in describe test; do
             check "$program" '(webkit6|soup3|javascriptcore6)([ _-]|$)' "WebKitGTK"
           done

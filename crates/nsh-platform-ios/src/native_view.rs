@@ -16,7 +16,7 @@ use nsh_engine::EngineControl;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -33,7 +33,8 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITextField,
+    UITextFieldDelegate, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
@@ -964,6 +965,28 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for NshView {}
+
+    /// Of its `ime_field`.
+    unsafe impl UITextFieldDelegate for NshView {
+        /// The on-screen keyboard's Return, which leaves the keyboard open.
+        #[unsafe(method(textFieldShouldReturn:))]
+        fn text_field_should_return(&self, field: &UITextField) -> bool {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.end_word();
+            }
+            crate::keyboard::screen_key(self, crate::keyboard::RETURN);
+            false
+        }
+
+        #[unsafe(method(textFieldDidChangeSelection:))]
+        fn text_field_did_change_selection(&self, field: &UITextField) {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.keep_caret();
+            }
+        }
+    }
 );
 
 define_class!(
@@ -1231,15 +1254,17 @@ impl NshView {
         let Some(control) = self.ivars().control.borrow().clone() else {
             return false;
         };
-        if self.has_action("activate") {
+        let own = self.has_action("activate");
+        if !own && !self.ivars().pressable.get() {
+            return false;
+        }
+        crate::input::correct_before_press(self);
+        if own {
             action(&control, id, "activate");
-            return true;
-        }
-        if self.ivars().pressable.get() {
+        } else {
             control.dispatch_event(id, EventKind::Press, EventPayload::None);
-            return true;
         }
-        false
+        true
     }
 }
 
@@ -1465,6 +1490,7 @@ impl NshView {
                 .clone();
             if field.superview().is_none() {
                 self.addSubview(&field);
+                field.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
             field
         };
@@ -1623,6 +1649,14 @@ impl NshView {
     /// `None` keeps the system's own.
     pub(crate) fn context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
         self.ivars().props.borrow().context_menu.clone()
+    }
+
+    /// Where the view goes as a link with a menu (`ViewProps::href`,
+    /// `EventKind::Menu`: `TextView`'s linked images).
+    pub(crate) fn menu_href(&self) -> Option<Arc<str>> {
+        let ivars = self.ivars();
+        let menu = ivars.events.get().contains(EventKind::Menu);
+        menu.then(|| ivars.props.borrow().href.clone())?
     }
 
     /// The view is a text that continues the one before it

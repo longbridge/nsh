@@ -705,6 +705,20 @@ function tracked(target, deltaY, deltaMode = 0) {
   return e;
 }
 
+test('scrollTo goes along the axis of a view, and both ways in a zoomable one', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  for (const animated of [false, true]) {
+    for (const [zoom, end] of [[1, [80, 30]], [3, [80, 0]]]) {
+      const { p, el } = scroller();
+      // A strip lower than its content, which the browser moved to what it focused.
+      Object.assign(el, { _horizontal: true, _behavior: { minZoom: 1, maxZoom: zoom }, scrollWidth: 900, scrollTop: 30 });
+      p.op_cmd(['cmd', 1, 'scrollTo', 80, 0, animated]);
+      runFrames();
+      assert.deepEqual([el.scrollLeft, el.scrollTop], end);
+    }
+  }
+});
+
 test('scroll commands win over a wheel or key glide', (t) => {
   t.mock.method(performance, 'now', () => clock);
   const commands = [
@@ -1659,4 +1673,102 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   p.op_sticky(['sticky', 0, []]);
   assert.equal(p.barred.has(el), false);
   assert.equal(cell(1).parentNode, el);
+});
+
+test('snapMarkers applies nsh-snap-stop only for paging without explicit snaps or when oneStep is enabled', () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({ className: '', style: { cssText: '' }, remove() {} }),
+  };
+  try {
+    const p = Object.create(Player.prototype);
+    const classesFor = (behavior) => {
+      const classes = new Set();
+      const el = {
+        _kind: 'scroll',
+        _horizontal: true,
+        _content: [1200, 200],
+        _frame: [0, 0, 300, 200],
+        _behavior: behavior,
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+        },
+        append() {},
+      };
+      p.snapMarkers(el);
+      return el._markers.map((m) => m.className);
+    };
+
+    // snapInterval without oneStep allows multi-stop flings (no nsh-snap-stop).
+    const interval = classesFor({ paging: false, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(interval.length > 1 && interval.every((c) => c === 'nsh-snap'));
+
+    // snapInterval with oneStep enforces scroll-snap-stop: always.
+    const intervalOneStep = classesFor({ paging: false, oneStep: true, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(intervalOneStep.length > 1 && intervalOneStep.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // snapOffsets without oneStep omits nsh-snap-stop; with oneStep includes it.
+    const offsets = classesFor({ paging: false, snapInterval: 0, snapOffsets: [0, 250, 600, 900], snapAlignment: 'start' });
+    assert.ok(offsets.length === 4 && offsets.every((c) => c === 'nsh-snap'));
+    const offsetsOneStep = classesFor({ paging: false, oneStep: true, snapInterval: 0, snapOffsets: [0, 250, 600, 900], snapAlignment: 'start' });
+    assert.ok(offsetsOneStep.length === 4 && offsetsOneStep.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // paging without explicit snaps enforces single-stop even when oneStep is omitted.
+    const paging = classesFor({ paging: true, snapInterval: 0, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(paging.length > 1 && paging.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // paging combined with explicit snapInterval follows oneStep (matching ScrollBehavior::snap_target).
+    const pagingWithInterval = classesFor({ paging: true, oneStep: false, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(pagingWithInterval.length > 1 && pagingWithInterval.every((c) => c === 'nsh-snap'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('releaseSnap honors oneStep and clamps fast fling overshoot on snapOffsets and snapInterval', () => {
+  const p = Object.create(Player.prototype);
+  const make = (behavior, points, pos, horizontal = true) => ({
+    _horizontal: horizontal,
+    _behavior: behavior,
+    _snapPoints: points,
+    scrollLeft: horizontal ? pos : 0,
+    scrollTop: horizontal ? 0 : pos,
+  });
+
+  // snapOffsets without oneStep: multi-stop projection and extreme-stop clamping on fast flings.
+  const offsets = { paging: false, oneStep: false, snapInterval: 0, snapOffsets: [100, 350, 700] };
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 100), 15), 700, 'forward overshoot clamps to last stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 700), -15), 100, 'backward overshoot clamps to first stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 100), 1.5), 350, 'moderate forward fling lands on projected stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 700), -2.0), 350, 'moderate backward fling lands on projected stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 210), 0.1), 100, 'slow release settles on nearest stop');
+
+  // snapInterval without oneStep: multi-stop projection and overshoot clamping (forward & backward).
+  const interval = { paging: false, snapInterval: 300, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 0), 4.0), 600, 'multi-stop interval fling skips intermediate stop');
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 0), 20), 900, 'interval forward overshoot clamps to last stop');
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 900), -20), 0, 'interval backward overshoot clamps to first stop');
+
+  // snapInterval with oneStep: fast flings step by at most one stop and clamp at boundaries.
+  const intervalOneStep = { paging: false, oneStep: true, snapInterval: 300, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 0), 20), 300, 'oneStep forward moves one stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 900), -20), 600, 'oneStep backward moves one stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 900), 20), 900, 'oneStep forward at end clamps to last stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 0), -20), 0, 'oneStep backward at start clamps to first stop');
+
+  // snapOffsets with oneStep: fast flings step by one stop on vertical views as well.
+  const offsetsOneStep = { paging: false, oneStep: true, snapInterval: 0, snapOffsets: [100, 350, 700] };
+  assert.equal(p.releaseSnap(make(offsetsOneStep, [100, 350, 700], 100, false), 20), 350, 'vertical oneStep forward moves one stop');
+  assert.equal(p.releaseSnap(make(offsetsOneStep, [100, 350, 700], 700, false), -20), 350, 'vertical oneStep backward moves one stop');
+
+  // paging without explicit snaps steps one stop even when oneStep is omitted.
+  const paging = { paging: true, snapInterval: 0, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(paging, [0, 300, 600, 900], 0), 20), 300, 'paging steps one stop');
+  assert.equal(p.releaseSnap(make(paging, [0, 300, 600, 900], 900), 20), 900, 'paging at end clamps to last stop');
+
+  // Empty snap points guard.
+  assert.equal(p.releaseSnap(make(interval, [], 0), 10), undefined);
+  assert.equal(p.releaseSnap(make(interval, null, 0), 10), undefined);
 });

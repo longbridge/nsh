@@ -120,6 +120,11 @@ pub enum ClientMessage {
         /// to JS source when it differs from its own. Empty: the host runs
         /// JS source only (the web host).
         bytecode_version: String,
+        /// The formats of every kind of compiled app the host runs, one per
+        /// engine it has (`bytecode_version` among them): a host may have
+        /// nshs beside QuickJS. Empty: a host that does not say.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        compiled_versions: Vec<String>,
         /// Human-readable device name, shown in logs.
         device: String,
         /// What kind of host it is, for the command that installs another
@@ -852,6 +857,12 @@ pub struct AccessibilityNode {
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,
+    /// Its `accessibilityState.required`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// Its `accessibilityState.invalid`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     #[serde(default)]
     pub value: Option<String>,

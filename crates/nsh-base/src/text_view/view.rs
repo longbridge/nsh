@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    ResizeMode,
+    PayloadValue, ResizeMode, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
@@ -12,23 +12,95 @@ use nsh_core::{
     },
     geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
+    platform::Os,
     prelude::*,
 };
 
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    link_menus::{LinkedView, held_menu, hold},
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::TextViewRange,
+    search::{MARKED_CODE, MARKED_KEYBOARD, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
+    menu_button::{MenuButtonItem, desktop_items},
     terminal::is_terminal,
-    theme::theme,
+    theme::{Theme, theme},
 };
+
+nsh_core::pooled_thread_local! {
+    /// The style of a code block's action, and the theme it was made with.
+    /// One for all the text views: a chat has one for each message.
+    static ACTION: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+    /// The style of the row the actions are in, and whether it is one that
+    /// waits for a pointer.
+    static ACTIONS: std::cell::RefCell<Option<(bool, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The style of the button around a code block's action.
+fn code_action_style() -> StyleRefinement {
+    let theme = theme();
+    ACTION.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && std::sync::Arc::ptr_eq(of, &theme)
+        {
+            return style.clone();
+        }
+        let hovered = theme.foreground.opacity(0.08);
+        let pressed = theme.foreground.opacity(0.14);
+        let ring = theme.ring;
+        let style = view()
+            .min_w(px(24.0))
+            .h(px(24.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(hovered))
+            .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
+            .style()
+            .clone();
+        made.insert((theme, style)).1.clone()
+    })
+}
+
+/// The style of the row of a code block's actions, hidden where a pointer
+/// hovers (`hover`) until one does.
+fn code_actions_style(hover: bool) -> StyleRefinement {
+    ACTIONS.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && *of == hover
+        {
+            return style.clone();
+        }
+        let style = view()
+            .select_none()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(hover, |h| {
+                h.opacity(0.0)
+                    .group_hover(|s| s.opacity(1.0))
+                    .focus_within(|s| s.opacity(1.0))
+                    .transition_opacity()
+                    .duration(150.0)
+            })
+            .style()
+            .clone();
+        made.insert((hover, style)).1.clone()
+    })
+}
 
 /// The props of [`TextView`].
 #[derive(Debug, Clone, Copy, PartialEq, Props)]
@@ -96,6 +168,14 @@ pub struct TextViewProps {
     /// that is not a link's) is read when the view is made.
     #[prop(default = default_context_menu())]
     pub context_menu: Prop<Vec<TextViewMenuItem>>,
+    /// The items of the menu of its links, as `ContextMenu`'s `items`: a
+    /// right click on a link opens it on the desktops, a long press on iOS
+    /// and Android. An action of id `"openLink"` does what a press on the
+    /// link does and `"copyLink"` copies its URL; every choice is reported
+    /// with the `url` (`onContextMenuSelect`). The default is Open Link and
+    /// Copy Link (on the desktops, `contextMenu`'s items for the link);
+    /// `[]` gives links no menu.
+    pub link_menus: Prop<Option<Vec<MenuButtonItem>>>,
     /// Whether code blocks show the scroll indicator of their horizontal
     /// scroll view (default true).
     #[prop(default = true)]
@@ -320,8 +400,8 @@ pub enum TextViewEvent {
 pub struct TextViewApi {
     document: Memo<Parsed>,
     props: TextViewProps,
+    no_plugins: bool,
     reported: Rc<std::cell::RefCell<Reported>>,
-    found: Found,
     blocks: Rows,
 }
 
@@ -349,8 +429,17 @@ impl TextViewApi {
         } else {
             Source::None
         };
-        self.document
-            .with_untracked(|doc| selected(&doc.document(), &source, &reported, format))
+        let custom_as_content =
+            self.no_plugins && self.props.render_custom.with_untracked(Option::is_none);
+        self.document.with_untracked(|doc| {
+            selected(
+                &doc.document(),
+                &source,
+                &reported,
+                format,
+                custom_as_content,
+            )
+        })
     }
 
     /// Scrolls the scroll views around the view so `range` of its plain
@@ -360,7 +449,7 @@ impl TextViewApi {
     /// cell) of the first search match it meets, else the block it starts
     /// in. A range past the end reveals the last block.
     pub fn reveal_range(&self, range: TextViewRange) {
-        let (found, blocks) = (self.found.clone(), self.blocks.clone());
+        let blocks = self.blocks.clone();
         let (matches, document) = (self.props.search_matches, self.document);
         // The blocks a new current match leaves and enters are made again
         // with the change: their texts are known once that is shown.
@@ -371,7 +460,7 @@ impl TextViewApi {
                     && m.end > range.start
             };
             let held = matches.with_untracked(|matches| {
-                let found = found.borrow();
+                let found = blocks.found.borrow();
                 matches
                     .iter()
                     .enumerate()
@@ -380,7 +469,7 @@ impl TextViewApi {
             });
             let target = held.or_else(|| {
                 let block = document.with_untracked(|d| super::search::block_at(d, range.start))?;
-                blocks.borrow().get(&block).copied()
+                blocks.roots.borrow().get(&block).copied()
             });
             if let Some(target) = target {
                 target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
@@ -389,13 +478,24 @@ impl TextViewApi {
     }
 }
 
-/// The texts holding each search match a view draws, by the match's place:
-/// what `revealRange` brings into view.
-type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
-
 /// The rows a view shows, by their block's place: what `revealRange`
 /// brings into view for a range outside the search matches.
-type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
+pub(super) type Rows = Rc<RowsShown>;
+
+/// See [`Rows`]. What every block's render needs of its view is here: each
+/// block keeps this one pointer.
+pub(super) struct RowsShown {
+    props: TextViewProps,
+    document: Memo<Parsed>,
+    os: Os,
+    /// The texts holding each search match the view draws, by the match's
+    /// place: what `revealRange` brings into view.
+    found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
+    roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
+    /// iOS and Android: a block shown so far has a link (only blocks that
+    /// changed are looked into).
+    links: std::cell::Cell<bool>,
+}
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -586,34 +686,60 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // Ranges are of the text they were given for: once the text changes,
     // they show no more until the app gives new ones.
     let given = std::cell::RefCell::new(None::<(Vec<TextViewRange>, Parsed)>);
-    let shown_document = computed(move || {
-        let current = props.current_search_match.get();
+    let no_plugins = plugins.is_empty();
+    let search = computed(move || {
         let ranges = props.search_matches.get();
+        if ranges.is_empty() {
+            *given.borrow_mut() = None;
+            return None;
+        }
+        let custom = no_plugins && props.render_custom.with(Option::is_none);
         document.with(|d| {
             let mut given = given.borrow_mut();
             if given.as_ref().is_none_or(|(old, _)| *old != ranges) {
                 *given = Some((ranges, d.clone()));
             }
             match &*given {
-                Some((ranges, of)) if of == d => super::search::mark(d, ranges, current),
-                _ => d.clone(),
+                Some((ranges, of)) if of == d => Some(super::search::Marker::new(ranges, custom)),
+                _ => None,
             }
         })
     });
-    let found: Found = Rc::default();
-    let row_found = found.clone();
-    let blocks: Rows = Rc::default();
+    let body = computed(move || {
+        document.with(|d| match search.get() {
+            Some(marker) => marker.body(d, || props.current_search_match.get()),
+            None => (d.blocks.clone(), None),
+        })
+    });
+    // A change of the current match can update body rows without
+    // changing the ranges or the place where the footnotes start.
+    let tail = computed(move || body.with(|(_, tail)| tail.clone()));
+    let marked_notes = computed(move || {
+        tail.get()
+            .map(|marker| document.with(|d| marker.notes(d)))
+            .unwrap_or_default()
+    });
+    let os = os();
+    let blocks: Rows = Rc::new(RowsShown {
+        props,
+        document,
+        os,
+        found: Default::default(),
+        roots: Default::default(),
+        links: Default::default(),
+    });
     let row_blocks = blocks.clone();
+    let (touch, links) = (is_touch(os), blocks.clone());
+    let row_links = links.clone();
     let rows = computed(move || {
-        shown_document.with(|d| {
+        body.with(|(blocks, _)| {
             let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
-            let count = d.blocks.len();
+            let count = blocks.len();
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
-            let rows = d
-                .blocks
+            let rows = blocks
                 .iter()
                 .enumerate()
                 .map(|(index, block)| {
@@ -625,7 +751,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     tasks += block.tasks();
                     let block = match kept.get(index) {
                         Some(old) if old == block => old.clone(),
-                        _ => block.clone(),
+                        _ => {
+                            if touch && !row_links.links.get() {
+                                row_links.links.set(block.has_links());
+                            }
+                            block.clone()
+                        }
                     };
                     Row {
                         index,
@@ -656,31 +787,52 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let footnotes = computed(move || {
         document.with(|d| {
             let mut kept = kept_notes.borrow_mut();
-            if *kept.0 != *d.footnotes {
-                *kept = Footnotes(d.footnotes.as_slice().into());
+            if *kept.notes != *d.footnotes {
+                kept.notes = d.footnotes.as_slice().into();
+            }
+            if touch && !kept.links {
+                rows.with(|_| ());
+                let mut notes = kept.notes.iter().flat_map(|note| &note.children);
+                kept.links = links.links.get() || notes.any(Block::has_links);
             }
             kept.clone()
         })
     });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
-    let math_loaded = signal(false);
+    let math_loaded = super::formula::loaded();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
         document,
         props,
+        no_plugins,
         reported: reported.clone(),
-        found: found.clone(),
         blocks: blocks.clone(),
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
-    let text_menu = context_menu(
-        &props.context_menu.get_untracked(),
-        None,
-        cx,
-        TextViewLinks::Report,
-    );
+    let text_menu = props
+        .context_menu
+        .with_untracked(|items| context_menu(items, None, cx, TextViewLinks::Report));
+    let menu_blocks = blocks.clone();
+    let (link_menus, link_presses) = (props.link_menus, props.links);
+    // The menu of its links on iOS and Android, while one is held; `alone`
+    // in its region.
+    let link_menu = move |alone: bool| -> Option<AnyElement> {
+        let view = LinkedView {
+            cx,
+            links: link_presses,
+            rows: menu_blocks.clone(),
+        };
+        // Beside footnotes a region of its own, so that opening the menu does
+        // not make them again.
+        let menu = move || held_menu(&view, link_menus);
+        if alone {
+            menu()
+        } else {
+            Some(dynamic(menu).into_element())
+        }
+    };
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
@@ -724,14 +876,13 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             |row: &Row| BlockKey::of(row.index, &row.block),
             move |row, _| {
                 let plugins = row_plugins.clone();
-                let found = row_found.clone();
                 // The row's root, kept for `revealRange` by its block's place.
                 let root = element_ref();
                 let index = row.with_untracked(|r| r.index);
-                row_blocks.borrow_mut().insert(index, root);
-                let blocks = row_blocks.clone();
+                row_blocks.roots.borrow_mut().insert(index, root);
+                let (blocks, shown_rows) = (row_blocks.clone(), row_blocks.clone());
                 cleanup(move || {
-                    let mut blocks = blocks.borrow_mut();
+                    let mut blocks = shown_rows.roots.borrow_mut();
                     if blocks.get(&index) == Some(&root) {
                         blocks.remove(&index);
                     }
@@ -798,11 +949,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        let props = &blocks.props;
+                        let cx = Cx::read(props, cx, plugins.clone(), math_loaded, blocks.clone());
                         if !is_terminal()
                             && props.options.get().streaming
-                            && cx.render_table_actions.is_none()
                             && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
+                            && cx.render_table_actions.with(Option::is_none)
                         {
                             return cx.streaming_grid(row, width, align);
                         }
@@ -826,12 +978,19 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             },
         ))
         .child(dynamic(move || {
-            let notes = footnotes.get().0;
+            let Footnotes { notes, links } = footnotes.get();
+            let menu = if links {
+                link_menu(notes.is_empty())
+            } else {
+                None
+            };
             if notes.is_empty() {
-                return None;
+                return Vec::from_iter(menu);
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
-            cx.task.set(tasks.get());
+            let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
+            cx.matches = cx.footnote_matches();
+            let cx = Rc::new(cx);
+            let mut tasks_before = tasks.get();
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -840,26 +999,103 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            Some(
-                cx.part(footnotes.child(gap), Part::Footnotes)
-                    .children(notes.iter().map(|note| {
-                        let key = format!("f{}", note.index);
-                        cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
-                            .child(cx.part(
-                                cx.chrome(text(format!("{}.", note.index))),
-                                Part::FootnoteLabel,
-                            ))
-                            .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
-                                    &note.children,
-                                    &key,
-                                    false,
-                                )
-                            }))
-                    })),
-            )
+            // Regions of up to 16 notes, each made again when one of its
+            // notes gains or loses matches. A note that holds state of its
+            // own (an open `<details>`) is alone in its region. Unlike a
+            // lazy Each, every note has a target even outside a culled
+            // viewport.
+            let mut runs = Vec::new();
+            let mut from = 0;
+            while from < notes.len() {
+                let mut end = from + 1;
+                if !holds_state(&notes[from].children) {
+                    while end < notes.len()
+                        && end - from < NOTES_PER_REGION
+                        && !holds_state(&notes[end].children)
+                    {
+                        end += 1;
+                    }
+                }
+                let before = tasks_before;
+                tasks_before += notes[from..end]
+                    .iter()
+                    .flat_map(|note| &note.children)
+                    .map(Block::tasks)
+                    .sum::<u32>();
+                let marked = computed(move || {
+                    marked_notes.with(|n| {
+                        let n = n.get(from..end.min(n.len())).unwrap_or_default();
+                        n.iter().any(Option::is_some).then(|| n.to_vec())
+                    })
+                });
+                let (notes, cx) = (notes.clone(), cx.clone());
+                runs.push(dynamic(move || {
+                    let marked = marked.get().unwrap_or_default();
+                    cx.task.set(before);
+                    notes[from..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, note)| {
+                            let marked = marked.get(i).and_then(Option::as_deref);
+                            cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+                                .child(cx.part(
+                                    cx.chrome(text(format!("{}.", note.index))),
+                                    Part::FootnoteLabel,
+                                ))
+                                .child(cx.with_line(SMALL_SIZE * 1.6, || {
+                                    cx.blocks(
+                                        view().flex_col().flex_1().gap(px(4.0)),
+                                        marked.unwrap_or(&note.children),
+                                        &format!("f{}", note.index),
+                                        false,
+                                    )
+                                }))
+                                .into_element()
+                        })
+                        .collect::<Vec<_>>()
+                }));
+                from = end;
+            }
+            let footnotes = cx
+                .part(footnotes.child(gap), Part::Footnotes)
+                .children(runs);
+            Vec::from_iter([Some(footnotes.into_element()), menu].into_iter().flatten())
         }))
+}
+
+/// How many footnotes without state of their own share a region.
+const NOTES_PER_REGION: usize = 16;
+
+/// Whether making `blocks` again could lose what the reader did in them.
+fn holds_state(blocks: &[Block]) -> bool {
+    fn inlines(content: &[Inline]) -> bool {
+        content.iter().any(|inline| match inline {
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => inlines(content),
+            Inline::Custom(_) | Inline::Image(_) => true,
+            _ => false,
+        })
+    }
+    blocks.iter().any(|block| match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => inlines(content),
+        Block::Blockquote { children, .. } => holds_state(children),
+        Block::List { items, .. } => items.iter().any(|item| holds_state(&item.children)),
+        Block::Rule | Block::Math { .. } => false,
+        _ => true,
+    })
+}
+
+/// Whether a long press opens a link's menu on `os`, not a right click.
+fn is_touch(os: Os) -> bool {
+    matches!(os, Os::Ios | Os::Android)
 }
 
 /// Syntax highlighting of code blocks, for Rust views: given to the text
@@ -922,27 +1158,40 @@ impl std::fmt::Debug for CodeHighlighter {
     }
 }
 
+/// Body rows are remade when the current match moves. Footnotes stay
+/// mounted, so their spans follow the current index directly.
+#[derive(Clone)]
+enum Matches {
+    Body,
+    Footnote,
+    /// The two parts can differ in more than their background. Share one
+    /// context for applying them to the marked text across all the notes.
+    StyledFootnote(Rc<Cx>),
+}
+
 /// What the blocks of one run are made with: the props read.
 #[derive(Clone)]
 struct Cx {
     classes: TextViewClasses,
     styles: TextViewStyles,
     selectable: bool,
-    code_scroll_indicator: bool,
+    matches: Matches,
+    // The props only some blocks need are read by those.
+    code_scroll_indicator: Prop<bool>,
     /// Whether a terminal's code block names its language above it.
-    code_language_label: bool,
-    table_scrollbar: bool,
+    code_language_label: Prop<bool>,
+    table_scrollbar: Prop<bool>,
     caret: Option<Slot>,
-    render_custom: Option<Renderer<CustomNode>>,
-    render_code_block: Option<Renderer<CodeBlock>>,
-    render_code_block_action: Option<Renderer<TextViewCodeAction>>,
-    code_block_actions: Vec<TextViewCodeAction>,
-    render_table_actions: Option<Renderer<Table>>,
-    render_math: Option<Renderer<TextViewMath>>,
-    render_image: Option<Renderer<InContext<Image, TextViewImageContext>>>,
+    render_custom: Prop<Option<Renderer<CustomNode>>>,
+    render_code_block: Prop<Option<Renderer<CodeBlock>>>,
+    render_code_block_action: Prop<Option<Renderer<TextViewCodeAction>>>,
+    code_block_actions: Prop<Vec<TextViewCodeAction>>,
+    render_table_actions: Prop<Option<Renderer<Table>>>,
+    render_math: Prop<Option<Renderer<TextViewMath>>>,
+    render_image: Prop<Option<Renderer<InContext<Image, TextViewImageContext>>>>,
     plugins: Rc<MarkdownPlugins>,
     /// Set when the formula typesetter finished loading (`formula.rs`).
-    math_loaded: Signal<bool>,
+    math_loaded: Option<Signal<bool>>,
     typed: TextViewParts,
     /// Whether the caret is placed in this run.
     caret_placed: Rc<std::cell::Cell<bool>>,
@@ -963,10 +1212,11 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
-    context_menu: Vec<TextViewMenuItem>,
+    /// `contextMenu` and `linkMenus`, read for a link: most blocks have none.
+    context_menu: Prop<Vec<TextViewMenuItem>>,
+    link_menus: Prop<Option<Vec<MenuButtonItem>>>,
+    rows: Rows,
     scope: Scope<TextViewEvent>,
-    /// The texts holding search matches (`revealRange`).
-    found: Found,
 }
 
 impl Cx {
@@ -974,24 +1224,25 @@ impl Cx {
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
         plugins: Rc<MarkdownPlugins>,
-        math_loaded: Signal<bool>,
-        found: Found,
+        math_loaded: Option<Signal<bool>>,
+        rows: Rows,
     ) -> Self {
         Self {
             classes: props.classes.get(),
             styles: props.styles.get(),
             selectable: props.selectable.get(),
-            code_scroll_indicator: props.code_block_scrollbar.get(),
-            code_language_label: props.code_block_language_label.get(),
-            table_scrollbar: props.table_scrollbar.get(),
+            matches: Matches::Body,
+            code_scroll_indicator: props.code_block_scrollbar,
+            code_language_label: props.code_block_language_label,
+            table_scrollbar: props.table_scrollbar,
             caret: props.streaming_caret.get(),
-            render_custom: props.render_custom.get(),
-            render_code_block: props.render_code_block.get(),
-            render_code_block_action: props.render_code_block_action.get(),
-            code_block_actions: props.code_block_actions.get(),
-            render_table_actions: props.render_table_actions.get(),
-            render_math: props.render_math.get(),
-            render_image: props.render_image.get(),
+            render_custom: props.render_custom,
+            render_code_block: props.render_code_block,
+            render_code_block_action: props.render_code_block_action,
+            code_block_actions: props.code_block_actions,
+            render_table_actions: props.render_table_actions,
+            render_math: props.render_math,
+            render_image: props.render_image,
             plugins,
             math_loaded,
             typed: use_context::<TextViewParts>().unwrap_or_default(),
@@ -1003,9 +1254,10 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
-            context_menu: props.context_menu.get(),
+            context_menu: props.context_menu,
+            link_menus: props.link_menus,
+            rows,
             scope,
-            found,
         }
     }
 
@@ -1024,18 +1276,82 @@ impl Cx {
         move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
     }
 
-    /// The context menu of a link to `url` (none outside links), when its
-    /// items have any for it.
-    fn link_menu(
-        &self,
-        url: Option<SharedString>,
-    ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-        if let Some(ref href) = url
-            && !has_link_url(href)
-        {
-            return None;
+    /// Whether links have a menu on iOS and Android.
+    fn has_touch_link_menu(&self) -> bool {
+        self.link_menus
+            .with(|items| items.as_ref().is_none_or(|items| !items.is_empty()))
+    }
+
+    /// `el`, a link to `url`, with the link's menu.
+    fn link_menu<E: Interactive>(&self, el: E, url: &SharedString) -> E {
+        if !has_link_url(url) {
+            return el;
         }
-        context_menu(&self.context_menu, url, self.scope, self.links)
+        let os = self.rows.os;
+        if !is_touch(os) {
+            let (scope, links) = (self.scope, self.links);
+            if let Some(items) = self.link_menus.get() {
+                if items.is_empty() {
+                    return el;
+                }
+                let url = url.clone();
+                return el.on_context_menu(move |e: &ContextMenuEvent| {
+                    let url = url.clone();
+                    let menu = desktop_items(&items, move |id| {
+                        select_menu_item(scope, links, id, Some(url.clone()));
+                    });
+                    drop(popup_menu_at(menu, e.page_position));
+                });
+            }
+            let menu = self
+                .context_menu
+                .with(|items| context_menu(items, Some(url.clone()), scope, links));
+            return el.when_some(menu, |el, menu| el.on_context_menu(menu));
+        }
+        if !self.has_touch_link_menu() {
+            return el;
+        }
+        // A `ContextMenu` around the view leaves the finger to the link.
+        let el = if use_context::<crate::menu::InContextMenu>().is_some() {
+            let me = element_ref();
+            el.element_ref(&me).on_touch(move |e: &TouchEvent| {
+                crate::menu::claim_touch_hold(e, me.node());
+            })
+        } else {
+            el
+        };
+        let (rows, url) = (self.rows.clone(), url.clone());
+        if os == Os::Ios {
+            // The platform opens a menu on the links that listen to this, and
+            // tells the one held where the finger is.
+            return el.on(EventKind::Menu, move |e: &EventPayload| {
+                let EventPayload::Map(at) = e else { return };
+                let side = |name| {
+                    let side = at.iter().find(|(key, _)| *key == name);
+                    match side {
+                        Some((_, PayloadValue::Number(side))) => px(*side as f32),
+                        _ => px(0.0),
+                    }
+                };
+                hold(&rows, &url, point(side("x"), side("y")));
+            });
+        }
+        el.on_long_press(move |e: &PressEvent| hold(&rows, &url, e.page_position))
+    }
+
+    /// [`Self::link_menu`] of a linked image, which has to carry where it
+    /// goes for iOS, and hears a mouse's right click on Android.
+    fn image_link_menu<E: Interactive>(&self, el: E, url: &SharedString) -> E {
+        let el = self.link_menu(el, url);
+        let os = self.rows.os;
+        if !is_touch(os) || !has_link_url(url) || !self.has_touch_link_menu() {
+            return el;
+        }
+        if os == Os::Ios {
+            return el.__link_href(Reactive::Static(Some(url.clone())));
+        }
+        let (rows, url) = (self.rows.clone(), url.clone());
+        el.on_context_menu(move |e: &ContextMenuEvent| hold(&rows, &url, e.page_position))
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -1116,7 +1432,8 @@ impl Cx {
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
                     | Inline::Small { content }
-                    | Inline::Link { content, .. } => indices(content, out),
+                    | Inline::Link { content, .. }
+                    | Inline::Custom(CustomNode { content, .. }) => indices(content, out),
                     _ => {}
                 }
             }
@@ -1127,12 +1444,17 @@ impl Cx {
             return el;
         }
         let target = element_ref();
-        let found = self.found.clone();
-        found.borrow_mut().extend(held.iter().map(|&i| (i, target)));
+        let rows = self.rows.clone();
+        rows.found
+            .borrow_mut()
+            .extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
-            found
-                .borrow_mut()
-                .retain(|i, t| !(held.contains(i) && *t == target));
+            let mut found = rows.found.borrow_mut();
+            for i in held {
+                if found.get(&i) == Some(&target) {
+                    found.remove(&i);
+                }
+            }
         });
         el.element_ref(&target)
     }
@@ -1297,7 +1619,7 @@ impl Cx {
                 items,
             } => self.list(*ordered, *start, *loose, items, key, tail),
             Block::CodeBlock(code) => self.code_block(code, key, tail),
-            Block::Math { tex } => match &self.render_math {
+            Block::Math { tex } => match self.render_math.get() {
                 Some(render) => render
                     .render(
                         format!("math:{key}"),
@@ -1890,7 +2212,7 @@ impl Cx {
     }
 
     fn code_block(&self, code: &CodeBlock, key: &str, tail: bool) -> AnyElement {
-        if let Some(render) = &self.render_code_block {
+        if let Some(render) = self.render_code_block.get() {
             return render
                 .render(format!("code:{key}"), code.clone())
                 .into_element();
@@ -1969,30 +2291,17 @@ impl Cx {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
-        // block; touch screens have no hover, so there they always show.
+        // block, or the keyboard is on one of them (Tab stops at them all
+        // the same); touch screens have no hover, so there they always show.
         let hover = is_desktop();
-        let header = (!self.code_block_actions.is_empty()).then(|| {
-            let header = self
-                .chrome(view())
-                .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .when(hover, |h| {
-                    h.opacity(0.0)
-                        .group_hover(|s| s.opacity(1.0))
-                        .transition_opacity()
-                        .duration(150.0)
-                });
+        let actions = self.code_block_actions.get();
+        let header = (!actions.is_empty()).then(|| {
+            let mut header = view();
+            *header.style() = code_actions_style(hover);
             self.part(header, Part::CodeBlockHeader).children(
-                self.code_block_actions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, action)| {
-                        self.code_action(action, code.clone(), &format!("{key}.{i}"))
-                    }),
+                actions.iter().enumerate().map(|(i, action)| {
+                    self.code_action(action, code.clone(), &format!("{key}.{i}"))
+                }),
             )
         });
         // The padding is the code's, inside the scroll view: the code
@@ -2024,7 +2333,9 @@ impl Cx {
             body.w_full().min_w_0().into_element()
         } else {
             self.part(
-                scroll().horizontal().scrollbar(self.code_scroll_indicator),
+                scroll()
+                    .horizontal()
+                    .scrollbar(self.code_scroll_indicator.get()),
                 Part::CodeBlockScroll,
             )
             .child(body)
@@ -2059,7 +2370,7 @@ impl Cx {
             .language
             .as_deref()
             .map(str::trim)
-            .filter(|l| self.code_language_label && !l.is_empty())
+            .filter(|l| self.code_language_label.get() && !l.is_empty())
             .map(|l| {
                 self.chrome(text(format!(" {l} ")))
                     .flex_none()
@@ -2091,6 +2402,23 @@ impl Cx {
         self.with_line(TABLE_SIZE * TABLE_LINE, || {
             self.table_grid(table, key, tail)
         })
+    }
+
+    fn table_actions(&self, table: &Table, key: &str) -> Option<View> {
+        let render = self.render_table_actions.get()?;
+        // The app gets the original cells. The view's search marks are
+        // private, and cannot be serialized for a JS renderer.
+        let table = if self.rows.props.search_matches.with_untracked(Vec::is_empty) {
+            table.clone()
+        } else {
+            self.rows
+                .document
+                .with_untracked(|doc| source_table(doc, key).cloned())?
+        };
+        Some(
+            self.chrome(view())
+                .child(render.render(format!("table:{key}"), table)),
+        )
     }
 
     /// A table in a terminal: its rows one after the other, each column as
@@ -2171,10 +2499,7 @@ impl Cx {
             }
         }
         lines.push(ruled(['└', '┴', '┘']));
-        let actions = self.render_table_actions.as_ref().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         let table_view = view().flex_col().on_layout(move |frame: &Bounds<Points>| {
             let n = crate::terminal::columns_in(frame.size.width, cell);
             if room.get_untracked() != n {
@@ -2185,7 +2510,7 @@ impl Cx {
             .child(actions)
             .child(
                 self.part(
-                    scroll().horizontal().scrollbar(self.table_scrollbar),
+                    scroll().horizontal().scrollbar(self.table_scrollbar.get()),
                     Part::TableScroll,
                 )
                 .child(
@@ -2211,7 +2536,7 @@ impl Cx {
         let done = animated_value(0.0);
         let icon = if copy {
             copy_icon(&done)
-        } else if let Some(render) = &self.render_code_block_action {
+        } else if let Some(render) = self.render_code_block_action.get() {
             render
                 .render(format!("action:{key}"), action.clone())
                 .into_element()
@@ -2222,22 +2547,14 @@ impl Cx {
                 .into_element()
         };
         let id = action.id.clone();
-        let hovered = theme().foreground.opacity(0.08);
-        let pressed = theme().foreground.opacity(0.14);
         // The button looks 24 x 24; its press area reaches the
         // accessibility floor around it: 44 points on touch, 28 for a
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
-        view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
+        let mut button = view();
+        *button.style() = code_action_style();
+        button
             .hit_slop(Edges::all(slop))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hovered))
-            .active(|s| s.bg(pressed))
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {
@@ -2312,10 +2629,7 @@ impl Cx {
                     .into_element()
             }));
         }
-        let actions = self.render_table_actions.as_ref().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         self.grid_frame(
             tracks,
             Length::from(rems(floors.iter().sum())),
@@ -2634,7 +2948,7 @@ impl Cx {
             .child(actions)
             .child(
                 self.part(
-                    scroll().horizontal().scrollbar(self.table_scrollbar),
+                    scroll().horizontal().scrollbar(self.table_scrollbar.get()),
                     Part::TableScroll,
                 )
                 .child(grid),
@@ -2691,7 +3005,7 @@ impl Cx {
         if let Some(el) = self.plugins.render(node) {
             return el;
         }
-        if let Some(render) = &self.render_custom {
+        if let Some(render) = self.render_custom.get() {
             return render
                 .render(format!("custom:{key}"), node.clone())
                 .into_element();
@@ -2730,6 +3044,21 @@ impl Cx {
         text("").children(self.inlines(content, key))
     }
 
+    fn footnote_matches(&self) -> Matches {
+        if [Part::SearchMatch, Part::CurrentSearchMatch]
+            .into_iter()
+            .any(|part| {
+                self.typed.has(part)
+                    || self.classes.get(part).is_some()
+                    || self.styles.get(part).is_some()
+            })
+        {
+            Matches::StyledFootnote(Rc::new(self.clone()))
+        } else {
+            Matches::Footnote
+        }
+    }
+
     fn inline(&self, inline: &Inline, key: &str) -> AnyElement {
         match inline {
             Inline::Text { text: t } => text(t.clone()).into_element(),
@@ -2764,23 +3093,49 @@ impl Cx {
                 };
                 self.part(span, Part::Highlight).into_element()
             }
+            // Footnotes keep their rows when the current match moves.
+            // Reapply custom parts through the same path as body text.
+            Inline::SearchMatch { content, index, .. }
+                if !matches!(self.matches, Matches::Body) =>
+            {
+                let (current, index) = (self.rows.props.current_search_match, *index);
+                let selected = computed(move || current.get() == Some(index));
+                if let Matches::StyledFootnote(cx) = &self.matches {
+                    let (cx, content, key) = (cx.clone(), content.clone(), key.to_owned());
+                    dynamic(move || {
+                        cx.inline(
+                            &Inline::SearchMatch {
+                                content: content.clone(),
+                                index,
+                                current: selected.get(),
+                            },
+                            &key,
+                        )
+                    })
+                } else {
+                    self.span(content, key)
+                        .bg(move || search_background(selected.get()))
+                        .rounded(px(2.0))
+                        .into_element()
+                }
+            }
             // A search match: a background behind its glyphs (as the
             // `Editor`'s: amber, stronger on the current one), its text as
             // it is.
             Inline::SearchMatch {
                 content, current, ..
             } => {
-                let opacity = if *current { 0.55 } else { 0.25 };
+                let selected = *current;
                 let span = self
                     .span(content, key)
-                    .bg(move || SEARCH_MATCH.opacity(opacity))
+                    .bg(move || search_background(selected))
                     .rounded(px(2.0));
-                let part = if *current {
-                    Part::CurrentSearchMatch
+                let parts: &[Part] = if *current {
+                    &[Part::SearchMatch, Part::CurrentSearchMatch]
                 } else {
-                    Part::SearchMatch
+                    &[Part::SearchMatch]
                 };
-                self.part(span, part).into_element()
+                self.parts(span, parts).into_element()
             }
             // A span in the document's color, which the app's `textStyle`
             // part can override (a theme's own colors in dark appearance).
@@ -2856,9 +3211,7 @@ impl Cx {
                     // draws its characters as an `<a href>`), as a `Link`
                     // carries its `href`.
                     .__link_href(Reactive::Static(Some(url.clone())))
-                    .when_some(self.link_menu(Some(url.clone())), |t, menu| {
-                        t.on_context_menu(menu)
-                    })
+                    .map(|t| self.link_menu(t, &url))
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }
@@ -2866,7 +3219,7 @@ impl Cx {
                 let link = self.link.borrow().clone();
                 self.image(image, link, ImageFlow::Inline(self.line.get()), key)
             }
-            Inline::Math { tex } => match &self.render_math {
+            Inline::Math { tex } => match self.render_math.get() {
                 Some(render) => render
                     .render(
                         format!("math:{key}"),
@@ -2928,10 +3281,15 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if let Some(part) = marked_span_part(node) {
+                    return self
+                        .part(code_span(self.span(&node.content, key)), part)
+                        .into_element();
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return el;
                 }
-                if let Some(render) = &self.render_custom {
+                if let Some(render) = self.render_custom.get() {
                     return render
                         .__render_inline(format!("custom:{key}"), node.clone())
                         .into_element();
@@ -3000,9 +3358,7 @@ impl Cx {
                 HintAt::Link,
             ))
         });
-        let link_menu = link
-            .as_ref()
-            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
+        let link_url = link.as_ref().map(|(url, _)| url.clone());
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
         let press = Some(move |e: &PressEvent| match &link {
@@ -3014,7 +3370,7 @@ impl Cx {
         } else {
             AccessibilityRole::ImageButton
         };
-        if let Some(render) = &self.render_image {
+        if let Some(render) = self.render_image.get() {
             let el = render
                 .render(format!("image:{key}"), InContext(image.clone(), context))
                 .__pass_position(true);
@@ -3041,7 +3397,7 @@ impl Cx {
                     };
                     wrapper
                         .on_press(press)
-                        .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                        .when_some(link_url, |v, url| self.image_link_menu(v, &url))
                         .child(el)
                         // The view taking the press is the image's anchor.
                         .when_some(hint, |v, hint| v.child(hint.0))
@@ -3130,7 +3486,7 @@ impl Cx {
             None => el.role(AccessibilityRole::Image),
         };
         let el = el
-            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            .when_some(link_url, |el, url| self.image_link_menu(el, &url))
             .when_some(hint, |el, hint| el.tooltip(hint));
         let around = view().max_w(relative(1.0));
         let (el, around) = match flow {
@@ -3252,13 +3608,35 @@ fn has_link_url(url: &str) -> bool {
     !url.trim().is_empty()
 }
 
+/// Item `id` was chosen in the menu of the link to `url` (none outside
+/// links): a built-in one does its part, then it is reported.
+pub(super) fn select_menu_item(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    id: SharedString,
+    url: Option<SharedString>,
+) {
+    match (&*id, &url) {
+        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
+            press_link(scope, links, url, Modifiers::default())
+        }
+        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
+            drop(set_clipboard_text(url.to_string()))
+        }
+        _ => {}
+    }
+    scope.emit(TextViewEvent::ContextMenuSelect(
+        TextViewContextMenuSelectEvent { id, url },
+    ));
+}
+
 /// None when no items apply, so the platform's own menu shows.
 fn context_menu(
     items: &[TextViewMenuItem],
     url: Option<SharedString>,
     scope: Scope<TextViewEvent>,
     links: TextViewLinks,
-) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+) -> Option<impl Fn(&ContextMenuEvent) + Clone + use<>> {
     let items: Vec<_> = items
         .iter()
         .filter(|item| item.visible_for(url.as_deref()))
@@ -3273,23 +3651,7 @@ fn context_menu(
             .map(|(item_id, label)| {
                 let id = item_id.clone();
                 let url = url.clone();
-                let chosen = move || {
-                    match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
-                            press_link(scope, links, url, Modifiers::default())
-                        }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
-                            drop(set_clipboard_text(url.to_string()))
-                        }
-                        _ => {}
-                    }
-                    scope.emit(TextViewEvent::ContextMenuSelect(
-                        TextViewContextMenuSelectEvent {
-                            id: id.clone(),
-                            url: url.clone(),
-                        },
-                    ));
-                };
+                let chosen = move || select_menu_item(scope, links, id.clone(), url.clone());
                 let entry = match item_id.as_ref() {
                     TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                     TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
@@ -3427,6 +3789,10 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
 /// Search matches' background (the `Editor`'s amber), at 25%, the
 /// current one's at 55%.
 const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
+
+fn search_background(current: bool) -> AdaptiveColor {
+    SEARCH_MATCH.opacity(if current { 0.55 } else { 0.25 })
+}
 
 /// Highlighted text's background, at 40% (`==text==`, `<mark>`): a
 /// marker's yellow.
@@ -3802,11 +4168,15 @@ impl PartialEq for Row {
 /// The footnotes of a `TextView`'s document, compared by pointer: the
 /// view keeps the earlier allocation while they read the same.
 #[derive(Clone, Default)]
-struct Footnotes(Rc<[Footnote]>);
+struct Footnotes {
+    notes: Rc<[Footnote]>,
+    /// The document has had a link (told on iOS and Android).
+    links: bool,
+}
 
 impl PartialEq for Footnotes {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.notes, &other.notes) && self.links == other.links
     }
 }
 
@@ -3852,6 +4222,19 @@ impl BlockKey {
     }
 }
 
+/// A name alone could intercept an app's own node before its renderer.
+fn marked_span_part(node: &CustomNode) -> Option<Part> {
+    let part = match node.name.as_str() {
+        MARKED_CODE => Part::Code,
+        MARKED_KEYBOARD => Part::Keyboard,
+        _ => return None,
+    };
+    node.content
+        .iter()
+        .any(|part| matches!(part, Inline::SearchMatch { .. }))
+        .then_some(part)
+}
+
 /// Inlines whose rendered copy is exactly their document text.
 fn copyable_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
@@ -3866,6 +4249,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
+        Inline::Custom(node) if marked_span_part(node).is_some() => copyable_inlines(&node.content),
         _ => false,
     })
 }
@@ -3982,6 +4366,35 @@ impl Heading {
             Before::Block | Before::Alert => self.above,
         };
         (self.size * above - BLOCK_GAP).max(0.0)
+    }
+}
+
+/// Marking changes inlines, not block positions. Follow the same key as
+/// `blocks` and `list_rows` in the document before marking.
+fn source_table<'a>(doc: &'a Parsed, key: &str) -> Option<&'a Table> {
+    let mut path = key.split('.');
+    let root = path.next()?;
+    let mut path = path.map(str::parse::<usize>);
+    let mut block: &Block = if let Some(number) = root.strip_prefix('f') {
+        let index = number.parse::<u32>().ok()?;
+        let note = doc.footnotes.iter().find(|note| note.index == index)?;
+        note.children.get(path.next()?.ok()?)?
+    } else {
+        doc.blocks.get(root.parse::<usize>().ok()?)?
+    };
+    while let Some(index) = path.next() {
+        let index = index.ok()?;
+        block = match block {
+            Block::Blockquote { children, .. }
+            | Block::Details { children, .. }
+            | Block::Custom(CustomNode { children, .. }) => children.get(index)?,
+            Block::List { items, .. } => items.get(index)?.children.get(path.next()?.ok()?)?,
+            _ => return None,
+        };
+    }
+    match block {
+        Block::Table(table) => Some(table),
+        _ => None,
     }
 }
 
@@ -4189,6 +4602,28 @@ mod tests {
     use nsh_core::geometry::Points;
 
     use super::*;
+
+    #[test]
+    fn marked_spans_stay_copyable_but_custom_nodes_of_the_same_names_do_not() {
+        use crate::text_view::search::mark;
+
+        let doc = Document::new(vec![Block::paragraph(vec![
+            Inline::Code { code: "abc".into() },
+            Inline::Keyboard { text: "def".into() },
+            Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+            Inline::Custom(CustomNode::new(MARKED_KEYBOARD).with_text("def")),
+        ])])
+        .into();
+        for custom in [false, true] {
+            let shown = mark(&doc, &[TextViewRange::new(1, 11)], None, custom);
+            let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
+                panic!()
+            };
+            assert!(copyable_inlines(&content[..2]));
+            assert!(!copyable_inlines(&content[2..3]));
+            assert!(!copyable_inlines(&content[3..]));
+        }
+    }
 
     #[test]
     fn context_menu_link_schemes() {

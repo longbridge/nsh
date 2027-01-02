@@ -1371,6 +1371,12 @@ impl Headless {
         &self.screen
     }
 
+    /// The values the app's animations leave on `views`.
+    #[cfg(feature = "js")]
+    pub(crate) fn animated_ends(&self, views: &[NodeId]) -> crate::bound::Ends {
+        self.animator.ends(views)
+    }
+
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),
     /// for a long test that checks only the commands of its later steps.
     pub fn clear_commands(&mut self) {
@@ -1818,9 +1824,10 @@ impl Headless {
             let target = match self.screen.back_target_in(window) {
                 // A press no listener took names the app's root. An app
                 // whose windows are all its own (`<Window>`) has nothing
-                // there: it goes back on the whole screen, as the press
-                // would have without a listener (#9242).
-                Back::Nothing if window == ROOT_ID => self.screen.back_target(),
+                // there: it goes back where the press would have without a
+                // listener, on a desktop in the window the keys go to
+                // (#9242).
+                Back::Nothing if window == ROOT_ID => self.back_target(),
                 target => target,
             };
             self.go_back_to(target);
@@ -1945,7 +1952,7 @@ impl Headless {
             .ok_or_else(|| format!("no window {id:?} is open"))?;
         let windows = self.windows.as_mut().ok_or_else(no_windows)?;
         windows
-            .press_close(root)
+            .press_close(root, nsh_core::desktop::CloseReason::CloseButton)
             .map_err(|e| format!("cannot press the close button of window {id:?}: {e}"))?;
         self.report_windows();
         self.done()
@@ -2554,9 +2561,10 @@ impl Headless {
     /// app window dismiss first, matching those native hosts (and TUI); on the
     /// web, the real host runs `history.back()`, not Escape, so `back` goes
     /// straight to navigation. Otherwise, in the newest modal, else the whole
-    /// screen, the innermost stack that can go back tells its top page
-    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
-    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// screen (on a desktop, the window the keys go to), the innermost stack
+    /// that can go back tells its top page (`onBackPress`, when it listens)
+    /// and pops it (`onDismiss`) unless the page keeps the user
+    /// (`popOnBack={false}`); without one, the newest
     /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
     /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
@@ -2613,20 +2621,35 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. The root
-    /// view in front hears it first when it listens: the newest dialog's
-    /// for the overlays in it (`onCancel`), else the app's, for its
-    /// overlays and `BackHandler`. What none takes comes back as the app's
-    /// `Command::Back`, which goes back without asking.
+    /// Goes back as a platform does, where [`Self::back_target`] says;
+    /// false when nothing could. The root view in front hears it first
+    /// when it listens: the newest dialog's or the key window's for the
+    /// overlays in it (`onCancel`), else the app's, for its overlays and
+    /// `BackHandler`. What none takes comes back as the app's
+    /// `Command::Back`, which goes back without asking, in the same window.
     fn go_back(&mut self) -> bool {
-        let front = self.screen.newest_modal().unwrap_or(ROOT_ID);
-        if self.screen.hears(front, EventKind::BackPress) {
+        let hears = |id: &NodeId| self.screen.hears(*id, EventKind::BackPress);
+        let front = self
+            .screen
+            .newest_modal()
+            .or_else(|| Some(self.screen.key_window()).filter(hears))
+            .unwrap_or(ROOT_ID);
+        if hears(&front) {
             self.engine
                 .control()
                 .dispatch_event(front, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.go_back_to(self.screen.back_target())
+        self.go_back_to(self.back_target())
+    }
+
+    /// What going back acts on now: on a desktop in the window the keys go
+    /// to, elsewhere on the whole screen.
+    pub(super) fn back_target(&self) -> Back {
+        match self.windows {
+            Some(_) => self.screen.back_target_in(self.screen.key_window()),
+            None => self.screen.back_target(),
+        }
     }
 
     fn go_back_to(&mut self, target: Back) -> bool {
@@ -3138,7 +3161,11 @@ impl Headless {
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // A desktop moves the focus first: an overlay the press closes takes
+        // the field in it along.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
@@ -3153,6 +3180,9 @@ impl Headless {
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         // The finger lifts before the press ends, as platforms report it:
         // `onResponderRelease` and `onTouchEnd` come before `onPressUp`
@@ -3193,10 +3223,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
@@ -3231,8 +3267,12 @@ impl Headless {
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         let window = self.screen.focus_window(view);
         let focus = self.screen.focus_in(window);
-        if desktop && self.environment.os == Os::Windows {
-            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
+        if desktop && matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux) {
+            let controls = self.environment.os != Os::MacOs;
+            let next = self
+                .screen
+                .desktop_press_focus(view, page_position, controls);
+            self.move_focus_in(window, next);
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
@@ -3243,8 +3283,8 @@ impl Headless {
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
+            // gave it to, and in a desktop's browser off a field it is
+            // outside of (unless pressed in a `focusable={false}` view).
             self.move_focus_in(window, None);
         }
         let now = self.clock.now();
@@ -3295,10 +3335,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3325,11 +3371,17 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3531,12 +3583,16 @@ impl Headless {
             return;
         }
         let shown = marked.as_ref().map(|m| format!("{}{m}", input.text));
+        // Where it is marked, as AppKit says: the input's text is reported
+        // only with a commit.
+        let start = input.text.encode_utf16().count() as f64;
         let payload = EventPayload::Map(vec![
             ("composing", PayloadValue::Bool(marked.is_some())),
             (
                 "text",
                 PayloadValue::Str(marked.clone().unwrap_or_default()),
             ),
+            ("start", PayloadValue::Number(start)),
         ]);
         input.composition = marked;
         input.valued_while_composing = false;
@@ -7889,9 +7945,9 @@ mod tests {
         assert_eq!(app.screen().key_focus(), Some(chart));
         app.wait_for("Opens 0 presses 1 steps 1 focused true")
             .unwrap();
-        // A press on the chart is the card's: being focusable takes none.
+        // A press on the chart is the card's, and leaves the chart the focus.
         app.press("id:chart").unwrap();
-        app.wait_for("Opens 1 presses 1 steps 1 focused false")
+        app.wait_for("Opens 1 presses 1 steps 1 focused true")
             .unwrap();
     }
 
@@ -7910,6 +7966,29 @@ mod tests {
         app.press_key("right").unwrap();
         app.wait_for("Opens 1 presses 0 steps 1 focused true")
             .unwrap();
+    }
+
+    /// A field editing keeps the keys after a press on a control where
+    /// controls take no focus from the pointer.
+    #[test]
+    fn a_press_leaves_a_field_editing_as_each_desktop_does() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<ReturnAllows>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.type_text("id:note", "a").unwrap();
+            assert!(app.screen().focused().is_some());
+            app.press("id:deny").unwrap();
+            app.wait_for("Allows 0 denies 1 cancels 0 sends 0").unwrap();
+            assert_eq!(app.screen().focused().is_some(), os == Os::MacOs, "{os:?}");
+            assert_eq!(
+                app.screen().key_focus().is_some(),
+                matches!(os, Os::Windows | Os::Linux),
+                "{os:?}"
+            );
+        }
     }
 
     /// A dialog whose Return allows (a global binding, outside text
@@ -8023,6 +8102,123 @@ mod tests {
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().focused(), Some(note));
         assert_eq!(app.screen().key_focus(), None);
+    }
+
+    /// A form longer than its scroll view, with nothing to Tab to between
+    /// its first field and its last ones.
+    #[component]
+    fn LongForm() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view()
+            .flex_1()
+            .child(input().test_id("before"))
+            .child(when(show, || {
+                scroll()
+                    .test_id("form")
+                    .h(px(100.0))
+                    .child(input().test_id("first").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("middle").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("last").h(px(40.0)))
+            }))
+            .child(input().test_id("after"))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_a_form_that_are_not_made_yet() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut config = EngineConfig::new(crate::windowed_root::<LongForm>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // As the desktop platforms run.
+            app.engine.control().set_content_culling(true);
+            app.press_key("f1").unwrap();
+            app.wait_for("id:first").unwrap();
+            let order = ["before", "first", "middle", "last", "after"];
+            let mut walk = |key: &str, to: &str| {
+                app.press_key(key).unwrap();
+                let at = Selector::parse(&format!("id:{to}")).unwrap();
+                let focused = app.screen().focused().map(crate::screen::Pick::One);
+                assert_eq!(
+                    focused,
+                    Some(app.screen().view(&at)),
+                    "{os:?} {key} to {to}"
+                );
+            };
+            for to in order {
+                walk("tab", to);
+            }
+            for to in order.iter().rev().skip(1) {
+                walk("shift+tab", to);
+            }
+        }
+    }
+
+    /// Fields far down in the rows of an `each`, in a scroll view in another,
+    /// and after them.
+    #[component]
+    fn LongFormOfRows() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view().flex_1().child(when(show, || {
+            scroll()
+                .h(px(100.0))
+                .child(input().test_id("first").h(px(40.0)))
+                .child(view().h(px(3000.0)))
+                .child(view().child(each(
+                    || (0..40).collect::<Vec<u32>>(),
+                    |i| *i,
+                    |i, _| {
+                        view().h(px(500.0)).child(
+                            input()
+                                .test_id(&format!("row{}", i.get()))
+                                .h(px(40.0))
+                                .mt(px(400.0)),
+                        )
+                    },
+                )))
+                .child(
+                    scroll()
+                        .h(px(90.0))
+                        .child(view().h(px(900.0)))
+                        .child(input().test_id("nested").h(px(40.0))),
+                )
+                .child(view().h(px(3000.0)))
+                .child(input().test_id("last").h(px(40.0)))
+        }))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_rows_that_are_not_rendered_yet() {
+        let mut config = EngineConfig::new(crate::windowed_root::<LongFormOfRows>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.engine.control().set_content_culling(true);
+        app.press_key("f1").unwrap();
+        app.wait_for("id:first").unwrap();
+        let mut walk = |key: &str, to: &str| {
+            app.press_key(key).unwrap();
+            let at = Selector::parse(&format!("id:{to}")).unwrap();
+            let focused = app.screen().focused().map(crate::screen::Pick::One);
+            assert_eq!(focused, Some(app.screen().view(&at)), "{key} to {to}");
+        };
+        let rows: Vec<String> = (0..40).map(|i| format!("row{i}")).collect();
+        let order: Vec<&str> = std::iter::once("first")
+            .chain(rows.iter().map(String::as_str))
+            .chain(["nested", "last"])
+            .collect();
+        for to in &order {
+            walk("tab", to);
+        }
+        for to in order.iter().rev().skip(1) {
+            walk("shift+tab", to);
+        }
     }
 
     /// A list of 200 rows of its own, each a button showing its row.
@@ -8144,6 +8340,76 @@ mod tests {
         assert_eq!(lefts.len(), 6);
         assert!(lefts[..3].is_sorted_by(|a, b| a > b), "{lefts:?}");
         assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
+    }
+
+    #[component]
+    fn ResizedList() -> impl IntoElement {
+        let short = signal(false);
+        let grown = signal(false);
+        let focused = signal(None);
+        on_key("f1", move |_| short.set(true));
+        on_key("f2", move |_| grown.set(true));
+        view()
+            .flex_1()
+            .child(
+                list(8, move |at| {
+                    view()
+                        .h(move || {
+                            Length::from(px(if at.index() == 0 && grown.get() {
+                                140.0
+                            } else {
+                                100.0
+                            }))
+                        })
+                        .focusable(move || at.index() == 0 || at.index() == 7)
+                        .on_focus(move || focused.set(Some(at.index())))
+                        .child(text(move || format!("Item {}", at.index())))
+                })
+                .estimated_item_size(px(100.0))
+                .test_id("list")
+                .h(move || Length::from(px(if short.get() { 200.0 } else { 800.0 }))),
+            )
+            .child(text(move || {
+                format!(
+                    "Short {}, grown {}, focus {:?}",
+                    short.get(),
+                    grown.get(),
+                    focused.get()
+                )
+            }))
+    }
+
+    #[test]
+    fn tab_brings_the_whole_row_into_view_after_an_earlier_row_grows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<ResizedList>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let crate::screen::Pick::One(list) =
+            app.screen().view(&Selector::parse("id:list").unwrap())
+        else {
+            panic!("the list is shown");
+        };
+        app.press_key("f1").unwrap();
+        app.wait_for("Short true, grown false, focus None").unwrap();
+        app.press_key("f2").unwrap();
+        app.wait_for("Short true, grown true, focus None").unwrap();
+        for i in [0, 7] {
+            app.press_key("tab").unwrap();
+            app.wait_for(&format!("Short true, grown true, focus Some({i})"))
+                .unwrap();
+        }
+        let row = app
+            .screen()
+            .bounds_in_root(app.screen().key_focus().unwrap())
+            .unwrap();
+        let frame = app.screen().bounds_in_root(list).unwrap();
+        assert!(
+            row.origin.y >= frame.origin.y
+                && row.origin.y + row.size.height <= frame.origin.y + frame.size.height,
+            "focused row {row:?} outside list {frame:?}"
+        );
     }
 
     /// A short list of 30 rows of its own, four on screen, each a button
@@ -9491,6 +9757,17 @@ mod tests {
         pad_capturing_all(false)
     }
 
+    /// The same in a window that stays open when the user asks to close it.
+    #[component]
+    fn CapturesAllAndStays() -> impl IntoElement {
+        let mut stays = nsh_core::desktop::WindowAttributes::default();
+        stays.close_on_press = Some(false);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .attributes(stays)
+            .content(|| pad_capturing_all(false))
+    }
+
     #[component]
     fn TypesAndCaptures() -> impl IntoElement {
         pad_capturing_all(true)
@@ -9540,8 +9817,99 @@ mod tests {
         let hears = |os, key| pad_hears(crate::windowed_root::<CapturesAll>(), os, &[key], 0);
         assert_eq!(hears(Os::MacOs, "cmd+j"), "+j! -j!");
         assert_eq!(hears(Os::MacOs, "cmd+h"), "+h -h");
-        assert_eq!(hears(Os::Windows, "alt+f4"), "+F4 -F4");
         assert_eq!(hears(Os::Windows, "ctrl+q"), "+q! -q!");
+        let stays = Root::of::<CapturesAllAndStays>();
+        assert_eq!(
+            pad_hears(stays, Os::Windows, &["alt+f4"], 0),
+            "+F4 -F4",
+            "the key that closes the window"
+        );
+    }
+
+    #[component]
+    fn AsksToQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("alt+f4")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    #[component]
+    fn OwnCtrlQ() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("ctrl+q")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Quit, first in the menu, does not take Ctrl+Q from the app's item.
+    #[test]
+    fn an_items_own_ctrl_q_is_not_quits() {
+        for os in [Os::Linux, Os::Windows] {
+            let root = crate::windowed_root::<OwnCtrlQ>();
+            let mut app = start_as(root, os, nsh_core::platform::Idiom::Desktop);
+            app.first_render().unwrap();
+            app.press_key("ctrl+q").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "mine", "{os:?}");
+        }
+    }
+
+    #[component]
+    fn OnlyQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [MenuItem::role(MenuRole::Quit)],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Alt+F4 quits a terminal app, which has no window to close. An item
+    /// of the app's that asks for the key gets it, there and on a desktop.
+    #[test]
+    fn quit_answers_its_own_key() {
+        use nsh_core::platform::Idiom;
+        let says = |os, idiom, key| {
+            let root = match idiom {
+                Idiom::Terminal => Root::of::<AsksToQuit>(),
+                _ => crate::windowed_root::<AsksToQuit>(),
+            };
+            let mut app = start_as(root, os, idiom);
+            app.first_render().unwrap();
+            app.press_key(key).unwrap();
+            app.screen().texts().join("|")
+        };
+        for os in [Os::Linux, Os::Windows] {
+            let mut app = start_as(Root::of::<OnlyQuit>(), os, Idiom::Terminal);
+            app.first_render().unwrap();
+            app.press_key("alt+f4").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "quit", "{os:?}");
+            assert_eq!(says(os, Idiom::Terminal, "alt+f4"), "mine", "{os:?}");
+        }
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "ctrl+q"), "quit");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "ctrl+q"), "none");
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "alt+f4"), "mine");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "alt+f4"), "mine");
     }
 
     /// UIKit gives a held key once, no release of a key the keymap took and

@@ -502,6 +502,8 @@ pub(crate) struct Listbox {
     pub(crate) items: Prop<Vec<SelectItem>>,
     pub(crate) searchable: Prop<bool>,
     query_props: Query,
+    /// A controlled query can change and change back before a combobox opens.
+    query_seen: Stored<(Option<SharedString>, u64)>,
     /// What the search field holds, while the app sets no query.
     own_query: Signal<String>,
     /// What the items keep for every query.
@@ -594,6 +596,7 @@ impl Listbox {
             items,
             searchable,
             query_props: query,
+            query_seen: stored((None, 0)),
             own_query,
             index,
             shown,
@@ -663,19 +666,26 @@ impl Listbox {
         // The app's query changed while the list is open with its search
         // field (it followed the field, or set its own): as a typed one,
         // the first match.
-        let last = stored(None::<SharedString>);
         effect(move || {
             let now = query.controlled.get();
-            if last.replace(now.clone()) == now
-                || now.is_none()
-                || !lb.open.get()
-                || !lb.searchable.get_untracked()
-            {
+            let changed = lb.query_seen.with(|(seen, revision)| {
+                if *seen == now {
+                    return false;
+                }
+                *seen = now;
+                *revision += u64::from(seen.is_some());
+                seen.is_some()
+            });
+            if !changed || !lb.open.get() || !lb.searchable.get_untracked() {
                 return;
             }
             untracked(|| lb.highlight_first());
         });
         lb
+    }
+
+    pub(crate) fn query_revision(self) -> u64 {
+        self.query_seen.with(|(_, revision)| *revision)
     }
 
     /// The query now (tracked): what the search field shows and the rows
@@ -1487,7 +1497,9 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
 /// the items rather than the ones the query leaves: the list keeps its
-/// width while the user types, as it does while they scroll.
+/// width while the user types, as it does while they scroll. They are in a
+/// view with the list's class and style, whose padding and border the popup
+/// has to fit too.
 ///
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
@@ -1506,27 +1518,14 @@ fn sizer(
             Some(SelectEntry::of(&items[at], at))
         })
     });
-    let group = computed(move || {
-        lb.items.with(|items| {
-            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
-                let title = item.group.as_ref()?;
-                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
-                first.then_some((at, &**title))
-            }))?;
-            Some((items[at].group.clone()?, at))
-        })
-    });
-    let custom_item = computed(move || parts.render_item.with(Option::is_some));
-    let custom_group = computed(move || parts.render_group.with(Option::is_some));
-    let grouped = computed(move || group.with(Option::is_some));
     view()
-        .flex_col()
         .h(px(0.0))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .accessible(false)
         .accessibility_elements_hidden(true)
         .self_stretch()
+        .min_w(move || Length::from(floor.get()))
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
             let sides = frame.origin.x * 2.0;
@@ -1535,38 +1534,58 @@ fn sizer(
                 floor.set(trigger - sides);
             }
         })
-        .child(view().w(move || Length::from(floor.get())))
         .child(
             view()
-                .flex_shrink(0.0)
-                .focusable(false)
-                .app_class(parts.item_class)
-                .inline_style(move || parts.item_style.get())
-                .child(dynamic(move || match custom_item.get() {
-                    true => drawn_item(parts, "sizer", entry),
-                    false => text(move || {
-                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
-                    })
-                    .into_element(),
-                })),
+                .h(px(0.0))
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(
+                    view()
+                        .app_class(parts.item_class)
+                        .inline_style(move || parts.item_style.get())
+                        .child(dynamic(move || {
+                            match parts.render_item.with(Option::is_some) {
+                                true => drawn_item(parts, "sizer", entry),
+                                false => text(entry.with(|e| {
+                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
+                                }))
+                                .into_element(),
+                            }
+                        })),
+                )
+                .child(when(
+                    move || {
+                        lb.items
+                            .with(|items| items.iter().any(|i| i.group.is_some()))
+                    },
+                    move || {
+                        let group = computed(move || {
+                            lb.items.with(|items| {
+                                let at =
+                                    widest(items.iter().enumerate().filter_map(|(at, item)| {
+                                        let title = item.group.as_ref()?;
+                                        let first =
+                                            at == 0 || items[at - 1].group.as_ref() != Some(title);
+                                        first.then_some((at, &**title))
+                                    }))?;
+                                Some((items[at].group.clone()?, at))
+                            })
+                        });
+                        view()
+                            .app_class(parts.group_class)
+                            .inline_style(parts.group_style)
+                            .child(dynamic(move || {
+                                match parts.render_group.with(Option::is_some) {
+                                    true => drawn_group(parts, "sizer", group),
+                                    false => text(group.with(|g| {
+                                        g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
+                                    }))
+                                    .into_element(),
+                                }
+                            }))
+                    },
+                )),
         )
-        .child(when(
-            move || grouped.get(),
-            move || {
-                view()
-                    .flex_shrink(0.0)
-                    .focusable(false)
-                    .app_class(parts.group_class)
-                    .inline_style(parts.group_style)
-                    .child(dynamic(move || match custom_group.get() {
-                        true => drawn_group(parts, "sizer", group),
-                        false => text(move || {
-                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
-                        })
-                        .into_element(),
-                    }))
-            },
-        ))
         .into_element()
 }
 

@@ -155,6 +155,22 @@ impl Block {
         }
     }
 
+    /// Whether it holds a link, at any depth.
+    pub(crate) fn has_links(&self) -> bool {
+        let within = |blocks: &[Block]| blocks.iter().any(Block::has_links);
+        match self {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => has_links(content),
+            Block::Blockquote { children, .. } => within(children),
+            Block::List { items, .. } => items.iter().any(|item| within(&item.children)),
+            Block::Table(table) => table.all_rows().flatten().any(|c| has_links(&c.content)),
+            Block::Details {
+                summary, children, ..
+            } => has_links(summary) || within(children),
+            Block::Custom(node) => has_links(&node.content) || within(&node.children),
+            Block::CodeBlock(_) | Block::Math { .. } | Block::Rule => false,
+        }
+    }
+
     /// A paragraph of `content`.
     pub fn paragraph(content: Vec<Inline>) -> Self {
         Block::Paragraph {
@@ -397,6 +413,33 @@ impl Inline {
         inline_text(std::slice::from_ref(self), &mut out);
         out
     }
+}
+
+/// Whether a link is among `inlines`, at any depth.
+pub(super) fn has_links(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Link { .. } => true,
+        Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::SearchMatch { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content } => has_links(content),
+        Inline::Custom(node) => {
+            has_links(&node.content) || node.children.iter().any(Block::has_links)
+        }
+        Inline::Text { .. }
+        | Inline::Code { .. }
+        | Inline::Keyboard { .. }
+        | Inline::Image(_)
+        | Inline::Math { .. }
+        | Inline::Break
+        | Inline::FootnoteReference { .. } => false,
+    })
 }
 
 /// Writes the text of `inlines` into `out`.

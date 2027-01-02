@@ -37,6 +37,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// The inputs this batch made with `autoFocus`: they take the focus once
+    /// it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
@@ -70,6 +73,7 @@ impl Mounter {
             carried: Default::default(),
             rtl: false,
             stale_values: Vec::new(),
+            auto_focus: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             has_bars: false,
             bars_across: false,
@@ -96,10 +100,14 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.dirty_sticky.clear();
+        self.auto_focus.clear();
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         crate::transition::end_batch(surface, |p| self.views.get(&p.id()) == Some(p));
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
@@ -119,6 +127,19 @@ impl Mounter {
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
         crate::view::warm_spares();
+    }
+
+    /// Gives the inputs the batch made with `autoFocus` the focus. An input's
+    /// value comes after its configuration: `selectTextOnFocus` selects what
+    /// is there as the focus arrives (#9484).
+    #[cold]
+    #[inline(never)]
+    fn take_auto_focus(&mut self) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(view) = self.get(id) {
+                crate::text_input::auto_focus_now(view);
+            }
+        }
     }
 
     /// GTK may place children from here on, so the next move asks for it again.
@@ -171,7 +192,13 @@ impl Mounter {
                     return;
                 };
                 match child.kind() {
-                    ViewKind::Modal => return crate::navigation::present(surface, child),
+                    ViewKind::Modal => {
+                        let child = child.clone();
+                        // A field behind it had the focus first, and gets it
+                        // back as the modal closes.
+                        self.take_auto_focus();
+                        return crate::navigation::present(surface, &child);
+                    }
                     ViewKind::HeaderItem => {
                         crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
@@ -269,6 +296,7 @@ impl Mounter {
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
+                    let measured = view.is_measured();
                     // A removal animation detaches the view when it ends.
                     // One in a view that animates out leaves with it.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
@@ -284,6 +312,9 @@ impl Mounter {
                     {
                         crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);
+                        if measured {
+                            crate::popup::deleted(&view);
+                        }
                     }
                 }
             }
@@ -335,7 +366,14 @@ impl Mounter {
                     }
                     return;
                 }
-                let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                let old = {
+                    let mut state = if view.moves_inside(frame) {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.frame, *frame)
+                };
                 if self.has_bars
                     && view.scroll_count() > 0
                     && (carried.is_some()
@@ -392,9 +430,17 @@ impl Mounter {
                 let holds_scroll = self.has_bars && view.scroll_count() > 0;
                 let turns_back = holds_scroll && view.state().leaves_target(style);
                 let was_draw_extra = view.uses_draw_extra();
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                let inside = view.restyles_inside(style);
+                let old = {
+                    let mut state = if inside {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.style, style.clone())
+                };
                 crate::input::style_changed(view);
-                crate::transition::style_changed(surface, view, &old);
+                crate::transition::style_changed(surface, view, &old, inside);
                 crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.sync_overflow();
@@ -602,8 +648,10 @@ impl Mounter {
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
-                if let Some(view) = self.get(*id) {
-                    crate::text_input::config(surface, view, config);
+                if let Some(view) = self.get(*id)
+                    && crate::text_input::config(surface, view, config)
+                {
+                    self.auto_focus.push(*id);
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -671,7 +719,12 @@ impl Mounter {
         detach(surface, view);
     }
 
-    fn command(&self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
+    fn command(&mut self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` elsewhere, a selection.
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         let view = self.views.get(&id);
         match command {
             Command::Focus => match view {
@@ -680,7 +733,9 @@ impl Mounter {
                 None => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::scroll::in_place(|| crate::text_input::focus(view));
+                }
                 Some(view) => crate::scroll::in_place(|| crate::key_focus::focus(view)),
                 None => {}
             },
@@ -786,11 +841,13 @@ pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
         ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
         _ => {}
     }
+    // Deleted after the view it was in, which let go of it.
+    if view.parent_ptr().is_null() {
+        return;
+    }
     let parent = view.parent_view();
     let parent_draw_extra = parent.as_ref().is_some_and(NshView::uses_draw_extra);
-    if view.parent().is_some() {
-        view.unparent();
-    }
+    view.unparent();
     if let Some(parent) = parent {
         if parent_draw_extra != parent.uses_draw_extra() {
             parent.sync_overflow();

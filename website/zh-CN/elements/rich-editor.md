@@ -44,9 +44,13 @@ mount(() => (
 
 省略 `schema` 时编辑器使用起步 schema（`starterSchema()`）；省略 `plugins` 时它得到起步套件（`starterKit()`：起步的输入规则和键位绑定、基础键位绑定和历史）。空的 `plugins` 数组创建一个完全没有插件的编辑器。
 
-`onCompositionChange({ composing })` 在此视图开始输入法组合输入时报告 `true`，结束时报告 `false`，取消也会报告结束。组合中的文本更新保持当前状态。回调执行时，会话的 `composing` 值和已提交文本已经更新，应用可以在组合输入期间保留编辑器视图，在结束时释放它。开始或取消组合输入可以保持文档及其修订号不变；`onChange` 报告文档修改。
+`onCompositionChange({ composing })` 在此视图开始输入法组合输入时报告 `true`，结束时报告 `false`，取消也会报告结束。组合中的文本更新保持当前状态。回调执行时，会话的 `composing` 值和已提交文本已经更新，应用可以在组合输入期间保留编辑器视图，在结束时释放它。
 
-输入法正在某个视图中组合输入时，应用修改了组合输入所在的文本（例如聊天输入框的发送按钮调用 `clearContent()` 或 `setContent()`，或 `dispatch` 替换了光标前后的文本），这次组合输入就此结束，与平台文本视图在文本被设置时的行为一致：`onCompositionChange` 报告 `false`，正在组合的文本被丢弃，不会在之后输入到新内容里。输入法已经提交的文本照常在文档中；修改文档其他位置不会打断组合输入。
+读取文档时，正在组合的文本就是文档的一部分，提交前带下划线：`getText()`、`getJSON()` 和 `isEmpty` 读到的就是用户看到的内容。`onChange` 不会在组合输入的每次按键时触发，它在文本提交时触发；空编辑器出现第一段组合文本，或这段文本被删掉、编辑器重新变空时，也会触发，所以发送按钮可以跟随 `isEmpty`。撤销一次会撤掉整段组合输入及其提交的文本。选中一段文字后开始组合输入，提交时才替换它；取消后选中的文字保持原样。输入规则在组合输入结束后读取文本。应用不想处理未完成的文本时（例如保存草稿），可以检查 `editor.composing`。
+
+输入法正在某个视图中组合输入时，应用修改了组合输入所在的文本（例如聊天输入框的发送按钮调用 `setContent("")`，或 `dispatch` 替换了光标前后的文本），这次组合输入就此结束，与平台文本视图在文本被设置时的行为一致：`onCompositionChange` 报告 `false`，之后不会再有内容输入到新内容里。因此发送按钮先读 `getText()` 再调用 `setContent("")`，会发出还在组合的词，下一条消息从空白开始。应用把光标移到别处也会结束组合输入，已输入的文本留在原处；修改文档其他位置不会打断组合输入。
+
+应用在组合输入期间读取状态并据此创建的事务，针对的是包含组合文本的文档，因此派发它会把组合文本写入文档并触发 `onChange`，只设置 meta 的事务（例如协作者的光标）也一样。用户随后取消组合输入时，这段文本会被移除，`onChange` 再触发一次；如果它替换过选中的文本，原来的文本和选区都会恢复。
 
 `onReadonlyInput()` 在用户往不可编辑的编辑器（`editable={false}`、编辑器的 `editable: false` / `setEditable(false)`，或插件的 `editable`）里输入文字时触发，这些文字不会进入文档：硬件键盘输入的字符、软键盘的输入和输入法提交的文字，每次变化触发一次。应用可以用它提示进入编辑，例如阅读视图在用户开始打字时切换到编辑。应用自己插入的文字、删除和粘贴不会报告。键盘替换已输入的词时（自动更正、选候选词）会再触发一次，所以它只表示用户在打字，不能当作字数。
 
@@ -136,7 +140,7 @@ import { InputAccessoryView } from "nsh/mobile";
 <RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
 ```
 
-打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。在 iOS 上，如果键盘对正在输入的单词有更正，用户触碰别处时会先更正，与 `Input` 一样，所以发送按钮或菜单项读到的是更正后的文本。[建议](#链接字数统计与建议)列表打开时，单词保持原样，按下哪一行就选中哪一行。
 
 ### 气泡菜单
 
@@ -223,6 +227,7 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
 
 同一段中的空行也会保留。例如，`**计划&#10;&#10;下一步**` 导出为 Markdown 再导入后仍是一个段落，两行文字都保持粗体，中间保留一个空行。
+为了保留段末的软换行，RichEditor 会把换行符写成 `&#10;`，把回车符写成 `&#13;`。
 
 选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
 
@@ -242,7 +247,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 导出 Markdown 再导入时，标题会保留首尾的空格和制表符。例如，`## &#32;# 计划&#9;` 会保留 `# 计划` 前的空格和末尾的制表符。
 
 多行标题导出为 Markdown 后再导入，各行仍属于同一个标题。RichEditor 可以在一级、二级标题下方分别加上 `===` 和 `---`，保留行间的硬换行。
-如果直接换行会拆开标题或丢失空格，RichEditor 会用 `&#13;` 或 `&#10;` 保留换行。标题末尾的硬换行，以及三至六级标题中的硬换行，导入后会变成文本中的换行符。
+如果直接换行会拆开标题或丢失空格，RichEditor 会用 `&#13;` 或 `&#10;` 保留换行。段落或标题末尾的硬换行，以及三至六级标题中的硬换行，导入后会变成文本中的换行符。
 
 列表项可以用标题、引用、代码块或子列表开头。导出为 Markdown 再导入后，这些内容仍在原来的列表项中。
 
@@ -423,6 +428,8 @@ const editor = createRichEditor({ extensions: [StarterKit, richExtension("mentio
 | `starterKit()` | 起步的输入规则和键位、基础键位和历史 |
 
 插件在列表中的位置就是它的优先级：列表中靠前的键位和输入规则先处理按键或文字。输入规则来自 `markdownRules()`（标题、引用、列表、代码围栏、分隔线、常用标记）、`typographyRules()`（智能引号、省略号、破折号）、`textRule(match, replacement)`、`markRule(match, mark)`、`wrappingRule(match, node)` 和 `textblockRule(match, node)`。规则的 `match` 是以 `$` 结尾的正则表达式，与光标前的文字匹配。
+
+插件和编辑器都没有用到的快捷键会继续传给应用：先是 [`keymap`](../modules/nsh.md#keymap) 的绑定，再是[应用菜单的快捷键](../modules/nsh-desktop.md#菜单项)。回车、退格、删除、方向键、Page Up 和 Page Down 例外，带修饰键时也留在编辑器里：需要 Command+回车时，用 `keymap` 插件绑定 `"Mod-Enter"`。`StarterKit` 中的 `Subscript`（下标）占用 `Mod-,`，要把它留给“设置”菜单项，用 `StarterKit.configure({ subscript: false })` 去掉下标。
 
 ### 应用的插件
 
@@ -609,7 +616,8 @@ editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
 editor.run(replaceAll()); // 全部替换，一次撤销
 ```
 
-- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- `replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。两者都保留原文的格式。例如，把 Read **more** 替换成 `[$&]` 后，**more** 仍是粗体。要插入美元符号，写 `$$`。
 - 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
 - `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
 - 正则表达式（如 `$`）可以在光标处匹配空字符串。继续查找会跳过当前位置的空匹配，替换会在这里插入替换文本。空匹配没有高亮。
@@ -699,8 +707,8 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 
 文档可编辑时：
 
-- 在桌面平台上，每列的右边框和每行的下边框可以调整尺寸：指针显示调整光标和 `tableResizeHandle` 线条，表格随拖动变化，松开时在一步中设置 `colwidth` 或 `height`，撤销可以一次撤回。`resizable: false` 关闭此功能，`lastColumnResizable: false` 保持最后一列的宽度。
-- 选区所在的表格在其上边框每列上方、左边框每行旁边显示抓手（`tableGrip`）。按下抓手选中该列或该行；在桌面平台上拖动抓手会显示放置位置（`tableDropIndicator`），松开时移动到那里。
+- 在桌面平台上，每列的右边框和每行的下边框可以调整尺寸：指针显示调整光标和 `tableResizeHandle` 线条，表格随拖动变化，松开时在一步中设置 `colwidth` 或 `height`，撤销可以一次撤回。焦点和光标保持不变。`resizable: false` 关闭此功能，`lastColumnResizable: false` 保持最后一列的宽度。
+- 选区所在的表格在其上边框每列上方、左边框每行旁边显示抓手（`tableGrip`）。按下抓手选中该列或该行；在桌面平台上拖动抓手会显示放置位置（`tableDropIndicator`），松开时移动到那里。该部件是抓手中的短条；指针位于抓手任意位置时，`group-hover:` 为它设置样式。
 - 按下抓手后没有拖动就松开（触摸屏上为轻点），会在选中该列或该行之后调用 `onTableMenu`，参数为 `{ table, row, column, bounds }`：`table` 是表格之前的位置，行抓手带 `row`，列抓手带 `column`，`bounds` 是抓手在根视图中的边界，应用在这里打开该行或该列的菜单。拖动会移动行或列，不调用它；松开前抓手所在的表格或行列已被删除时也不调用。
 
 ```tsx
@@ -718,7 +726,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```
@@ -732,7 +740,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 - `setCellAttribute(name, value)`、`setCellSelection({ anchorCell, headCell })`、`goToNextCell()`、`goToPreviousCell()` 和 `fixTables()`（修复缺少或重叠单元格的表格）。
 - `moveTableRow({ from, to, select })` 与 `moveTableColumn({ from, to, select })` 移动一行或一列，连同其合并单元格跨越的行或列；`setColumnWidth({ col, width })` 与 `setRowHeight({ row, height })` 设置尺寸（`null` 表示随内容）。这些命令接受 `table`（表格之前的位置），以作用于选区所在表格之外的表格。
 
-表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成其 HTML，读回后保持不变。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
+表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成 HTML。保存并重新打开 Markdown 后，单元格内的代码块会保留换行和空行。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
 
 ## 无障碍
 

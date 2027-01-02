@@ -89,7 +89,7 @@ editor().default_value(text).on_change(move |change: &EditorChange| {
 
 `language` 用名称、别名、扩展名或文件名指定语言，不区分大小写：`"rust"`、`"rs"`、`"typescript"`、`"tsx"`、`"main.go"`、`"Dockerfile"`、`"Makefile"`。它决定高亮、`mod+/` 切换的注释、可匹配并参与缩进的括号、输入时自动闭合的符号对、组成单词的字符，以及默认的缩进：四个空格，Web 语言（JavaScript、TypeScript、JSON、HTML、CSS、YAML 等）两个空格，Go 和 Makefile 用制表符。`tabSize` 和 `hardTabs` 为所有语言设置缩进。其他名称都是纯文本，除非应用注册了它（[应用自己的语言](#your-own-languages)）。
 
-支持的语言：Rust、JavaScript、JSX、TypeScript、TSX、JSON、Python、Go、C、C++、C#、Java、Kotlin、Swift、Objective-C、Objective-C++、Ruby、PHP、Lua、Shell、Fish、PowerShell、SQL、HTML、XML、Vue、Svelte、CSS、SCSS、Sass、Less、Markdown、LaTeX、BibTeX、YAML、TOML、INI、Dockerfile、Makefile、CMake、Dart、Scala、Elixir、Erlang、Haskell、OCaml、F#、Clojure、Zig、Perl、R、Julia、Nix、Terraform、Protocol Buffers、GraphQL 和 Diff。
+支持的语言：Rust、JavaScript、JSX、TypeScript、TSX、JSON、Python、Go、C、C++、C#、Java、Kotlin、Swift、Objective-C、Objective-C++、Ruby、PHP、Lua、Shell、Fish、PowerShell、SQL、HTML、XML、Vue、Svelte、CSS、SCSS、Sass、Less、Markdown、LaTeX、BibTeX、YAML、TOML、INI、Properties、Dockerfile、Makefile、CMake、Dart、Scala、Elixir、Erlang、Haskell、OCaml、F#、Clojure、Zig、Perl、R、Julia、Nix、Terraform、Protocol Buffers、GraphQL 和 Diff。
 
 ```tsx
 <Editor value={source()} onChange={({ value }) => source.set(value)} language={file().name} tabSize={2} softWrap class="flex-1" />
@@ -141,6 +141,36 @@ fn native(registry: &mut Registry) {
 - **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。`onPaste` 在插入文本之前报告每次粘贴的内容（`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 相同）。设置 `pasteBehavior="report"` 可阻止默认插入，由应用处理粘贴内容并通过 `insert(...)` 自行插入。在原生平台上，送达 `onPaste` 的本地 `file:` URL 会按精确路径获得只读的 `fs/promises` 访问权限。
 
 `readOnly` 保持文本不变，同时仍可选择、搜索和复制。
+
+<a id="input-methods"></a>
+
+### 输入法
+
+输入法开始组合输入（选字前的拼音、变换前的假名）时，`onCompositionChange({ composing })` 报告 `true`；结束时报告 `false`，在所提交文本的 `onChange` 之后触发。取消组合也会报告结束，但没有 `onChange`。正在组合的文本在提交之前不在 `value` 中。应用可以把会改写文本的操作推迟到组合结束：
+
+```tsx
+let composing = false;
+let pending: string | undefined;
+
+<Editor
+  value={text()}
+  onChange={(e) => text.set(e.value)}
+  onCompositionChange={(e) => {
+    composing = e.composing;
+    if (!composing && pending !== undefined) {
+      text.set(pending);
+      pending = undefined;
+    }
+  }}
+/>;
+
+function fileChanged(contents: string) {
+  if (composing) pending = contents;
+  else text.set(contents);
+}
+```
+
+组合输入期间设置另一段文本（`value` 或 `setValue`）时，如果改动涉及正在组合的那一行，这次组合就此结束：正在组合的文本被丢弃，`onCompositionChange` 报告 `false`。改动只在更靠上或更靠下的行时，不会打断组合输入。
 
 <a id="keys"></a>
 
@@ -556,7 +586,7 @@ const breakpoints = signal<number[]>([]);
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
 - 接受时，用该项的 `insertText`（默认用标签）替换 `range`（默认为查询范围）。编辑器也会替换其他光标前相同的文本，然后报告 `onCompletionAccept({ item })`。
 - 要在补全时一并导入符号，可在补全项的 `additionalTextEdits` 中传入一组与 `edit` 相同的 `{ range, text }`。坐标以发出请求时的文档为准。即使有多个光标，额外编辑也只执行一次。撤销一次即可恢复原文和选区。所有范围都须有效、互不重叠且起点不同。否则编辑器会关闭列表，保留原文，也不会触发 `onCompletionAccept`。继续输入时，列表会就地过滤。编辑器会随输入调整额外编辑的位置。如果输入改动了额外编辑要替换的内容，编辑器会取消整个补全操作。
-- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本，停在该占位符时打开候选列表），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。当选择占位符有多个选项时，可用上下方向键（或 Control+P / Control+N）、Page Up 和 Page Down 移动，按 Enter 或点击（触摸屏上轻点）在一次撤销步骤内替换该占位符及所有同编号占位符并跳到下一位置，不会再次触发 `onCompletionAccept` 或 `additionalTextEdits`；按 Tab 会在你主动高亮选项后应用它并跳到下一位置，否则只跳到下一位置而不覆盖当前文本（例如当前文本不在选项中时不会高亮任何项）。按 Shift+Tab 回到上一位置时会重新打开它的候选列表。第一次按 Escape（或点击列表外）只关闭候选列表并保留代码片段跳转，第二次按 Escape 才结束跳转。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
+- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是不带文本的占位符（同编号的占位符有文本时使用该文本），`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本，停在该占位符时打开候选列表），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。当选择占位符有多个选项时，可用上下方向键（或 Control+P / Control+N）、Page Up 和 Page Down 移动，按 Enter 或点击（触摸屏上轻点）在一次撤销步骤内替换该占位符及所有同编号占位符并跳到下一位置，不会再次触发 `onCompletionAccept` 或 `additionalTextEdits`；按 Tab 会在你主动高亮选项后应用它并跳到下一位置，否则只跳到下一位置而不覆盖当前文本（例如当前文本不在选项中时不会高亮任何项）。按 Shift+Tab 回到上一位置时会重新打开它的候选列表。第一次按 Escape（或点击列表外）只关闭候选列表并保留代码片段跳转，第二次按 Escape 才结束跳转。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
 如果补全列表没有打开，停顿一段时间（`inlineCompletionDelay`，默认 300 毫秒）后，编辑器会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 在光标处用淡色显示 `text`。建议显示时，按 Ctrl+Right（macOS 上按 Cmd+Right）插入下一个词，按 Tab 插入整条建议，按 Escape 忽略。编辑文本或移动光标也会清除建议。
@@ -776,7 +806,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`、`sortLinesDescending` | 对所选的行排序（只有一个光标时为所有行）。 |
 | `transformToUppercase`、`transformToLowercase`、`transformToTitleCase` | 改变选区的大小写（光标：它所在的单词）。 |
 | `trimTrailingWhitespace` | 删除每行末尾的空白。 |
-| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines`、`transposeCharacters` | 重新排列。 |
+| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines` | 重新排列行。 |
+| `transposeCharacters` | 交换每个光标两侧的字符。光标在行尾时，交换最后两个字符。编辑器从左到右处理，每个字符最多交换一次。 |
 | `undo`、`redo` | 撤销和重做。 |
 | `fold`、`unfold`、`foldAll`、`unfoldAll` | 在光标所在行折叠，或折叠全部。 |
 | `foldRecursive`、`unfoldRecursive` | 折叠光标所在的折叠及其中的每个折叠，或把它们展开。 |
@@ -909,6 +940,7 @@ let editor!: EditorRef;
 | `onChange` | `.on_change(\|change: &EditorChange\| ..)` | 文本改变了：`{ value, edits }`，完整的新文本，以及产生它的[各处编辑](#the-text)。 |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | 选区改变了：`{ selections }`，所有选区，主选区在最后。 |
 | `onFocus`、`onBlur` | `.on_focus(\|\| ..)`、`.on_blur(\|\| ..)` | 编辑器获得或失去焦点。 |
+| `onCompositionChange` | `.on_composition_change(\|composing: &bool\| ..)` | 输入法开始或结束组合输入：`{ composing }`（[输入法](#input-methods)）。 |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | 搜索的匹配项改变了：`{ result }`，即 `{ count, current, error }`。 |
 | `onLineNumberPress` | `.on_line_number_press(\|line: &u32\| ..)` | 行号被点击：`{ line }`，行号，从 0 开始。 |
 | `onContextMenu` | `.on_context_menu(\|event: &EditorContextMenuEvent\| ..)` | 在文本上按下了辅助按键，或触摸选中了文本：`{ position, x, y, selection? }`。 |

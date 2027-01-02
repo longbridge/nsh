@@ -169,7 +169,7 @@ input()
     })
 ```
 
-A composition ends when the user commits it or leaves the input, not when they press a button: a chat composer that empties itself on Send would keep what is still being composed (an English word typed with a Chinese keyboard, say) and send it again with the next message. The input ref's `commitComposition()` (Rust `commit_composition()`) ends it as the user's commit would and applies the value set meanwhile at once. On iOS, Android, macOS and the web what was composed is part of the value the app read; on Windows and Linux a value the app set during the composition replaces it, and without one the input method commits it or drops it as when the input loses the focus.
+A composition ends when the user commits it or leaves the input, not when they press a button: a chat composer that empties itself on Send would keep what is still being composed (an English word typed with a Chinese keyboard, say) and send it again with the next message. The input ref's `commitComposition()` (Rust `commit_composition()`) ends it as the user's commit would and applies the value set meanwhile at once. On iOS, Android, macOS and the web what was composed is part of the value the app read; on Windows and Linux a value the app set during the composition replaces it, and without one the input method commits it or drops it; on Linux, what one that goes on composing (Fcitx 5 over Wayland) had composed is typed.
 
 ```tsx tabs
 const draft = signal("");
@@ -220,7 +220,7 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement; on iOS also the spaces the system adds or removes around a cut or a paste. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
 | `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS the system decides, and it underlines nothing while `autoCorrect` is off. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
@@ -429,7 +429,9 @@ On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that 
 
 On macOS and Windows, `focus()` on a [`WebView`](./web-view-and-video.md)'s ref gives its page the keyboard, and the user types on where the page's caret was (after an app's dialog over the page closes); `blur()` takes it back.
 
-`dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
+On macOS, Windows and Linux a click moves the focus as the system's own windows do. A click on blank space, a text (one to select too) or a disabled control leaves the input editing. So does a click on a button on macOS, where controls take no focus from the mouse; on Windows and Linux the button takes the focus. A click on another input or on a `focusable` view moves the focus there, and a click beside the popover an input is in ends its editing. In a browser a click outside the input ends its editing, as on a web page.
+
+Do not rely on `onBlur` alone to save what was typed: keep the value from `onChange`. Where a click should end the editing, such as a list whose rows have keyboard shortcuts of their own, end it in the row's press. `dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
 
 ```tsx tabs
 import { View, Keyboard } from "nsh";

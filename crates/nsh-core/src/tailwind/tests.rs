@@ -1063,6 +1063,25 @@ fn cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
+        ("auto", Cursor::Auto),
+        ("default", Cursor::Default),
+        ("none", Cursor::None),
+        ("context-menu", Cursor::ContextMenu),
+        ("pointer", Cursor::Pointer),
+        ("wait", Cursor::Wait),
+        ("progress", Cursor::Progress),
+        ("help", Cursor::Help),
+        ("cell", Cursor::Cell),
+        ("crosshair", Cursor::Crosshair),
+        ("alias", Cursor::Alias),
+        ("copy", Cursor::Copy),
+        ("no-drop", Cursor::NoDrop),
+        ("not-allowed", Cursor::NotAllowed),
+        ("grab", Cursor::Grab),
+        ("grabbing", Cursor::Grabbing),
+        ("all-scroll", Cursor::AllScroll),
+        ("zoom-in", Cursor::ZoomIn),
+        ("zoom-out", Cursor::ZoomOut),
         ("nwse-resize", Cursor::NwseResize),
         ("nw-resize", Cursor::NwResize),
         ("se-resize", Cursor::SeResize),
@@ -1094,6 +1113,7 @@ fn cursors_keep_their_shapes() {
             expected,
             "arbitrary {name}"
         );
+        assert_eq!(expected.name(), name);
         assert_eq!(Cursor::parse(expected.name()), Some(expected));
     }
 }
@@ -1570,6 +1590,30 @@ fn variants() {
     );
     assert_eq!(s.layout.size.width, taffy::Dimension::length(390.0));
     assert_eq!(s.layout.size.height, taffy::Dimension::length(844.0));
+}
+
+/// A length of the window's (`w-screen`, `h-dvh`) takes its place among the
+/// other sizes: a later class or a variant's replaces it.
+#[test]
+fn a_later_size_replaces_one_of_the_window() {
+    use taffy::{Dimension, LengthPercentageAuto};
+    let layout = |classes, window| {
+        let env = ClassEnvironment::default();
+        styled_with(classes, env, window, 0).0.layout
+    };
+    let (phone, tablet) = ((390.0, 844.0), (800.0, 1000.0));
+    let height = |classes, window| layout(classes, window).size.height;
+    assert_eq!(height("h-screen md:h-64", phone), Dimension::length(844.0));
+    assert_eq!(height("h-screen md:h-64", tablet), Dimension::length(256.0));
+    assert_eq!(height("h-dvh md:h-auto", tablet), Dimension::auto());
+    assert_eq!(
+        layout("min-h-screen sm:min-h-0", tablet).min_size.height,
+        LengthPercentageAuto::length(0.0)
+    );
+    let width = |classes, window| layout(classes, window).size.width;
+    assert_eq!(width("w-screen w-10", phone), Dimension::length(40.0));
+    assert_eq!(width("w-10 w-screen", phone), Dimension::length(390.0));
+    assert_eq!(width("!w-screen w-10", phone), Dimension::length(390.0));
 }
 
 #[test]

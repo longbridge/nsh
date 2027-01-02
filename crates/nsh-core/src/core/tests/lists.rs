@@ -637,6 +637,68 @@ fn a_list_measures_where_its_viewport_starts_among_its_rows() {
     assert_eq!(scroll_position(&mut c, 2), at);
 }
 
+/// A list made anew goes back into a row much taller than its estimate,
+/// however far: the estimate puts that row above every row the list
+/// renders, and it is rendered and measured all the same (nsh#9379).
+#[test]
+fn a_list_made_anew_scrolls_back_far_into_a_tall_row() {
+    let row_height = |index: u32| if index % 2 == 1 { 875.0 } else { 40.0 };
+    for (columns, inverted) in [(1, false), (2, false), (1, true)] {
+        for (index, offset) in [(13, 746.5), (501, 860.0), (13, 0.0), (0, 0.0)] {
+            // Asked as the list opens, and once it has laid out rows.
+            for (animated, opened) in [(false, false), (false, true), (true, true)] {
+                let case = format!("{columns} columns, {inverted}, {index}, {animated}, {opened}");
+                let mut c = core();
+                thousand_rows(&mut c);
+                c.apply(Op::SetProp {
+                    id: 2,
+                    prop: Prop::Columns(columns),
+                })
+                .unwrap();
+                c.apply(Op::SetProp {
+                    id: 2,
+                    prop: Prop::Inverted(inverted),
+                })
+                .unwrap();
+                let (mut next_id, mut cells) = (100, Vec::new());
+                let mut platform = ScrollingPlatform::default();
+                if opened {
+                    platform.settle(&mut c, &mut next_id, &mut cells, &row_height);
+                }
+                c.apply(Op::Command {
+                    id: 2,
+                    command: Command::ScrollToIndex {
+                        index,
+                        animated,
+                        view_position: crate::geometry::Percentage(0.0),
+                        view_offset: px(-offset),
+                    },
+                })
+                .unwrap();
+                platform.settle(&mut c, &mut next_id, &mut cells, &row_height);
+                let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+                let target = list.target_offset(super::super::list::PinTarget::Index {
+                    index,
+                    view_position: 0.0,
+                    view_offset: -offset,
+                });
+                assert_eq!(platform.y, target, "{case}");
+                if !inverted {
+                    let (shown, at) = row_laid_out_at(&c, platform.y);
+                    assert_eq!((shown / columns, at), (index / columns, offset), "{case}");
+                }
+                let size = list.row_extent(index);
+                let tall = if columns == 2 {
+                    875.0
+                } else {
+                    row_height(index)
+                };
+                assert_eq!(size, tall, "{case}: the row was not measured");
+            }
+        }
+    }
+}
+
 #[test]
 fn list_keeps_visible_content_anchored() {
     let mut c = core();
@@ -3960,6 +4022,71 @@ fn culled_rows_keep_their_frames_while_a_row_after_them_grows() {
     );
 }
 
+/// A made view, `7` with `8` in it, put in `4`, which scroll view `2` culled
+/// 3,000 points down, and then scrolled to.
+#[test]
+fn a_made_view_put_in_a_culled_one_shows_once_it_is_scrolled_to() {
+    let settle = |c: &mut Core<FakeEngine>| {
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                return;
+            }
+        }
+        panic!("views still wait");
+    };
+    let made = |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].created;
+    let top = |c: &Core<FakeEngine>, id| c.measure(id).unwrap().frame.origin.y;
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(200.0))]),
+        insert(ROOT_ID, 2),
+    ];
+    ops.extend(child_view(3, 2, 3000.0, &[]));
+    ops.extend([
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        insert(2, 4),
+    ]);
+    ops.extend(child_view(5, 4, 50.0, &[]));
+    // Where `7` is at first: far below where it is put.
+    ops.extend(child_view(6, ROOT_ID, 5000.0, &[]));
+    ops.extend(child_view(7, ROOT_ID, 40.0, &[]));
+    ops.extend(child_view(8, 7, 20.0, &[]));
+    apply(&mut c, ops);
+    settle(&mut c);
+    assert!(made(&c, 7) && made(&c, 8) && !made(&c, 4));
+
+    apply(&mut c, vec![insert(4, 7)]);
+    settle(&mut c);
+    assert!(!made(&c, 4));
+    assert_eq!(top(&c, 7), Points(50.0));
+
+    // A row before it grows while its parent is still culled.
+    apply(
+        &mut c,
+        vec![style_op(5, &[("height", StyleValue::Number(70.0))])],
+    );
+    settle(&mut c);
+    assert_eq!(top(&c, 7), Points(70.0));
+
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2900.0)), 0);
+    settle(&mut c);
+    assert!(made(&c, 4) && made(&c, 5) && made(&c, 7) && made(&c, 8));
+    assert_eq!(top(&c, 7), Points(70.0));
+}
+
 /// `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
 ///
 /// A row of a long column in a scroll view grows a point a frame, as a
@@ -5396,6 +5523,226 @@ fn virtual_list_key_at_tracks_large_list_without_hashing_all_rows() {
         "reversed top row must show: {:?}",
         texts.values().take(10).collect::<Vec<_>>()
     );
+}
+
+type RowsChange = fn(&mut Vec<u32>);
+
+/// Where a list of `rows` (40 points each) rests after `change` when it was
+/// scrolled to `from`: its rows known by
+/// [`List::key_at`] (`indexed`) or by [`List::keys`].
+fn place_after(indexed: bool, rows: &[u32], from: f32, change: RowsChange) -> f32 {
+    use std::cell::{Cell, RefCell};
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static ROWS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static CHANGE: Cell<RowsChange> = const { Cell::new(|_| ()) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RowsProps {
+        indexed: bool,
+    }
+    struct Rows;
+    impl Component for Rows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(RowsProps { indexed }: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let change = CHANGE.get();
+            let rows = signal(ROWS.with(|r| r.borrow().clone()));
+            let list = list(
+                move || rows.with(Vec::len),
+                move |at| text(move || rows.with(|r| r[at.index()].to_string())).h(px(40.0)),
+            )
+            .estimated_item_size(px(40.0))
+            .flex_1();
+            view()
+                .flex_1()
+                .on_press(move || rows.update(change))
+                .child(if indexed {
+                    list.key_at(move |i| rows.with(|r| r[i]))
+                } else {
+                    list.keys(move || rows.get())
+                })
+        }
+    }
+
+    ROWS.with(|r| *r.borrow_mut() = rows.to_vec());
+    CHANGE.set(change);
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Rows>(move || RowsProps {
+        indexed,
+    }));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, .. }
+                if c.key(*id)
+                    .is_ok_and(|key| c.nodes[key as usize].list.is_some()) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut y = 0.0;
+    let mut settle = |c: &mut Core<FakeEngine>, to: Option<f32>| {
+        if let Some(to) = to {
+            y = to;
+            c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+        }
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == list
+                {
+                    y += dy.0;
+                    c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+                }
+            }
+        }
+        y
+    };
+    settle(&mut c, None);
+    settle(&mut c, Some(from));
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    settle(&mut c, None)
+}
+
+/// An order with nothing of `rows`' own left in it.
+fn mixed(rows: &mut [u32]) {
+    rows.sort_by_key(|&k| (u64::from(k) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+}
+
+#[test]
+fn a_long_list_known_by_key_at_stays_when_its_order_changes() {
+    let plain: Vec<u32> = (0..5_000).collect();
+    let mut sorted = plain.clone();
+    mixed(&mut sorted);
+    let mut wrong = Vec::new();
+    // (A few of the rows in view land near where they were: they moved too.)
+    for at in (400..4_600).step_by(700) {
+        let from = at as f32 * 40.0;
+        for (name, rows, change) in [
+            ("sort", &plain, (|r| mixed(r)) as RowsChange),
+            ("restore", &sorted, |r| r.sort_unstable()),
+            ("restore, a row more", &sorted, |r| {
+                r.sort_unstable();
+                r.push(5_000);
+            }),
+            ("reverse", &plain, |r| r.reverse()),
+        ] {
+            let by_index = place_after(true, rows, from, change);
+            let by_keys = place_after(false, rows, from, change);
+            if by_index != from || by_keys != from {
+                wrong.push((name, from, by_index, by_keys));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_long_list_known_by_key_at_follows_its_rows_as_one_known_by_keys() {
+    let plain: Vec<u32> = (0..10_000).collect();
+    let from = 1_000.0 * 40.0;
+    let mut wrong = Vec::new();
+    for (name, change, row) in [
+        (
+            "append",
+            (|r| r.extend(10_000..10_300)) as RowsChange,
+            1_000,
+        ),
+        ("prepend", |r| drop(r.splice(0..0, 20_000..20_300)), 1_000),
+        ("insert above", |r| r.insert(500, 20_000), 1_000),
+        ("insert in view", |r| r.insert(1_003, 20_000), 1_000),
+        ("remove above", |r| drop(r.drain(400..700)), 1_000),
+        (
+            "remove in view",
+            |r| {
+                r.remove(1_003);
+            },
+            1_000,
+        ),
+        (
+            "a page above, as many gone at the end",
+            |r| {
+                r.splice(0..0, 20_000..20_100);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "a row above, one gone at the end",
+            |r| {
+                r.insert(0, 20_000);
+                r.pop();
+            },
+            1_000,
+        ),
+        // Rows whose neighbors both went.
+        (
+            "one row in view left",
+            |r| r.retain(|&k| !(900..1_100).contains(&k) || k == 1_004),
+            1_004,
+        ),
+        ("a filter", |r| r.retain(|&k| k < 900 || k % 3 == 0), 1_002),
+        (
+            "a filter for another",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k >= 990 && **k % 3 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_002,
+        ),
+        (
+            "every other row replaced, a page above, as many gone at the end",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k % 2 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "all but one replaced, rows above",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k != 1_004) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_004,
+        ),
+    ] {
+        // The row that was at `row - 1_000` in the viewport is there still.
+        let mut rows = plain.clone();
+        change(&mut rows);
+        let now = rows.iter().position(|&k| k == row).unwrap() as f32;
+        let right = (now - (row - 1_000) as f32) * 40.0;
+        let by_index = place_after(true, &plain, from, change);
+        let by_keys = place_after(false, &plain, from, change);
+        if by_index != right || by_keys != right {
+            wrong.push((name, right, by_index, by_keys));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
@@ -7028,10 +7375,25 @@ fn bind_rounds(
     views: u32,
     height: impl Fn(u32) -> f32,
 ) -> Vec<Vec<u32>> {
+    let rounds = bind_typed_rounds(l, target, views, height, |_| 0);
+    (rounds.iter())
+        .map(|round| round.iter().map(|b| b.1).collect())
+        .collect()
+}
+
+/// [`bind_rounds`] with the type of each item. The `(slot, item)` pairs of
+/// each round.
+fn bind_typed_rounds(
+    l: &mut ListState,
+    target: Option<PinTarget>,
+    views: u32,
+    height: impl Fn(u32) -> f32,
+    mut item_type: impl FnMut(u32) -> u32,
+) -> Vec<Vec<(u32, u32)>> {
     let mut rounds = Vec::new();
     loop {
         let mut binds = Vec::new();
-        l.update_window(&mut binds);
+        l.update_window_for_turn(&mut binds, 0, &mut item_type);
         if binds.is_empty() || rounds.len() == 8 {
             return rounds;
         }
@@ -7050,7 +7412,7 @@ fn bind_rounds(
         if let Some(pin) = target {
             l.jump(l.target_offset(pin));
         }
-        rounds.push(binds.iter().map(|b| b.1).collect());
+        rounds.push(binds);
     }
 }
 
@@ -7087,6 +7449,111 @@ fn a_jump_over_tall_rows_binds_what_fits() {
             if let Some(PinTarget::Index { index, .. }) = target {
                 assert!(rounds[0].contains(&index), "{case}");
             }
+        }
+    }
+}
+
+/// A round that binds a part of the window asks the types of the rows it
+/// takes, not of those it holds back, and the rounds after it still give
+/// every row a cell of its own type.
+#[test]
+fn a_round_that_holds_rows_back_asks_only_the_types_it_binds() {
+    let kind = |i: u32| i % 3 + 1;
+    for paced in [false, true] {
+        let mut l = tall_list(1000, paced);
+        l.set_typed(true);
+        let mut mounted = rustc_hash::FxHashMap::default();
+        for (slot, index) in bind_typed_rounds(&mut l, None, 20, |_| 600.0, kind).concat() {
+            mounted.insert(slot, kind(index));
+        }
+        l.reported(30_000.0, 0);
+
+        let mut asked = Vec::new();
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| {
+            asked.push(i);
+            kind(i)
+        });
+        let case = format!("paced {paced}: asked {asked:?}");
+        assert!(!binds.is_empty(), "{case}");
+        // At the estimate the viewport alone would take 16.
+        assert!(asked.len() <= 10, "{case}");
+        assert!(
+            (asked.iter()).all(|i| l.slots.iter().any(|s| s.index == Some(*i))),
+            "{case}"
+        );
+
+        // This round's rows render, then the held ones bind.
+        let mut rounds = vec![binds.clone()];
+        for &(slot, index) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+            l.rendered(100 + slot, index);
+            l.cell_laid_out(slot, 20);
+            l.measured(index, 600.0);
+        }
+        rounds.extend(bind_typed_rounds(&mut l, None, 20, |_| 600.0, kind));
+        assert!(l.viewport_measured(), "{case}");
+        for (slot, index) in rounds.concat() {
+            assert_eq!(
+                l.slots[slot as usize].item_type,
+                Some(kind(index)),
+                "{case}"
+            );
+            if let Some(before) = mounted.insert(slot, kind(index)) {
+                assert_eq!(before, kind(index), "slot {slot} changed its type, {case}");
+            }
+        }
+    }
+}
+
+/// A jump into rows of a type no cell has yet fills the viewport. It makes
+/// cells for them while the spare ones are few, and takes the oldest of the
+/// other type once those are past the limit (16): either way enough are left
+/// for the way back, which makes none.
+#[test]
+fn a_jump_into_a_type_without_spare_cells_keeps_the_others() {
+    let kind = |i: u32| if i < 100 { 1 } else { 2 };
+    let of_type =
+        |l: &ListState, ty: u32| (l.slots.iter()).filter(|s| s.item_type == Some(ty)).count();
+    for paced in [false, true] {
+        // Estimated right, the first window is a few rows; at 50 pt it is
+        // the 48 of a list that opens over tall rows, all spare after.
+        for (estimated, few) in [(600.0, true), (50.0, false)] {
+            let mut l = tall_list(1000, paced);
+            l.set_estimated(estimated);
+            l.set_typed(true);
+            let opened = bind_typed_rounds(&mut l, None, 20, |_| 600.0, kind).concat();
+            assert!(l.viewport_measured());
+            let ones = of_type(&l, 1);
+
+            let to = PinTarget::Index {
+                index: 700,
+                view_position: 0.0,
+                view_offset: 0.0,
+            };
+            l.jump(l.target_offset(to));
+            let there = bind_typed_rounds(&mut l, None, 20, |_| 600.0, kind).concat();
+            let case = format!("paced {paced}, estimated {estimated}: {opened:?}, {there:?}");
+            assert!(!there.is_empty(), "{case}");
+            assert!(l.viewport_measured(), "{case}");
+            assert!(
+                (there.iter()).all(|b| l.slots[b.0 as usize].item_type == Some(2)),
+                "{case}"
+            );
+            assert!(of_type(&l, 1) >= ones.min(16), "{case}");
+            if few {
+                assert_eq!(of_type(&l, 1), ones, "{case}");
+            }
+
+            let before = l.slots.iter().map(|s| s.item_type).collect::<Vec<_>>();
+            l.jump(0.0);
+            let back = bind_typed_rounds(&mut l, None, 20, |_| 600.0, kind).concat();
+            assert!(l.viewport_measured(), "{case}, back {back:?}");
+            assert_eq!(l.slots.len(), before.len(), "{case}, back {back:?}");
+            assert!(
+                back.iter().all(|b| before[b.0 as usize] == Some(1)),
+                "{case}, back {back:?}"
+            );
         }
     }
 }
@@ -7285,7 +7752,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     l.reported(6800.0, 0);
     l.scroll_ended();
     binds.clear();
-    l.update_window_for_turn(&mut binds, 10);
+    l.update_window_for_turn(&mut binds, 10, &mut |_| 0);
     assert_eq!(
         l.sight_span(800.0),
         (6800.0, 7600.0),
@@ -7299,7 +7766,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     l.reported(7200.0, 0);
     for round in 1..=8 {
         binds.clear();
-        l.update_window_for_turn(&mut binds, 11);
+        l.update_window_for_turn(&mut binds, 11, &mut |_| 0);
         assert_eq!(
             l.sight_span(800.0),
             (7200.0, 7200.0 + 800.0 + 400.0),
@@ -7307,7 +7774,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
         );
     }
     binds.clear();
-    l.update_window_for_turn(&mut binds, 12);
+    l.update_window_for_turn(&mut binds, 12, &mut |_| 0);
     assert_eq!(
         l.sight_span(800.0),
         (7200.0, 7200.0 + 800.0 + 200.0),
@@ -7603,5 +8070,366 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
     assert_eq!(
         after_idle, after_scroll,
         "idle standalone commit must not re-arm sight_until"
+    );
+}
+
+#[test]
+fn virtual_list_item_type_reuses_same_type_cells_without_cross_type_teardown() {
+    use crate::prelude::*;
+
+    fn make_view(typed: bool) -> impl IntoElement {
+        let l = list(200usize, move |at| {
+            view()
+                .h(px(40.0))
+                .child(when(
+                    move || at.index() % 3 == 0,
+                    move || view().child(text(move || format!("user {}", at.index()))),
+                ))
+                .child(when(
+                    move || at.index() % 3 == 1,
+                    move || {
+                        view()
+                            .child(text(move || format!("act {}", at.index())))
+                            .child(text("detail"))
+                    },
+                ))
+                .child(when(
+                    move || at.index() % 3 == 2,
+                    move || {
+                        view()
+                            .child(text(move || format!("asst {}", at.index())))
+                            .child(text("body"))
+                            .child(text("footer"))
+                    },
+                ))
+        })
+        .estimated_item_size(px(40.0))
+        .flex_1();
+        // Read from a signal, as an app's rows are.
+        let l = if typed {
+            let kinds = signal((0..200usize).map(|i| i % 3).collect::<Vec<_>>());
+            l.item_type(move |i| kinds.with(|k| k[i]))
+        } else {
+            l
+        };
+        view().flex_1().child(l)
+    }
+
+    struct UntypedList;
+    impl Component for UntypedList {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            make_view(false)
+        }
+    }
+
+    struct TypedList;
+    impl Component for TypedList {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            make_view(true)
+        }
+    }
+
+    let run = |root: crate::element::Root| -> usize {
+        let mut c = core();
+        c.set_viewport(size_pt(400.0, 400.0));
+        c.set_content_culling(true);
+        c.mount_root(&root);
+        let first = c.commit().unwrap();
+        let list_id = first
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ScrollContent { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("list node created");
+        while c.commit().is_some() {}
+
+        let mut steady_deletes = 0usize;
+        for step in 1..=60u32 {
+            c.set_scroll_offset(list_id, point(px(0.0), px((step * 40) as f32)), u32::MAX);
+            while let Some(batch) = c.commit() {
+                if step > 10 {
+                    steady_deletes += batch
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item, MountItem::Delete { .. }))
+                        .count();
+                }
+            }
+        }
+        steady_deletes
+    };
+
+    let untyped_deletes = run(crate::element::Root::new::<UntypedList>(|| ()));
+    let typed_deletes = run(crate::element::Root::new::<TypedList>(|| ()));
+    assert!(
+        untyped_deletes > 100,
+        "expected untyped heterogeneous Rust list to tear down views on scroll, got {untyped_deletes} deletes"
+    );
+    assert_eq!(
+        typed_deletes, 0,
+        "expected typed heterogeneous Rust list to reuse same-type cells with 0 steady-state deletes (untyped had {untyped_deletes})"
+    );
+}
+
+#[test]
+fn virtual_list_item_type_queries_only_incoming_rows() {
+    use std::cell::Cell;
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static MAX_INDEX: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct LongTypedList;
+    impl Component for LongTypedList {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            view().flex_1().child(
+                list(100_000usize, move |at| {
+                    view()
+                        .h(px(40.0))
+                        .child(text(move || format!("row {}", at.index())))
+                })
+                .item_type(|i| {
+                    CALLS.with(|c| c.set(c.get() + 1));
+                    MAX_INDEX.with(|m| m.set(m.get().max(i)));
+                    i % 3
+                })
+                .estimated_item_size(px(40.0))
+                .flex_1(),
+            )
+        }
+    }
+
+    CALLS.with(|c| c.set(0));
+    MAX_INDEX.with(|m| m.set(0));
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 400.0));
+    c.mount_root(&crate::element::Root::new::<LongTypedList>(|| ()));
+    let first = c.commit().unwrap();
+    let list_id = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ScrollContent { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("list node created");
+    while c.commit().is_some() {}
+
+    let after_mount = CALLS.with(Cell::get);
+    let max_after_mount = MAX_INDEX.with(Cell::get);
+    assert!(
+        after_mount > 0 && after_mount < 200,
+        "initial mount queried item_type {after_mount} times on a 100k-row list"
+    );
+    assert!(
+        max_after_mount < 200,
+        "initial mount queried out-of-window index {max_after_mount}"
+    );
+
+    c.set_scroll_offset(list_id, point(px(0.0), px(2_000.0)), u32::MAX);
+    while c.commit().is_some() {}
+    let after_scroll = CALLS.with(Cell::get);
+    let max_after_scroll = MAX_INDEX.with(Cell::get);
+    assert!(
+        after_scroll > after_mount && after_scroll < 400,
+        "scroll queried item_type {after_scroll} total times (after_mount={after_mount})"
+    );
+    assert!(
+        max_after_scroll < 400,
+        "scroll queried out-of-window index {max_after_scroll}"
+    );
+}
+
+/// A new callback classifies what a cell shows and the row it waits to show
+/// apart: a cell taken over by a row of another type keeps both.
+#[test]
+fn retyping_tells_the_shown_row_from_the_waiting_one() {
+    let mut l = tall_list(1000, true);
+    l.set_estimated(100.0);
+    l.set_typed(true);
+    bind_typed_rounds(&mut l, None, 1, |_| 100.0, |_| 1);
+    let mut rest = Vec::new();
+    while l.take_paced(1, &mut rest) > 0 {}
+    for &(slot, index) in &rest {
+        l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+        l.rendered(100 + slot, index);
+    }
+    // Far enough that the rows on screen take cells over, and those ahead
+    // of them wait; a shorter viewport leaves some cells free.
+    l.viewport = 400.0;
+    l.reported(5_000.0, 0);
+    l.update_window_for_turn(&mut Vec::new(), 0, &mut |_| 1);
+    let waits = |l: &ListState| {
+        (l.slots.iter())
+            .filter(|s| s.index.is_some() && s.requested != s.index)
+            .count()
+    };
+    assert!(waits(&l) > 0, "{:?}", l.slots);
+    assert!(l.slots.iter().any(|s| s.index.is_none()), "{:?}", l.slots);
+
+    let kind = |i: u32| i + 10;
+    l.retype(kind);
+    for s in &l.slots {
+        assert_eq!(s.item_type, s.requested.map(kind), "{s:?}");
+        assert_eq!(s.pending_type, s.index.map(kind), "{s:?}");
+    }
+    while l.take_paced(1, &mut Vec::new()) > 0 {}
+    assert_eq!(waits(&l), 0);
+    for s in l.slots.iter().filter(|s| s.index.is_some()) {
+        assert_eq!(s.item_type, s.index.map(kind), "{s:?}");
+    }
+}
+
+#[test]
+fn virtual_list_item_type_can_appear_change_and_go_away_between_renders() {
+    use std::cell::Cell;
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static V1_CALLS: Cell<usize> = const { Cell::new(0) };
+        static V2_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct SwitchingTypedList;
+    impl Component for SwitchingTypedList {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            let mode = signal(0u8);
+            let next = move |_: &()| mode.update(|m| *m += 1);
+            view()
+                .flex_1()
+                .child(view().h(px(10.0)).on_press(next))
+                .child(dynamic(move || {
+                    let m = mode.get();
+                    let l = list(200usize, move |at| {
+                        view()
+                            .h(px(40.0))
+                            .child(text(move || format!("row {}", at.index())))
+                    })
+                    .estimated_item_size(px(40.0))
+                    .flex_1();
+                    match m {
+                        0 => l,
+                        1 => l.item_type(|i| {
+                            V1_CALLS.with(|c| c.set(c.get() + 1));
+                            i % 2
+                        }),
+                        2 => l.item_type(|i| {
+                            V2_CALLS.with(|c| c.set(c.get() + 1));
+                            i % 3
+                        }),
+                        _ => l,
+                    }
+                }))
+        }
+    }
+
+    V1_CALLS.with(|c| c.set(0));
+    V2_CALLS.with(|c| c.set(0));
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 400.0));
+    c.mount_root(&crate::element::Root::new::<SwitchingTypedList>(|| ()));
+    let first = c.commit().unwrap();
+    let button = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("mode button");
+    let list_id = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ScrollContent { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("list node created");
+    while c.commit().is_some() {}
+
+    // Render 0: untyped.
+    c.set_scroll_offset(list_id, point(px(0.0), px(200.0)), u32::MAX);
+    while c.commit().is_some() {}
+    assert!(
+        !c.nodes[c.key(list_id).unwrap() as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .typed
+    );
+    assert_eq!(V1_CALLS.with(Cell::get), 0);
+    assert_eq!(V2_CALLS.with(Cell::get), 0);
+
+    // Render 1: item_type appears (v1).
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    while c.commit().is_some() {}
+    c.set_scroll_offset(list_id, point(px(0.0), px(600.0)), u32::MAX);
+    while c.commit().is_some() {}
+    assert!(
+        c.nodes[c.key(list_id).unwrap() as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .typed
+    );
+    let v1_after_1 = V1_CALLS.with(Cell::get);
+    assert!(
+        v1_after_1 > 0,
+        "v1 callback should run once item_type appears"
+    );
+    assert_eq!(V2_CALLS.with(Cell::get), 0);
+
+    // Render 2: item_type changes (v1 -> v2).
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    while c.commit().is_some() {}
+    c.set_scroll_offset(list_id, point(px(0.0), px(1000.0)), u32::MAX);
+    while c.commit().is_some() {}
+    assert!(
+        c.nodes[c.key(list_id).unwrap() as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .typed
+    );
+    assert_eq!(
+        V1_CALLS.with(Cell::get),
+        v1_after_1,
+        "replaced v1 callback must not run after re-render"
+    );
+    let v2_after_2 = V2_CALLS.with(Cell::get);
+    assert!(v2_after_2 > 0, "v2 callback should run after replacement");
+
+    // Render 3: item_type goes away (v2 -> None).
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    while c.commit().is_some() {}
+    c.set_scroll_offset(list_id, point(px(0.0), px(1400.0)), u32::MAX);
+    while c.commit().is_some() {}
+    let list_state = c.nodes[c.key(list_id).unwrap() as usize]
+        .list
+        .as_ref()
+        .unwrap();
+    assert!(!list_state.typed);
+    assert_eq!(
+        V2_CALLS.with(Cell::get),
+        v2_after_2,
+        "removed v2 callback must not run after item_type goes away"
+    );
+    assert!(
+        list_state.slots.iter().all(|s| s.item_type.is_none()),
+        "disabling item_type must clear Slot::item_type"
     );
 }

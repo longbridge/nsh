@@ -80,7 +80,7 @@
 //! their ranges are in its offsets, and the last one stops at the end of
 //! the list's content, as CSS `position: sticky` stops at its container's.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use rustc_hash::FxHashMap;
 
@@ -476,6 +476,13 @@ pub(super) struct Edges {
     pub(super) start: bool,
 }
 
+/// Maximum idle free slots retained across distinct item types when a list
+/// classifies its items (`itemType` / `List::item_type`). Allows heterogeneous lists (e.g.
+/// chat transcripts alternating 3–5 row kinds) to keep warm spare cells per
+/// type instead of cannibalizing each other, while bounding total pool growth
+/// when a list has many distinct or unique types.
+const MAX_TYPED_FREE: usize = 16;
+
 /// A recycling slot: one cell node, bound to at most one item.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Slot {
@@ -492,6 +499,12 @@ pub(super) struct Slot {
     /// another one appears there rather than moving from that row's place
     /// under a layout animation (`core/list_motion.rs`).
     pub(super) placed: Option<u32>,
+    /// Item type id of the content last requested in this slot (`None` when
+    /// untyped, uncreated, or invalidated by a data change).
+    pub(super) item_type: Option<u32>,
+    /// Item type id of `index` while a paced bind is still pending, promoted
+    /// to `item_type` once the runtime is asked to bind `index`.
+    pub(super) pending_type: Option<u32>,
     /// The cell's content was bound to an item that went, and the item now
     /// at its index is another cell's (or there is none): it shows nothing
     /// (its list let its content go), or the item that went. Such a cell
@@ -972,6 +985,9 @@ pub(super) struct ListState {
     /// Scroll that keeps the visible content in place after a splice or a
     /// change of columns.
     splice_anchor: f32,
+    /// The UI scale changed ([`Self::rescale`]): the next layout sends the
+    /// platform the offset itself, not how far it moved.
+    pub(super) rescaled: bool,
     /// The item the last change of the items kept in place, until the user
     /// or the app scrolls: rows that change put above it in the viewport show with
     /// estimated sizes, and measuring them keeps it in place too
@@ -1007,6 +1023,9 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Whether the list classifies items by type (`itemType` / `List::item_type`)
+    /// for typed cell pooling. When `false`, item types are never queried.
+    pub(super) typed: bool,
     /// Last laid-out content size computed for `onContentSizeChange`.
     pub(super) content_size: Option<Size<Points>>,
     /// Last size `onContentSizeChange` reported.
@@ -1084,6 +1103,7 @@ impl ListState {
             turn_scrolled: false,
             turn_jumped: false,
             splice_anchor: 0.0,
+            rescaled: false,
             kept_item: None,
             pin: None,
             key_scrolls: Vec::new(),
@@ -1097,8 +1117,38 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            typed: false,
             content_size: None,
             reported_content_size: None,
+        }
+    }
+
+    /// Enables or disables typed cell pooling (`itemType` / `List::item_type`).
+    pub(super) fn set_typed(&mut self, typed: bool) {
+        if typed != self.typed {
+            self.typed = typed;
+            if !typed {
+                for s in &mut self.slots {
+                    s.item_type = None;
+                    s.pending_type = None;
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Asks the types of the cells again, after a render that may classify
+    /// the items otherwise: of what each shows, and of the item it waits
+    /// to show.
+    pub(super) fn retype(&mut self, mut item_type: impl FnMut(u32) -> u32) {
+        for s in &mut self.slots {
+            let shows = s.requested.filter(|&r| !s.stale && r < self.count);
+            s.item_type = shows.map(&mut item_type);
+            s.pending_type = if s.index == shows {
+                s.item_type
+            } else {
+                s.index.map(&mut item_type)
+            };
         }
     }
 
@@ -1386,6 +1436,9 @@ impl ListState {
     pub(super) fn unrequest(&mut self, slots: &[u32]) {
         for &slot in slots {
             if let Some(s) = self.slots.get_mut(slot as usize) {
+                if s.requested != s.rendered {
+                    s.item_type = None;
+                }
                 s.requested = s.rendered;
             }
         }
@@ -1409,6 +1462,7 @@ impl ListState {
             let index = s.index.and_then(&shift);
             let Some(new) = index else {
                 if s.index.take().is_some() {
+                    s.pending_type = None;
                     self.free.push(slot as u32);
                 } else if let (Some(r), Some(n)) = (s.requested, s.requested.and_then(&shift))
                     && s.rendered == Some(r)
@@ -1431,6 +1485,7 @@ impl ListState {
                     orphans.push((slot, r, s.rendered == Some(r)));
                 }
                 s.rendered = None;
+                s.item_type = None;
                 continue;
             };
             s.index = Some(new);
@@ -1448,6 +1503,7 @@ impl ListState {
                     orphans.push((slot, r, false));
                     s.requested = None;
                     s.rendered = None;
+                    s.item_type = None;
                 }
                 None => {}
             }
@@ -1481,6 +1537,8 @@ impl ListState {
         shown.sort_unstable();
         for (slot, r, was_shown) in orphans {
             let s = &mut self.slots[slot];
+            s.item_type = None;
+            s.pending_type = None;
             if r < self.count && shown.binary_search(&r).is_err() {
                 s.requested = Some(r);
                 s.rendered = was_shown.then_some(r);
@@ -1712,6 +1770,23 @@ impl ListState {
         );
     }
 
+    /// The UI scale changed. The platform is still where it was in its own
+    /// points, so it gets the list's offset with the next layout, once the
+    /// rows it lays out moved it. `at` gives the offset at the new scale for
+    /// the one the list has and its leading inset. A scroll that is under
+    /// way to a target ends there: the platform animates to where the target
+    /// was. A list in its parent's viewport goes with the view around it.
+    pub(super) fn rescale(&mut self, at: impl Fn(f32, f32) -> f32) {
+        if self.parent || (self.offset == 0.0 && self.pin.is_none() && self.settled()) {
+            return;
+        }
+        self.offset = at(self.offset, self.inset.0);
+        if let Some(pin) = &mut self.pin {
+            pin.animating = false;
+        }
+        self.rescaled = true;
+    }
+
     /// The platform reports its offset after applying `applied` of the
     /// issued scrolls: scrolls it has not applied yet still count, so a
     /// report that predates them does not move the window backwards.
@@ -1719,7 +1794,12 @@ impl ListState {
     /// multiple scroll reports arriving before the next commit accumulate into
     /// one turn step instead of each decaying `lead` on its own.
     pub(super) fn reported_scroll(&mut self, offset: f32, applied: u32, coalesce: bool) {
-        self.pending.retain(|&(n, _)| n > applied);
+        if !self.pending.is_empty() {
+            self.pending.retain(|&(n, _)| n > applied);
+        }
+        if self.rescaled && self.predates_rescale(applied) {
+            return;
+        }
         // Any uncommitted splice anchor shifts the pending coordinate frame
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;
@@ -1727,6 +1807,17 @@ impl ListState {
         if !self.pending.is_empty() {
             self.land_in_place(offset, 0.0, &[]);
         }
+    }
+
+    /// Whether a report with `applied` scrolls is of where the old scale left
+    /// the platform, or where it clamped to the content's new size: the list
+    /// keeps its offset, not sent yet. Unless the platform applied a scroll
+    /// the list did not count, one the app made while the list was hidden.
+    #[cold]
+    #[inline(never)]
+    fn predates_rescale(&mut self, applied: u32) -> bool {
+        self.rescaled = applied <= self.issued;
+        self.rescaled
     }
 
     #[cfg(test)]
@@ -1756,7 +1847,14 @@ impl ListState {
             }
             && self.viewport_measured()
         {
-            self.pin = None;
+            // The row it scrolled to may be out of the viewport and not
+            // measured yet: followed from here as after a landing.
+            let measured = self.unmeasured_target().is_none();
+            self.dirty |= !measured;
+            self.pin = (!measured).then_some(Pin {
+                animating: false,
+                ..pin
+            });
         }
     }
 
@@ -2077,8 +2175,8 @@ impl ListState {
 
     /// After measurements: where a pinned list goes for its target, which
     /// moved as estimated sizes became real ones. The pin ends once the
-    /// list is there and every item in the viewport is measured (nothing
-    /// visible can move it any more).
+    /// list is there and every item in the viewport and the target's row
+    /// are measured (nothing visible can move it any more).
     pub(super) fn follow_pin(&mut self, anchored: f32) -> Follow {
         let Some(mut pin) = self.pin else {
             return Follow::Stay;
@@ -2109,7 +2207,7 @@ impl ListState {
             self.jump(target);
         }
         pin.at = target;
-        self.pin = (!self.viewport_measured()).then_some(pin);
+        self.pin = (!self.viewport_measured() || self.unmeasured_target().is_some()).then_some(pin);
         if delta == 0.0 {
             Follow::Stay
         } else {
@@ -2120,6 +2218,25 @@ impl ListState {
     /// Whether a scroll command's target is still followed.
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    /// The items of the row `scrollToIndex` went to.
+    fn target_row(&self) -> Option<RangeInclusive<u32>> {
+        let PinTarget::Index { index, .. } = self.pin?.target else {
+            return None;
+        };
+        let first = self.row_of(index.min(self.count.checked_sub(1)?)) * self.columns;
+        let last = first.saturating_add(self.columns).min(self.count) - 1;
+        Some(first..=last)
+    }
+
+    /// The items of [`Self::target_row`] while one of them is not measured.
+    /// `viewOffset` may put the viewport far into a row, and the row's
+    /// estimate then ends above all that the window renders: it is bound
+    /// wherever it is, or its size would never be known.
+    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+        self.target_row()
+            .filter(|row| row.clone().any(|i| !self.sizes.items.contains_key(&i)))
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -2414,7 +2531,12 @@ impl ListState {
 
     /// Natural position of item `i` (its row's start).
     pub(super) fn item_at(&self, i: u32) -> f32 {
-        self.blocks().body + self.row_prefix(self.row_of(i)) as f32
+        self.blocks().body + self.rows_before(i)
+    }
+
+    /// The rows before item `i`'s, from the first one's start.
+    pub(super) fn rows_before(&self, i: u32) -> f32 {
+        self.row_prefix(self.row_of(i)) as f32
     }
 
     /// Size and position of each cell across the main axis: `(offset,
@@ -2480,6 +2602,8 @@ impl ListState {
             if s.requested.is_some_and(|r| r >= count) {
                 s.requested = None;
                 s.rendered = None;
+                s.item_type = None;
+                s.pending_type = None;
                 s.stale = true;
             }
             if s.placed.is_some_and(|p| p >= count) {
@@ -2728,6 +2852,12 @@ impl ListState {
         })
     }
 
+    /// [`Self::measured`] would change nothing: item `i` has this size, and
+    /// no other cell to give it another.
+    pub(super) fn is_measured_at(&self, i: u32, size: f32) -> bool {
+        self.sizes.items.get(&i) == Some(&size) && !self.by_index.contains_key(&i)
+    }
+
     /// Records a measured size. Returns the change if the item's row lies
     /// above the visible rows (the caller scrolls by it so the visible
     /// content stays put): entirely before the viewport, or, measured for
@@ -2931,7 +3061,11 @@ impl ListState {
             // short of the end. Let the platform finish its drag and bounce
             // instead of sending a competing ScrollBy on every report.
             let settle = bottom && (0.0..=PIN_SLACK).contains(&distance);
-            if !opening && (was.is_nan() || distance > threshold || (end <= was && !settle)) {
+            // The new end and the old one shifted by `kept` round separately.
+            let grew_below = !revealing && distance >= 0.0 && end > was + kept + PIN_SLACK;
+            if !opening
+                && (was.is_nan() || distance > threshold || (end <= was && !settle && !grew_below))
+            {
                 return 0.0;
             }
             // A row growing under its own layout animation: the scroll
@@ -3086,6 +3220,8 @@ impl ListState {
                     rendered: None,
                     requested: None,
                     placed: None,
+                    item_type: None,
+                    pending_type: None,
                     stale: false,
                     views: 0,
                 },
@@ -3108,6 +3244,8 @@ impl ListState {
                 slot.rendered = None;
                 slot.requested = None;
                 slot.placed = None;
+                slot.item_type = None;
+                slot.pending_type = None;
                 slot.stale = false;
                 self.dirty = true;
             }
@@ -3130,16 +3268,19 @@ impl ListState {
         s.placed.replace(index) != Some(index)
     }
 
-    /// Cell `cell` was moved out of sight: it shows no row's place.
-    pub(super) fn unplace(&mut self, cell: u32) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            s.placed = None;
-        }
+    /// The cell of `slot` was moved out of sight: it shows no row's place.
+    pub(super) fn unplace(&mut self, slot: usize) {
+        self.slots[slot].placed = None;
     }
 
     pub(super) fn rendered(&mut self, cell: u32, index: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            slot.rendered = Some(index);
+        // The cell asked to show it, as nearly always, or else all of them.
+        let asked = self.by_index.get(&index).map(|&slot| slot as usize);
+        let slot = asked
+            .filter(|&slot| self.slots[slot].cell == cell)
+            .or_else(|| self.slots.iter().position(|s| s.cell == cell));
+        if let Some(slot) = slot {
+            self.slots[slot].rendered = Some(index);
             self.dirty = true;
         }
     }
@@ -3267,10 +3408,15 @@ impl ListState {
             return;
         }
         let (mut views, mut length, mut items) = (0u64, 0.0f64, 0u32);
+        let mut sizes = self.sizes.items.iter();
         for s in &self.slots {
             if let Some(i) = s.ready()
                 && s.views > 0
-                && let Some(&size) = self.sizes.items.get(&i)
+                && let Some(&size) = sizes
+                    .next()
+                    .filter(|&(&index, _)| index == i)
+                    .map(|(_, size)| size)
+                    .or_else(|| self.sizes.items.get(&i))
             {
                 views += u64::from(s.views);
                 length += f64::from(size);
@@ -3423,15 +3569,19 @@ impl ListState {
     /// the load-more events to raise.
     #[cfg(test)]
     pub(super) fn update_window(&mut self, binds: &mut Vec<(u32, u32)>) -> Edges {
-        self.update_window_for_turn(binds, 0)
+        self.update_window_for_turn(binds, 0, &mut |_| 0)
     }
 
     /// [`Self::update_window`] tagging any consumed scroll move with `turn`
     /// (`Pace::turn`) so `Core::sight` widens only for the active scroll turn.
+    /// Asks `item_type(index)` only when [`Self::typed`] is set, and only for
+    /// the rows that come in: a list without types pays nothing for it, and
+    /// one with types reuses a cell of the same type before it takes another.
     pub(super) fn update_window_for_turn(
         &mut self,
         binds: &mut Vec<(u32, u32)>,
         turn: u64,
+        item_type: &mut dyn FnMut(u32) -> u32,
     ) -> Edges {
         if self.paced {
             self.consume_turn_lead(turn);
@@ -3460,7 +3610,19 @@ impl ListState {
                 .last()
                 .copied()
         });
-        let kept = std::mem::take(&mut self.kept);
+        let mut kept = std::mem::take(&mut self.kept);
+        let kept_len = kept.len();
+        // The row a scroll went to is kept rendered too until it is
+        // measured, also outside the window. An animated scroll goes by the
+        // estimate and is corrected as it lands.
+        if self.pin.is_some_and(|pin| !pin.animating)
+            && self
+                .target_row()
+                .is_some_and(|row| range.is_none_or(|(f, l)| *row.start() < f || l < *row.end()))
+            && let Some(target) = self.unmeasured_target()
+        {
+            kept.extend(target);
+        }
         let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
             let Some(i) = self.slots[slot as usize].index else {
@@ -3507,28 +3669,84 @@ impl ListState {
         // First the items whose own cell is free and still shows them (the
         // window shrank and grew back: a dock showed and went, the window
         // was resized): they take it back as it is, nothing to make again.
-        // Then the rest, each in any free cell. Cells that show no item of
-        // their own (`Slot::stale`; data changes leave them, scrolling none)
-        // show an item that went in the runtime's lists: those go first. A
+        // Then the rest, each in any free cell (preferring a same-type cell
+        // when `typed` is enabled). Cells that show no item of their own
+        // (`Slot::stale`; data changes leave them, scrolling none) show an
+        // item that went in the runtime's lists: those go first. A
         // component's list let their content go: those go last, after the
         // cells that still show an item, which are bound again rather than
         // made.
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
-        let bind = |this: &mut Self, i: u32, own: bool| {
+        let typed = self.typed;
+        // Returns whether the item is left without a cell.
+        let mut bind = |this: &mut Self, i: u32, own: bool| {
             if this.by_index.contains_key(&i) {
-                return;
+                return false;
             }
             let slots = &this.slots;
-            let shows = |s: &u32| {
-                let s = &slots[*s as usize];
-                s.rendered == Some(i) && s.requested == Some(i)
-            };
-            let own_slot = this.free.iter().rposition(shows);
-            let slot = match own_slot {
-                Some(at) => this.free.remove(at),
-                None if own => return,
-                None => match stale
+            if own {
+                let shows = |s: &u32| {
+                    let s = &slots[*s as usize];
+                    s.rendered == Some(i) && s.requested == Some(i)
+                };
+                let Some(at) = this.free.iter().rposition(shows) else {
+                    return true;
+                };
+                let slot = this.free.remove(at);
+                if typed && this.slots[slot as usize].item_type.is_none() {
+                    this.slots[slot as usize].item_type = Some(item_type(i));
+                }
+                this.slots[slot as usize].pending_type = this.slots[slot as usize].item_type;
+                this.slots[slot as usize].index = Some(i);
+                this.by_index.insert(i, slot);
+                return false;
+            }
+            let (slot, pending_type) = if typed {
+                let ty = item_type(i);
+                let picked = stale
+                    .then(|| {
+                        this.free.iter().rposition(|s| {
+                            let s = &slots[*s as usize];
+                            s.item_type == Some(ty) && s.stale == first
+                        })
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        this.free
+                            .iter()
+                            .rposition(|s| slots[*s as usize].item_type == Some(ty))
+                    })
+                    .or_else(|| {
+                        this.free.iter().rposition(|s| {
+                            let s = &slots[*s as usize];
+                            s.cell == u32::MAX || s.item_type.is_none()
+                        })
+                    });
+                let slot = match picked {
+                    Some(at) => this.free.remove(at),
+                    // Keep warm cells of other types in the pool up to
+                    // `MAX_TYPED_FREE`; past the cap, evict the oldest (LRU)
+                    // free slot so high-cardinality item types stay bounded.
+                    None if this.free.len() >= MAX_TYPED_FREE => this.free.remove(0),
+                    None => {
+                        this.slots.push(Slot {
+                            cell: u32::MAX,
+                            index: None,
+                            rendered: None,
+                            requested: None,
+                            placed: None,
+                            item_type: None,
+                            pending_type: None,
+                            stale: false,
+                            views: 0,
+                        });
+                        this.slots.len() as u32 - 1
+                    }
+                };
+                (slot, Some(ty))
+            } else {
+                let slot = match stale
                     .then(|| {
                         let mut free = this.free.iter();
                         free.rposition(|s| slots[*s as usize].stale == first)
@@ -3545,28 +3763,48 @@ impl ListState {
                             rendered: None,
                             requested: None,
                             placed: None,
+                            item_type: None,
+                            pending_type: None,
                             stale: false,
                             views: 0,
                         });
                         this.slots.len() as u32 - 1
                     }
-                },
+                };
+                (slot, None)
             };
             this.slots[slot as usize].index = Some(i);
+            this.slots[slot as usize].pending_type = pending_type;
             this.by_index.insert(i, slot);
+            false
         };
         let count = self.count;
-        let passes: &[bool] = if self.free.is_empty() {
-            &[false]
-        } else {
-            &[true, false]
+        // Where several items come in and no free cell shows any (a jump), one
+        // look at each cell tells: one for every item is not needed.
+        let owned = |s: &u32| {
+            (self.slots[*s as usize].rendered).is_some_and(|i| {
+                range.is_some_and(|(first, last)| (first..=last).contains(&i))
+                    || before == Some(i)
+                    || sticky == Some(i)
+                    || kept.contains(&i)
+            })
         };
+        let passes: &[bool] =
+            if self.free.is_empty() || new_items > 1 && !self.free.iter().any(owned) {
+                &[false]
+            } else {
+                &[true, false]
+            };
+        // The second pass goes through the items from the first to the last
+        // that the one before left without a cell. None of them has one of its
+        // own there: cells only leave `free` in between.
+        let mut left = range.filter(|_| new_items > 0);
         for &own in passes {
-            if new_items > 0
-                && let Some((first, last)) = range
-            {
+            if let Some((first, last)) = left.take() {
                 for i in first..=last {
-                    bind(self, i, own);
+                    if bind(self, i, own) {
+                        left = Some((left.map_or(i, |(first, _)| first), i));
+                    }
                 }
             }
             for s in [before, sticky].into_iter().flatten() {
@@ -3598,11 +3836,13 @@ impl ListState {
                 || self.item_overlaps(i, start, end)
             {
                 self.slots[slot].requested = Some(i);
+                self.slots[slot].item_type = self.slots[slot].pending_type;
                 self.slots[slot].stale = false;
                 binds.push((slot as u32, i));
             }
         }
         binds[new..].sort_unstable_by_key(|b| b.1);
+        kept.truncate(kept_len);
         self.kept = kept;
         // The overscan binds the next round, once the viewport's rows are
         // laid out.
@@ -3721,6 +3961,7 @@ impl ListState {
                 break;
             };
             self.slots[slot as usize].requested = Some(i);
+            self.slots[slot as usize].item_type = self.slots[slot as usize].pending_type;
             self.slots[slot as usize].stale = false;
             binds.push((slot, i));
             taken += 1;
@@ -3729,34 +3970,66 @@ impl ListState {
     }
 
     /// The waiting cell [`Self::take_paced`] binds next: `(slot, index)`.
+    ///
+    /// Rows lie in the order of their items, so the nearest one past the
+    /// viewport's end is the first of those, and the nearest of the others
+    /// the last: the place of each cell need not be worked out.
     fn nearest_waiting(&self) -> Option<(u32, u32)> {
-        let at = self.natural_offset();
-        let (top, bottom) = (at, at + self.viewport);
-        let forward = self.forward;
-        let mut best: Option<((bool, f32), u32, u32)> = None;
-        for (slot, s) in self.slots.iter().enumerate() {
-            let Some(i) = s.index else { continue };
-            if s.requested == Some(i) {
-                continue;
-            }
-            let start = self.item_at(i);
-            let (distance, below) = if start >= bottom {
-                (start - bottom, true)
-            } else {
-                let end = start + self.row_size(self.row_of(i));
-                ((top - end).max(0.0), false)
-            };
-            // The side behind waits for the side ahead.
-            let key = (below != forward, distance);
-            if best.is_none_or(|(b, ..)| key.0.cmp(&b.0).then(key.1.total_cmp(&b.1)).is_lt()) {
-                best = Some((key, slot as u32, i));
-            }
+        let waiting = || {
+            (self.slots.iter().enumerate()).filter_map(|(slot, s)| {
+                let i = s.index?;
+                (s.requested != Some(i)).then_some((slot as u32, i))
+            })
+        };
+        let mut all = waiting();
+        let first = all.next()?;
+        let (low, high) = all.fold((first, first), |(low, high), cell| {
+            (
+                if cell.1 < low.1 { cell } else { low },
+                if cell.1 > high.1 { cell } else { high },
+            )
+        });
+        if low.1 == high.1 {
+            return Some(low);
         }
-        best.map(|(_, slot, i)| (slot, i))
+        let bottom = self.natural_offset() + self.viewport;
+        if self.item_at(low.1) >= bottom {
+            return Some(low);
+        }
+        if self.item_at(high.1) < bottom {
+            return Some(high);
+        }
+        // On both sides: the side behind waits for the side ahead.
+        let past = self.first_from(bottom);
+        let nearest = if self.forward {
+            waiting().filter(|c| c.1 >= past).min_by_key(|c| c.1)
+        } else {
+            waiting().filter(|c| c.1 < past).max_by_key(|c| c.1)
+        };
+        // A negative gap can put a row before the one it follows. One of
+        // those that wait comes all the same: the caller asks until none does.
+        nearest.or(Some(low))
+    }
+
+    /// The first item whose row starts at `y` (natural coordinates) or past
+    /// it.
+    fn first_from(&self, y: f32) -> u32 {
+        let body = self.blocks().body;
+        let starts_from = |row: u32| body + self.row_prefix(row) as f32 >= y;
+        let mut row = self.find_row(f64::from((y - body).max(0.0)));
+        // Sizes add up with other rounding than in the search.
+        while !starts_from(row) && row < self.row_count() {
+            row += 1;
+        }
+        while row > 0 && starts_from(row - 1) {
+            row -= 1;
+        }
+        row.saturating_mul(self.columns)
     }
 
     fn unbind(&mut self, slot: u32) {
         if let Some(i) = self.slots[slot as usize].index.take() {
+            self.slots[slot as usize].pending_type = None;
             self.by_index.remove(&i);
             self.free.push(slot);
         }
@@ -5107,6 +5380,46 @@ mod tests {
         l
     }
 
+    #[test]
+    fn a_followed_list_stays_at_the_end_as_rows_trade_height() {
+        for revealing in [false, true] {
+            let mut l = followed_list();
+            let kept = l.measured(50, 30.0);
+            l.measured(99, 70.0);
+            l.offset += kept;
+            l.revealing = revealing;
+            let scroll = l.anchor_end(kept);
+            if revealing {
+                assert_eq!(scroll, 0.0);
+            } else {
+                assert_eq!(kept + scroll, 0.0);
+                assert_eq!(l.offset, l.own_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_log_shows_the_new_row_when_it_drops_the_oldest() {
+        let mut l = followed_list();
+        l.splice(0, 1, 0);
+        l.splice(l.count, 0, 1);
+        lay_out(&mut l, &[]);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn shrinking_rows_above_does_not_pull_a_reader_to_the_end() {
+        let mut l = list(4000, 47.1, 400.0);
+        l.set_follow_end(Some(50.0), false);
+        l.anchor_end(0.0);
+        for i in 0..3000 {
+            l.offset = l.own_end() - 30.0;
+            let kept = l.measured(i, if i % 2 == 0 { 33.3 } else { 33.4 });
+            l.offset += kept;
+            assert_eq!(l.anchor_end(kept), 0.0, "row {i}");
+        }
+    }
+
     /// The last row grows by `by`: `end` moves away by that much.
     fn last_row_grows(l: &mut ListState, by: f32) {
         let size = l.sizes.items.get(&99).copied().unwrap_or(50.0) + by;
@@ -5836,6 +6149,99 @@ mod tests {
         l.set_columns(9);
         l.set_columns(5);
         assert_eq!(l.offset, 0.0);
+    }
+
+    /// Sizes add up with other rounding in the search for a row than in the
+    /// place of an item.
+    #[test]
+    fn the_first_row_from_an_offset_is_the_one_placed_there() {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (20.7, 1.3, 7.7)] {
+            let mut l = ListState::new();
+            l.set_count(4000);
+            l.set_estimated(estimated);
+            l.content.row_gap = crate::geometry::px(gap);
+            l.content.padding.top = crate::geometry::px(top);
+            for i in (0..90).chain(3000..3090) {
+                l.measured(i, estimated * 0.7);
+            }
+            for row in 1..3999 {
+                let y = l.item_at(row);
+                assert_eq!(l.first_from(y.next_down()), row, "before {y}");
+                assert_eq!(l.first_from(y), row, "at {y}");
+                assert_eq!(l.first_from(y.next_up()), row + 1, "past {y}");
+            }
+        }
+    }
+
+    /// The waiting cell nearest the viewport comes next, the side ahead first,
+    /// wherever the offset is when the cells are asked for: a scroll moves it
+    /// before the window follows. One always comes while any waits.
+    #[test]
+    fn paced_cells_come_nearest_first_at_any_offset() {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (30.0, -10.0, 0.0)] {
+            let mut waited = 0;
+            for n in 0..2000u32 {
+                let mut l = ListState::new();
+                l.paced = true;
+                l.set_count(4000);
+                l.set_estimated(estimated);
+                l.content.row_gap = crate::geometry::px(gap);
+                l.content.padding.top = crate::geometry::px(top);
+                if gap < 0.0 {
+                    // Folded rows start before the ones they follow.
+                    for i in (300..700).step_by(3) {
+                        l.measured(i, 0.0);
+                    }
+                }
+                l.viewport = 600.0;
+                l.offset = 9_000.0;
+                let mut binds = Vec::new();
+                l.update_window_for_turn(&mut binds, 0, &mut |_| 0);
+                l.forward = n % 2 == 0;
+                l.offset = 8_000.0 + n as f32 * 1.17;
+                if gap >= 0.0 && n % 3 == 0 {
+                    // Where a row starts right at the viewport's end.
+                    let row = (9_000.0 / (estimated + gap)) as u32 + n % 40;
+                    l.offset = l.item_at(row) - 600.0;
+                }
+                binds.clear();
+                loop {
+                    let at = l.natural_offset();
+                    let (top, bottom) = (at, at + l.viewport);
+                    let nearest = (l.slots.iter())
+                        .filter_map(|s| s.index.filter(|&i| s.requested != Some(i)))
+                        .map(|i| {
+                            let start = l.item_at(i);
+                            if start >= bottom {
+                                ((!l.forward, start - bottom), i)
+                            } else {
+                                let end = start + l.row_size(l.row_of(i));
+                                ((l.forward, (top - end).max(0.0)), i)
+                            }
+                        })
+                        .min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    let taken = l.take_paced(1, &mut binds);
+                    let Some((key, _)) = nearest else {
+                        assert_eq!(taken, 0);
+                        break;
+                    };
+                    assert_eq!(taken, 1, "none of the waiting cells came");
+                    waited += 1;
+                    if gap >= 0.0 {
+                        let (_, i) = binds[binds.len() - 1];
+                        let start = l.item_at(i);
+                        let got = if start >= bottom {
+                            (!l.forward, start - bottom)
+                        } else {
+                            let end = start + l.row_size(l.row_of(i));
+                            (l.forward, (top - end).max(0.0))
+                        };
+                        assert_eq!(got, key, "at {at}, forward {}", l.forward);
+                    }
+                }
+            }
+            assert!(waited > 2000, "{waited} cells waited");
+        }
     }
 
     #[test]
@@ -7290,5 +7696,203 @@ mod perf {
              row_deltas_heap={row_deltas_bytes} B, move_rows={move_rows_time:?}, \
              reorder(cached)={reorder_time:?}, 100k offset+find={queries_time:?}"
         );
+    }
+
+    fn typed_list(count: u32, estimated: f32, viewport: f32) -> ListState {
+        let mut l = ListState::new();
+        l.set_estimated(estimated);
+        l.set_count(count);
+        l.viewport = viewport;
+        l
+    }
+
+    #[test]
+    fn typed_pool_untyped_list_never_queries_item_type() {
+        let mut l = typed_list(50, 50.0, 200.0);
+        let mut calls = 0usize;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |_| {
+            calls += 1;
+            1
+        });
+        assert!(!binds.is_empty());
+        assert_eq!(calls, 0, "untyped list must never query item types");
+    }
+
+    #[test]
+    fn typed_pool_reuses_same_type_slots_across_scrolling() {
+        let mut l = typed_list(120, 50.0, 200.0);
+        l.set_typed(true);
+        let kind_of = |i: u32| (i % 3) + 1;
+        let mut slot_last_type: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut mismatches = 0usize;
+        let mut binds = Vec::new();
+
+        // Initial window at offset 0.
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 1000 + slot);
+            l.rendered(1000 + slot, idx);
+            slot_last_type.insert(slot, kind_of(idx));
+        }
+
+        // Scroll steadily down by 1 row at a time across 60 rows.
+        for step in 1..=60u32 {
+            l.reported((step * 50) as f32, 0);
+            binds.clear();
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+            for &(slot, idx) in &binds {
+                let ty = kind_of(idx);
+                if let Some(&prev) = slot_last_type.get(&slot) {
+                    if prev != ty {
+                        mismatches += 1;
+                    }
+                } else {
+                    l.add_slot_cell(CellSlot::Item(slot), 1000 + slot);
+                }
+                l.rendered(1000 + slot, idx);
+                slot_last_type.insert(slot, ty);
+            }
+        }
+
+        assert_eq!(
+            mismatches, 0,
+            "alternating 3-type list must recycle same-type slots without cross-type teardown"
+        );
+        // Pool stays small: active window + a few warm spares, far below 60.
+        assert!(
+            l.slots.len() <= 24,
+            "expected compact typed slot pool, got {} slots",
+            l.slots.len()
+        );
+    }
+
+    #[test]
+    fn typed_pool_bounds_free_slots_for_unique_types() {
+        let mut l = typed_list(200, 50.0, 200.0);
+        l.set_typed(true);
+        // Every item returns a distinct type id (pathological high-cardinality case).
+        let kind_of = |i: u32| i + 1;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        let initial_window = binds.len();
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
+            l.rendered(2000 + slot, idx);
+        }
+
+        for step in 1..=120u32 {
+            l.reported((step * 50) as f32, 0);
+            binds.clear();
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+            for &(slot, idx) in &binds {
+                if l.slots[slot as usize].cell == u32::MAX {
+                    l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
+                }
+                l.rendered(2000 + slot, idx);
+            }
+            assert!(
+                l.free.len() <= MAX_TYPED_FREE,
+                "free pool exceeded MAX_TYPED_FREE: {}",
+                l.free.len()
+            );
+        }
+
+        assert!(
+            l.slots.len() <= initial_window + MAX_TYPED_FREE + 4,
+            "unique item types must not grow slots unboundedly: got {} (initial window {})",
+            l.slots.len(),
+            initial_window
+        );
+    }
+
+    #[test]
+    fn typed_pool_paced_unbind_preserves_mounted_type() {
+        // viewport=400 -> overscan=400; a 50pt scroll makes urgent ahead = 4*50 = 200 < 400,
+        // so far-overscan items stay paced (waiting for `take_paced`).
+        let mut l = typed_list(100, 50.0, 400.0);
+        l.set_typed(true);
+        l.paced = true;
+        // Start in the middle of the list so overscan is symmetric (no end-folding).
+        l.jump(1000.0);
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |_| 1);
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 3000 + slot);
+            l.rendered(3000 + slot, idx);
+        }
+        // Drain paced binds so every initial slot is actually mounted as type 1.
+        let mut paced = Vec::new();
+        while l.take_paced(1, &mut paced) > 0 {}
+        for &(slot, idx) in &paced {
+            l.add_slot_cell(CellSlot::Item(slot), 3000 + slot);
+            l.rendered(3000 + slot, idx);
+        }
+        // Pre-populate MAX_TYPED_FREE free type-1 slots so an incoming type-2
+        // far-overscan item must evict a free slot without urgently binding it.
+        for extra in 0..MAX_TYPED_FREE {
+            let slot = l.slots.len() as u32;
+            l.slots.push(Slot {
+                cell: 4000 + extra as u32,
+                index: None,
+                rendered: Some(90),
+                requested: Some(90),
+                placed: None,
+                item_type: Some(1),
+                pending_type: None,
+                stale: false,
+                views: 0,
+            });
+            l.free.push(slot);
+        }
+        // Scroll forward by 50pt (1000 -> 1050): urgent span ends at
+        // 1050 + 400 + 200 = 1650 (row 32), while overscan reaches
+        // 1050 + 400 + 400 = 1850 (row 36 newly enters, paced).
+        l.reported(1050.0, 0);
+        binds.clear();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| if i >= 36 { 2 } else { 1 });
+        let pending_slot = l
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(s, slot)| {
+                (slot.index.is_some()
+                    && slot.requested != slot.index
+                    && slot.pending_type == Some(2))
+                .then_some(s as u32)
+            })
+            .expect("expected a paced type-2 slot waiting for take_paced");
+        assert_eq!(
+            l.slots[pending_slot as usize].item_type,
+            Some(1),
+            "mounted item_type must stay 1 before take_paced delivers the bind"
+        );
+        // Unbind before take_paced: mounted type stays 1, pending_type clears.
+        l.unbind(pending_slot);
+        assert_eq!(l.slots[pending_slot as usize].item_type, Some(1));
+        assert_eq!(l.slots[pending_slot as usize].pending_type, None);
+    }
+
+    #[test]
+    fn typed_pool_splice_preserves_staying_types_and_clears_orphans() {
+        let mut l = typed_list(20, 50.0, 200.0);
+        l.set_typed(true);
+        let kind_of = |i: u32| (i % 2) + 1;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 5000 + slot);
+            l.rendered(5000 + slot, idx);
+        }
+        let slot_of_item_2 = l.by_index[&2];
+        assert_eq!(l.slots[slot_of_item_2 as usize].item_type, Some(kind_of(2)));
+
+        // Remove item 0, insert 1 new item at index 0: item 0's slot becomes an
+        // orphan (item_type cleared), while item 2 stays at index 2 and keeps
+        // its item_type.
+        let slot_of_item_0 = l.by_index[&0];
+        l.splice(0, 1, 1);
+        assert_eq!(l.slots[slot_of_item_2 as usize].item_type, Some(kind_of(2)));
+        assert_eq!(l.slots[slot_of_item_0 as usize].item_type, None);
     }
 }

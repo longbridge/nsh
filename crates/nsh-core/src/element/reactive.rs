@@ -28,7 +28,7 @@ use crate::reactive::{self as r, DISPOSED, Equals, Kind, NONE, UNOWNED};
 
 /// A value in the graph (`None`: none yet, an effect's).
 type Value = Option<Rc<dyn Any>>;
-type Func = Rc<dyn Compute>;
+pub(crate) type Func = Rc<dyn Compute>;
 type Compare = fn(&dyn Any, &dyn Any) -> bool;
 
 /// A computation of the graph. One method rather than `dyn Fn`, whose
@@ -67,6 +67,10 @@ pub(crate) struct RustData {
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
     pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
+    /// The component whose view was made last, and which of its events have
+    /// a handler, a bit each ([`super::component::event_bit`]). Asked only
+    /// while a view is made ([`super::Scope::__hears`]).
+    made: (crate::NodeId, u16),
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -185,6 +189,19 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// The view of the component on `host` is made next: `heard` of its events
+/// have a handler, a bit each.
+pub(crate) fn making(host: crate::NodeId, heard: u16) {
+    graph().data.made = (host, heard);
+}
+
+/// The events of the component on `host` with a handler, a bit each, while
+/// its view is made.
+pub(crate) fn heard(host: crate::NodeId) -> Option<u16> {
+    let (made, heard) = graph().data.made;
+    (made == host).then_some(heard)
 }
 
 /// Whether any handler is registered for the component on `host` (the core
@@ -508,8 +525,10 @@ impl Handle {
 fn disposed_handle(running_disposed: bool, what: &str) -> ! {
     // A read in a computation that a read before it disposed (a list
     // letting the row go while one of the row's memos catches up):
-    // its sibling handles are gone with it. The run stops, unseen.
-    if running_disposed {
+    // its sibling handles are gone with it. The run stops, unseen. Where a
+    // panic aborts nothing can stop it, and what it reads is still there
+    // ([`r::finishes_runs`]).
+    if running_disposed && !r::finishes_runs::<Rust>() {
         std::panic::resume_unwind(Box::new(DisposedRun));
     }
     panic!("{what} read or written after its owner was disposed");
@@ -912,13 +931,19 @@ fn make_signal<T: 'static>(value: T, equals: Equals<Compare>) -> Signal<T> {
 }
 
 /// A signal node of the current owner; under [`DISPOSED`] one disposed at
-/// once, its handle naming nothing.
+/// once, its handle naming nothing (in a run that cannot be stopped, at the
+/// round's end: [`r::goes_with_run`]).
 #[inline(never)]
 fn owned_signal(value: Value, equals: Equals<Compare>) -> Handle {
     let graph = graph();
     let id = graph.owned_signal(value, equals);
     let handle = Handle::of(graph, id);
     if graph.owner() == DISPOSED {
+        // The rest of the run that made it may use it where it goes on.
+        #[cfg(any(panic = "abort", test))]
+        if r::goes_with_run(Rust, id) {
+            return handle;
+        }
         r::dispose(Rust, id);
     }
     handle
@@ -1629,6 +1654,11 @@ impl Owner {
         } else {
             Owner(Some(Handle::of(graph, id)))
         }
+    }
+
+    /// Whether a live owner owns what runs now (a listener runs with none).
+    pub(crate) fn exists() -> bool {
+        graph().has_owner()
     }
 
     /// The owner of what runs now.

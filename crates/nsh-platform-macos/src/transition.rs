@@ -258,6 +258,7 @@ pub(crate) fn frame_changed(
         // Its children show as its style says again.
         if followed {
             view.moved();
+            uncovered(view);
         }
         return;
     };
@@ -270,6 +271,24 @@ pub(crate) fn frame_changed(
         }
     });
     view.moved();
+}
+
+/// `view` clipped its children to its moving frame ([`frame_changed`]) and may
+/// have let go of them, which shows what lay outside the frame: of a text
+/// drawn meanwhile, what its shadow reaches past it.
+fn uncovered(view: &NshView) {
+    if view.has_waiting() {
+        crate::sight::moved();
+    }
+    let recut = {
+        let state = view.state();
+        let shadowed = |t: &crate::text::DrawnText| t.text.shadow.is_some();
+        state.text.as_deref().is_some_and(shadowed) && !state.clips()
+    };
+    // One out of sight draws once it shows.
+    if recut && !view.is_stale() {
+        view.redraw();
+    }
 }
 
 /// `view` goes on with a move it took over ([`resume_frame`]), a shared
@@ -755,7 +774,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && leaves_with_outer(surface, view);
 
-    let (step, deadline, repick) = {
+    let (step, deadline, repick, followed) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         if s.live.is_none() {
@@ -768,6 +787,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
             return Next::Done;
         };
         let had_frame = live.frame_target().is_some();
+        let followed = live.clips_content();
         if inherited {
             live.leave_with_ancestor();
         }
@@ -796,7 +816,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         if repick {
             *geometry_moved = false;
         }
-        (step, deadline, repick)
+        (step, deadline, repick, followed)
     };
 
     if step.removed {
@@ -805,6 +825,9 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         return Next::Done;
     }
     view.moved();
+    if followed {
+        uncovered(view);
+    }
     if step.resized {
         crate::shader::resized(surface, view);
     }
@@ -862,12 +885,13 @@ pub(crate) fn shown(view: &NshView) {
         return;
     };
     let now = surface.now() * 1000.0;
-    let step = {
+    let (step, followed) = {
         let mut state = view.state_mut();
         let state = &mut *state;
         let Some(mut live) = state.live.take() else {
             return;
         };
+        let followed = live.clips_content();
         let was_none = state.style.is_none();
         let style = state.style.get_or_insert_with(Box::default);
         let step = live.step(now, &mut state.frame, style);
@@ -877,13 +901,16 @@ pub(crate) fn shown(view: &NshView) {
         if !live.idle() {
             state.live = Some(live);
         }
-        step
+        (step, followed)
     };
     if step.removed {
         view.unparent();
         return;
     }
     view.moved();
+    if followed {
+        uncovered(view);
+    }
     if step.resized {
         crate::shader::resized(&surface, view);
     }

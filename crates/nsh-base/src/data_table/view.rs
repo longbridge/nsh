@@ -326,11 +326,17 @@ struct DragStroke {
 fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
     let stroke = Rc::new(Cell::new(None::<DragStroke>));
     let auto_scroll = Rc::new(RefCell::new(None::<Spawned<()>>));
-    {
+    let stop_scroll = {
         let auto_scroll = auto_scroll.clone();
-        cleanup(move || {
-            auto_scroll.borrow_mut().take();
-        });
+        move || {
+            if let Some(task) = auto_scroll.borrow_mut().take() {
+                task.cancel();
+            }
+        }
+    };
+    {
+        let stop_scroll = stop_scroll.clone();
+        cleanup(stop_scroll);
     }
     let apply = {
         let dt = dt.clone();
@@ -357,7 +363,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         if !dt.props.cell_range_selectable.get_untracked()
             || !dt.props.cell_selectable.get_untracked()
         {
-            auto_scroll.borrow_mut().take();
+            stop_scroll();
             stroke.set(None);
             return;
         }
@@ -371,7 +377,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         let viewport = dt.drag_viewport_point(point.location);
         match event.phase {
             TouchPhase::Start => {
-                auto_scroll.borrow_mut().take();
+                stop_scroll();
                 stroke.set(None);
                 let shift = event.modifiers.shift;
                 if secondary_modifier(event.modifiers)
@@ -402,12 +408,12 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
                                 }));
                         }
                     } else {
-                        auto_scroll.borrow_mut().take();
+                        stop_scroll();
                     }
                 }
             }
             TouchPhase::End | TouchPhase::Cancel => {
-                auto_scroll.borrow_mut().take();
+                stop_scroll();
                 if event.phase == TouchPhase::End
                     && let Some(drag) = stroke.get()
                 {
@@ -1774,7 +1780,10 @@ fn cell_content(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value, row_hash.get()))
+            // Which cell it is: what a view of one holds never goes to
+            // another's.
+            let cell = u64::from(value.row) << 32 | u64::from(value.column);
+            Some((render, key.clone(), cell, value, row_hash.get()))
         })
         .into_element()
     } else {

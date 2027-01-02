@@ -28,12 +28,15 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "/"], ["month", "/"], ["year", ""]],
+    "padDay": true,
+    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,
     "weekdayFirst": true,
     "weekdaySep": " ",
     "dateTimeSep": " ",
+    "dateTimeAt": " à ",
     "names": {
       "months": [
         "janvier",
@@ -228,6 +231,7 @@
     }
   },
   "regions": {
+    "BE": {"dates": {"noPadYear2digit": true}},
     "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%", "currencyDecimal": "."}},
     "CA": {"numbers": {"group": " "}, "dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }

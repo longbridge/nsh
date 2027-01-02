@@ -164,6 +164,11 @@ fn OptionsHarness() -> impl IntoElement {
             output.push_str("\r\n\x1b[38;5;196mcube\r\n\x1b[38;2;1;2;3mrgb\r\n\x1b[0;7minverse");
             api().write(output);
         }))
+        .child(button("faint").on_press(move || {
+            api().write(
+                "\x1b[2mfaint \x1b[31mred \x1b[22mfull\r\n\x1b[0;2malone\r\n\x1b[7mswapped\r\n\x1b[0;8msecret".into(),
+            );
+        }))
         .child(text(move || {
             if focused.get() {
                 "focused"
@@ -416,6 +421,31 @@ fn palette_overrides_defaults_and_the_sixteen_ansi_colors_only() {
     }
     assert_eq!(color("cube"), Color(0xff00_00ff));
     assert_eq!(color("rgb"), Color(0x0102_03ff));
+}
+
+/// Faint text (SGR 2) is its color at 0.6, hidden text (SGR 8) at 0, each
+/// run for itself; a copy still has both.
+#[test]
+fn faint_and_hidden_text_fades_in_its_color() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:faint").unwrap();
+    app.wait_for("text:secret").unwrap();
+    let screen = app.screen();
+    let color = |label: &str| screen.span_style(&format!("text:{label}")).unwrap().color;
+    assert_eq!(color("faint"), Color(0x1234_5699));
+    assert_eq!(color("red"), Color(0x0160_8099));
+    assert_eq!(color("full"), Color(0x0160_80ff));
+    assert_eq!(color("alone"), Color(0x1234_5699));
+    assert_eq!(color("swapped"), Color(0x1020_3099));
+    assert_eq!(color("secret"), Color(0x1234_5600));
+    let row = screen
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|node| node.text)
+        .find(|t| t.text.text.as_str() == "secret")
+        .unwrap();
+    assert_eq!(row.text.copied_text(0..6), "secret");
 }
 
 /// A terminal whose box widens a column every 10ms from 80 to 90, as a
@@ -1179,4 +1209,80 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.idle(Duration::from_millis(100)).unwrap();
     assert!(visible("text:line20")(app.screen()));
     assert!(!visible("text:next1")(app.screen()));
+}
+
+/// A terminal whose cursor blinks as `blink` says, with a button for each
+/// of `OUTPUTS`.
+#[component]
+fn BlinkingShell() -> impl IntoElement {
+    let field = component_ref::<Terminal>();
+    let api = move || field.api::<TerminalApi>().unwrap();
+    let blink = signal(true);
+    let output = |id: &'static str, bytes: &'static [u8]| {
+        view()
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || api().write_bytes(bytes))
+    };
+    view()
+        .child(
+            view().w(px(400.0)).h(px(90.0)).child(
+                terminal()
+                    .component_ref(&field)
+                    .cursor_blink(move || blink.get())
+                    .flex_1(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(20.0))
+                .on_press(move || api().focus()),
+        )
+        .child(
+            view()
+                .test_id("blink")
+                .size(px(20.0))
+                .on_press(move || blink.update(|b| *b = !*b)),
+        )
+        .child(output("steady", b"\x1b[2 q"))
+        .child(output("blinking", b"\x1b[5 q"))
+        .child(output("default", b"\x1b[0 q"))
+        .child(output("cnorm", b"\x1b[?12l\x1b[?25h"))
+        .child(output("reset", b"\x1bc"))
+}
+
+#[test]
+fn a_program_says_whether_the_cursor_blinks() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<BlinkingShell>());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let cursor = app.screen().id("id:terminal-cursor").unwrap();
+    app.press("id:focus").unwrap();
+    // Whether the cursor is hidden at some of the next ticks.
+    let blinks = |app: &mut Headless| {
+        (0..4).fold(false, |seen, _| {
+            app.run_for(Duration::from_millis(550)).unwrap();
+            let nodes = app.screen().layout_nodes();
+            let node = nodes.iter().find(|n| n.id == cursor).unwrap();
+            seen | node.hidden
+        })
+    };
+    assert!(blinks(&mut app), "by default");
+    app.press("id:steady").unwrap();
+    assert!(!blinks(&mut app), "a steady block");
+    app.press("id:default").unwrap();
+    assert!(blinks(&mut app), "the app's default again");
+    // The app turned it off: only a program that asks for it has it.
+    app.press("id:blink").unwrap();
+    assert!(!blinks(&mut app), "off by the app");
+    app.press("id:blinking").unwrap();
+    assert!(blinks(&mut app), "a blinking bar");
+    app.press("id:reset").unwrap();
+    assert!(!blinks(&mut app), "a reset is the app's default");
+    // Showing the cursor as terminfo's `cnorm` does is no such request.
+    app.press("id:blink").unwrap();
+    app.press("id:cnorm").unwrap();
+    assert!(blinks(&mut app), "after cnorm");
 }

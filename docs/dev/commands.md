@@ -49,6 +49,8 @@ echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await 
 ./target/debug/nsh run examples/gallery --target gpui                      # in a GPUI window (macOS, Windows, Linux), as GPUI apps embed it
 ./target/debug/nsh run examples/gallery --target web                       # in the browser (the dev server serves the page)
 ./target/debug/nsh package examples/gallery --target web --run             # a static site (files named by content), served on this machine
+./target/debug/nsh run examples/gallery --nshs                            # experimental: the app compiled by nshs in place of QuickJS (also test, package, publish, dev; every target)
+./target/debug/nsh run examples/gallery --nshs --target web               # the app checked by nshs first (also build, package) (docs/dev/web.md "nshs")
 ./target/debug/nsh package examples/gallery --target ios-simulator --run   # installable app (.app / .ipa / .apk)
 cargo xtask android [--release] [--dev]                                            # Android runtime into target/android/<profile>[-dev]
 cargo xtask android --release --link-kits [--abi <abi>]                            # the same with the link kits `nsh package` links an app's library from (minutes per ABI); package with them through `NSH_RUNTIME`, as a checkout's `nsh` builds the runtime again without
@@ -76,6 +78,7 @@ cargo xtask web                                                                 
 cargo xtask compat                                                              # tests/compat's apps, and the API every recorded release froze (nsh-compat)
 cargo xtask compat record <version>                                             # record this checkout as a release in nsh-compat (at release time)
 cargo clippy -p nsh-platform-web --target wasm32-unknown-unknown --features compiler   # the web backend (empty off WebAssembly)
+cargo clippy -p nsh-gpu --target wasm32-unknown-unknown   # GPU views on the web
 cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech   # nsh-extra's web code (empty off WebAssembly)
 cargo clippy -p nsh-platform-linux -p nsh-linux-host -p nsh-linux-app --all-targets      # the Linux backend (on Linux; empty elsewhere)
 cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app -p nsh-extra --all-targets --features nsh-platform-macos/dev,nsh-extra/location,nsh-extra/share,nsh-extra/speech   # the macOS backend (on macOS)
@@ -95,7 +98,7 @@ build, the iOS SDK's and the website demos' intermediate files, and the `nsh-com
 host it is an empty crate, so always run clippy on platform code with the Catalyst target. That target is for
 compiling; to run an app on macOS use the default AppKit host, and `--target catalyst` only for Catalyst-specific work. Likewise
 `nsh-platform-android` is empty off Android: check it with `cargo xtask android` (which sets up the NDK linker, `CC`,
-`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
+`AR` and bindgen's sysroot) and `cargo xtask clippy-android`, which also type checks it and `nsh-extra`'s Android modules for `armv7-linux-androideabi`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
 Java runtime with its tests, on pull requests that touch the crates they build. `nsh-platform-linux` and its hosts are empty off Linux:
 check them on Linux, with the GTK 4 (≥ 4.14) and GStreamer (core and base plug-ins, for sounds) development packages
 installed. `nsh-platform-macos` and its hosts are

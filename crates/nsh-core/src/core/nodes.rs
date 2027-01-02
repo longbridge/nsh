@@ -409,6 +409,9 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Input {
             self.measure_input(key);
         }
+        if matches!(kind, Kind::Input | Kind::WebView) {
+            self.note_tab_stop(key);
+        }
         if kind == Kind::Overlay
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -503,7 +506,6 @@ impl<M: TextEngine> Core<M> {
             self.unmake(id, made);
         }
         if !in_place && parent != NO_KEY {
-            self.unlink_placement(key);
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
             && self.nodes[parent as usize]
@@ -511,6 +513,10 @@ impl<M: TextEngine> Core<M> {
                 .has(Positional::CHILDREN)
         {
             self.positional_parents.remove(&parent);
+        }
+        if !in_place && self.nodes[key as usize].fixed_view {
+            self.nodes[key as usize].created = false;
+            self.unfix_view(key);
         }
         self.invalidate_parent_column(key);
         self.anchor_path_changed(key);
@@ -559,6 +565,9 @@ impl<M: TextEngine> Core<M> {
         // What a terminal's layout takes from its kind (a scroll view's
         // unbounded content), as if it had been made one.
         self.sync_grid_role(key);
+        if !in_place {
+            self.fix_or_unfix(key);
+        }
         if in_place {
             if let Some(parent_layout) = self.nodes[parent as usize].layout
                 && self.layout.is_boundary(layout)

@@ -36,7 +36,6 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
-mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -49,6 +48,7 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+mod tab_beside;
 #[cfg(not(target_arch = "wasm32"))]
 mod temp_media;
 mod terminal_layout;
@@ -248,6 +248,33 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
+    /// Its made view holds views a scroll view around it culled, or did
+    /// ([`super::Core::holds_culled`]): moved, they go with it to what is
+    /// around its new place ([`super::Core::culled_moved`]).
+    pub(super) const HOLDS_CULLED: u8 = 128;
+    /// A text whose attachments are cut by a maximum width that is a share of
+    /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
+    /// leave them more room though the text comes out as it was. The bit of
+    /// [`OWN_SMOOTH_WHEEL`], which no text has: whoever reads it of any node
+    /// asks for its kind too.
+    pub(super) const CUT_BY_SHARE: u8 = OWN_SMOOTH_WHEEL;
+    /// A text whose attachments were fitted to its width in this commit
+    /// ([`super::Core::was_fitted`]). The bit of [`BEYOND_PROPS`], which no
+    /// text has: a ninth would make every node larger.
+    pub(super) const FITTED: u8 = BEYOND_PROPS;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -410,14 +437,16 @@ enum Kind {
     Input,
     Stack,
     Screen,
+    // The four that start a page of their own (`measure.rs`) are in a row, to
+    // be told apart by one comparison.
     Modal,
     HeaderItem,
     InputAccessory,
+    Overlay,
     Canvas,
     WebView,
     Video,
     Native,
-    Overlay,
     Shader,
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
@@ -583,8 +612,13 @@ struct ScrollState {
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
     zoom: f32,
-    /// The content offset the platform reported.
+    /// The content offset the platform reported, or where the core already
+    /// moved it ([`Self::ahead`]).
     offset: (f32, f32),
+    /// How much of the scrolls the core asked of it (`asked`, then
+    /// `pending`) `offset` already has, down: what is replayed over a report
+    /// starts that much before `offset` ([`Core::scroll_ahead`]).
+    ahead: f32,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -640,6 +674,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            ahead: 0.0,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -669,6 +704,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
@@ -936,8 +984,8 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
-    /// A placement watch has recorded a container here or below
-    /// (`Components::placement_marks`).
+    /// A placement watch has recorded it as the container of its elements,
+    /// or it leads to one that is out of the tree.
     const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
@@ -1130,6 +1178,7 @@ struct Node {
     /// Upper bound on `index + 1` of any created rank-0 child in
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
+    /// Views made for Tab only are not counted ([`Core::far_after`]).
     created_end: u32,
     /// Number of overlay nodes (`Node::is_overlay`) in this node's subtree,
     /// including itself: lets inserts, unlinks, and `display: none` toggles
@@ -1733,6 +1782,22 @@ impl Node {
     }
 }
 
+/// What cuts the attachments of a text block that are wider than it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Nothing, or what is around it: it is not looked at again.
+    Around,
+    /// Its own width or maximum: as wide as they came out in that, it does not
+    /// get wider by itself once there is more.
+    Own,
+    /// As `Own`, and there is more now: they are laid out again in that
+    /// ([`Core::widen_attachments`]).
+    Widens,
+    /// They were, and the text is not laid out with them yet: they stay as they
+    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
+    Widened,
+}
+
 /// Taffy context of a text block.
 struct TextContext<P> {
     text: Arc<AttributedText>,
@@ -1759,8 +1824,9 @@ struct TextContext<P> {
     /// Last measurement: `(max_width, size)`.
     cache: Option<(Option<f32>, Size<Points>)>,
     /// Last first baseline asked for: `(width, baseline)`
-    /// ([`TextEngine::first_baseline`]). Cleared with [`Self::cache`].
-    baseline: Option<(f32, Option<Points>)>,
+    /// ([`TextEngine::first_baseline`]), [`NO_BASELINE`] until then. Cleared
+    /// with [`Self::cache`].
+    baseline: (f32, Points),
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
@@ -1786,7 +1852,7 @@ struct TextContext<P> {
     /// or baseline in layout came from a deferred estimate or omission
     /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
     /// made, and only anchors scroll views when estimated in an earlier commit.
-    estimated_at: u64,
+    estimated_at: u32,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
@@ -1795,10 +1861,30 @@ struct TextContext<P> {
     /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
     /// its lines went, which can differ (`align-middle`, `text-nowrap`).
     content_box: Bounds<Points>,
-    /// The width of the content box its attachments are laid out in (that
-    /// of its last final layout, [`Core::fit_attachments`]); `None` until
-    /// it has one, when they take their max-content width.
-    attachment_width: Option<f32>,
+    /// The width its attachments are laid out in: that of its content box when
+    /// they were fitted to it ([`Core::fit_attachments`]). `NAN` until they
+    /// were, or it is to take another from them, when they take their
+    /// max-content width.
+    attachment_width: f32,
+    /// The width of its content box with them in it, `NAN` where they are to
+    /// be fitted to it again. Less than [`Self::attachment_width`] where it is
+    /// sized by views that wrap: they are as wide as their longest lines.
+    attached_width: f32,
+    /// Its attachments are as wide in [`Self::attachment_width`] as they would
+    /// be with more room: one that is not later may be cut by a width that came
+    /// from them ([`Core::update_attachments`]).
+    attachments_fit: bool,
+    /// The width from which on its attachments are as they are laid out now
+    /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
+    /// Where something of its own cuts them ([`Self::cut`]) the width its style
+    /// left its content box at most in its last layout, and for
+    /// [`Cut::Widened`] that of the widest of them.
+    attachments_need: f32,
+    /// What its only attachment was cut from ([`LaidOut::cut_from`]), `NAN` if
+    /// that is not known.
+    attachment_cut_from: f32,
+    /// What cuts its attachments, where they do not fit in it.
+    cut: Cut,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1845,6 +1931,10 @@ struct SameLines {
 /// How far past a growing width a text is measured, so that the next widths
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
+
+/// None was asked for, and what an engine that has none gives: four bytes less
+/// in each text than two `Option`s.
+const NO_BASELINE: (f32, Points) = (f32::NAN, Points(f32::NAN));
 
 /// What the views above a node pass on to it, as CSS inherits: the text
 /// color and style, the wrapping and selection classes, the alignment and
@@ -1963,10 +2053,15 @@ impl<P> TextContext<P> {
             min_content_walk: None,
             field: None,
             cache: None,
-            baseline: None,
+            baseline: NO_BASELINE,
             laid_out: None,
             content_box: Bounds::default(),
-            attachment_width: None,
+            attachment_width: f32::NAN,
+            attached_width: f32::NAN,
+            attachments_fit: false,
+            attachments_need: f32::INFINITY,
+            attachment_cut_from: f32::NAN,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: None,
         }
@@ -1998,6 +2093,15 @@ impl<P> TextContext<P> {
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: self.attachment_width,
+            attached_width: self.attached_width,
+            attachments_fit: self.attachments_fit,
+            attachments_need: if self.cut == Cut::Around {
+                self.attachments_need
+            } else {
+                f32::INFINITY
+            },
+            attachment_cut_from: f32::NAN,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
@@ -2008,7 +2112,7 @@ impl<P> TextContext<P> {
     #[inline]
     pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
         if self.estimated_at == 0 {
-            self.estimated_at = commit_seq.max(1);
+            self.estimated_at = (commit_seq as u32).max(1);
         }
     }
 
@@ -2323,6 +2427,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -2383,6 +2492,12 @@ pub struct Core<M: TextEngine> {
     cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// By parent, a child that was culled or held culled views when they were
+    /// last gone through ([`Core::hold_none`]). A hint, checked when it is
+    /// read: neither has to be there any more.
+    cull_witness: rustc_hash::FxHashMap<Key, Key>,
+    /// The stops of Tab beside the focus, made wherever they are.
+    tab_beside: tab_beside::TabBeside,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
@@ -2429,7 +2544,8 @@ pub struct Core<M: TextEngine> {
     attachments_resized: bool,
     /// The text blocks whose attachments were fitted to their width in
     /// this commit: once each, as a text sized by its content takes
-    /// another width from attachments sized by its width.
+    /// another width from attachments sized by its width. Each has
+    /// [`prop_bit::FITTED`].
     attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
@@ -2868,6 +2984,15 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// The color scheme of each desktop window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: empty while
+    /// none has one, and then styling a view reads nothing more
+    /// ([`Core::class_env_for`]).
+    window_schemes: rustc_hash::FxHashMap<NodeId, crate::platform::ColorScheme>,
+    /// Views taken out of a window with a color scheme of its own, out of
+    /// the tree now, by key: that scheme, which they keep until they go into
+    /// the tree again ([`Core::taking_out`]). Empty while no window has one.
+    taken_out_schemes: rustc_hash::FxHashMap<Key, crate::platform::ColorScheme>,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].
@@ -2903,6 +3028,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.
@@ -2973,11 +3102,20 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let locale_engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_in_locale(Rc::new(move |font, text, locale| {
+                crate::canvas::measure_line_in_locale(&*locale_engine, font, text, locale)
+            }));
+        core.components
+            .runtime
+            .set_shaping_locale(core.components.shaping_locale);
         let engine = core.text_engine.clone();
         core.components
             .runtime
             .set_measure_styled(Rc::new(move |style, text| {
-                crate::canvas::styled_advance(&*engine, style, text)
+                crate::canvas::styled_advance(&*engine, style, text, None)
             }));
         core.share_classes();
         core

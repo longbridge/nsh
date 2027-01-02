@@ -618,7 +618,7 @@ impl Nav {
         self.screens.entry(view.id()).or_insert_with(|| {
             ScreenNav::new(
                 view,
-                window_color(self.background, crate::window::main_dark(surface)),
+                window_color(self.background, crate::window::view_dark(surface, view)),
             )
         })
     }
@@ -631,11 +631,14 @@ impl Nav {
         }
     }
 
-    /// A color scheme change can leave the tree unchanged, with no mount batch.
+    /// A color scheme change can leave the tree unchanged, with no mount
+    /// batch. Each page takes its window's.
     pub(crate) fn refresh_background(&self, surface: &Surface) {
-        let color = window_color(self.background, crate::window::main_dark(surface));
         for screen in self.screens.values() {
-            screen.backdrop.set_fill(Some(color));
+            let dark = crate::window::view_dark(surface, &screen.view);
+            screen
+                .backdrop
+                .set_fill(Some(window_color(self.background, dark)));
         }
     }
 
@@ -1192,20 +1195,23 @@ impl Nav {
         }
     }
 
-    /// Going back: the root view in front hears it first when it listens
-    /// (the newest modal's for the overlays in it, the app's for its own
-    /// and `onBackPress`; `Command::Back` comes when none takes it). Else
-    /// a stack inside the newest modal pops, else the modal asks to close;
-    /// without a modal the innermost stack pops. Whether something took it.
-    fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        let modal = self.newest_in(surface, ROOT_ID);
-        let front = modal.and_then(|id| self.modals.get(&id)?.view.as_ref());
-        let front = front.unwrap_or(&surface.root);
+    /// Going back in window `window` (the main one or one of the app's
+    /// own): the root view in front hears it first when it listens (the
+    /// newest modal's or the window's for the overlays in it, the main
+    /// window's for `onBackPress` too; `Command::Back` comes when none
+    /// takes it). Else a stack inside the newest modal pops, else the modal
+    /// asks to close; without a modal the innermost stack pops. Whether
+    /// something took it.
+    fn go_back(&mut self, surface: &Rc<Surface>, window: NodeId) -> bool {
+        let modal = self.newest_in(surface, window);
+        let front = modal
+            .and_then(|id| self.modals.get(&id)?.view.clone())
+            .unwrap_or_else(|| crate::window::host_root(surface, window));
         if front.state().events.contains(EventKind::BackPress) {
             surface.event(front.id(), EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.back_in(surface, ROOT_ID)
+        self.back_in(surface, window)
     }
 
     /// Going back in window `window` (the main one or one of the app's
@@ -1409,7 +1415,7 @@ impl Nav {
         let weak: Weak<Surface> = Rc::downgrade(surface);
         click.connect_pressed(move |gesture, _, _, _| {
             if let Some(surface) = weak.upgrade()
-                && go_back(&surface)
+                && go_back_in(&surface, ROOT_ID)
             {
                 crate::input::cancel_aux_surface_button(
                     &surface,
@@ -1437,15 +1443,6 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
         .and_then(|id| nav.modals.get(&id))
         .and_then(|modal| modal.view.as_ref());
     scope.is_none_or(|scope| view == scope || view.is_ancestor(scope))
-}
-
-/// Goes back (the newest modal, the innermost stack or the app's
-/// `onBackPress`): whether something took it.
-pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
-    match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => nav.go_back(surface),
-        Err(_) => false,
-    }
 }
 
 /// `Command::Back`: goes back as without the app's listeners in window
@@ -1551,14 +1548,11 @@ fn focus_in_modal(surface: &Surface, window: NodeId, root: &gtk::Root) -> bool {
 }
 
 /// Goes back in window `window` (the main one, with the app's
-/// `onBackPress`, or one of the app's own: its newest modal, else its
-/// innermost stack): whether something took it.
+/// `onBackPress`, or one of the app's own: an overlay in front, its newest
+/// modal or its innermost stack): whether something took it.
 pub(crate) fn go_back_in(surface: &Rc<Surface>, window: NodeId) -> bool {
-    if window == ROOT_ID {
-        return go_back(surface);
-    }
     match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => nav.back_in(surface, window),
+        Ok(mut nav) => nav.go_back(surface, window),
         Err(_) => false,
     }
 }
@@ -1893,6 +1887,11 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
     for s in nav.screens.values_mut() {
         s.layout();
         s.raise_header();
+    }
+    // A page made before it was in its window took the main window's
+    // background.
+    if crate::window::own_schemes(surface) {
+        nav.refresh_background(surface);
     }
     if !nav.order.is_empty() || !nav.transitions.is_empty() {
         nav.raise_modals(surface);
@@ -2579,6 +2578,116 @@ mod tests {
                 },
             );
             assert_eq!(surface.nav.borrow().screens[&6].backdrop_size, (0.0, 0.0));
+        });
+    }
+
+    /// A page `id` in `parent`, on a background that is white in a light
+    /// window and black in a dark one.
+    fn mount_page(surface: &Rc<Surface>, parent: NodeId, id: NodeId) {
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id,
+                    config: Box::default(),
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+        surface
+            .nav
+            .borrow_mut()
+            .set_background(surface, AdaptiveColor::rgb(0xffffff, 0x000000));
+        end_batch(surface);
+    }
+
+    /// Whether page `id` shows the background of a dark window.
+    fn page_is_dark(surface: &Surface, id: NodeId) -> bool {
+        let fill = surface.nav.borrow().screens[&id].backdrop.imp().fill.get();
+        fill == Some(crate::decor::rgba(rgb(0x000000).into()))
+    }
+
+    /// The main window's `colorScheme`, as the app sets it.
+    fn set_main_scheme(surface: &Rc<Surface>, scheme: Option<nsh_core::platform::ColorScheme>) {
+        use nsh_core::desktop::{DesktopCommand, WindowAttributes};
+
+        let mut attributes = WindowAttributes::default();
+        attributes.color_scheme = Some(scheme);
+        apply(
+            surface,
+            &[MountItem::Command {
+                id: ROOT_ID,
+                command: nsh_core::Command::Desktop(Box::new(DesktopCommand::SetAttributes(
+                    Box::new(attributes),
+                ))),
+            }],
+        );
+        end_batch(surface);
+    }
+
+    #[test]
+    fn a_page_follows_the_main_windows_color_scheme() {
+        use nsh_core::platform::ColorScheme;
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = show(&surface);
+            mount_page(&surface, ROOT_ID, 6);
+            assert!(!page_is_dark(&surface, 6));
+            set_main_scheme(&surface, Some(ColorScheme::Dark));
+            assert!(page_is_dark(&surface, 6), "the window's own scheme");
+            set_main_scheme(&surface, None);
+            assert!(!page_is_dark(&surface, 6), "the app's again");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_page_in_another_window_does_not_follow_the_main_windows_color_scheme() {
+        use nsh_core::{desktop::DesktopCommand, platform::ColorScheme};
+
+        gtk_test::run(|| {
+            const OTHER: NodeId = 20;
+
+            let surface = gtk_test::surface();
+            let window = show(&surface);
+            mount_page(&surface, ROOT_ID, 6);
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: OTHER,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: OTHER,
+                        before: None,
+                    },
+                    MountItem::Command {
+                        id: OTHER,
+                        command: nsh_core::Command::Desktop(Box::new(DesktopCommand::OpenWindow(
+                            Box::default(),
+                        ))),
+                    },
+                ],
+            );
+            mount_page(&surface, OTHER, 7);
+            set_main_scheme(&surface, Some(ColorScheme::Dark));
+            assert!(page_is_dark(&surface, 6));
+            assert!(!page_is_dark(&surface, 7), "a page there before");
+            mount_page(&surface, OTHER, 8);
+            assert!(!page_is_dark(&surface, 8), "a page made later");
+            crate::window::clear(&surface);
+            window.destroy();
         });
     }
 

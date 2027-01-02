@@ -5,13 +5,15 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use nsh_core::web_body::{Decoder, Malformed};
+
 use super::{
     Algo,
     transform::{self, Sides, Transformer, new_transform},
 };
 use crate::web::{
     Class, Object, Spec, data,
-    encoding::{Decoder, Malformed, decoder_options},
+    encoding::decoder_options,
     instance,
     js::{self, Ctx, R, Raw, V, native, trace},
 };
@@ -125,7 +127,7 @@ native!(
         let decoder = Rc::new(RefCell::new(decoder_options(cx, args.get(0), args.get(1))?));
         let d = decoder.clone();
         let transform_fn = js::closure(cx, Vec::new(), move |cx, _, args| {
-            let bytes = js::buffer_source(cx, args.get(0)).ok_or_else(|| {
+            let bytes = js::buffer_source(cx, args.get(0))?.ok_or_else(|| {
                 js::type_error(cx, "The provided value is not an ArrayBuffer or ArrayBufferView")
             })?;
             let s = decode(cx, &d, &bytes, true)?;

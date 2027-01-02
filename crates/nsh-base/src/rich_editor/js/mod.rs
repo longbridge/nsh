@@ -38,7 +38,8 @@ pub(crate) use self::{
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
     json::{
-        AttrsJson, Content, NodeJson, SchemaSpecJson, SelectionJson, StateJson, TransactionJson,
+        AttrsJson, Content, FoundAttrsJson, NodeJson, ParentNodeJson, RectJson, ResolvedPosJson,
+        SchemaSpecJson, SelectionJson, StateJson, TransactionJson,
     },
     plugins::{
         CallGuard, HookRef, KeyBindings, PluginEntry, RichDecoration, RichInputRule,
@@ -64,13 +65,13 @@ fn attrs_json(attrs: &super::model::Attrs) -> JsonValue {
     ))
 }
 
-fn rect_json(b: &nsh_core::prelude::Bounds<nsh_core::prelude::Points>) -> JsonValue {
-    serde_json::json!({
+fn rect_json(b: &nsh_core::prelude::Bounds<nsh_core::prelude::Points>) -> RectJson {
+    RectJson(serde_json::json!({
         "x": b.origin.x.0,
         "y": b.origin.y.0,
         "width": b.size.width.0,
         "height": b.size.height.0,
-    })
+    }))
 }
 
 // Event listeners are the engine thread's (`Rc`), the session's listeners
@@ -542,12 +543,7 @@ impl RichEditorSession {
     /// Whether the document is empty: one empty textblock or less.
     #[getter]
     pub(crate) fn is_empty(&self) -> bool {
-        let state = self.session.state();
-        let doc = state.doc();
-        doc.content().size() == 0
-            || (doc.child_count() == 1
-                && doc.child(0).is_textblock()
-                && doc.child(0).content().size() == 0)
+        self.session.state().doc().is_blank()
     }
 
     /// How many changes `undo` can undo (with the `history` plugin).
@@ -562,8 +558,8 @@ impl RichEditorSession {
         history::redo_depth(&self.session.state())
     }
 
-    /// Whether an input method is composing (its text is not in the
-    /// document until it commits).
+    /// Whether an input method is composing. What is read of the document
+    /// has the text composed so far, which can still change.
     #[getter]
     pub(crate) fn composing(&self) -> bool {
         self.session.composing()
@@ -602,8 +598,8 @@ impl RichEditorSession {
 
     /// The attributes of the node or mark type `name` at the selection
     /// (`{}` when there is none).
-    pub(crate) fn get_attributes(&self, name: String) -> JsonValue {
-        attrs_json(&self.session.get_attributes(&name))
+    pub(crate) fn get_attributes(&self, name: String) -> FoundAttrsJson {
+        FoundAttrsJson(attrs_json(&self.session.get_attributes(&name)))
     }
 
     /// The range `{ from, to }` of the text marked `name` around `pos`
@@ -615,7 +611,7 @@ impl RichEditorSession {
         pos: usize,
         name: String,
         attrs: Option<AttrsJson>,
-    ) -> Result<Option<JsonValue>, JsError> {
+    ) -> Result<Option<extensions::RichRange>, JsError> {
         self.check_pos("getMarkRange", pos)?;
         let state = self.session.state();
         let ty = state
@@ -629,7 +625,7 @@ impl RichEditorSession {
         let attrs = commands::attrs_of(&attrs).map_err(JsError::Type)?;
         Ok(
             crate::rich_editor::commands::get_mark_range(&at, &ty, attrs.as_ref())
-                .map(|(from, to)| serde_json::json!({ "from": from, "to": to })),
+                .map(|(from, to)| extensions::RichRange { from, to }),
         )
     }
 
@@ -640,7 +636,7 @@ impl RichEditorSession {
         &self,
         name: String,
         pos: Option<usize>,
-    ) -> Result<Option<JsonValue>, JsError> {
+    ) -> Result<Option<ParentNodeJson>, JsError> {
         let state = self.session.state();
         let at = match pos {
             Some(pos) => {
@@ -657,12 +653,12 @@ impl RichEditorSession {
                 n.ty().name() == name
             })
             .map(|found| {
-                serde_json::json!({
+                ParentNodeJson(serde_json::json!({
                     "pos": found.pos,
                     "start": found.start,
                     "depth": found.depth,
                     "node": found.node.to_json(),
-                })
+                }))
             }),
         )
     }
@@ -684,14 +680,14 @@ impl RichEditorSession {
     /// index, start, end, marks }` (`parent` its parent's type). Throws a
     /// `RangeError` for a position outside the document, as ProseMirror's
     /// `resolve`.
-    pub(crate) fn resolve(&self, pos: usize) -> Result<JsonValue, JsError> {
+    pub(crate) fn resolve(&self, pos: usize) -> Result<ResolvedPosJson, JsError> {
         self.check_pos("resolve", pos)?;
         let state = self.session.state();
         let at = state
             .doc()
             .resolve(pos)
             .map_err(|e| JsError::Range(e.to_string()))?;
-        Ok(serde_json::json!({
+        Ok(ResolvedPosJson(serde_json::json!({
             "pos": at.pos,
             "depth": at.depth,
             "parentOffset": at.parent_offset,
@@ -700,7 +696,7 @@ impl RichEditorSession {
             "start": at.start(at.depth),
             "end": at.end(at.depth),
             "marks": at.marks().iter().map(|m| m.to_json()).collect::<Vec<_>>(),
-        }))
+        })))
     }
 
     /// The caret's box `{ x, y, width, height }` at `pos`, in points of
@@ -714,7 +710,7 @@ impl RichEditorSession {
         &self,
         pos: usize,
         side: Option<f64>,
-    ) -> Result<Option<JsonValue>, JsError> {
+    ) -> Result<Option<RectJson>, JsError> {
         self.check_pos("coordsAtPos", pos)?;
         let side = if side.unwrap_or(1.0) < 0.0 { -1 } else { 1 };
         Ok(self.session.coords_at_pos(pos, side).map(|b| rect_json(&b)))
@@ -733,7 +729,7 @@ impl RichEditorSession {
     /// a responder's `pageX` / `pageY`; ProseMirror's `coordsAtPos` in the
     /// window's), or `null` before the mounted view measures its placement.
     /// Throws a `RangeError` for a position outside the document.
-    pub(crate) fn page_coords_at_pos(&self, pos: usize) -> Result<Option<JsonValue>, JsError> {
+    pub(crate) fn page_coords_at_pos(&self, pos: usize) -> Result<Option<RectJson>, JsError> {
         self.check_pos("pageCoordsAtPos", pos)?;
         Ok(self.session.page_coords_at_pos(pos).map(|b| rect_json(&b)))
     }
@@ -743,7 +739,7 @@ impl RichEditorSession {
     /// `contentLayer` places its children, scrolling with the text), or
     /// `null` when none does. Throws a `RangeError` for a position outside
     /// the document.
-    pub(crate) fn node_rect(&self, pos: usize) -> Result<Option<JsonValue>, JsError> {
+    pub(crate) fn node_rect(&self, pos: usize) -> Result<Option<RectJson>, JsError> {
         self.check_pos("nodeRect", pos)?;
         Ok(self.session.node_rect(pos).map(|b| rect_json(&b)))
     }
@@ -752,7 +748,7 @@ impl RichEditorSession {
     /// page coordinates (ProseMirror's `nodeDOM(pos)` measured in the
     /// window's), or `null` before the mounted view measures its placement.
     /// Throws a `RangeError` for a position outside the document.
-    pub(crate) fn page_node_rect(&self, pos: usize) -> Result<Option<JsonValue>, JsError> {
+    pub(crate) fn page_node_rect(&self, pos: usize) -> Result<Option<RectJson>, JsError> {
         self.check_pos("pageNodeRect", pos)?;
         Ok(self.session.page_node_rect(pos).map(|b| rect_json(&b)))
     }
@@ -768,7 +764,7 @@ impl RichEditorSession {
     /// The box around the selection (a node selection's: its node's box),
     /// in points of the content box of the view showing the editor, or
     /// `null`.
-    pub(crate) fn selection_rect(&self) -> Option<JsonValue> {
+    pub(crate) fn selection_rect(&self) -> Option<RectJson> {
         self.session.selection_rect().map(|b| rect_json(&b))
     }
 

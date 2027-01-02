@@ -407,6 +407,31 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+运行应用的运行时：`version` 是 NSH 的版本，`engine` 是运行应用代码的 JS 引擎，`engineVersion` 是该引擎自己的版本，在浏览器
+中为 `null`。它报告的是应用此刻实际所在的运行时，与用哪条命令构建或启动无关，适合写进问题报告和日志。以后的版本可能增加
+新的引擎：`switch` 请写上 `default`。用 [`--nshs`](../docs/nshs.md) 运行的应用，`engine` 为 `"nshs"`。Rust：
+`runtime_info()`，只用 Rust 编写的应用中 `engine` 为 `None`。
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View、Text、Scroll、Overlay
 
 ```ts
@@ -2255,6 +2280,24 @@ Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`s
 
 `show` 的结果表示系统是否接收了这条通知；没有权限时为 `false`。应用在前台时通知照常显示。用相同的 `id` 再次显示会替换旧通知，`Notifications.close(id)` 用于移除。
 
+`subtitle` 是标题和正文之间的一行，例如消息的主题：标题写谁发的，副标题写什么事，正文写开头几句。
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| 平台 | 副标题的位置 |
+| --- | --- |
+| macOS、iOS | 标题下面，系统专门的一行 |
+| Android | 正文的第一行。Android 14 及更早的版本会加粗，之后的版本里正文只有一种样式 |
+| Windows | 单独一行，样式与正文相同 |
+| Linux | 正文的第一行；桌面的通知守护进程支持标记时加粗（它的 `body-markup` 能力） |
+| Web | 正文的第一行 |
+
 `silent: true` 让通知显示时不发声、不振动，与 Web 的 `Notification` 一致；默认播放系统提示音。Apple 平台显示不带声音的通知，Android 把它放进不提醒的分组（无声音、振动和弹出横幅），Windows 显示静音的 toast，Linux 附带通知服务的 `suppress-sound` 提示，Web 把 `silent` 交给浏览器。
 
 ```tsx
@@ -2412,7 +2455,17 @@ Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"` 或 `"stop"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"`、`"stop"`、`"nexttrack"` 或 `"previoustrack"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+
+应用决定“上一首”的具体行为，以及何时提供切歌按钮。播放队列或当前曲目变化时，更新这两个处理函数。例如，播放到最后一首时，为下一首传入 `null`。
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust 使用同一组处理函数，动作分别为 `MediaSessionAction::NextTrack` 和 `MediaSessionAction::PreviousTrack`。
+在 Android 上，三个按钮都可用时，紧凑通知依次显示上一首、播放或暂停、下一首。若还注册了停止动作，展开通知即可看到停止按钮。
 
 ## UrlScheme
 
@@ -2465,7 +2518,7 @@ scheme 以字母开头，后面是字母、数字、`+`、`-` 或 `.`，按小�
 | --- | --- |
 | macOS | 应用 `Info.plist` 中的 `CFBundleURLTypes`；系统会打开应用，或把链接交给正在运行的那个 |
 | iOS、Mac Catalyst | 应用 `Info.plist` 中的 `CFBundleURLTypes`；包括启动应用的链接和运行中到达的链接 |
-| Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
+| Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；链接会交给正在运行的应用 |
 | Windows | 应用每次启动时写入 `HKEY_CURRENT_USER\\Software\\Classes`；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.protocol`）。第二次启动会把 URL 交给正在运行的应用 |
 | Linux | 应用启动时检查其桌面文件（`<应用 id>.desktop`）是否声明了 `x-scheme-handler/<scheme>`。如果 `XDG_DATA_DIRS`（如 `/usr/share/applications`）中的系统级条目已指向本可执行文件并包含全部 scheme，则不再在 `~/.local/share/applications` 写入遮挡条目（并顺手清理旧的 NSH 生成副本）；否则在 `~/.local/share/applications/<应用 id>.desktop` 写入或更新。安装器或用户为本可执行文件放在那里的条目会保留，只补上它缺少的 scheme；属于应用另一份副本的条目不会改动。只有某个 scheme 还没有任何应用处理时，应用才设为它的默认处理程序。`nsh run` 以同样方式注册开发宿主。第二次启动会把 URL 交给正在运行的应用 |
 
@@ -2529,7 +2582,7 @@ Activity，核心会丢弃应用没有声明的链接。和 scheme 一样，任�
 | --- | --- |
 | iOS | `nsh package` 签名应用时使用的 `com.apple.developer.associated-domains` entitlement 中的 `applinks:<主机>`，排在 `ios.entitlements` 列出的条目之后；真机构建的描述文件必须授予 Associated Domains。包括启动应用的链接和运行中到达的链接 |
 | macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：未签名或 ad hoc 签名的应用（`nsh package` 不带 `--sign`，或 `--sign -`）不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
-| Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
+| Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；链接会交给正在运行的应用 |
 | Web | 页面本身就是链接：`nsh package` 略过 `links` 并给出警告 |
 | Windows、Linux | 没有应用链接：由浏览器打开，`nsh package` 略过 `links` 并给出警告 |
 
@@ -2650,7 +2703,7 @@ UrlScheme.on("change", ({ url }) => tab.set(tabOf(url)));
 
 两个原语负责出声，各管一类音频。`Sound` 是短音效（点击、提示、告警）：一次解码进内存，之后可以播放任意多次、彼此叠加，调用后一帧之内开始发声——提前加载，在事件处理里播放。`AudioPlayer` 播放长音频（语音消息、音乐、录音），边播边从源读取，具备播放器的状态：位置、时长、暂停、跳转、速率和循环。macOS 和 iOS 用 AVFoundation 播放（音效用 `AVAudioEngine`，播放器用 `AVPlayer`；iOS 上音频会话为 `ambient`，与其他应用的声音混音并遵循静音开关），Windows 用 XAudio2 和 Media Foundation，Android 用 `SoundPool` 和 `MediaPlayer`，Linux 的音效用 GStreamer、播放器用 GTK 的媒体流（播放器的速率保持为 1），Web 用 Web Audio API 和音频元素（页面上用户第一次操作之后才出声）。在平台可能不出声的地方先检查 `Sound.available()`；那里 `load` 和 `play()` 以 `"unavailable"` 失败。Rust 代码调用 `nsh_core::prelude` 的 `load_sound` 和 `audio_player`；TSX 从 `nsh` 导入 `Sound` 和 `AudioPlayer`。
 
-在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。
+在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。播放器在播放期间持有音频焦点：其他应用暂时拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放；如果这期间拔下了耳机，则保持暂停。Android 拒绝给予焦点时（例如通话期间），调用 `play()` 后它保持 `"paused"`，返回的 Promise 等到播放器真正播放时才完成。应用在后台时，Android 15 会拒绝所有没有前台服务的应用，这时 `play()` 仍会播放，播放列表可以接着放下一首。
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3376,12 +3429,14 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 
 快捷键适用于任何键盘布局：在西里尔或希腊字母布局下，`mod+k` 是美式布局中输入 K 的那个键，与菜单快捷键一致。
 
+在 iPhone 和 iPad 上，Command 加句点就是 Escape，供没有这个键的键盘使用。它触发 `escape` 的绑定，不会触发 `mod+.` 的绑定。
+
 对于无效的按键组合，`bind` 会抛出一个说明问题所在的 `TypeError`（`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`），并拒绝系统保留的按键组合，应用因此永远无法让它们失效：
 
 | 平台 | 保留 |
 |---|---|
 | macOS、iOS | Cmd+Q（退出）、Cmd+H（隐藏）、Option+Cmd+H（隐藏其他）、Cmd+M（最小化）、Ctrl+Cmd+F（全屏） |
-| Linux、Windows、Android | Ctrl+Q（退出）、Alt+F4（关闭）、F11（全屏） |
+| Linux、Windows、Android | Ctrl+Q（在 Linux 上退出）、Alt+F4（关闭）、F11（全屏） |
 | Web | 无（浏览器保留它自己的按键） |
 
 ### 输入时
@@ -3770,7 +3825,9 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS、Android 和 Web 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+
+在 Web 上，发布的应用使用 WebGPU 绘制，在没有 WebGPU 的浏览器中使用 WebGL 2：只有这些浏览器会下载所需的代码。WebGL 2 没有计算通道和存储缓冲区。需要它们的渲染器会触发 `onError`；可以不依赖它们的渲染器在 `prepare` 中读取 `cx.adapter()` 的 `get_info().backend` 和 `cx.device().limits()`。边长超过 `max_texture_dimension_2d` 像素的视图在这里同样会触发 `onError`，变小后恢复绘制。
 
 ## Accessibility
 

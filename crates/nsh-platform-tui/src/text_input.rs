@@ -1,5 +1,7 @@
 //! Terminal presentation and event protocol around the core's text editor.
 
+use std::borrow::Cow;
+
 use nsh_core::{
     Bounds, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points, SubmitBehavior,
     TextAlign,
@@ -158,6 +160,16 @@ impl Field {
         self.report(id, control, inserted.is_some());
     }
 
+    /// `insertText`: `text` in place of the selection, as the user's edit.
+    /// Whether anything changed, for the app to be told.
+    pub(crate) fn replace(&mut self, config: &InputConfig, text: &str) -> bool {
+        if !config.editable {
+            return false;
+        }
+        self.goal_column = None;
+        self.model.insert(text, config.max_length).is_some()
+    }
+
     pub(crate) fn paste(
         &mut self,
         config: &InputConfig,
@@ -268,8 +280,15 @@ impl Field {
                 }
             }
             Yank => {
-                if !kill.is_empty() {
-                    changed = self.model.insert(kill, config.max_length).is_some();
+                // Every field yanks the same text: a single-line one takes
+                // what a multi-line one killed as it takes a paste.
+                let text = if config.multiline {
+                    Cow::Borrowed(kill.as_str())
+                } else {
+                    Cow::Owned(text_edit::pasted(kill, false))
+                };
+                if !text.is_empty() {
+                    changed = self.model.insert(&text, config.max_length).is_some();
                 }
             }
             Transpose => {
@@ -408,13 +427,7 @@ impl Field {
             });
         }
         for row in &mut self.rows {
-            let spare = self.columns.saturating_sub(row.width);
-            row.indent = match config.align {
-                TextAlign::Center => spare / 2,
-                TextAlign::Right => spare,
-                TextAlign::Auto if config.rtl => spare,
-                _ => 0,
-            };
+            row.indent = indent(config, self.columns, || row.width);
         }
     }
 
@@ -612,7 +625,14 @@ impl Field {
             config
                 .placeholder
                 .lines()
-                .map(|line| Line::styled(crate::control::cell_string(line), style))
+                .map(|line| {
+                    let mut line = crate::control::cell_string(line);
+                    let indent = indent(config, self.columns, || crate::text_width(&line));
+                    if indent > 0 {
+                        line.to_mut().insert_str(0, &" ".repeat(indent));
+                    }
+                    Line::styled(line, style)
+                })
                 .collect()
         } else {
             self.rows
@@ -653,6 +673,18 @@ impl Field {
         Paragraph::new(lines)
             .scroll(scroll)
             .render(self.visible, buffer);
+    }
+}
+
+/// The blank columns that align a line `width` wide in a field `columns`
+/// wide, measured only where the alignment takes them.
+fn indent(config: &InputConfig, columns: usize, width: impl FnOnce() -> usize) -> usize {
+    let spare = || columns.saturating_sub(width());
+    match config.align {
+        TextAlign::Center => spare() / 2,
+        TextAlign::Right => spare(),
+        TextAlign::Auto if config.rtl => spare(),
+        _ => 0,
     }
 }
 

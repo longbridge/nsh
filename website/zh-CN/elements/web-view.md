@@ -60,7 +60,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 | `injectedJavaScript` | `.injected_java_script(..)` | `string` | | 每个页面加载完成后执行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `.injected_java_script_before_content(..)` | `string` | | 在每个页面自身的脚本之前执行。 |
 | `userAgent` | `.user_agent(..)` | `string` | | 浏览器的 user agent 字符串。 |
-| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS 和 Linux 上照常运行，在 Android 和 Web 上不运行，Windows 上未验证（见[只运行应用的脚本](../docs/web-view-and-video.md#只运行应用的脚本)）。 |
+| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS、Linux 和 Windows 上照常运行，在 Android 和 Web 上不运行（见[只运行应用的脚本](../docs/web-view-and-video.md#只运行应用的脚本)）。 |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Windows 上同时打开的 incognito 网页视图共用一份；Android 上 cookie 和存储仍与应用共用，网页视图只是加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
@@ -79,7 +79,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 |---|---|---|---|
 | `onLoadStart` | `.on_load_start` | `WebViewNavigation` | 页面开始加载。 |
 | `onLoad` | `.on_load` | `WebViewNavigation` | 页面加载完成。 |
-| `onError` | `.on_error` | `{ message, code? }`（`&str`，即消息） | 加载失败；页面、`html` 或 `baseUrl` 不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`，平台无法显示网页视图时为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（Rust 中也可用 `.on_unavailable`，参数为消息），页面的进程结束时为 `"ERR_NSH_WEBVIEW_TERMINATED"`，直到 `reload()`、`load()` 或新的来源（Rust 中也可用 `.on_process_terminated`）。 |
+| `onError` | `.on_error` | `{ message, code?, url? }`（`&str`，即消息） | 加载失败；页面、`html` 或 `baseUrl` 不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`，平台无法显示网页视图时为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（Rust 中也可用 `.on_unavailable`，参数为消息），页面的进程结束时为 `"ERR_NSH_WEBVIEW_TERMINATED"`，直到 `reload()`、`load()` 或新的来源（Rust 中也可用 `.on_process_terminated`）。跳转被拒绝时，`url` 是目标地址；在 Android 上，页面加载失败时也有 `url`，但没有 `code`。 |
 | `onNavigationStateChange` | `.on_navigation_state_change` | `WebViewNavigation` | URL、标题、加载状态或历史记录发生变化。 |
 | `onMessage` | `.on_message` | `{ data: string }`（`&str`） | 页面调用了 `window.nsh.postMessage(data)`；[页面里的 frame 不能](../docs/web-view-and-video.md#页面与应用之间的消息)。 |
 | `onDownload` | `.on_download` | `WebViewDownload`（`WebDownload`） | 下载开始、完成、失败或取消。 |
@@ -88,11 +88,11 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 
 `WebView.available()`（Rust 为 `web_view_available()`）得到网页视图在当前环境下能否显示页面：平台没有网页引擎，或应用的能力未授予 `webview` 时为 `false`（见[没有网页引擎时](../docs/web-view-and-video.md#没有网页引擎时)）。
 
-iOS、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
+iOS、Android、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
 
 `WebViewDownload` 为 `{ state, id, url, filename, path, bytes?, message?, source, code?, reason? }`。`state` 为 `"started"`、`"finished"`、`"failed"` 或 `"cancelled"`。`"finished"` 表示文件已经发布到 `path`，`bytes` 是文件大小。失败包含诊断信息 `message`，以及可用时的稳定错误码 `code`。取消的 `reason` 为 `"app"`、`"timeout"`、`"teardown"` 或 `"noListener"`。
 
-`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"none"` 表示浏览器报告下载时已经释放响应；`"page"` 保留给页面提供的数据。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
+`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"page"` 表示只有页面才有的文件，由 NSH 从页面读取（Android 上的 `blob:` URL），`"none"` 表示浏览器报告下载时已经释放响应。在 Android 上，由 frame 或 worker 创建、或在开始监听下载之前创建的 `blob:` URL 为 `"none"`，Android 9 之前或 WebView 版本过旧时全部为 `"none"`；文件读完之前页面跳转会使下载失败。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
 移除全部下载监听器会以 `reason: "noListener"` 取消进行中的下载，WebView 本身保持挂载。
 
 设置 `onDownload` 后，NSH 持有数据的下载保存在应用数据目录的 `downloads/<id>/<filename>`，即 `path` 所指的位置，应用用 `fs/promises` 读取。应用负责存储预算和已完成文件的清理。移除 web view 会停止其活动下载，停写后清理专属临时输出；已发布的文件属于应用。文件名会处理路径分隔符、控制字符、双向格式字符、长度以及目标平台的保留名称。下载结果通过 `onDownload` 报告，导航错误通过 `onError` 报告。
@@ -196,7 +196,7 @@ fn bridge() -> impl IntoElement {
 
 ## 能力声明
 
-应用在 `nsh.json` 中声明了[能力](../docs/sandbox-and-capabilities.md)时，web view 显示和跳转到 `webview` 下列出的主机。指向其他主机的 `src`，或未声明 `webview` 的应用中的 `html`，显示为空视图；指向其他主机的 `baseUrl` 会被丢弃，HTML 不带它加载；跳到其他主机的顶层导航（用户点击的链接）会在原生侧取消。每种情况都会触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。
+应用在 `nsh.json` 中声明了[能力](../docs/sandbox-and-capabilities.md)时，web view 显示和跳转到 `webview` 下列出的主机。指向其他主机的 `src`，或未声明 `webview` 的应用中的 `html`，显示为空视图；指向其他主机的 `baseUrl` 会被丢弃，HTML 不带它加载；跳到其他主机的顶层导航（用户点击的链接）会在原生侧取消。每种情况都会触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。导航被取消时，事件的 `url` 是完整地址；应用的日志只写主机，因为链接里可能带有一次性令牌。
 
 页面自己的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）按它内嵌的源计算：该源被授予时可以显示和下载，
 不透明 `blob:null/…` 则会被拒绝。
@@ -217,6 +217,7 @@ fn bridge() -> impl IntoElement {
 ## 平台说明
 
 - iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。最后一个 web view 关闭后，下一个会提前创建好，因此紧接着打开的页面能更快显示。它会保留 WebKit 的进程和它们占用的内存，10 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
+- 在 iOS 和 macOS 上，页面的 `alert()`、`confirm()` 和 `prompt()` 显示为系统的提示框（在 macOS 上是窗口的 sheet），按钮用系统自己的文案，标题是发起页面的来源（应用自己的 HTML 没有网页 `baseUrl` 时没有标题）。离开页面、重新加载或移除 web view 时，还开着的提示框会关闭，页面得到的结果等同于取消；没有来源的框架（如沙箱里的 `data:` 框架）弹出的，应用已移除（移除动画可能还在播放）或不在任何窗口里的 web view 弹出的，以及 macOS 上窗口已隐藏或最小化的 web view 弹出的，也不显示并按取消处理。连续弹出十个（回答后不到一秒又弹出下一个）之后，页面再弹的也按取消处理，直到它停顿下来或应用加载新的内容。过长的文字会被截断。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。

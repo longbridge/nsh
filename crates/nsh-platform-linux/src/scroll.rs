@@ -175,7 +175,36 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        crate::system::dark(self.surface)
+        crate::window::view_dark(self.surface, self.view)
+    }
+}
+
+/// The window whose root view is `root` shows in another color scheme: the
+/// indicators shown in it take it now, as they do when they show.
+pub(crate) fn scheme_changed(surface: &Surface, root: &NshView) {
+    let dark = crate::window::view_dark(surface, root);
+    let mut stack: Vec<gtk::Widget> = vec![root.clone().upcast()];
+    while let Some(widget) = stack.pop() {
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let shown = {
+                let mut state = view.state_mut();
+                match state.scroll.as_mut() {
+                    Some(s) if s.indicator && s.live.alpha > 0.0 && s.live.dark != dark => {
+                        s.live.dark = dark;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if shown {
+                view.queue_draw();
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
     }
 }
 
@@ -1119,6 +1148,29 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     let Some(target) = nearest_view(focus) else {
         return;
     };
+    reveal_in(surface, &target, |view| target.compute_bounds(view));
+}
+
+/// Scrolls the scroll views around `target` (animated) so that `rect`, in
+/// the coordinates of `area`, shows: the caret of a selection a key extends.
+pub(crate) fn reveal_rect(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    area: &NshView,
+    rect: &graphene::Rect,
+) {
+    reveal_in(surface, target, |view| {
+        Some(area.compute_transform(view)?.transform_bounds(rect))
+    });
+}
+
+/// Scrolls the scroll views around `target` so that what `bounds` places in
+/// each (in its coordinates) shows.
+fn reveal_in(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    bounds: impl Fn(&NshView) -> Option<graphene::Rect>,
+) {
     // How far the content of the scroll views inside has yet to go, which
     // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
@@ -1128,7 +1180,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
         if view.kind() != ViewKind::Scroll || !view.is_mapped() {
             continue;
         }
-        let Some(bounds) = target.compute_bounds(&view) else {
+        let Some(bounds) = bounds(&view) else {
             continue;
         };
         let Some(horizontal) = view.state().scroll.as_ref().map(|s| s.horizontal) else {
@@ -1149,7 +1201,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
 }
 
 /// A key reached the window: whether it scrolled a view.
-fn key_pressed(
+pub(crate) fn key_pressed(
     surface: &Rc<Surface>,
     root: &NshView,
     key: gdk::Key,
@@ -1404,6 +1456,73 @@ mod tests {
             );
         }
         (view(surface, 2), view(surface, 4))
+    }
+
+    /// `Command::FocusInPlace` on a field leaves the scroll view around it
+    /// where it is, as on any other view (#9749); `focus()` brings the field
+    /// clear of the viewport's edge.
+    #[test]
+    fn a_focus_in_place_on_a_field_scrolls_nothing() {
+        use nsh_core::{Command, InputConfig, MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            for multiline in [false, true] {
+                let surface = surface();
+                let mut items = Vec::new();
+                for (id, parent, kind, at) in [
+                    (2, ROOT_ID, ViewKind::Scroll, frame(0.0, 0.0, 200.0, 200.0)),
+                    // Wholly in view, 8 points above the bottom edge.
+                    (3, 2, ViewKind::Input, frame(0.0, 152.0, 160.0, 40.0)),
+                ] {
+                    items.extend([
+                        MountItem::Create { id, kind },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame { id, frame: at },
+                    ]);
+                }
+                items.extend([
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(200.0), Points(900.0)),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig {
+                            multiline,
+                            ..Default::default()
+                        }),
+                    },
+                ]);
+                apply(&surface, &items);
+                let window = show(&surface);
+                let (page, field) = (view(&surface, 2), view(&surface, 3));
+                assert!(wait_until(|| field.is_mapped()));
+                let editing =
+                    || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&field));
+                let offset = || page.state().scroll.as_ref().unwrap().y;
+                let send = |command| apply(&surface, &[MountItem::Command { id: 3, command }]);
+
+                send(Command::FocusInPlace);
+                assert!(wait_until(editing), "multiline={multiline}");
+                let start = std::time::Instant::now();
+                // Longer than the scroll into view takes.
+                wait_until(|| start.elapsed().as_millis() > 600);
+                assert_eq!(offset(), Points(0.0), "multiline={multiline}");
+
+                send(Command::Blur);
+                assert!(wait_until(|| !editing()), "multiline={multiline}");
+                send(Command::Focus);
+                let scrolled = wait_until(|| offset() == Points(8.0));
+                assert!(scrolled, "multiline={multiline}: at {:?}", offset());
+                window.destroy();
+            }
+        });
     }
 
     #[test]

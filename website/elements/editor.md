@@ -115,8 +115,8 @@ unless the app registered it ([its own languages](#your-own-languages)).
 
 The languages: Rust, JavaScript, JSX, TypeScript, TSX, JSON, Python, Go, C, C++, C#, Java, Kotlin, Swift, Objective-C,
 Objective-C++, Ruby, PHP, Lua, Shell, Fish, PowerShell, SQL, HTML, XML, Vue, Svelte, CSS, SCSS, Sass, Less, Markdown,
-LaTeX, BibTeX, YAML, TOML, INI, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml, F#, Clojure,
-Zig, Perl, R, Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
+LaTeX, BibTeX, YAML, TOML, INI, Properties, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml,
+F#, Clojure, Zig, Perl, R, Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
 
 ```tsx
 <Editor value={source()} onChange={({ value }) => source.set(value)} language={file().name} tabSize={2} softWrap class="flex-1" />
@@ -195,6 +195,39 @@ The editor works as code editors do:
   read-only `fs/promises` access at those exact paths.
 
 `readOnly` keeps the text as it is while it is still selected, searched and copied.
+
+### Input methods
+
+`onCompositionChange({ composing })` reports `true` when an input method starts a composition (pinyin before a
+character is chosen, kana before conversion) and `false` when it ends, after the `onChange` of what it committed. A
+cancelled composition reports its end too, with no `onChange`. The composed text is not in `value` until it is
+committed. An app can hold back work that rewrites the text until the end:
+
+```tsx
+let composing = false;
+let pending: string | undefined;
+
+<Editor
+  value={text()}
+  onChange={(e) => text.set(e.value)}
+  onCompositionChange={(e) => {
+    composing = e.composing;
+    if (!composing && pending !== undefined) {
+      text.set(pending);
+      pending = undefined;
+    }
+  }}
+/>;
+
+function fileChanged(contents: string) {
+  if (composing) pending = contents;
+  else text.set(contents);
+}
+```
+
+Setting another text (`value` or `setValue`) during a composition ends it when the change reaches the line composed
+in: the composed text is discarded and `onCompositionChange` reports `false`. A change confined to lines further up or
+further down leaves the composition going.
 
 ## Keys
 
@@ -702,10 +735,10 @@ it near the bottom of the window):
   disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
   or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
   you type and cancels acceptance if you edit inside an extra replacement.
-- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
-  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text, opening a list of its options while
-  on that stop), `${VAR:default}` a variable (`$VAR` and
-  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
+- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are placeholders without
+  text (they take the text of another one with their number), `${n:default}` a placeholder with text,
+  `${n|one,two|}` a choice (the first text, opening a list of its options while on that stop),
+  `${VAR:default}` a variable (`$VAR` and `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
   Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
   `insertText: "${1|a\\,b,c|}"` inserts `a,b`. When a choice stop has multiple options, use Up and Down
   (or Control+P / Control+N), Page Up and Page Down, and Enter or click (tap on touch screens) to replace the stop
@@ -974,7 +1007,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`, `sortLinesDescending` | Sort the selected lines (every line with only a caret). |
 | `transformToUppercase`, `transformToLowercase`, `transformToTitleCase` | Change the case of the selections (a caret: its word). |
 | `trimTrailingWhitespace` | Remove the whitespace at the end of every line. |
-| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines`, `transposeCharacters` | Rearrange. |
+| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines` | Rearrange lines. |
+| `transposeCharacters` | Swap the characters around each caret, or the last two at a line end. The editor works from left to right and swaps each character at most once. |
 | `undo`, `redo` | Undo and redo. |
 | `fold`, `unfold`, `foldAll`, `unfoldAll` | Fold at the caret's line, or everything. |
 | `foldRecursive`, `unfoldRecursive` | Fold the caret's fold and every fold inside it, or unfold them. |
@@ -1104,6 +1138,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onChange` | `.on_change(\|change: &EditorChange\| ..)` | The text changed: `{ value, edits }`, the whole new text and the [separate edits](#the-text) that made it. |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | The selections changed: `{ selections }`, every one, the primary last. |
 | `onFocus`, `onBlur` | `.on_focus(\|\| ..)`, `.on_blur(\|\| ..)` | The editor took or lost the focus. |
+| `onCompositionChange` | `.on_composition_change(\|composing: &bool\| ..)` | An input method started or ended a composition: `{ composing }` ([Input methods](#input-methods)). |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | The search's matches changed: `{ result }`, a `{ count, current, error }`. |
 | `onLineNumberPress` | `.on_line_number_press(\|line: &u32\| ..)` | A line number was pressed: `{ line }`, the line, from 0. |
 | `onContextMenu` | `.on_context_menu(\|event: &EditorContextMenuEvent\| ..)` | The secondary button was pressed over the text, or a touch selected text: `{ position, x, y, selection? }`. |

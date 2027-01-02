@@ -17,6 +17,24 @@ fn cut_child(child: &Node, pos: usize, from: usize, to: usize) -> Node {
     )
 }
 
+/// Adds `first`, if any, and `rest` to `content`, joining the texts that meet.
+fn append_joined(content: &mut Vec<Node>, first: Option<Node>, mut rest: &[Node]) {
+    if let (Some(last), Some(next)) = (content.last_mut(), first.as_ref().or(rest.first()))
+        && last.is_text()
+        && last.same_markup(next)
+    {
+        let (a, b) = (last.text().unwrap_or(""), next.text().unwrap_or(""));
+        let text = format!("{a}{b}");
+        *last = last.with_text(text);
+        if first.is_none() {
+            rest = &rest[1..];
+        }
+    } else {
+        content.extend(first);
+    }
+    content.extend_from_slice(rest);
+}
+
 /// A sequence of nodes, a node's content. Cheap to clone. Adjacent texts of
 /// the same marks are always joined and empty texts dropped.
 #[derive(Clone)]
@@ -249,7 +267,7 @@ impl Fragment {
         }
     }
 
-    fn nodes(&self) -> &[Node] {
+    pub(super) fn nodes(&self) -> &[Node] {
         self.storage.nodes()
     }
 
@@ -344,6 +362,20 @@ impl Fragment {
         self.nodes_between(0, self.size, f)
     }
 
+    /// How many children it shares with `old` at its start, and after those
+    /// at its end.
+    pub(crate) fn shared_ends<'a>(
+        &self,
+        old: impl ExactSizeIterator<Item = &'a Node> + DoubleEndedIterator + Clone,
+    ) -> (usize, usize) {
+        let new = self.nodes();
+        let shared = |(a, b): &(&Node, &Node)| a.ptr_eq(b);
+        let head = new.iter().zip(old.clone()).take_while(shared).count();
+        let most = new.len().min(old.len()) - head;
+        let ends = new.iter().rev().zip(old.rev()).take(most);
+        (head, ends.take_while(shared).count())
+    }
+
     /// The text between `from` and `to`, `block_separator` between blocks
     /// and `leaf_text` for leaves that are not text.
     pub fn text_between(
@@ -436,6 +468,51 @@ impl Fragment {
         Fragment::from_joined(content)
     }
 
+    /// The fragment with `from..to` replaced by `other`, joining the texts that
+    /// meet: as cutting and appending, in one list instead of one for each
+    /// step.
+    pub(crate) fn splice(&self, from: usize, to: usize, other: &Fragment) -> Fragment {
+        if from == 0 && to >= self.size {
+            return other.clone();
+        }
+        let mut content = Vec::with_capacity(self.child_count() + other.child_count() + 1);
+        if from > 0 {
+            let (children, _, end) = self.overlapping(0, from);
+            let (last, whole) = children.split_last().expect("the range is not empty");
+            content.extend_from_slice(whole);
+            if end > from {
+                let part = cut_child(last, end - last.node_size(), 0, from);
+                // Empty: a text cut down to half a surrogate pair.
+                if part.node_size() > 0 {
+                    content.push(part);
+                }
+            } else {
+                content.push(last.clone());
+            }
+        }
+        append_joined(&mut content, None, other.nodes());
+        if to < self.size {
+            let (children, start, _) = self.overlapping(to, self.size);
+            if start < to {
+                let (first, rest) = children.split_first().expect("the range is not empty");
+                let part = cut_child(first, start, to, self.size);
+                append_joined(&mut content, Some(part), rest);
+            } else {
+                append_joined(&mut content, None, children);
+            }
+        }
+        Fragment::from_joined(content)
+    }
+
+    /// The children that overlap a range that is not empty and ends in the
+    /// fragment, and the offsets where the first starts and the last ends.
+    fn overlapping(&self, from: usize, to: usize) -> (&[Node], usize, usize) {
+        match &self.storage {
+            Storage::Indexed(indexed) => indexed.overlapping(from, to),
+            Storage::Small(nodes) => overlapping_linear(nodes, from, to),
+        }
+    }
+
     /// The part between `from` and `to`, cutting nodes that cross them. A
     /// text cut down to half a surrogate pair is left out.
     pub fn cut(&self, from: usize, to: usize) -> Fragment {
@@ -456,10 +533,7 @@ impl Fragment {
     fn cut_part(&self, from: usize, to: usize) -> Fragment {
         // The children to keep are counted first: neither the document's
         // length nor the range's says how few they are.
-        let (mut children, start, mut end) = match &self.storage {
-            Storage::Indexed(indexed) => indexed.overlapping(from, to),
-            Storage::Small(nodes) => overlapping_linear(nodes, from, to),
-        };
+        let (mut children, start, mut end) = self.overlapping(from, to);
         // Only the first and the last can cross the range. The last is cut on
         // both sides, for when it is the first too.
         let mut size = end - start;
@@ -526,8 +600,25 @@ impl Fragment {
             return self.clone();
         }
         let mut copy = self.nodes().to_vec();
+        let Storage::Indexed(indexed) = &self.storage else {
+            copy[index] = node;
+            return Fragment::from_joined(copy);
+        };
+        // The others' sizes are known: the ends after it move by what it
+        // grew by, and no other node is read.
+        let (was, now) = (current.node_size(), node.node_size());
         copy[index] = node;
-        Fragment::from_joined(copy)
+        let mut ends = indexed.ends.clone();
+        for end in &mut ends[index..] {
+            *end = *end - was + now;
+        }
+        Fragment {
+            storage: Storage::Indexed(Arc::new(IndexedFragment {
+                nodes: copy.into_boxed_slice(),
+                ends,
+            })),
+            size: self.size - was + now,
+        }
     }
 
     /// This fragment with `node` added first.
@@ -677,6 +768,36 @@ mod tests {
         let g = f.append(&Fragment::from(tm(&s, "d", &["em"])));
         assert_eq!(g.child_count(), 2);
         assert_eq!(g.child(1).text(), Some("cd"));
+    }
+
+    #[test]
+    fn a_splice_is_a_cut_and_two_appends() {
+        let s = schema();
+        let f = Fragment::from(vec![
+            t(&s, "a😀"),
+            tm(&s, "bc", &["em"]),
+            t(&s, "d"),
+            tm(&s, "e", &["strong"]),
+        ]);
+        let others = [
+            Fragment::empty(),
+            Fragment::from(t(&s, "x")),
+            Fragment::from(tm(&s, "x", &["em"])),
+            Fragment::from(vec![tm(&s, "x", &["em"]), t(&s, "y"), tm(&s, "z", &["em"])]),
+        ];
+        for from in 0..=f.size() {
+            for to in from..=f.size() {
+                for other in &others {
+                    let appended = f.cut(0, from).append(other).append(&f.cut(to, f.size()));
+                    let spliced = f.splice(from, to, other);
+                    assert_eq!(spliced, appended, "{from}..{to} with {other:?}");
+                    assert_eq!(spliced.size(), appended.size());
+                    if (from, to) == (0, f.size()) {
+                        assert_eq!(spliced.nodes().as_ptr(), other.nodes().as_ptr());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

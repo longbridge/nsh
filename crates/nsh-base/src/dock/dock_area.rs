@@ -84,9 +84,14 @@
 //! dismissed by a press on its backdrop, Escape or back; the layout's
 //! `open` stays the full presentation's. A drag there only reorders tabs.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use nsh_core::{
+    AccessibilityValue,
     element::{
         Renderer, Style,
         desktop::{WindowRef, current_window},
@@ -105,14 +110,34 @@ use super::{
     value::DockAreaLayout,
 };
 use crate::resizable::{
-    HANDLE_SIZE, HandleEdge, ResizeHandleContext, ShowHandles, resizable_panel,
-    resizable_panel_group, resize_handle,
+    HANDLE_SIZE, HandleEdge, ResizeHandleContext, ShowHandles, divider_keys, has_divider_keys,
+    resizable_panel, resizable_panel_group,
+    resize_handle::{Drag, ResizeHandleState, band, place_handle},
+    screen_reader_steps,
 };
 
 /// Below this width of its own the area presents itself compactly.
 const COMPACT_WIDTH: Points = px(600.0);
 
 // --- The values JS exchanges ------------------------------------------------
+
+/// Which regions the bottom dock of a [`DockArea`] sits beneath.
+///
+/// `Left` and `Right` name the docks as [`DockPlacement`] does, so a
+/// right-to-left layout mirrors them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
+#[non_exhaustive]
+pub enum BottomDockSpan {
+    /// The center alone: both side docks keep the full height.
+    #[default]
+    Center,
+    /// The left dock and the center: the right dock keeps the full height.
+    LeftAndCenter,
+    /// The center and the right dock: the left dock keeps the full height.
+    CenterAndRight,
+    /// The whole area: neither side dock keeps the full height.
+    Full,
+}
 
 /// A panel, as `renderPanel` renders it.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
@@ -273,6 +298,10 @@ pub struct DockAreaProps {
     /// drawers and a sheet) when true, the full one when false; by default
     /// compact below 600 points of the area's own width.
     pub compact: Prop<Option<bool>>,
+    /// Which regions the bottom dock sits beneath, in the full presentation:
+    /// the center alone by default.
+    #[prop(default)]
+    pub bottom_dock_span: Prop<BottomDockSpan>,
     /// What each panel allows (closable, zoomable, visible), by key.
     #[prop(default)]
     pub panels: Prop<Vec<DockPanelOptions>>,
@@ -591,7 +620,7 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
     super::tab_group::watch_drag(a);
-    let me = element_ref();
+    let me = a.me;
     // Where it is in its root view, in the batch that moves it (also when
     // a container around it moved it without changing its frame).
     watch_measure(
@@ -626,11 +655,16 @@ pub(crate) fn area_view(a: AreaCx) -> View {
         .when(crate::terminal::is_terminal(), |v| v.flex_grow(1.0))
         .on_layout(move |frame: &Bounds<Points>| a.size.set(frame.size))
         .child(
-            when(
-                move || a.compact.get(),
-                move || super::compact::compact_view(a),
-            )
-            .otherwise(move || regular_view(a)),
+            // One region for the presentation and what the bottom dock spans.
+            // The views of another arrangement have another key, so they are
+            // made anew; the panels move into them by their own keys.
+            dynamic(move || {
+                let span = (!a.compact.get()).then(|| a.props.bottom_dock_span.get());
+                untracked(|| match span {
+                    Some(span) => regular_view(a, span),
+                    None => super::compact::compact_view(a),
+                })
+            }),
         )
         .child(super::tab_group::drop_indicator(a))
         .child(super::tab_group::drop_line(a))
@@ -656,6 +690,7 @@ pub(crate) struct TabDrag {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DropAt {
     pub(crate) group: NodeId,
+    /// The side of the group as it shows, whatever the layout's direction.
     pub(crate) side: Option<Placement>,
     pub(crate) index: Option<usize>,
     /// The group's content frame, in the root view's coordinates.
@@ -778,6 +813,10 @@ pub(crate) struct AreaCx {
     /// presentation's drawers and backdrops, laid out against the root
     /// view, keep inside the area by. Zero until it is laid out.
     pub(crate) insets: Signal<Edges<Points>>,
+    /// The area's view, and whether it lays out right to left
+    /// ([`AreaCx::is_rtl`]).
+    me: ElementRef,
+    rtl: ReadSignal<Option<bool>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -859,6 +898,7 @@ impl AreaCx {
             })
         });
         let emit: AreaEmit = Rc::new(emit);
+        let me = element_ref();
         Self {
             props,
             emit: stored(emit),
@@ -874,6 +914,8 @@ impl AreaCx {
             presented: signal(None),
             size,
             insets: signal(Edges::default()),
+            me,
+            rtl: me.layout_rtl(),
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
@@ -905,6 +947,13 @@ impl AreaCx {
     pub(crate) fn window_content_size(self) -> Option<Size<Points>> {
         let state = self.window.with(|w| untracked(|| w.state()))?;
         Some(state.content_bounds.size)
+    }
+
+    /// Whether the area lays out right to left: then its layout's order
+    /// (a split's children along a row, a group's tabs) runs from the
+    /// right, while what is measured and dragged stays left to right.
+    pub(crate) fn is_rtl(self) -> bool {
+        self.rtl.get_untracked() == Some(true)
     }
 
     fn dock_bounds(self, placement: DockPlacement) -> SizeBounds {
@@ -1015,13 +1064,7 @@ impl AreaCx {
         panel: &PanelId,
         flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
     ) -> bool {
-        self.props.panels.with(|panels| {
-            panels
-                .iter()
-                .find(|options| options.id == *panel)
-                .and_then(flag)
-                .unwrap_or(true)
-        })
+        panel_flag(self.props.panels, panel, flag)
     }
 
     /// Whether panel `panel` shows (tracked).
@@ -1080,8 +1123,7 @@ impl AreaCx {
     /// Whether the dock at `placement` shows no panel (tracked): it takes
     /// no room and presents nothing (`Area::is_dock_empty`).
     pub(crate) fn is_dock_empty(self, placement: DockPlacement) -> bool {
-        self.area
-            .with(|area| area.is_dock_empty(placement, |p| self.visible(p)))
+        is_dock_empty(self.area, self.props.panels, placement)
     }
 
     pub(crate) fn is_dock_open_untracked(self, placement: DockPlacement) -> bool {
@@ -1242,22 +1284,68 @@ impl AreaCx {
                 untracked(|| self.set_zoom(None));
             }
         });
-        // Locking or zooming the area cancels any active tab drag.
+        // Locking or zooming the area cancels any active tab drag. So does
+        // another arrangement of its regions, which are made again: the
+        // zones the drag measured are gone, and so is the handle of a dock
+        // being resized, which then never says that its drag ended. The
+        // compact presentation has the same regions whatever the prop says.
+        let arranged = Cell::new(self.props.bottom_dock_span.get_untracked());
         effect(move || {
             let locked = self.props.locked.get();
             let zoomed = self.zoomed.get().is_some();
-            if (locked || zoomed) && self.drag.with_untracked(Option::is_some) {
+            let span = self.props.bottom_dock_span.get();
+            let rearranged = arranged.replace(span) != span && !self.compact.get_untracked();
+            if (locked || zoomed || rearranged) && self.drag.with_untracked(Option::is_some) {
                 untracked(|| self.cancel_drag());
+            }
+            if rearranged && self.dock_drag.with_untracked(Option::is_some) {
+                self.dock_drag.set(None);
             }
         });
     }
 }
 
+/// [`AreaCx::panel_flag`], from the prop alone.
+fn panel_flag(
+    panels: Prop<Vec<DockPanelOptions>>,
+    panel: &PanelId,
+    flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
+) -> bool {
+    panels.with(|panels| {
+        panels
+            .iter()
+            .find(|options| options.id == *panel)
+            .and_then(flag)
+            .unwrap_or(true)
+    })
+}
+
+/// [`AreaCx::is_dock_empty`], from the two handles it reads: a closure that
+/// stays for as long as its dock holds these, not a copy of the whole area's.
+fn is_dock_empty(
+    area: Memo<Area>,
+    panels: Prop<Vec<DockPanelOptions>>,
+    placement: DockPlacement,
+) -> bool {
+    area.with(|area| {
+        area.is_dock_empty(placement, |p| {
+            panel_flag(panels, p, |options| options.visible)
+        })
+    })
+}
+
 // --- The full presentation --------------------------------------------------
 
-fn regular_view(a: AreaCx) -> impl IntoElement {
+fn regular_view(a: AreaCx, span: BottomDockSpan) -> AnyElement {
     let zoomed = move || a.zoomed.get();
     view()
+        // Not the default's: it is patched from the compact view as before.
+        .map(|v| match span {
+            BottomDockSpan::Center => v,
+            BottomDockSpan::LeftAndCenter => v.key("leftAndCenter"),
+            BottomDockSpan::CenterAndRight => v.key("centerAndRight"),
+            BottomDockSpan::Full => v.key("full"),
+        })
         .flex_1()
         .flex_row()
         .min_w(px(0.0))
@@ -1266,28 +1354,16 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
             // The layout stays placed while a group is zoomed, so what it
             // shows keeps its state; the zoomed group's own view places
             // that group's panels last, which shows them there.
-            view()
-                .flex_1()
-                .flex_row()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .style_when(move || zoomed().is_some(), |s| s.hidden())
-                .child(dock_frame(a, DockPlacement::Left))
-                .child(
-                    view()
-                        .flex_1()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(region(a, DockPlacement::Center)),
-                        )
-                        .child(dock_frame(a, DockPlacement::Bottom)),
-                )
-                .child(dock_frame(a, DockPlacement::Right)),
+            regions(
+                a,
+                span,
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .style_when(move || zoomed().is_some(), |s| s.hidden()),
+            ),
         )
         .child(dynamic(move || {
             zoomed().map(|node| {
@@ -1298,6 +1374,49 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                     .child(super::tab_group::tab_group(a, node))
             })
         }))
+        .into_element()
+}
+
+/// The center and the docks around it, in the row `area` they fill: the
+/// bottom dock is in a column under the regions `span` names, and a side
+/// dock out of that column keeps the row's full height.
+fn regions(a: AreaCx, span: BottomDockSpan, area: View) -> View {
+    let left = || dock_frame(a, DockPlacement::Left);
+    let right = || dock_frame(a, DockPlacement::Right);
+    let center = || {
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(region(a, DockPlacement::Center))
+    };
+    // Beside a dock in a row, the center's content gives it no minimum
+    // width either.
+    let beside = || center().min_w(px(0.0));
+    let row = || view().flex_1().flex_row().min_w(px(0.0)).min_h(px(0.0));
+    let above_bottom = |above: View| {
+        view()
+            .flex_1()
+            .flex_col()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(above)
+            .child(dock_frame(a, DockPlacement::Bottom))
+    };
+    match span {
+        BottomDockSpan::Center => area
+            .child(left())
+            .child(above_bottom(center()))
+            .child(right()),
+        BottomDockSpan::LeftAndCenter => area
+            .child(above_bottom(row().child(left()).child(beside())))
+            .child(right()),
+        BottomDockSpan::CenterAndRight => area
+            .child(left())
+            .child(above_bottom(row().child(beside()).child(right()))),
+        BottomDockSpan::Full => area.child(above_bottom(
+            row().child(left()).child(beside()).child(right()),
+        )),
+    }
 }
 
 /// The layout of region `placement`: its root container, made again when
@@ -1338,6 +1457,19 @@ pub(crate) fn region(a: AreaCx, placement: DockPlacement) -> AnyElement {
 pub(crate) fn node_view(a: AreaCx, node: NodeId) -> AnyElement {
     match untracked(|| a.area.with(|area| area.shape(node))) {
         Some(Shape::Split(_)) => split_view(a, node),
+        // Made while it is zoomed (the regions are arranged another way, or
+        // come back from the compact presentation): a panel shows in its last
+        // place, which would be here, hidden. So it comes as the zoom ends.
+        // A compact drawer shows it: nothing is zoomed there.
+        Some(Shape::Tabs)
+            if a.zoomed.get_untracked() == Some(node) && !a.compact.get_untracked() =>
+        {
+            when(
+                move || a.zoomed.get() != Some(node),
+                move || super::tab_group::tab_group(a, node),
+            )
+            .into_element()
+        }
         Some(Shape::Tabs) => super::tab_group::tab_group(a, node),
         None => view().into_element(),
     }
@@ -1416,14 +1548,19 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
         .handle_thumb_class(a.props.handle_thumb_class)
         .handle_accessibility_label(a.props.handle_accessibility_label)
         .on_resize(move |sizes: &Vec<Points>| {
-            // The sizes of the visible children, in order: the hidden ones
-            // keep theirs.
+            // The sizes of the visible children as they lie, left to right:
+            // a right-to-left row's first child is the last of them. The
+            // hidden ones keep theirs.
             let slots = slots.get_untracked();
-            let mut sizes = sizes.iter();
+            let mut sizes = sizes.clone();
+            if a.is_rtl() && axis.get_untracked() == Axis::Horizontal {
+                sizes.reverse();
+            }
+            let mut sizes = sizes.into_iter();
             let next: Vec<Option<Points>> = slots
                 .iter()
                 .map(|slot| match slot.visible {
-                    true => sizes.next().copied().or(slot.size),
+                    true => sizes.next().or(slot.size),
                     false => slot.size,
                 })
                 .collect();
@@ -1478,7 +1615,7 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
             };
             // A dock whose last panel left it takes no room until one
             // comes back, open or not.
-            let empty = computed(move || a.is_dock_empty(placement));
+            let empty = computed(move || is_dock_empty(a.area, a.props.panels, placement));
             let open = move || info.get().is_some_and(|info| info.open) && !empty.get();
             let terminal = crate::terminal::is_terminal();
             let (axis, edge) = match placement {
@@ -1531,60 +1668,82 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 )
                 // An area whose sizes its owner keeps has no handle here.
                 .when(a.resizable, |v| {
-                    v.child(
-                        {
-                            let mut handle = resize_handle();
-                            // The app's style prop as it is (the setter takes
-                            // typed styles).
-                            handle.__element().__props_mut().thumb_style =
-                                a.props.handle_thumb_style;
-                            handle
-                        }
-                        .axis(axis)
-                        .edge(edge)
-                        .thumb_class(a.props.handle_thumb_class)
-                        .accessibility_label(a.props.handle_accessibility_label)
-                        .on_drag_start(move || {
-                            let from = info.get_untracked().map_or(Points::ZERO, |i| i.size);
-                            a.dock_drag.set(Some(DockDrag {
-                                placement,
-                                from,
-                                raw: from,
-                            }));
-                        })
-                        .on_drag_move(move |offset: &Points| {
-                            a.dock_drag.update(|drag| {
-                                if let Some(drag) = drag {
-                                    drag.raw = drag.from + *offset * sign;
-                                }
-                            });
-                        })
-                        .on_drag_end(move |offset: &Points| {
-                            let Some(drag) = a.dock_drag.get_untracked() else {
-                                return;
-                            };
-                            a.dock_drag.set(None);
-                            // Back where it started (the system took the
-                            // drag, or it never moved): the dock keeps its
-                            // size, which the area may show clamped.
-                            if *offset == Points::ZERO {
-                                return;
+                    let state = signal(ResizeHandleState::Idle);
+                    let handle = band(
+                        axis,
+                        Some(edge),
+                        false.into(),
+                        state,
+                        move |drag| match drag {
+                            Drag::Start => {
+                                let from = info.get_untracked().map_or(Points::ZERO, |i| i.size);
+                                a.dock_drag.set(Some(DockDrag {
+                                    placement,
+                                    from,
+                                    raw: from,
+                                }));
                             }
-                            end_dock_drag(a, placement, drag.from + *offset * sign);
-                        })
-                        .child(
-                            // The indicator is the band's line, 1 point
-                            // across (the band stretches it along): the
-                            // app's class colors it, or makes it thicker.
-                            view()
-                                .map(|v| match axis {
-                                    Axis::Horizontal => v.w(HANDLE_SIZE),
-                                    Axis::Vertical => v.h(HANDLE_SIZE),
-                                })
-                                .app_class(a.props.handle_class)
-                                .inline_style(a.props.handle_style),
-                        ),
+                            Drag::Move(offset) => {
+                                a.dock_drag.update(|drag| {
+                                    if let Some(drag) = drag {
+                                        drag.raw = drag.from + offset * sign;
+                                    }
+                                });
+                            }
+                            Drag::End(offset) => {
+                                let Some(drag) = a.dock_drag.get_untracked() else {
+                                    return;
+                                };
+                                a.dock_drag.set(None);
+                                // Back where it started (the system took the
+                                // drag, or it never moved): the dock keeps its
+                                // size, which the area may show clamped.
+                                if offset == Points::ZERO {
+                                    return;
+                                }
+                                end_dock_drag(a, placement, drag.from + offset * sign);
+                            }
+                        },
                     )
+                    .when(has_divider_keys(terminal), |handle| {
+                        let hidden = computed(move || !open() || a.zoomed.get().is_some());
+                        divider_keys(handle, axis, Some(edge), state, hidden.into(), move |by| {
+                            step_dock(a, placement, by * sign);
+                        })
+                    })
+                    .optional_label(a.props.handle_accessibility_label)
+                    .accessibility_value(move || {
+                        // Only a step needs the room left by the window and the other dock.
+                        let bounds = a.dock_bounds(placement);
+                        Some(AccessibilityValue {
+                            min: Some(bounds.min.0),
+                            max: bounds.max.map(|max| max.0),
+                            now: Some(info.get()?.size.0),
+                            ..Default::default()
+                        })
+                    })
+                    .map(|handle| {
+                        screen_reader_steps(handle, move |by| step_dock(a, placement, by))
+                    })
+                    .child(
+                        // The indicator is the band's line, 1 point
+                        // across (the band stretches it along): the
+                        // app's class colors it, or makes it thicker.
+                        view()
+                            .map(|v| match axis {
+                                Axis::Horizontal => v.w(HANDLE_SIZE),
+                                Axis::Vertical => v.h(HANDLE_SIZE),
+                            })
+                            .app_class(a.props.handle_class)
+                            .inline_style(a.props.handle_style),
+                    );
+                    v.child(place_handle(
+                        handle,
+                        axis,
+                        Some(edge),
+                        a.props.handle_thumb_class,
+                        a.props.handle_thumb_style,
+                    ))
                 })
         },
     )
@@ -1602,6 +1761,10 @@ pub(crate) fn dock_key(placement: DockPlacement) -> &'static str {
 
 /// How big the dock at `placement` may be in this area (tracked).
 fn dock_sizing(a: AreaCx, placement: DockPlacement) -> DockSizing {
+    a.area.with(|area| dock_sizing_in(a, area, placement))
+}
+
+fn dock_sizing_in(a: AreaCx, area: &Area, placement: DockPlacement) -> DockSizing {
     let size = a.size.get();
     let opposite = match placement {
         DockPlacement::Left => Some(DockPlacement::Right),
@@ -1610,14 +1773,10 @@ fn dock_sizing(a: AreaCx, placement: DockPlacement) -> DockSizing {
     };
     // An empty dock takes no room from the one across, open or not.
     let opposite = opposite
-        .filter(|&p| !a.is_dock_empty(p))
-        .and_then(|p| {
-            a.area.with(|area| {
-                area.dock(p)
-                    .filter(|pane| pane.dock.is_open())
-                    .map(|pane| pane.dock.size())
-            })
-        })
+        .filter(|&p| !area.is_dock_empty(p, |panel| a.visible(panel)))
+        .and_then(|p| area.dock(p))
+        .filter(|pane| pane.dock.is_open())
+        .map(|pane| pane.dock.size())
         .unwrap_or(Points::ZERO);
     let bounds = a.dock_bounds(placement);
     DockSizing::new(placement)
@@ -1659,6 +1818,28 @@ fn shown_dock_size(a: AreaCx, placement: DockPlacement, raw: Points) -> Points {
         return raw.max(Points::ZERO);
     }
     dock_sizing(a, placement).clamp(raw)
+}
+
+fn step_dock(a: AreaCx, placement: DockPlacement, by: Points) {
+    if a.dock_drag.get_untracked().is_some()
+        || a.zoomed.get_untracked().is_some()
+        || a.compact.get_untracked()
+    {
+        return;
+    }
+    let min = a.dock_bounds(placement).min;
+    a.edit(|area| {
+        let Some(pane) = area.dock(placement) else {
+            return false;
+        };
+        if !pane.dock.is_open() || area.is_dock_empty(placement, |panel| a.visible(panel)) {
+            return false;
+        }
+        let sizing = dock_sizing_in(a, area, placement);
+        let from = sizing.clamp(pane.dock.size());
+        let to = sizing.clamp(from + by);
+        to != from && area.set_dock_size_with_min(placement, to, min)
+    });
 }
 
 /// A drag of a dock's handle ended at `raw`: a collapsible dock let go

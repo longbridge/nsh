@@ -10,6 +10,8 @@ pub mod app_dir;
 #[cfg(feature = "bundle")]
 mod bundle;
 #[cfg(feature = "bundle")]
+mod checked;
+#[cfg(feature = "bundle")]
 mod classes;
 mod compile;
 #[cfg(feature = "bundle")]
@@ -42,6 +44,8 @@ mod workers;
 #[cfg(feature = "bundle")]
 pub use bundle::*;
 #[cfg(feature = "bundle")]
+pub use checked::{Checked, CheckedSource, Checker};
+#[cfg(feature = "bundle")]
 pub use classes::{UnknownClassAt, unknown_class_warnings, unknown_classes};
 #[cfg(feature = "bundle")]
 pub use link::rewrite_imports;
@@ -52,9 +56,11 @@ pub use natives::{Imported, NativeUse};
 #[cfg(feature = "bundle")]
 #[doc(hidden)]
 pub mod internal {
-    //! Source diagnostics shared with nsh-cli only.
+    //! Source diagnostics, and where shipped files are, shared with nsh-cli
+    //! only.
     pub use crate::{
         classes::{JsxDiagnostics, check_jsx},
+        plugin::asset_sources,
         shaders::InvalidShaderAt,
     };
 }

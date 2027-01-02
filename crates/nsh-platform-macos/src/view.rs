@@ -48,7 +48,9 @@ use nsh_core::{
     animation::AnimValues,
     desktop::MenuRole,
     geometry::{Point, Size, point},
+    overlay::room,
 };
+use nsh_platform_apple::text_shadow::origin_anchor;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -359,6 +361,16 @@ impl ViewState {
     /// Its hosted native AppKit views for mutation, allocating on first insert.
     pub(crate) fn natives_mut(&mut self) -> &mut Vec<Native> {
         self.natives.get_or_insert_with(Box::default)
+    }
+
+    /// Stop tracking the native without detaching it from its window.
+    pub(crate) fn untrack_native(&mut self, view: &NSView) {
+        if let Some(natives) = self.natives.as_deref_mut() {
+            natives.retain(|n| &*n.view != view);
+            if natives.is_empty() {
+                self.natives = None;
+            }
+        }
     }
 
     /// Its descendant overflow bounds (`MountItem::Overflow`).
@@ -735,6 +747,8 @@ struct LeafChildren {
 /// Ivars of [`ViewObj`].
 pub(crate) struct Ivars {
     state: RefCell<ViewState>,
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    measured: room::Mark,
     /// Holds the children (scroll views; views that clip their children
     /// and cast a shadow).
     container: RefCell<Option<Retained<Container>>>,
@@ -748,21 +762,9 @@ pub(crate) struct Ivars {
     content: RefCell<Option<Box<ContentLayer>>>,
     /// Canvas-only extra layers (overlay and pan clip).
     canvas_layers: RefCell<Option<Box<CanvasLayers>>>,
-    /// Its content changed while it could not be seen
-    /// ([`crate::mount::Mounter::draw_when_shown`]).
-    stale: Cell<bool>,
-    /// Its frame waits to be placed ([`crate::mount::Mounter`]'s `unplaced`).
-    unplaced: Cell<bool>,
-    /// A subview that may not stay ours ([`stays_ours`]) can have come in
-    /// since a scan of its subviews last found none ([`first_foreign`]).
-    foreign: Cell<bool>,
-    /// `drawLayer:inContext:` returned while `state` was borrowed, leaving
-    /// Core Animation's cleared region unpainted.
-    dropped_draw: Cell<bool>,
-    /// Its content layer shows a text painted off the main thread
-    /// ([`crate::text::show_raster`]), not a backing store of Core
-    /// Animation's, which a partial redraw would start empty.
-    rastered: Cell<bool>,
+    /// Packed boolean flags (`FLAG_*`) so `ViewIvars` stays within the 448-byte
+    /// tiny-zone budget alongside `tracking`.
+    flags: Cell<u8>,
     /// Deferred drawing and placement marks in this subtree, including
     /// this view. Only their transforms can reveal deferred work.
     waiting: Cell<u32>,
@@ -784,17 +786,11 @@ pub(crate) struct Ivars {
     /// The parent's [`NodeId`], mirrored from [`Ivars::parent`] so visibility
     /// passes walk the tree without weak-reference loads or Objective-C calls.
     parent_id: Cell<ParentId>,
-    /// The last `setHidden` value written to this `NSView`
-    /// ([`NshView::sync_hidden`]).
-    ns_hidden: Cell<bool>,
     /// A unit test's answer for a root in no window ([`NshView::top_shown`]).
     #[cfg(test)]
     test_top_shown: Cell<Option<bool>>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
-    /// Its layer shows its shift, its `NSView` frame not yet
-    /// ([`NshView::shift_layer`]).
-    layer_shifted: Cell<bool>,
     /// The address of the parent whose [`LeafChildren::leaves`] holds this view as
     /// a leaf layer (0: not a leaf layer).
     leaf_of: Cell<usize>,
@@ -816,14 +812,11 @@ pub(crate) struct Ivars {
     box_paint: Cell<crate::decor::BoxPaint>,
     /// The border a leaf's box draws ([`crate::decor::box_border`]), made
     /// only for a box that has one.
-    box_sides: RefCell<Option<Box<crate::decor::BoxSides>>>,
+    box_sides: Cell<Option<Box<crate::decor::BoxSides>>>,
     /// Whether it has its backing layer yet: a mounted plain view gets one
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
     backed: Cell<bool>,
-    /// Something outside the tree keeps a weak reference to it: once
-    /// deleted it is not reused for another node ([`NshView::recycle`]).
-    weakly_held: Cell<bool>,
 }
 
 /// What changed of a view that moves ([`NshView::moved_among`]).
@@ -875,9 +868,139 @@ impl Scrolls {
     }
 }
 
-// Keeps `ViewObj` (`NSView` ~552 B + `Ivars`) within macOS libmalloc's
+/// Packed tracking-area counts for `ViewObj` and `Container`: high 8 bits
+/// hold direct `NSTrackingArea`s attached to this view (capped at 255), low
+/// 24 bits hold the descendant tracking-weight sum (capped at 16,777,215).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TrackingCount(u32);
+
+impl TrackingCount {
+    const DESC_MASK: u32 = 0x00ff_ffff;
+    const OWN_SHIFT: u32 = 24;
+
+    const ZERO: Self = Self(0);
+
+    fn own(self) -> u32 {
+        self.0 >> Self::OWN_SHIFT
+    }
+
+    fn descendants(self) -> u32 {
+        self.0 & Self::DESC_MASK
+    }
+
+    fn total(self) -> u32 {
+        self.own().saturating_add(self.descendants())
+    }
+
+    fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    fn with_own(self, own: u32) -> Self {
+        let own = own.min(u8::MAX as u32);
+        Self((own << Self::OWN_SHIFT) | self.descendants())
+    }
+
+    fn with_descendants_delta(self, delta: i64) -> Self {
+        let cur = self.descendants();
+        let next = if delta > 0 {
+            cur.saturating_add(delta as u32).min(Self::DESC_MASK)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs() as u32)
+        };
+        Self((self.0 & !Self::DESC_MASK) | next)
+    }
+}
+
+// Keeps `ViewObj` (`NSView` ~552 B + `ViewIvars`) within macOS libmalloc's
 // `<= 1,008 B` tiny-zone size class instead of spilling to 1,536 / 2,048 B.
-const _: () = assert!(std::mem::size_of::<Ivars>() <= 448);
+const _: () = assert!(std::mem::size_of::<ViewIvars>() <= 448);
+// `ViewIvars` itself must not need drop so `objc2`'s generated `dealloc`
+// keeps its storage live across `[super dealloc]` (`-[NSView dealloc]`);
+// `Drop for ViewObj` sets `deallocating` first and drops `inner` explicitly.
+const _: () = assert!(!std::mem::needs_drop::<ViewIvars>());
+
+/// Wrapper around [`Ivars`] stored in `ViewObj`'s Objective-C ivar slot.
+///
+/// `objc2`'s generated `dealloc` drops `T::Ivars` before calling
+/// `[super dealloc]`, while AppKit's `-[NSView dealloc]` still invokes
+/// overridden methods such as `willRemoveSubview:` on `self`. Keeping
+/// `deallocating` outside `ManuallyDrop<Ivars>` gives `ViewIvars`
+/// `needs_drop() == false` so `self.ivars().live()` remains valid throughout
+/// `[super dealloc]` and returns `None` once [`ViewObj::drop`] starts.
+pub(crate) struct ViewIvars {
+    deallocating: Cell<bool>,
+    /// A subview that may not stay ours ([`stays_ours`]) can have come in
+    /// since a scan of its subviews last found none ([`first_foreign`]).
+    foreign: Cell<bool>,
+    /// Its content changed while it could not be seen
+    /// ([`crate::mount::Mounter::draw_when_shown`]).
+    stale: Cell<bool>,
+    /// Its frame waits to be placed ([`crate::mount::Mounter`]'s `unplaced`).
+    unplaced: Cell<bool>,
+    /// Own `NSTrackingArea` count and descendant tracking-weight sum packed
+    /// into 4 bytes alongside the four `Cell<bool>` flags so `ViewIvars`
+    /// stays within the 448-byte tiny-zone budget.
+    tracking: Cell<TrackingCount>,
+    inner: std::cell::UnsafeCell<std::mem::ManuallyDrop<Ivars>>,
+}
+
+impl ViewIvars {
+    fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
+        Self {
+            deallocating: Cell::new(false),
+            // Not known until a first scan.
+            foreign: Cell::new(true),
+            stale: Cell::new(false),
+            unplaced: Cell::new(false),
+            tracking: Cell::new(TrackingCount::ZERO),
+            inner: std::cell::UnsafeCell::new(std::mem::ManuallyDrop::new(Ivars::new(
+                id, kind, lazy,
+            ))),
+        }
+    }
+
+    #[inline]
+    fn is_live(&self) -> bool {
+        !self.deallocating.get()
+    }
+
+    #[inline]
+    fn live(&self) -> Option<&Ivars> {
+        if self.deallocating.get() {
+            None
+        } else {
+            // SAFETY: `inner` is initialized before `initWithFrame:` and only
+            // dropped once in `ViewObj::drop` after `deallocating` is set to
+            // `true`. `ViewObj` is `MainThreadOnly`, so no concurrent drop can
+            // race with this shared borrow.
+            Some(unsafe { &(*self.inner.get()) })
+        }
+    }
+
+    fn reset(&self, new: Ivars) {
+        self.foreign.set(true);
+        self.stale.set(false);
+        self.unplaced.set(false);
+        self.tracking.set(TrackingCount::ZERO);
+        (**self).reset(new);
+    }
+}
+
+impl std::ops::Deref for ViewIvars {
+    type Target = Ivars;
+
+    #[inline]
+    fn deref(&self) -> &Ivars {
+        debug_assert!(
+            !self.deallocating.get(),
+            "accessed ViewObj ivars during dealloc"
+        );
+        // SAFETY: callers outside dealloc-reachable AppKit overrides only run
+        // on live `ViewObj` instances where `inner` has not been dropped.
+        unsafe { &(*self.inner.get()) }
+    }
+}
 
 /// The node of the view a view is in, or of the last one it was in.
 #[derive(Clone, Copy)]
@@ -895,6 +1018,38 @@ impl ParentId {
 }
 
 impl Ivars {
+    /// `drawLayer:inContext:` returned while `state` was borrowed, leaving
+    /// Core Animation's cleared region unpainted.
+    const FLAG_DROPPED_DRAW: u8 = 1 << 0;
+    /// Its content layer shows a text painted off the main thread
+    /// ([`crate::text::show_raster`]), not a backing store of Core
+    /// Animation's, which a partial redraw would start empty.
+    const FLAG_RASTERED: u8 = 1 << 1;
+    /// The last `setHidden` value written to this `NSView`
+    /// ([`NshView::sync_hidden`]).
+    const FLAG_NS_HIDDEN: u8 = 1 << 2;
+    /// Its layer shows its shift, its `NSView` frame not yet
+    /// ([`NshView::shift_layer`]).
+    const FLAG_LAYER_SHIFTED: u8 = 1 << 3;
+    /// Something outside the tree keeps a weak reference to it: once
+    /// deleted it is not reused for another node ([`NshView::recycle`]).
+    const FLAG_WEAKLY_HELD: u8 = 1 << 4;
+
+    fn flag(&self, bit: u8) -> bool {
+        self.flags.get() & bit != 0
+    }
+
+    fn set_flag(&self, bit: u8, on: bool) {
+        let cur = self.flags.get();
+        self.flags.set(if on { cur | bit } else { cur & !bit });
+    }
+
+    fn replace_flag(&self, bit: u8, on: bool) -> bool {
+        let prev = self.flag(bit);
+        self.set_flag(bit, on);
+        prev
+    }
+
     /// The view is taken out of its parent.
     fn left_parent(&self) {
         let last = self.parent_id.get().last;
@@ -908,36 +1063,29 @@ impl Ivars {
     fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
+            measured: Default::default(),
             container: RefCell::new(None),
             glass_content: RefCell::new(None),
             root: RefCell::new(None),
             content: RefCell::new(None),
             canvas_layers: RefCell::new(None),
-            stale: Cell::new(false),
-            unplaced: Cell::new(false),
-            // Not known until a first scan.
-            foreign: Cell::new(true),
-            dropped_draw: Cell::new(false),
-            rastered: Cell::new(false),
+            flags: Cell::new(0),
             waiting: Cell::new(0),
             scrolls: Cell::new(Scrolls::own(id, kind)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
             parent_id: Cell::new(ParentId::NONE),
-            ns_hidden: Cell::new(false),
             #[cfg(test)]
             test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
-            layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
             leaf_kids: RefCell::new(None),
             listed_in: Cell::new(0),
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             box_paint: Cell::new(Default::default()),
-            box_sides: RefCell::new(None),
+            box_sides: Cell::new(None),
             backed: Cell::new(!lazy),
-            weakly_held: Cell::new(false),
         }
     }
 
@@ -946,24 +1094,19 @@ impl Ivars {
     fn reset(&self, new: Ivars) {
         let Ivars {
             state,
+            measured: _,
             container,
             glass_content,
             root,
             content,
             canvas_layers,
-            stale,
-            unplaced,
-            foreign,
-            dropped_draw,
-            rastered,
+            flags,
             waiting,
             scrolls,
             sharpened,
             parent,
             parent_id,
-            ns_hidden,
             ns_frame,
-            layer_shifted,
             leaf_of,
             leaf_kids,
             listed_in,
@@ -972,29 +1115,23 @@ impl Ivars {
             box_paint,
             box_sides,
             backed,
-            weakly_held,
             #[cfg(test)]
             test_top_shown,
         } = new;
         self.state.replace(state.into_inner());
+        self.measured.clear();
         self.container.replace(container.into_inner());
         self.glass_content.replace(glass_content.into_inner());
         self.root.replace(root.into_inner());
         self.content.replace(content.into_inner());
         self.canvas_layers.replace(canvas_layers.into_inner());
-        self.stale.replace(stale.into_inner());
-        self.unplaced.replace(unplaced.into_inner());
-        self.foreign.replace(foreign.into_inner());
-        self.dropped_draw.replace(dropped_draw.into_inner());
-        self.rastered.replace(rastered.into_inner());
+        self.flags.replace(flags.into_inner());
         self.waiting.replace(waiting.into_inner());
         self.scrolls.replace(scrolls.into_inner());
         self.sharpened.replace(sharpened.into_inner());
         self.parent.replace(parent.into_inner());
         self.parent_id.replace(parent_id.into_inner());
-        self.ns_hidden.replace(ns_hidden.into_inner());
         self.ns_frame.replace(ns_frame.into_inner());
-        self.layer_shifted.replace(layer_shifted.into_inner());
         self.leaf_of.replace(leaf_of.into_inner());
         self.leaf_kids.replace(leaf_kids.into_inner());
         self.listed_in.replace(listed_in.into_inner());
@@ -1003,7 +1140,6 @@ impl Ivars {
         self.box_paint.replace(box_paint.into_inner());
         self.box_sides.replace(box_sides.into_inner());
         self.backed.replace(backed.into_inner());
-        self.weakly_held.replace(weakly_held.into_inner());
         #[cfg(test)]
         self.test_top_shown.set(test_top_shown.get());
     }
@@ -1064,7 +1200,7 @@ define_class!(
                 // Core Animation keeps the cleared backing store it handed
                 // over: the layer shows nothing until it draws again, which
                 // a text that does not change never would (#3944).
-                if !view.ivars().dropped_draw.replace(true) {
+                if !view.ivars().replace_flag(Ivars::FLAG_DROPPED_DRAW, true) {
                     redraw_dropped(&view, layer);
                 }
                 return;
@@ -1072,7 +1208,7 @@ define_class!(
             // Core Animation's own backing store takes the layer's whole
             // picture (redraws of a part wait until it holds it).
             // A text shown from an atlas showed only its place in it.
-            if view.ivars().rastered.replace(false)
+            if view.ivars().replace_flag(Ivars::FLAG_RASTERED, false)
                 && layer.contentsRect() != crate::text::UNIT_RECT
             {
                 layer.setContentsRect(crate::text::UNIT_RECT);
@@ -1091,7 +1227,8 @@ define_class!(
             };
             if !layer.contentsAreFlipped() {
                 // Drawing is top down, as in a flipped view.
-                CGContext::translate_ctm(c, 0.0, layer.bounds().size.height);
+                let bounds = layer.bounds();
+                CGContext::translate_ctm(c, 0.0, 2.0 * bounds.origin.y + bounds.size.height);
                 CGContext::scale_ctm(c, 1.0, -1.0);
                 base.d = -1.0;
             }
@@ -1103,12 +1240,21 @@ define_class!(
                 None => crate::canvas::LayerPart::Whole { asynchronous },
             };
             let frame = layer.frame();
-            // `desired_content_bounds` keeps text layers at a zero origin, so
-            // only cropped canvas layers shift into the view's space.
+            // A text layer's space is the view's own (`set_content_frame`), so
+            // only cropped canvas layers shift into it.
             if part == crate::canvas::LayerPart::Suffix {
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
-                crate::text::draw(cx, &state, layer.bounds().size);
+                if let Some(drawn) = &state.text {
+                    let reach = crate::text::reach(layer);
+                    // Only a shadow's layer is larger than what its view cuts.
+                    let size = if drawn.text.shadow.is_some() {
+                        NshView(view.clone()).view_frame().size
+                    } else {
+                        reach
+                    };
+                    crate::text::draw(cx, &state, reach, size, base);
+                }
                 if state.text.is_none() && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
                     CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
                 }
@@ -1128,7 +1274,9 @@ define_class!(
             // Where the next paint happens (`canvas.rs`): Core Animation's
             // threads for a canvas painting often, at once for the rest.
             if let Some(canvas) = &state.canvas {
-                let desired = part != crate::canvas::LayerPart::Suffix && canvas.draws_asynchronously();
+                let desired = part != crate::canvas::LayerPart::Suffix
+                    && canvas.draws_asynchronously()
+                    && (asynchronous || crate::canvas::warm::ready(layer));
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
@@ -1178,7 +1326,7 @@ define_class!(
     /// The AppKit class of [`NshView`].
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Ivars]
+    #[ivars = ViewIvars]
     #[name = "NshView"]
     pub(crate) struct ViewObj;
 
@@ -1372,26 +1520,132 @@ define_class!(
         // `addSubview:` variant tells it, whoever sends it.
         #[unsafe(method(didAddSubview:))]
         fn did_add_subview(&self, subview: &NSView) {
-            note_added(&self.ivars().foreign, subview);
+            let ivars = self.ivars();
+            if ivars.is_live() {
+                let weight = note_added_weight(&ivars.foreign, subview);
+                if weight != 0 {
+                    ivars.tracking.set(
+                        ivars
+                            .tracking
+                            .get()
+                            .with_descendants_delta(i64::from(weight)),
+                    );
+                    propagate_tracking_delta(superview(self), i64::from(weight));
+                }
+            }
             // SAFETY: NSView's own notification, on the main thread.
             unsafe { msg_send![super(self), didAddSubview: subview] }
+        }
+
+        #[unsafe(method(willRemoveSubview:))]
+        fn will_remove_subview(&self, subview: &NSView) {
+            let ivars = self.ivars();
+            if ivars.is_live() {
+                if ivars.tracking.get().descendants() != 0 {
+                    let weight = tracking_weight(subview);
+                    if weight != 0 {
+                        ivars.tracking.set(
+                            ivars
+                                .tracking
+                                .get()
+                                .with_descendants_delta(-i64::from(weight)),
+                        );
+                        propagate_tracking_delta(superview(self), -i64::from(weight));
+                    }
+                } else {
+                    debug_assert_eq!(
+                        tracking_weight(subview),
+                        0,
+                        "NshView removed a subview with nonzero tracking weight while descendants == 0"
+                    );
+                }
+            }
+            // SAFETY: NSView's own notification, on the main thread.
+            unsafe { msg_send![super(self), willRemoveSubview: subview] }
+        }
+
+        #[unsafe(method(addTrackingArea:))]
+        fn add_tracking_area(&self, area: &NSTrackingArea) {
+            let ivars = self.ivars();
+            if !ivars.is_live() {
+                // SAFETY: NSView's own method, on the main thread.
+                unsafe { msg_send![super(self), addTrackingArea: area] }
+                return;
+            }
+            let before = ivars.tracking.get().own();
+            // Mark active before forwarding so AppKit's internal
+            // `_setTrackingAreasDirty:` inside `addTrackingArea:` is kept.
+            ivars
+                .tracking
+                .set(ivars.tracking.get().with_own(before.saturating_add(1)));
+            // SAFETY: NSView's own method, on the main thread.
+            unsafe { msg_send![super(self), addTrackingArea: area] }
+            let after = (self.trackingAreas().len() as u32).min(u8::MAX as u32);
+            ivars.tracking.set(ivars.tracking.get().with_own(after));
+            if after != before {
+                propagate_tracking_delta(superview(self), i64::from(after) - i64::from(before));
+            }
+        }
+
+        #[unsafe(method(removeTrackingArea:))]
+        fn remove_tracking_area(&self, area: &NSTrackingArea) {
+            let ivars = self.ivars();
+            if !ivars.is_live() {
+                // SAFETY: NSView's own method, on the main thread.
+                unsafe { msg_send![super(self), removeTrackingArea: area] }
+                return;
+            }
+            let before = ivars.tracking.get().own();
+            // SAFETY: NSView's own method, on the main thread.
+            unsafe { msg_send![super(self), removeTrackingArea: area] }
+            let after = (self.trackingAreas().len() as u32).min(u8::MAX as u32);
+            ivars.tracking.set(ivars.tracking.get().with_own(after));
+            if after != before {
+                propagate_tracking_delta(superview(self), i64::from(after) - i64::from(before));
+            }
+        }
+
+        // Without this override, every `setFrameSize:` / `setFrameOrigin:` /
+        // `setBounds:` / `setHidden:` / `addSubview:` on an ordinary NSH view
+        // calls `-[_NSTrackingAreaAKViewHelper setTrackingAreasDirty:]`,
+        // dirtying the enclosing `NSWindow` so `CA::Transaction::commit`
+        // (`displayCycleUpdateStructuralRegions`) recursively walks every
+        // `NSView` in the window. Only window roots, views with their own
+        // tracking areas, and subtrees holding a foreign AppKit view need
+        // AppKit to refresh tracking areas on geometry changes.
+        #[unsafe(method(_setTrackingAreasDirty:))]
+        fn set_tracking_areas_dirty(&self, dirty: usize) {
+            if dirty != 0 && self.can_skip_tracking_dirty() {
+                return;
+            }
+            // SAFETY: NSView's own internal tracking-area dirty setter, on the
+            // main thread.
+            unsafe { msg_send![super(self), _setTrackingAreasDirty: dirty] }
         }
 
         // Whatever these bring may not stay ours, told or not.
         #[unsafe(method(setSubviews:))]
         fn set_subviews(&self, subviews: &NSArray<NSView>) {
-            self.ivars().foreign.set(true);
+            if self.ivars().is_live() {
+                self.ivars().foreign.set(true);
+            }
             // SAFETY: NSView's own setter, on the main thread.
             unsafe { msg_send![super(self), setSubviews: subviews] }
-            self.ivars().foreign.set(true);
+            if self.ivars().is_live() {
+                self.ivars().foreign.set(true);
+            }
         }
 
         #[unsafe(method(replaceSubview:with:))]
         fn replace_subview(&self, old: &NSView, new: &NSView) {
-            self.ivars().foreign.set(true);
+            if self.ivars().is_live() {
+                self.ivars().foreign.set(true);
+            }
             // SAFETY: NSView's own replacement, on the main thread.
             unsafe { msg_send![super(self), replaceSubview: old, with: new] }
-            self.ivars().foreign.set(true);
+            if self.ivars().is_live() {
+                self.ivars().foreign.set(true);
+            }
         }
 
         // AppKit marks a view for layout each time its frame changes
@@ -1405,7 +1659,7 @@ define_class!(
         // would set again. One holding a hosted AppKit view keeps it.
         #[unsafe(method(setNeedsLayout:))]
         fn set_needs_layout(&self, flag: bool) {
-            if flag && first_foreign(self).is_none() {
+            if flag && self.ivars().is_live() && first_foreign(self).is_none() {
                 return;
             }
             // SAFETY: NSView's own setter, on the main thread.
@@ -1992,8 +2246,9 @@ define_class!(
             })
         }
 
-        // AppKit offers `AXPress` and `AXShowMenu` on every view that
-        // implements them: only on the views they act on.
+        // AppKit offers `AXPress`, `AXShowMenu` and `AXExpanded` on every
+        // view that implements them: only on the views they act on, or that
+        // have the state (VoiceOver reads "collapsed" of one that says no).
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
@@ -2021,6 +2276,10 @@ define_class!(
                     crate::access::offers(&NshView(self.retain()), "increment")
                 } else if selector == sel!(accessibilityPerformDecrement) {
                     crate::access::offers(&NshView(self.retain()), "decrement")
+                } else if selector == sel!(isAccessibilityExpanded) {
+                    self.ivars().state.try_borrow().is_ok_and(|s| {
+                        s.props().accessibility.state.expanded.is_some()
+                    })
                 } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
                     allowed
                 } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
@@ -2061,10 +2320,11 @@ define_class!(
         fn set_frame_size(&self, size: CGSize) {
             // SAFETY: NSView's own resize.
             unsafe { msg_send![super(self), setFrameSize: size] }
-            // The root resized by its window or host (the rest also moves
-            // in [`NshView::place`]). One never in a hierarchy shows nothing
-            // by its own frame ([`NshView::clear_for_reuse`]).
-            if self.ivars().backed.get() {
+            // The root resized by its window or host. In a parent the frame
+            // that counts is the one [`NshView::place`] wrote, which tells
+            // its moves ([`NshView::sight_frame`]). One never in a hierarchy
+            // shows nothing by its own frame ([`NshView::clear_for_reuse`]).
+            if self.ivars().backed.get() && !self.ivars().parent_id.get().inside {
                 crate::sight::moved();
             }
             if let Some(surface) = self.surface() {
@@ -2580,6 +2840,11 @@ define_class!(
             if self.window().is_none() && !self.ivars().has_surface() {
                 return;
             }
+            if let Ok(s) = self.ivars().state.try_borrow()
+                && let Some(input) = &s.input
+            {
+                crate::text_input::entered(input);
+            }
             NshView(self.retain()).set_layer_geometry();
             NshView(self.retain()).rescale();
             // Leaves (#2066) are in no window for AppKit to tell.
@@ -2735,6 +3000,16 @@ impl ViewObj {
     /// Whether this view is a window root (the surface's root or an app `<Window>`'s root).
     fn is_window_root(&self) -> bool {
         self.ivars().has_surface() || self.ivars().has_window()
+    }
+
+    /// Whether geometry/visibility updates on this view cannot affect any
+    /// AppKit tracking area (neither a root, nor carrying its own tracking
+    /// areas, nor containing any foreign AppKit descendant).
+    fn can_skip_tracking_dirty(&self) -> bool {
+        let Some(inner) = self.ivars().live() else {
+            return false;
+        };
+        !inner.has_surface() && !inner.has_window() && self.ivars().tracking.get().is_zero()
     }
 
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
@@ -2972,11 +3247,26 @@ impl ViewObj {
     }
 }
 
+impl Drop for ViewObj {
+    fn drop(&mut self) {
+        let ivars = self.ivars();
+        ivars.deallocating.set(true);
+        // SAFETY: `objc2` runs `Drop::drop` once during `dealloc` after the
+        // instance is `Finalized`, when retain count is 0 and no other Rust
+        // reference to `inner` exists (`MainThreadOnly`). `deallocating` is
+        // already `true`, so any re-entrant AppKit callback during `Ivars`
+        // drop or `[super dealloc]` skips `inner`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut *ivars.inner.get()) };
+    }
+}
+
 /// Ivars of [`Container`].
 pub(crate) struct ContainerIvars {
     /// As [`Ivars`]'s `foreign`: a subview that may not stay ours can have
     /// come in since a scan last found none ([`first_foreign`]).
     foreign: Cell<bool>,
+    /// Own `NSTrackingArea` count and descendant tracking-weight sum.
+    tracking: Cell<TrackingCount>,
     /// True when this container is an `NSGlassEffectView.contentView`: when
     /// interactive glass is active, `root_hit` / `PopupHost::hit` returns it
     /// to AppKit and it forwards pointer events to its enclosing root or popup
@@ -2992,6 +3282,10 @@ pub(crate) struct ContainerIvars {
     /// `press_root` while the primary button is still held.
     press_buttons: Cell<usize>,
 }
+
+// `ContainerIvars` must stay trivially non-drop so AppKit's `willRemoveSubview:`
+// callbacks during `-[NSView dealloc]` read valid ivars without UB.
+const _: () = assert!(!std::mem::needs_drop::<ContainerIvars>());
 
 define_class!(
     /// Holds a view's children ([`NshView::container`]): flipped, the
@@ -3103,9 +3397,78 @@ define_class!(
         // As [`ViewObj`]'s: what comes into its subviews.
         #[unsafe(method(didAddSubview:))]
         fn did_add_subview(&self, subview: &NSView) {
-            note_added(&self.ivars().foreign, subview);
+            let weight = note_added_weight(&self.ivars().foreign, subview);
+            if weight != 0 {
+                let cell = &self.ivars().tracking;
+                cell.set(cell.get().with_descendants_delta(i64::from(weight)));
+                propagate_tracking_delta(superview(self), i64::from(weight));
+            }
             // SAFETY: NSView's own notification, on the main thread.
             unsafe { msg_send![super(self), didAddSubview: subview] }
+        }
+
+        #[unsafe(method(willRemoveSubview:))]
+        fn will_remove_subview(&self, subview: &NSView) {
+            let cell = &self.ivars().tracking;
+            if cell.get().descendants() != 0 {
+                let weight = tracking_weight(subview);
+                if weight != 0 {
+                    cell.set(cell.get().with_descendants_delta(-i64::from(weight)));
+                    propagate_tracking_delta(superview(self), -i64::from(weight));
+                }
+            } else {
+                debug_assert_eq!(
+                    tracking_weight(subview),
+                    0,
+                    "NshContainer removed a subview with nonzero tracking weight while descendants == 0"
+                );
+            }
+            // SAFETY: NSView's own notification, on the main thread.
+            unsafe { msg_send![super(self), willRemoveSubview: subview] }
+        }
+
+        #[unsafe(method(addTrackingArea:))]
+        fn add_tracking_area(&self, area: &NSTrackingArea) {
+            let before = self.ivars().tracking.get().own();
+            self.ivars()
+                .tracking
+                .set(self.ivars().tracking.get().with_own(before.saturating_add(1)));
+            // SAFETY: NSView's own method, on the main thread.
+            unsafe { msg_send![super(self), addTrackingArea: area] }
+            let after = (self.trackingAreas().len() as u32).min(u8::MAX as u32);
+            self.ivars()
+                .tracking
+                .set(self.ivars().tracking.get().with_own(after));
+            if after != before {
+                propagate_tracking_delta(superview(self), i64::from(after) - i64::from(before));
+            }
+        }
+
+        #[unsafe(method(removeTrackingArea:))]
+        fn remove_tracking_area(&self, area: &NSTrackingArea) {
+            let before = self.ivars().tracking.get().own();
+            // SAFETY: NSView's own method, on the main thread.
+            unsafe { msg_send![super(self), removeTrackingArea: area] }
+            let after = (self.trackingAreas().len() as u32).min(u8::MAX as u32);
+            self.ivars()
+                .tracking
+                .set(self.ivars().tracking.get().with_own(after));
+            if after != before {
+                propagate_tracking_delta(superview(self), i64::from(after) - i64::from(before));
+            }
+        }
+
+        // As [`ViewObj`]'s: scroll/clip containers holding only NSH views
+        // (and not `glass_content`) have no AppKit tracking areas to rebuild
+        // when committing bounds or resizing.
+        #[unsafe(method(_setTrackingAreasDirty:))]
+        fn set_tracking_areas_dirty(&self, dirty: usize) {
+            if dirty != 0 && !self.ivars().glass_content && self.ivars().tracking.get().is_zero() {
+                return;
+            }
+            // SAFETY: NSView's own internal tracking-area dirty setter, on the
+            // main thread.
+            unsafe { msg_send![super(self), _setTrackingAreasDirty: dirty] }
         }
 
         #[unsafe(method(setSubviews:))]
@@ -3159,6 +3522,7 @@ impl Container {
     fn create(mtm: MainThreadMarker, frame: NSRect, glass_content: bool) -> Retained<Container> {
         let this = mtm.alloc::<Container>().set_ivars(ContainerIvars {
             foreign: Cell::new(true),
+            tracking: Cell::new(TrackingCount::ZERO),
             glass_content,
             press_root: Cell::new(None),
             press_buttons: Cell::new(0),
@@ -3272,11 +3636,25 @@ fn stays_ours(view: &NSView) -> bool {
 }
 
 /// AppKit added `subview` to a view of ours holding subviews whose
-/// tracking mark is `foreign` ([`first_foreign`]). Called for every add, so
-/// it only reads `subview`'s class: nothing reentrant.
-fn note_added(foreign: &Cell<bool>, subview: &NSView) {
-    if !stays_ours(subview) {
+/// tracking mark is `foreign` ([`first_foreign`]). Checks `subview`'s class
+/// once to update `foreign` (matching [`stays_ours`]) and return its
+/// [`tracking_weight`]: nothing reentrant.
+fn note_added_weight(foreign: &Cell<bool>, subview: &NSView) -> u32 {
+    if let Some(v) = subview.downcast_ref::<ViewObj>() {
+        if v.ivars().is_live() {
+            v.ivars().tracking.get().total()
+        } else {
+            0
+        }
+    } else if let Some(c) = subview.downcast_ref::<Container>() {
+        u32::from(c.ivars().glass_content).saturating_add(c.ivars().tracking.get().total())
+    } else {
         foreign.set(true);
+        if crate::scroll::is_overlay(subview) {
+            0
+        } else {
+            1
+        }
     }
 }
 
@@ -3286,7 +3664,51 @@ fn foreign_mark(holder: &NSView) -> Option<&Cell<bool>> {
     if let Some(c) = holder.downcast_ref::<Container>() {
         return Some(&c.ivars().foreign);
     }
-    holder.downcast_ref::<ViewObj>().map(|v| &v.ivars().foreign)
+    holder
+        .downcast_ref::<ViewObj>()
+        .filter(|v| v.ivars().is_live())
+        .map(|v| &v.ivars().foreign)
+}
+
+/// Number of tracking-area-bearing entries represented by `view` and its
+/// AppKit subtree (foreign AppKit views, `glass_content` containers, and
+/// explicit `NSTrackingArea`s on NSH views). Every term propagates its exact
+/// delta to `superview` whenever it changes so ancestor counts never drift.
+fn tracking_weight(view: &NSView) -> u32 {
+    if let Some(v) = view.downcast_ref::<ViewObj>() {
+        if v.ivars().is_live() {
+            v.ivars().tracking.get().total()
+        } else {
+            0
+        }
+    } else if let Some(c) = view.downcast_ref::<Container>() {
+        u32::from(c.ivars().glass_content).saturating_add(c.ivars().tracking.get().total())
+    } else if crate::scroll::is_overlay(view) {
+        0
+    } else {
+        1
+    }
+}
+
+fn tracking_cell(view: &NSView) -> Option<&Cell<TrackingCount>> {
+    if let Some(v) = view.downcast_ref::<ViewObj>() {
+        return v.ivars().is_live().then_some(&v.ivars().tracking);
+    }
+    view.downcast_ref::<Container>()
+        .map(|c| &c.ivars().tracking)
+}
+
+fn propagate_tracking_delta(mut start: Option<Retained<NSView>>, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    while let Some(view) = start {
+        let Some(cell) = tracking_cell(&view) else {
+            break;
+        };
+        cell.set(cell.get().with_descendants_delta(delta));
+        start = superview(&view);
+    }
 }
 
 /// Whether `view`, already a subview of `container`, holds its window's
@@ -3706,7 +4128,7 @@ impl NshView {
 
     /// A weak reference to it for what outlives its node (a selection).
     pub(crate) fn weak(&self) -> objc2::rc::Weak<ViewObj> {
-        self.ivars().weakly_held.set(true);
+        self.ivars().set_flag(Ivars::FLAG_WEAKLY_HELD, true);
         objc2::rc::Weak::from_retained(&self.0)
     }
 
@@ -3763,8 +4185,9 @@ impl NshView {
         let ivars = self.ivars();
         if self.kind() != ViewKind::Text
             || ivars.backed.get()
-            || ivars.weakly_held.get()
-            || ivars.ns_hidden.get()
+            || ivars.flag(Ivars::FLAG_WEAKLY_HELD)
+            || ivars.flag(Ivars::FLAG_NS_HIDDEN)
+            || !ivars.tracking.get().is_zero()
             // Written on its `NSView` with nobody asking.
             || self.state().access().is_some_and(|a| a.test_id.is_some())
             || self.ns().subviews().count() != 0
@@ -3826,7 +4249,9 @@ impl NshView {
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         #[cfg(test)]
         crate::test_appkit::assert_locked();
-        let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars::new(id, kind, lazy));
+        let obj = mtm
+            .alloc::<ViewObj>()
+            .set_ivars(ViewIvars::new(id, kind, lazy));
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
         if !lazy {
@@ -3893,7 +4318,35 @@ impl NshView {
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
         crate::access::table::invalidate();
-        self.ivars().state.borrow_mut()
+        self.changing().state.borrow_mut()
+    }
+
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    pub(crate) fn measured(&self) -> &room::Mark {
+        &self.ivars().measured
+    }
+
+    /// Its ivars, as its state is about to change: what it draws past its
+    /// frame may too. In no popup, as nearly all views are, it reads its mark
+    /// alone.
+    #[inline]
+    fn changing(&self) -> &Ivars {
+        let ivars = self.ivars();
+        match ivars.measured.is_kept() {
+            true => self.touch(),
+            false => ivars,
+        }
+    }
+
+    /// [`NshView::changing`] of a view a popup measured. It gives the ivars
+    /// back, so that nothing is kept over the call where it is not made.
+    #[cold]
+    #[inline(never)]
+    fn touch(&self) -> &Ivars {
+        if self.ivars().measured.touch() {
+            crate::popup::touched(self);
+        }
+        self.ivars()
     }
 
     /// Its state, unless it is borrowed to change.
@@ -3903,7 +4356,7 @@ impl NshView {
 
     /// Its state, to change, unless it is borrowed.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.ivars().state.try_borrow_mut().ok()
+        self.changing().state.try_borrow_mut().ok()
     }
 
     /// Node id.
@@ -4059,8 +4512,8 @@ impl NshView {
     fn size_container(&self) {
         if let Some(c) = &*self.ivars().container.borrow() {
             let f = self.state().frame;
-            let origin = crate::scroll::bounds_origin(self);
-            let zoom = CGFloat::from(crate::scroll::zoom(self));
+            let (origin, zoom) = crate::scroll::snapped_origin(self);
+            let zoom = CGFloat::from(zoom);
             let frame = ns_rect(0.0, 0.0, f.size.width.0, f.size.height.0);
             c.setFrame(frame);
             c.setBounds(NSRect::new(
@@ -4075,31 +4528,27 @@ impl NshView {
         crate::scroll::update_fade(self);
     }
 
-    /// The origin of the container's bounds as AppKit has it: the last
-    /// committed scroll offset, possibly stale while the offset shows as
-    /// a layer transform.
-    pub(crate) fn container_bounds_origin(&self) -> (f32, f32) {
-        self.container_view().map_or((0.0, 0.0), |c| {
-            let o = c.bounds().origin;
-            (o.x as f32, o.y as f32)
-        })
-    }
-
-    /// Shows the scroll offset by translating the container layer's
-    /// sublayers `(dx, dy)` points: the pixels move without view geometry
-    /// changing, so AppKit walks no descendant geometry (`setBoundsOrigin`
-    /// invalidates every descendant's window geometry — focus, tracking
-    /// areas, cursor rects — each scroll step, which is the scroll jank).
+    /// Shows the content from `(x, y)`, snapped to the backing pixels, by
+    /// translating the container layer's sublayers from the committed
+    /// origin: the pixels move without view geometry changing, so AppKit
+    /// walks no descendant geometry (`setBoundsOrigin` invalidates every
+    /// descendant's window geometry — focus, tracking areas, cursor rects —
+    /// each scroll step, which is the scroll jank).
     /// [`NshView::commit_bounds`] syncs the views once it settles.
-    pub(crate) fn set_layer_scroll(&self, dx: f32, dy: f32) {
-        let Some(layer) = self.container_view().and_then(|c| c.layer()) else {
+    pub(crate) fn set_layer_scroll(&self, x: f32, y: f32) {
+        let Some(container) = self.container_view() else {
+            return;
+        };
+        let Some(layer) = container.layer() else {
             return;
         };
         let scale = self.backing_scale().max(1.0);
+        let committed = container.bounds().origin;
         let mut t = IDENTITY;
-        t.m41 = snap_to_scale(dx, scale);
-        t.m42 = snap_to_scale(dy, scale);
+        t.m41 = committed.x - snap_to_scale(x, scale);
+        t.m42 = committed.y - snap_to_scale(y, scale);
         layer.setSublayerTransform(t);
+        crate::scroll::snapped_to(self, scale);
     }
 
     /// Commits the scroll offset to the container's bounds origin (and the
@@ -4109,10 +4558,11 @@ impl NshView {
     /// they are there. The origin is snapped to the backing pixels, as the
     /// live transform is ([`NshView::set_layer_scroll`]): a content point
     /// is `zoom` points on screen.
-    pub(crate) fn commit_bounds(&self, x: f32, y: f32) {
+    pub(crate) fn commit_bounds(&self) {
         let c = self.ensure_container();
+        let ((x, y), zoom) = crate::scroll::origin_and_zoom(self);
         // In AppKit's floats: unzoomed, the bounds' size is the frame's.
-        let zoom = CGFloat::from(crate::scroll::zoom(self));
+        let zoom = CGFloat::from(zoom);
         let grid = self.backing_scale().max(1.0) * zoom;
         let size = c.frame().size;
         let bounds = NSRect::new(
@@ -4125,7 +4575,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
-        crate::scroll::place_shifted(self);
+        crate::scroll::place_shifted(self, grid);
         // A fading-edge mask stays over the viewport the bounds moved to.
         crate::scroll::update_fade(self);
     }
@@ -4220,16 +4670,14 @@ impl NshView {
             return None;
         }
         if let Some(drawn) = &state.text {
-            let width = crate::text::drawn_width(drawn, size.width, state.clips());
-            // Underlines and descenders can reach under the box.
-            let below = if state.clips() {
-                0.0
-            } else {
-                overflow_below(&drawn.layout)
-            };
-            return Some(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(width, size.height + below),
+            let clips = state.clips();
+            let plain = crate::text::plain_size(drawn, size, clips, overflow_below);
+            return Some(crate::text::drawn_box(
+                &drawn.text,
+                &drawn.layout,
+                drawn.content,
+                plain,
+                clips,
             ));
         }
         state.canvas.as_ref()?.content_bounds(size)
@@ -4263,7 +4711,7 @@ impl NshView {
                 clip.removeFromSuperlayer();
             }
         }
-        self.ivars().rastered.set(false);
+        self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
         self.clear_canvas_painted();
         crate::text::clear_selection_layer(self);
     }
@@ -4284,7 +4732,7 @@ impl NshView {
             return Some(SelectionPlacement {
                 host,
                 position: content.position(),
-                size: content.bounds().size,
+                size: crate::text::reach(&content),
                 z: content.zPosition(),
                 transform: content.transform(),
                 opacity: content.opacity(),
@@ -4343,7 +4791,7 @@ impl NshView {
     fn show_raster(&self, layer: &CALayer) -> bool {
         let shown = crate::text::show_raster(self, layer);
         if shown {
-            self.ivars().rastered.set(true);
+            self.ivars().set_flag(Ivars::FLAG_RASTERED, true);
         }
         shown
     }
@@ -4352,7 +4800,7 @@ impl NshView {
     /// content layer shows the text's place in the atlas at `from`
     /// ([`crate::text::show_moved`]); whether it did.
     pub(crate) fn show_moved(&self, moved: crate::text::Raster, from: usize) -> bool {
-        if !self.ivars().rastered.get() {
+        if !self.ivars().flag(Ivars::FLAG_RASTERED) {
             return false;
         }
         let Some(layer) = self
@@ -4385,7 +4833,7 @@ impl NshView {
     /// Whether `drawLayer:inContext:` returned while `state` was borrowed,
     /// clearing the flag.
     pub(crate) fn take_dropped_draw(&self) -> bool {
-        self.ivars().dropped_draw.replace(false)
+        self.ivars().replace_flag(Ivars::FLAG_DROPPED_DRAW, false)
     }
 
     /// What its content layer must hold for a partial canvas redraw
@@ -4472,10 +4920,11 @@ impl NshView {
             .as_deref()
             .map(|(l, _)| l.clone());
         if let Some(layer) = existing {
-            let frame_changed = self.content_frame(&layer) != bounds;
+            let old = self.content_frame(&layer);
+            let frame_changed = old != bounds;
             if frame_changed {
                 let resized = layer.bounds().size != bounds.size;
-                self.set_content_frame(&layer, bounds);
+                self.set_content_frame(&layer, old, bounds);
                 if resized {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
@@ -4525,26 +4974,37 @@ impl NshView {
         // Above the decoration behind it (fills, gradients, inset
         // shadows), below the children and the borders in front.
         layer.setZPosition(crate::decor::BEHIND / 2.0);
-        layer.setFrame(bounds);
+        self.set_content_frame(&layer, CGRect::ZERO, bounds);
         *self.ivars().content.borrow_mut() = Some(Box::new((layer.clone(), drawer)));
         layer
     }
 
     /// Where its content layer is in its own space: a leaf's content layer
     /// is placed in its parent's, at its own origin
-    /// ([`NshView::set_layer_geometry`]).
+    /// ([`NshView::set_layer_geometry`]), and a text's has the view's space.
     fn content_frame(&self, layer: &CALayer) -> CGRect {
-        if self.is_leaf_layer() {
+        if self.is_leaf_layer() || self.kind() == ViewKind::Text {
             layer.bounds()
         } else {
             layer.frame()
         }
     }
 
-    /// Puts its content layer at `bounds` ([`NshView::content_frame`]).
-    fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
-        if self.is_leaf_layer() {
-            layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
+    /// Moves its content layer from `old` to `bounds`
+    /// ([`NshView::content_frame`]; zero for a new one). A text's shadow can pass the view's top left: the layer's own space is
+    /// the view's then too, anchored at the view's origin, so that what
+    /// places a leaf's layer, and the layers in it, need not know.
+    fn set_content_frame(&self, layer: &CALayer, old: CGRect, bounds: CGRect) {
+        if self.is_leaf_layer() || self.kind() == ViewKind::Text {
+            layer.setBounds(bounds);
+            // Zero with a zero origin, which all but shadowed texts have:
+            // those do not pay for a look at it.
+            if old.origin != CGPoint::ZERO || bounds.origin != CGPoint::ZERO {
+                let anchor = origin_anchor(bounds);
+                if layer.anchorPoint() != anchor {
+                    layer.setAnchorPoint(anchor);
+                }
+            }
         } else {
             layer.setFrame(bounds);
         }
@@ -4694,7 +5154,7 @@ impl NshView {
             }
         }
         if is_text {
-            self.ivars().rastered.set(false);
+            self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
         }
     }
 
@@ -4769,10 +5229,9 @@ impl NshView {
         layer.setTransform(IDENTITY);
         layer.setOpacity(1.0);
         layer.setHidden(false);
-        layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         layer.setZPosition(crate::decor::BEHIND / 2.0);
-        let size = layer.bounds().size;
-        layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        layer.setAnchorPoint(origin_anchor(layer.bounds()));
+        layer.setPosition(CGPoint::new(0.0, 0.0));
         if let Some(host) = self.with_body(NSView::layer) {
             host.addSublayer(&layer);
         }
@@ -4858,7 +5317,8 @@ impl NshView {
                 .state()
                 .canvas
                 .as_ref()
-                .is_some_and(|c| c.draws_asynchronously());
+                .is_some_and(|c| c.draws_asynchronously())
+                && (layer.drawsAsynchronously() || crate::canvas::warm::ready(layer));
             if !self.ivars().has_overlay() && layer.drawsAsynchronously() != asynchronous {
                 layer.setDrawsAsynchronously(asynchronous);
             }
@@ -5094,7 +5554,7 @@ impl NshView {
         rect: nsh_core::Bounds<nsh_core::Points>,
     ) -> Option<Retained<CALayer>> {
         if self.ivars().has_overlay()
-            || self.ivars().rastered.get()
+            || self.ivars().flag(Ivars::FLAG_RASTERED)
             || self
                 .state()
                 .canvas
@@ -5140,11 +5600,14 @@ impl NshView {
             let changed = self.update_canvas_overlay();
             // A picture painted off the main thread is not Core Animation's
             // backing store: a part redrawn would start from an empty one.
-            if frame_changed || changed || self.ivars().rastered.get() {
+            if frame_changed || changed || self.ivars().flag(Ivars::FLAG_RASTERED) {
                 self.clear_canvas_painted();
                 layer.setNeedsDisplay();
             }
-            if frame_changed || self.ivars().has_overlay() || changed || self.ivars().rastered.get()
+            if frame_changed
+                || self.ivars().has_overlay()
+                || changed
+                || self.ivars().flag(Ivars::FLAG_RASTERED)
             {
                 return;
             }
@@ -5155,13 +5618,14 @@ impl NshView {
         let local_y = rect.origin.y.0 as CGFloat - origin.y;
         // Layer space is y up unless its contents are flipped
         // (`drawLayer:inContext:` flips the drawing the same way).
+        let bounds = layer.bounds();
         let y = if layer.contentsAreFlipped() {
             local_y
         } else {
-            layer.bounds().size.height - (local_y + rect.size.height.0 as CGFloat)
+            bounds.size.height - (local_y + rect.size.height.0 as CGFloat)
         };
         layer.setNeedsDisplayInRect(CGRect::new(
-            CGPoint::new(local_x, y),
+            CGPoint::new(bounds.origin.x + local_x, bounds.origin.y + y),
             CGSize::new(rect.size.width.0 as CGFloat, rect.size.height.0 as CGFloat),
         ));
     }
@@ -5340,6 +5804,9 @@ impl NshView {
         };
         if layer.sublayerTransform() != t {
             layer.setSublayerTransform(t);
+            if self.has_waiting() {
+                crate::sight::moved();
+            }
         }
     }
 
@@ -5407,11 +5874,17 @@ impl NshView {
         views: Option<&FxHashMap<NodeId, NshView>>,
     ) {
         let rect = self.placed_rect_in(parent);
-        self.ivars().layer_shifted.set(false);
+        // It showed at its shift until now, whatever its frame says.
+        if self.ivars().replace_flag(Ivars::FLAG_LAYER_SHIFTED, false) && self.has_waiting() {
+            crate::sight::moved();
+        }
         let leaf = self.is_leaf_layer();
-        let root = !leaf && {
+        let (root, inputs) = if leaf {
+            (false, false)
+        } else {
             let s = self.state();
-            s.id == ROOT_ID && self.ivars().has_surface()
+            let root = s.id == ROOT_ID && self.ivars().has_surface();
+            (root, s.input_count != 0)
         };
         let window_root = !leaf && self.ivars().has_window();
         let current = if root || window_root {
@@ -5429,7 +5902,9 @@ impl NshView {
                 self.ns().setFrame(rect);
             }
             self.ivars().ns_frame.set(rect);
-            crate::sight::moved();
+            if inputs || self.reveals(current, rect) {
+                crate::sight::moved();
+            }
             if !leaf {
                 self.size_container();
                 crate::native::resized(self);
@@ -5461,13 +5936,25 @@ impl NshView {
         self.place_layer(shows);
     }
 
+    /// Whether its frame going from `from` to `to` can bring into sight what
+    /// waits in it. A new size alone moves nothing inside: it shows more of
+    /// the view itself, or of what the view clips. The content of a list
+    /// that grows at its end uncovers none of the rows above.
+    fn reveals(&self, from: NSRect, to: NSRect) -> bool {
+        self.has_waiting()
+            && (from.origin != to.origin || self.is_stale() || self.ivars().unplaced.get() || {
+                let s = self.state();
+                s.clips() || s.live.is_some() || self.has_glass_content()
+            })
+    }
+
     /// Shows its shift (a sticky cell's) by its layer's position alone,
     /// leaving its `NSView` frame as it was: [`NshView::place`] writes that
     /// later, when its scroll view commits its offset to its bounds
     /// ([`crate::scroll::place_shifted`]). A frame change makes AppKit walk
     /// the window's views at the next commit; a layer's position does not.
     pub(crate) fn shift_layer(&self) {
-        self.ivars().layer_shifted.set(true);
+        self.ivars().set_flag(Ivars::FLAG_LAYER_SHIFTED, true);
         crate::sight::moved();
         let Some(layer) = self.made_layer() else {
             return;
@@ -5481,7 +5968,7 @@ impl NshView {
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
     pub(crate) fn layer_origin(&self) -> NSPoint {
-        if self.ivars().layer_shifted.get() {
+        if self.ivars().flag(Ivars::FLAG_LAYER_SHIFTED) {
             self.placed_rect().origin
         } else {
             self.view_frame().origin
@@ -5506,11 +5993,16 @@ impl NshView {
         let had_layer = content
             .as_ref()
             .is_some_and(|l| l.bounds().size.width > 0.0 && l.bounds().size.height > 0.0);
+        let mut shifted = false;
         let resized = match content {
             Some(layer) => {
-                let changed = self.content_frame(&layer) != bounds;
+                let old = self.content_frame(&layer);
+                let changed = old != bounds;
+                // Its picture is pinned to the layer's top left, which a
+                // text's shadow can move.
+                shifted = old.origin != bounds.origin;
                 if changed {
-                    self.set_content_frame(&layer, bounds);
+                    self.set_content_frame(&layer, old, bounds);
                 }
                 self.clip_content(&layer);
                 changed
@@ -5527,7 +6019,8 @@ impl NshView {
         // picture at all: a text that got its content while its box was still
         // empty (a new view whose frame a live resize holds back, `unplaced`)
         // drew nothing then, and its `MountItem::Text` will not come again.
-        let keeps = had_layer && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
+        let keeps =
+            had_layer && !shifted && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
         if !keeps {
             self.content_resized();
         }
@@ -5579,7 +6072,7 @@ impl NshView {
                     .is_leaf_layer()
                     .then(|| crate::decor::box_border(&s))
                     .flatten();
-                let mut sides = self.ivars().box_sides.borrow_mut();
+                let mut sides = self.ivars().box_sides.take();
                 if border.is_some() || sides.is_some() {
                     sides.get_or_insert_with(Box::default).show(
                         border,
@@ -5587,6 +6080,7 @@ impl NshView {
                         size.width as f32,
                         size.height as f32,
                     );
+                    self.ivars().box_sides.set(sides);
                 }
             }
         }
@@ -5613,9 +6107,17 @@ impl NshView {
         // Each place writes them again, mostly to the same values: only
         // changes are written, as each write is a property Core Animation
         // records and commits.
-        let anchor = CGPoint::new(0.0, 0.0);
-        if layer.anchorPoint() != anchor {
-            layer.setAnchorPoint(anchor);
+        let (at, zero) = (layer.anchorPoint(), CGPoint::new(0.0, 0.0));
+        if at != zero {
+            // A leaf text's shadow can pass its top left.
+            let anchor = if self.is_leaf_layer() {
+                origin_anchor(layer.bounds())
+            } else {
+                zero
+            };
+            if at != anchor {
+                layer.setAnchorPoint(anchor);
+            }
         }
         let origin = self.layer_origin();
         if layer.position() != origin {
@@ -5692,6 +6194,23 @@ impl NshView {
                 crate::transition::moved_elsewhere();
             }
         }
+        // Asked here: with no popup open there is no view to keep for it.
+        if parent.measured().is_kept() {
+            room::children_changed(parent.clone());
+        }
+    }
+
+    /// Is in no parent from now on: the one it was in.
+    fn leave(&self) -> Option<objc2::rc::Weak<ViewObj>> {
+        let parent = self.ivars().parent.borrow_mut().take();
+        self.ivars().left_parent();
+        // One that was not measured counts for nothing in its parent.
+        if self.measured().is_kept()
+            && let Some(parent) = parent.as_ref().and_then(|p| p.load())
+        {
+            room::children_changed(NshView(parent));
+        }
+        parent
     }
 
     /// Whether it is the root view of a surface or of a window.
@@ -6324,7 +6843,7 @@ impl NshView {
 
     /// Takes the border its box draws out of it.
     fn clear_box_sides(&self) {
-        if let Some(mut sides) = self.ivars().box_sides.borrow_mut().take() {
+        if let Some(mut sides) = self.ivars().box_sides.take() {
             crate::surface::quiet(|| sides.clear());
         }
     }
@@ -6643,8 +7162,7 @@ impl NshView {
         };
         for leaf in leaves {
             let leaf = NshView(leaf);
-            leaf.ivars().parent.borrow_mut().take();
-            leaf.ivars().left_parent();
+            leaf.leave();
             leaf.ivars().leaf_of.set(0);
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
@@ -6740,8 +7258,7 @@ impl NshView {
             old_parent.track_scrolls(self, false);
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         true
     }
 
@@ -6753,9 +7270,7 @@ impl NshView {
         }
         if self.ivars().leaf_of.replace(0) != 0 {
             crate::surface::quiet(|| crate::text::clear_selection_layer(self));
-            let parent = self.ivars().parent.borrow_mut().take();
-            self.ivars().left_parent();
-            if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {
+            if let Some(parent) = self.leave().and_then(|p| p.load()).map(NshView) {
                 // Left in its list until the list is next read or the
                 // batch ends ([`NshView::compact_leaves`]).
                 let gone = {
@@ -6782,8 +7297,7 @@ impl NshView {
         if self.state().input_count != 0 {
             crate::text_input::left(self);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         self.ns().removeFromSuperview();
     }
 
@@ -6887,6 +7401,19 @@ impl NshView {
         view.setFrame(container_frame(self, rect));
     }
 
+    /// Move an already raised pad without changing its stacking order.
+    pub(crate) fn place_raised(&self, view: &NSView, rect: Bounds<Points>) {
+        if let Some(n) = self
+            .state_mut()
+            .natives_mut()
+            .iter_mut()
+            .find(|n| &*n.view == view)
+        {
+            n.rect = rect;
+        }
+        view.setFrame(container_frame(self, rect));
+    }
+
     /// Where a native raised directly above `anchor`, one of its children,
     /// lives: the node's container, or for an overlay of this root view
     /// moved into a panel of its own (`crate::popup`), the panel's host,
@@ -6960,15 +7487,7 @@ impl NshView {
 
     /// Stops hosting `view`.
     pub(crate) fn remove_native(&self, view: &NSView) {
-        {
-            let mut s = self.state_mut();
-            if let Some(natives) = s.natives.as_deref_mut() {
-                natives.retain(|n| &*n.view != view);
-                if natives.is_empty() {
-                    s.natives = None;
-                }
-            }
-        }
+        self.state_mut().untrack_native(view);
         if self.hosts(view) {
             view.removeFromSuperview();
         }
@@ -6981,12 +7500,7 @@ impl NshView {
     pub(crate) fn forget_native(&self, view: &NSView) -> bool {
         let forgotten = match self.0.ivars().state.try_borrow_mut() {
             Ok(mut s) => {
-                if let Some(natives) = s.natives.as_deref_mut() {
-                    natives.retain(|n| &*n.view != view);
-                    if natives.is_empty() {
-                        s.natives = None;
-                    }
-                }
+                s.untrack_native(view);
                 true
             }
             Err(_) => false,
@@ -7066,11 +7580,15 @@ impl NshView {
             let s = self.state();
             s.style().hidden || s.nav_hidden
         };
-        if self.ivars().ns_hidden.get() == hidden && self.ns().isHidden() == hidden {
+        if self.ivars().flag(Ivars::FLAG_NS_HIDDEN) == hidden && self.ns().isHidden() == hidden {
             return;
         }
-        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved.
-        self.ivars().ns_hidden.set(hidden);
+        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved, but not of
+        // a view AppKit has in no window, nor of a leaf.
+        if self.has_waiting() {
+            crate::sight::moved();
+        }
+        self.ivars().set_flag(Ivars::FLAG_NS_HIDDEN, hidden);
         self.ns().setHidden(hidden);
         if !hidden {
             self.place();
@@ -7080,7 +7598,7 @@ impl NshView {
     /// Whether this non-root view is hidden on its `NSView`
     /// ([`Self::sync_hidden`]), read without an Objective-C call.
     pub(crate) fn sight_hidden(&self) -> bool {
-        self.ivars().ns_hidden.get()
+        self.ivars().flag(Ivars::FLAG_NS_HIDDEN)
     }
 
     /// Whether a top-level view (one with no `NshView` parent) is in a window
@@ -7112,7 +7630,7 @@ impl NshView {
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
     /// [`Ivars::ns_frame`] for child views and from AppKit for top-level views.
     pub(crate) fn sight_frame(&self) -> crate::sight::Span {
-        let rect = if self.ivars().layer_shifted.get() {
+        let rect = if self.ivars().flag(Ivars::FLAG_LAYER_SHIFTED) {
             // Shown where its layer is (`shift_layer`).
             self.placed_rect()
         } else if self.parent_id().is_some() {
@@ -7121,6 +7639,15 @@ impl NshView {
             self.ns().frame()
         };
         crate::sight::placed(rect)
+    }
+
+    /// The area a text with a shadow draws in, in its own space.
+    pub(crate) fn sight_drawn(&self) -> Option<crate::sight::Span> {
+        if self.kind() != ViewKind::Text {
+            return None;
+        }
+        self.state().text.as_ref()?.text.shadow?;
+        self.desired_content_bounds().map(crate::sight::placed)
     }
 
     /// Its planned frame (placed or waiting to be placed) as a
@@ -7303,11 +7830,15 @@ impl crate::sight::Tree for Views {
     fn content(&self, node: &NshView) -> ((f32, f32), f32, bool) {
         node.sight_content()
     }
+
+    fn drawn(&self, node: &NshView) -> Option<crate::sight::Span> {
+        node.sight_drawn()
+    }
 }
 
 /// Rounds a scroll offset in points to the display's physical backing grid so
 /// stacked cell fills stay pixel-aligned while scrolling and once committed.
-fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
+pub(crate) fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
     let scale = scale.max(1.0);
     (offset as CGFloat * scale).round() / scale
 }
@@ -7365,15 +7896,9 @@ mod tests {
     }
 
     #[test]
-    fn scroll_offsets_snap_to_backing_pixels_consistently_across_commit() {
+    fn scroll_offsets_snap_to_backing_pixels() {
         assert_eq!(snap_to_scale(-14.37, 2.0), -14.5);
         assert_eq!(snap_to_scale(14.37, 2.0), 14.5);
-        // Live delta (`committed - origin`) plus committed origin stays identical
-        // to the snapped target when `commit_bounds` drops the transform.
-        let committed = snap_to_scale(10.12, 2.0);
-        let target: f32 = 24.37;
-        let live_dx = snap_to_scale(committed as f32 - target, 2.0);
-        assert_eq!(committed - live_dx, snap_to_scale(target, 2.0));
     }
 
     #[test]
@@ -7453,9 +7978,9 @@ mod tests {
             size_of::<ViewState>()
         );
         assert!(
-            size_of::<Ivars>() <= 448,
-            "Ivars grew to {} B",
-            size_of::<Ivars>()
+            size_of::<ViewIvars>() <= 448,
+            "ViewIvars grew to {} B",
+            size_of::<ViewIvars>()
         );
         // SAFETY: `ViewObj` is a registered Objective-C class.
         let instance_size = unsafe { objc2::ffi::class_getInstanceSize(ViewObj::class()) };

@@ -24,6 +24,8 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
+use super::compose;
+
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     /// The first text (`defaultValue`, or the parent's first `value`).
@@ -1080,7 +1082,10 @@ fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
             .h(px(20.0))
             .on_press(move || api(&*f))
     };
-    let query = props.query;
+    let mut query = EditorSearch::new(props.query);
+    query.regex = true;
+    let mut scoped = query.clone();
+    scoped.in_selection = true;
     view()
         .child(
             view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
@@ -1108,12 +1113,19 @@ fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
                         .test_id("search")
                         .w(px(20.0))
                         .h(px(20.0))
-                        .on_press(move || {
-                            let mut s = EditorSearch::new(query.clone());
-                            s.regex = true;
-                            search.set(Some(s));
-                        }),
+                        .on_press(move || search.set(Some(query.clone()))),
                 )
+                .child(button(
+                    "search-adjacent",
+                    Box::new(move |a| {
+                        let at = |column| EditorPosition::new(0, column);
+                        a.set_selections(vec![
+                            EditorSelection::new(at(0), at(1)),
+                            EditorSelection::new(at(1), at(2)),
+                        ]);
+                        search.set(Some(scoped.clone()));
+                    }),
+                ))
                 .child(button(
                     "find-next",
                     Box::new(|a| a.run(EditorCommand::FindNext)),
@@ -1335,6 +1347,28 @@ fn find_next_and_previous_step_through_zero_length_regex_matches() {
         app.press("id:find-prev").unwrap();
         see(&mut app, expected_matches);
         see(&mut app, expected_sel);
+    }
+}
+
+#[test]
+fn find_previous_visits_the_empty_match_between_adjacent_selections() {
+    for text in ["ab", "一b"] {
+        let mut app = start_regex_search(text, "b*");
+        app.press("id:search-adjacent").unwrap();
+        // The first selection ends in an empty match where the second matches b.
+        see(&mut app, "Matches 3 2");
+        for (command, current, selection) in [
+            ("id:find-prev", "Matches 3 1", "Sel 0:1"),
+            ("id:find-prev", "Matches 3 0", "Sel 0:0"),
+            ("id:find-prev", "Matches 3 2", "Sel 0:1-0:2"),
+            ("id:find-next", "Matches 3 0", "Sel 0:0"),
+            ("id:find-next", "Matches 3 1", "Sel 0:1"),
+            ("id:find-next", "Matches 3 2", "Sel 0:1-0:2"),
+        ] {
+            app.press(command).unwrap();
+            see(&mut app, current);
+            see(&mut app, selection);
+        }
     }
 }
 
@@ -2784,6 +2818,259 @@ fn a_press_elsewhere_commits_the_composition_where_it_was_typed() {
     see(&mut app, "Sel 0:6");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct CompositionProps {
+    /// The app replaces the text as soon as a composition starts.
+    replace_on_start: bool,
+    /// The app removes the editor when a composition ends.
+    close_on_end: bool,
+}
+
+/// A controlled editor and what the app hears while an input method
+/// composes in it, in order: the text at each `Change`, and each start and
+/// end with the text the app holds then.
+#[component]
+fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
+    let value = signal(String::from("one\ntwo\nthree"));
+    let heard = signal(Vec::<String>::new());
+    let shown = signal(true);
+    let ed = component_ref::<Editor>();
+    let button =
+        move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+    view()
+        .child(when(
+            move || shown.get(),
+            move || {
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .value(move || SharedString::from(value.get()))
+                        .on_change(move |e: &EditorChange| {
+                            value.set(e.value.to_string());
+                            heard.update(|h| h.push(format!("change {:?}", &*e.value)));
+                        })
+                        .on_composition_change(move |composing: &bool| {
+                            heard.update(|h| h.push(composing.to_string()));
+                            if *composing && props.replace_on_start {
+                                value.set("replaced".into());
+                            }
+                            if !composing && props.close_on_end {
+                                shown.set(false);
+                            }
+                        })
+                        .component_ref(&ed)
+                        .size_full(),
+                )
+            },
+        ))
+        .child(text(move || format!("Heard [{}]", heard.get().join(", "))))
+        .child(text(move || format!("Value {:?}", value.get())))
+        .child(text(move || if shown.get() { "Open" } else { "Closed" }))
+        .child(button(
+            "replace",
+            Box::new(move || value.set("new\ntext".into())),
+        ))
+        .child(button("clear", Box::new(move || value.set(String::new()))))
+        .child(button(
+            "last-line",
+            Box::new(move || value.set("one\ntwo\nTHREE".into())),
+        ))
+        .child(button(
+            "set-value",
+            Box::new(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.set_value("new\ntext".into());
+                }
+            }),
+        ))
+}
+
+/// The probe with the caret at the start of its text.
+fn composing_editor(replace_on_start: bool, close_on_end: bool) -> Headless {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+        CompositionProbe,
+    >(move || CompositionProps {
+        replace_on_start,
+        close_on_end,
+    })))
+    .unwrap();
+    app.wait_for("text:Heard []").unwrap();
+    focus(&mut app);
+    app
+}
+
+/// Whether the sink was told to end its input method's composition.
+fn commit_sent(app: &Headless) -> bool {
+    app.screen().sent(&nsh_core::Command::CommitComposition)
+}
+
+#[test]
+fn a_composition_reports_its_start_and_its_end_once() {
+    let mut app = composing_editor(false, false);
+    for text in ["n", "ni", "ni"] {
+        compose(&mut app, true, text);
+    }
+    see(&mut app, "Heard [true]");
+    // Cancelled: the end is heard, no change.
+    compose(&mut app, false, "");
+    see(&mut app, "Heard [true, false]");
+    compose(&mut app, false, "");
+    see(&mut app, "Heard [true, false]");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+}
+
+#[test]
+fn a_composition_s_end_is_reported_after_the_text_it_committed() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "你");
+    see(&mut app, "Heard [true]");
+    compose(&mut app, false, "");
+    see(
+        &mut app,
+        "Heard [true, change \"你one\\ntwo\\nthree\", false]",
+    );
+}
+
+#[test]
+fn an_observer_can_remove_the_editor_as_a_composition_ends() {
+    let mut app = composing_editor(false, true);
+    compose(&mut app, true, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Closed");
+    see(&mut app, "Heard [true, false]");
+}
+
+/// The app replaces the text composed in (`value`, or the ref's
+/// `setValue`): the composition ends there, and what it composed is not
+/// typed into the new text when the platform commits it after that, whether
+/// the sink held it already (macOS, iOS, Android) or reports it only as the
+/// input method commits on reset (Linux).
+#[test]
+fn a_text_the_app_sets_ends_the_composition_and_takes_none_of_it() {
+    for (button, value) in [
+        ("id:replace", "new\\ntext"),
+        ("id:set-value", "new\\ntext"),
+        ("id:clear", ""),
+    ] {
+        for held_in_sink in [true, false] {
+            let mut app = composing_editor(false, false);
+            app.clear_commands();
+            compose(&mut app, true, "ni");
+            if held_in_sink {
+                sink_text(&mut app, "ni");
+            }
+            see(&mut app, "Heard [true]");
+            app.press(button).unwrap();
+            let value = format!("Value \"{value}\"");
+            see(&mut app, &value);
+            assert!(commit_sent(&app), "{button}: the sink is told to commit");
+            sink_text(&mut app, "ni");
+            compose(&mut app, false, "");
+            see(&mut app, &value);
+            let heard = match button {
+                "id:set-value" => "true, change \"new\\ntext\", false",
+                _ => "true, false",
+            };
+            see(&mut app, &format!("Heard [{heard}]"));
+            // The next composition types only its own text.
+            compose(&mut app, true, "h");
+            sink_text(&mut app, "好");
+            compose(&mut app, false, "");
+            let last = app
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|t| t.starts_with("Value "))
+                .unwrap();
+            assert_eq!(last.matches('好').count(), 1, "{button}: {last}");
+            assert!(!last.contains("ni"), "{button}: {last}");
+        }
+    }
+}
+
+/// The same with the input's own text followed: what its input method
+/// commits as the composition ends is taken out of the sink too, so it is
+/// not typed with the next key.
+#[test]
+fn a_key_after_the_app_ended_a_composition_types_only_itself() {
+    let mut app = composing_editor(false, false);
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, "Heard [true]");
+    app.press("id:replace").unwrap();
+    see(&mut app, "Heard [true, false]");
+    see(&mut app, "Value \"new\\ntext\"");
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, "Value \"xnew\\ntext\"");
+}
+
+/// What was typed before the composition is in the sink with it: none of it
+/// is typed again, nor a commit that is not the text last composed.
+#[test]
+fn a_commit_after_the_app_s_text_types_nothing_the_sink_held() {
+    for replace_on_start in [false, true] {
+        let mut app = composing_editor(replace_on_start, false);
+        sink_text(&mut app, "abc");
+        see(&mut app, "Value \"abcone\\ntwo\\nthree\"");
+        compose(&mut app, true, "ni");
+        if !replace_on_start {
+            app.press("id:clear").unwrap();
+        }
+        let value = if replace_on_start { "replaced" } else { "" };
+        see(&mut app, &format!("Value {value:?}"));
+        sink_text(&mut app, "abc你");
+        compose(&mut app, false, "");
+        see(&mut app, &format!("Value {value:?}"));
+        // The platform dropped the empty value: only the new letter is typed.
+        sink_text(&mut app, "abc你x");
+        app.wait_until("x is typed once", Duration::from_secs(5), |app| {
+            app.texts().iter().any(|t| {
+                t.starts_with("Value ") && t.matches('x').count() == 1 && !t.contains("abc")
+            })
+        })
+        .unwrap();
+    }
+}
+
+/// macOS drops the marked text and reports only the end: the same letters
+/// typed after it are the user's.
+#[test]
+fn letters_the_app_s_text_discarded_can_be_typed_again() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "a");
+    app.press("id:clear").unwrap();
+    see(&mut app, "Heard [true, false]");
+    compose(&mut app, false, "");
+    sink_text(&mut app, "a");
+    see(&mut app, "Value \"a\"");
+}
+
+#[test]
+fn a_text_the_app_sets_as_the_composition_starts_ends_it() {
+    let mut app = composing_editor(true, false);
+    compose(&mut app, true, "ni");
+    see(&mut app, "Heard [true, false]");
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Heard [true, false]");
+    see(&mut app, "Value \"replaced\"");
+}
+
+/// A change to other lines leaves the composition going: it commits as the
+/// user ends it.
+#[test]
+fn a_text_the_app_changes_on_another_line_keeps_the_composition() {
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    app.press("id:last-line").unwrap();
+    see(&mut app, "Value \"one\\ntwo\\nTHREE\"");
+    see(&mut app, "Heard [true]");
+    assert!(!commit_sent(&app));
+    sink_text(&mut app, "你");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"你one\\ntwo\\nTHREE\"");
+}
+
 /// A text color as a Rust app types it (`StyleRefinement`), not as
 /// declarations.
 fn typed_color(color: u32) -> nsh_core::element::Style {
@@ -3220,6 +3507,149 @@ fn the_gutter_fits_line_numbers_in_a_font_that_comes_late() {
     app.type_text("id:editor", "x").unwrap();
     app.settle();
     assert_eq!(width(&app), px(240.0));
+}
+
+/// CJK marks are as wide as the app's language draws them, in a decoration's
+/// own font and in the texts of the line numbers too. Another language while
+/// the editor shows places the caret and sizes the gutter as if the app had
+/// started in it.
+#[test]
+fn another_language_measures_decorations_and_line_numbers_again() {
+    use nsh_base::editor::{EditorDecoration, EditorLineNumbers, EditorRange};
+    use nsh_core::platform::Locale;
+
+    use super::rich_editor::sizing::ProportionalWrapEngine;
+
+    /// Its `，` is as wide as a `W` in English only: not without a language.
+    struct Localized;
+
+    impl nsh_core::TextEngine for Localized {
+        type Prepared = <ProportionalWrapEngine as nsh_core::TextEngine>::Prepared;
+
+        fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+            let mut text = text.clone();
+            if text.locale == Locale::parse("en") {
+                text.text = text.text.replace('，', "W");
+            }
+            ProportionalWrapEngine.prepare(&text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, width: Option<Points>) -> Size<Points> {
+            ProportionalWrapEngine.measure(prepared, width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+            ProportionalWrapEngine.layout(prepared, size)
+        }
+
+        fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+            ProportionalWrapEngine.lines(layout)
+        }
+
+        fn caret_rect(
+            &self,
+            layout: &nsh_core::TextLayout,
+            position: nsh_core::TextPosition,
+        ) -> Option<Bounds<Points>> {
+            ProportionalWrapEngine.caret_rect(layout, position)
+        }
+    }
+
+    #[component]
+    fn Decorated() -> impl IntoElement {
+        let mut large = EditorDecoration::default();
+        large.range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 3));
+        large.font_size = Some(px(26.0));
+        view().test_id("editor").w(px(1200.0)).h(px(200.0)).child(
+            editor()
+                .default_value("中，文")
+                .decorations(vec![large])
+                .line_numbers(EditorLineNumbers::from_fn(|_| "一，二"))
+                .size_full(),
+        )
+    }
+
+    let start = |locale: &str| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(400.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<Decorated>())
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        config.environment.locale = Locale::parse(locale).unwrap();
+        let mut app = Headless::start_with_text_engine(config, || Localized).unwrap();
+        see(&mut app, "一，二");
+        app.type_text("id:editor", "").unwrap();
+        app
+    };
+    // The gutter's width, and the caret's way along the line.
+    let places = |app: &mut Headless| {
+        let mut caret = |key: &str| {
+            app.press_key(key).unwrap();
+            app.settle();
+            let carets = app.screen().layout_nodes().into_iter();
+            let mut carets = carets.filter(|n| {
+                (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 10.0
+            });
+            carets.next().expect("a caret").bounds.origin.x
+        };
+        let along = caret("end") - caret("home");
+        let number = app.screen().layout("text:一，二").unwrap();
+        (number.expect("a number").bounds.size.width, along)
+    };
+    let english = (px(160.0), px(160.0));
+    let chinese = (px(60.0), px(60.0));
+    for (from, before, to, after) in [
+        ("en", english, "zh-Hans", chinese),
+        ("zh-Hans", chinese, "en", english),
+    ] {
+        let mut app = start(from);
+        assert_eq!(places(&mut app), before, "started in {from}");
+        let locale = Locale::parse(to).unwrap();
+        app.set_environment("another language", |e| e.locale = locale)
+            .unwrap();
+        app.settle();
+        assert_eq!(places(&mut app), after, "{from} changed to {to}");
+    }
+}
+
+/// Decorations are carried with the edits until the app sets new ones: the
+/// app's language changing is no new set, though their labels are measured
+/// in it.
+#[test]
+fn another_language_leaves_decorations_where_edits_carried_them() {
+    use nsh_base::editor::{EditorDecoration, EditorRange};
+    use nsh_core::platform::Locale;
+
+    #[component]
+    fn Labeled() -> impl IntoElement {
+        let mut named = EditorDecoration::default();
+        named.range = EditorRange::new(EditorPosition::new(1, 0), EditorPosition::new(1, 3));
+        named.label = Some("Tag".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("note\none two")
+                .decorations(vec![named])
+                .size_full(),
+        )
+    }
+
+    let mut app = start_component::<Labeled>("Tag");
+    app.type_text("id:editor", "").unwrap();
+    // An empty line above, with the caret on it.
+    for key in ["ctrl+home", "enter", "up"] {
+        app.press_key(key).unwrap();
+    }
+    app.settle();
+    see(&mut app, "note");
+    app.set_environment("another language", |e| {
+        e.locale = Locale::parse("zh-Hans").unwrap();
+    })
+    .unwrap();
+    app.settle();
+    // On its first lines again, the label would cover "not".
+    see(&mut app, "note");
+    see(&mut app, "Tag");
 }
 
 /// With soft wrap a wider gutter wraps the lines sooner, which moves lines

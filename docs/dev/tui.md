@@ -30,7 +30,9 @@ leaves the mouse to the terminal) and, where the terminal answers its query, the
 apart from Tab, Enter and Esc, repeats and releases are reported, and Super arrives as Cmd
 (`TerminalCapabilities::command_key`). The flags are not pushed in Apple Terminal, VS Code's terminal, VTE
 terminals (`VTE_VERSION`) or tmux before 3.3, whose answers are not to be relied on. Without the protocol on
-macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable.
+macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable;
+the core does the same with one an editor passes on (`pass_key`), first among the bindings, then in the menu. It looks
+there among the app's own items alone: a terminal shows none of the standard menus that `menu_bar` adds on a desktop.
 There the environment's `ctrl_for_command` is set, and labels show such shortcuts with Ctrl, the key to press
 (`Keystroke::pressed`: `keymap.label`, `Command`'s hints, the menus' right column).
 Every mode is restored on exit, on errors, on a panic and on a stop signal, the kitty flags popped first.
@@ -319,7 +321,8 @@ compared side by side with the others. Its layout and colors' meanings are the g
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
   press and returns `Handled::Ignored`. Unused keys and pastes are ignored. `set_focused` lets an embedder remove
-  keyboard focus and cancel a pending press.
+  keyboard focus and cancel a pending press; the control focused in the surface stays so, with no `Blur`, as in a
+  desktop's inactive window, and typing goes on in it once the surface has the focus again.
 - **Scheduling is passive.** The wake callback only schedules a render on the embedding thread. Wakeups coalesce
   until rendering begins. `next_frame_deadline` is immediate for pending messages, timed for an engine display
   frame request or native animation, and `None` while idle. Error and appearance callbacks run during render on the embedding thread.
@@ -453,7 +456,9 @@ draws, in order:
    filled box has no border Cells, at every color depth (the layout never depends on it: at 16 colors the box is
    laid out as with surfaces, a small one's fill in the standard colors), nor on the user's hand: a box is laid out
    by the fill it rests with (`Node::resting_fill`), so a row's hover or press band keeps its line and moves nothing,
-   and a fill inside a frame (an
+   and is laid out again for a new color only where the layout tells it from the old one (`terminal_layout::Look`; an
+   opaque fill counts for the boxes over it too: `LayoutTree::backdrop_changed`), as is a box in it only where it
+   read what is around it that changed (each layout is cached by the part it read: `terminal_layout::Around`); a fill inside a frame (an
    inset palette in a padded card) is laid out against the frame's line, across its padding (`band_reach`), its
    rows' text in the column where the frame's other content (a caption under it) starts. A popup's panel (the
    first face in an anchored overlay: a popover, a hover card, a menu, a tooltip; the overlay itself when the app
@@ -1187,7 +1192,7 @@ least the local count; an equal value preserves the selection and undo history. 
 positions; Cell columns and model byte offsets are never used as event offsets. Typed insertions and Backspace
 report `KeyPress`; Enter reports it before `SubmitEditing`, and Esc / C-g report `Escape` before the field loses
 the focus, as on the desktops. Focus changes use the shared keyboard Focus/Blur and
-tracked-state path. `autoFocus`, `focus()`, `blur()` and `setSelection` use the same field state.
+tracked-state path. `autoFocus`, `focus()`, `blur()`, `setSelection` and `insertText` use the same field state.
 
 Tab / Shift+Tab enter and leave fields. C-n/C-p and Up/Down traverse controls in single-line fields; in multiline
 fields they move between visual lines, retaining the desired Cell column across short lines. A mouse press in a

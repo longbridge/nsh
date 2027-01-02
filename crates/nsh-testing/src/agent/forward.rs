@@ -214,10 +214,21 @@ impl Network for ForwardNetwork {
 impl ForwardNetwork {
     fn start(
         &self,
-        request: HttpRequest,
+        mut request: HttpRequest,
         cookies: bool,
         mut events: FetchEvents,
     ) -> Box<dyn FetchTask> {
+        request.body = match std::mem::take(&mut request.body).in_memory() {
+            Ok(body) => body,
+            Err(e) => {
+                events(FetchEvent::Failed(e.to_string()));
+                return Box::new(ForwardTask {
+                    forwarder: self.forwarder.clone(),
+                    platform: self.platform.clone(),
+                    state: State::Gone,
+                });
+            }
+        };
         if request.body == HttpBody::Stream {
             // The body first, gathered, as the test answers whole requests.
             events(FetchEvent::BodyWanted);

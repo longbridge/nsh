@@ -36,13 +36,15 @@
 //! are values, the others getters (`get title() { return … }`), children
 //! the `children` getter; spreads keep getters (`merge`). A spread whose
 //! value changes (`{...props()}`) is passed as a function, which `merge`
-//! (and a host element's `spread`) reads through on every access.
+//! (and a host element's `spread`) reads through on every access. A getter
+//! has a `this` of its own: an expression that reads the one around the
+//! element is an arrow function made there, which the getter calls.
 //!
 //! The code is generated as JS text with holes, parsed, and the app's own
 //! expressions are moved into the holes: they keep their spans (the source
 //! map points at them), generated nodes take their JSX element's.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use oxc::{
     allocator::{Allocator, TakeIn},
@@ -51,6 +53,7 @@ use oxc::{
             Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
             JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXExpression, JSXFragment,
             JSXMemberExpression, JSXMemberExpressionObject, ModuleExportName, Program, Statement,
+            StringLiteral,
         },
         builder::AstBuilder,
     },
@@ -59,7 +62,10 @@ use oxc::{
     parser::Parser,
     semantic::Scoping,
     span::{GetSpan, SourceType, Span},
-    syntax::scope::{ScopeFlags, ScopeId},
+    syntax::{
+        scope::{ScopeFlags, ScopeId},
+        xml_entities::XML_ENTITIES,
+    },
 };
 
 /// What the tag of a primitive compiles to.
@@ -189,6 +195,7 @@ pub(crate) fn transform<'a>(
         errors: Vec::new(),
         used: [false; HELPERS.len()],
         vars: Cell::new(0),
+        this_seen: Rc::default(),
         components: &modules.components,
         primitives: imported_primitives(program),
         templates: Vec::new(),
@@ -322,7 +329,9 @@ fn clean_text(raw: &str) -> Option<String> {
     (!out.is_empty()).then(|| decode_entities(&out))
 }
 
-fn decode_entities(s: &str) -> String {
+/// `s`, JSX text or a string attribute, with its character references as
+/// characters: the names JSX has (HTML 4's and `&apos;`) and numbers.
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
@@ -331,42 +340,35 @@ fn decode_entities(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // Search the bytes rather than slice the text: byte 12 may fall
-        // inside a character (`& 中文测试`). `;` is ASCII, so its index is a
-        // character boundary, which the slices below rely on.
-        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some('\u{a0}'),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
+        let (c, len) = entity(rest).unwrap_or(('&', 1));
+        out.push(c);
+        rest = &rest[len..];
     }
     out.push_str(rest);
     out
+}
+
+/// The character of the reference `s` starts with (`&amp;`), and the bytes it
+/// takes there.
+pub(crate) fn entity(s: &str) -> Option<(char, usize)> {
+    // Search the bytes rather than slice the text: byte 12 may fall inside a
+    // character (`& 中文测试`). `;` is ASCII, so its index is a character
+    // boundary, which the slices below rely on.
+    let end = s.bytes().take(12).position(|b| b == b';')?;
+    let name = s[..end].strip_prefix('&')?;
+    let c = match name.strip_prefix('#') {
+        Some(number) => number
+            .strip_prefix(['x', 'X'])
+            .map_or_else(|| number.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32)?,
+        None => XML_ENTITIES.get(name).copied()?,
+    };
+    Some((c, end + 1))
+}
+
+/// The JS string literal of a string attribute (`label="Q&amp;A"`).
+fn attr_string(s: &StringLiteral<'_>) -> String {
+    quote(&decode_entities(&s.value))
 }
 
 /// Whether cleaned JSX text is only spacing: what is left of ASCII spaces or
@@ -466,6 +468,28 @@ fn is_dynamic(e: &Expression<'_>) -> bool {
             _: &oxc::ast::ast::ArrowFunctionExpression<'a>,
         ) {
         }
+    }
+    let mut f = Find::default();
+    f.visit_expression(e);
+    f.0
+}
+
+/// Whether an expression reads `this`, `super` or `arguments` of the code it
+/// is in: outside nested functions, but for arrows, which have none.
+fn reads_this(e: &Expression<'_>) -> bool {
+    #[derive(Default)]
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_this_expression(&mut self, _: &oxc::ast::ast::ThisExpression) {
+            self.0 = true;
+        }
+        fn visit_super(&mut self, _: &oxc::ast::ast::Super) {
+            self.0 = true;
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc::ast::ast::IdentifierReference<'a>) {
+            self.0 |= id.name == "arguments";
+        }
+        fn visit_function(&mut self, _: &oxc::ast::ast::Function<'a>, _: ScopeFlags) {}
     }
     let mut f = Find::default();
     f.visit_expression(e);
@@ -602,14 +626,51 @@ enum Tag {
 }
 
 /// The holes of one generated snippet.
+#[derive(Default)]
 struct Gen<'a> {
     holes: Vec<Expression<'a>>,
+    /// How many getters and methods of props objects the code being written
+    /// is in.
+    accessors: usize,
+    /// The functions they call for what reads `this` ([`Self::hoist`]).
+    hoisted: Vec<String>,
+    /// [`Compiler::this_seen`].
+    this_seen: Rc<Cell<bool>>,
 }
 
 impl<'a> Gen<'a> {
     fn hole(&mut self, e: Expression<'a>) -> String {
+        let hoist = self.accessors > 0 && self.this_seen.get() && reads_this(&e);
         self.holes.push(e);
-        format!("{HOLE}{}", self.holes.len() - 1)
+        let hole = format!("{HOLE}{}", self.holes.len() - 1);
+        if hoist { self.hoist(&hole) } else { hole }
+    }
+
+    /// Code in the body of a getter or a method, which `write` writes.
+    fn accessor<T>(&mut self, write: impl FnOnce(&mut Self) -> T) -> T {
+        self.accessors += 1;
+        let code = write(self);
+        self.accessors -= 1;
+        code
+    }
+
+    /// What an accessor writes for `code`, which reads the `this` around the
+    /// element: a call of an arrow function made there ([`Self::finish`]).
+    fn hoist(&mut self, code: &str) -> String {
+        self.hoisted.push(format!("() => {code}"));
+        format!("{HOLE}f{}()", self.hoisted.len() - 1)
+    }
+
+    /// The whole snippet `code`, given the functions its accessors call.
+    fn finish(&self, code: String) -> String {
+        if self.hoisted.is_empty() {
+            return code;
+        }
+        let names: Vec<String> = (0..self.hoisted.len())
+            .map(|i| format!("{HOLE}f{i}"))
+            .collect();
+        let functions = self.hoisted.join(", ");
+        format!("(({}) => {code})({functions})", names.join(", "))
     }
 }
 
@@ -630,6 +691,9 @@ struct Compiler<'a, 's> {
     errors: Vec<OxcDiagnostic>,
     used: [bool; HELPERS.len()],
     vars: Cell<usize>,
+    /// Whether an expression visited so far reads `this`, `super` or
+    /// `arguments`: in a module without them none is looked for again.
+    this_seen: Rc<Cell<bool>>,
     /// The UI sets' components (export, module), for hints.
     components: &'s [(String, String)],
     /// The primitives the module imports, by local name.
@@ -663,6 +727,20 @@ impl<'a> VisitMut<'a> for Compiler<'a, '_> {
         self.scopes.pop();
     }
 
+    fn visit_this_expression(&mut self, _: &mut oxc::ast::ast::ThisExpression) {
+        self.this_seen.set(true);
+    }
+
+    fn visit_super(&mut self, _: &mut oxc::ast::ast::Super) {
+        self.this_seen.set(true);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &mut oxc::ast::ast::IdentifierReference<'a>) {
+        if id.name == "arguments" {
+            self.this_seen.set(true);
+        }
+    }
+
     fn visit_expression(&mut self, e: &mut Expression<'a>) {
         if let Some(path) = self.meta_path
             && is_import_meta_url(e)
@@ -678,12 +756,16 @@ impl<'a> VisitMut<'a> for Compiler<'a, '_> {
         } else if matches!(e, Expression::JSXElement(_) | Expression::JSXFragment(_)) {
             let span = e.span();
             let jsx = e.take_in(&AstBuilder::new(self.allocator));
-            let mut g = Gen { holes: Vec::new() };
+            let mut g = Gen {
+                this_seen: self.this_seen.clone(),
+                ..Gen::default()
+            };
             let text = match jsx {
                 Expression::JSXElement(el) => self.element(el.unbox(), &mut g),
                 Expression::JSXFragment(f) => self.fragment(f.unbox(), &mut g),
                 _ => unreachable!(),
             };
+            let text = g.finish(text);
             *e = self.parse(&text, g.holes, span);
         } else {
             walk_mut::walk_expression(self, e);
@@ -939,7 +1021,7 @@ impl<'a> Compiler<'a, '_> {
             names.push(name);
             let value = match &a.value {
                 None => "true".to_owned(),
-                Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                Some(JSXAttributeValue::StringLiteral(s)) => attr_string(s),
                 Some(JSXAttributeValue::ExpressionContainer(c)) => {
                     constant(c.expression.as_expression()?)?
                 }
@@ -1059,7 +1141,7 @@ impl<'a> Compiler<'a, '_> {
                     match a.value {
                         None => body.push_str(&self.prop(&v, &name, "true")),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            body.push_str(&self.prop(&v, &name, &quote(&s.value)));
+                            body.push_str(&self.prop(&v, &name, &attr_string(&s)));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             if let Some(e) = self.expression(c.unbox().expression) {
@@ -1389,6 +1471,11 @@ impl<'a> Compiler<'a, '_> {
 
     /// A component call with its props object.
     fn component(&mut self, el: JSXElement<'a>, callee: &str, g: &mut Gen<'a>) -> String {
+        // `<this.Row />` reads `this` too.
+        let callee = match callee.strip_prefix("this.") {
+            Some(path) if g.accessors > 0 => format!("{}.{path}", g.hoist("this")),
+            _ => callee.to_owned(),
+        };
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
         // A spread that is a function: even alone, it goes through `merge`.
@@ -1405,13 +1492,14 @@ impl<'a> Compiler<'a, '_> {
                     match a.value {
                         None => props.push(format!("{k}: true")),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            props.push(format!("{k}: {}", quote(&s.value)));
+                            props.push(format!("{k}: {}", attr_string(&s)));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             if let Some(mut e) = self.expression(c.unbox().expression) {
                                 // The ref takes what the component gives.
                                 if name == "ref" {
-                                    match self.ref_target(e, &format!("{HOLE}r"), g) {
+                                    let node = format!("{HOLE}r");
+                                    match g.accessor(|g| self.ref_target(e, &node, g)) {
                                         Ok(statement) => {
                                             props.push(format!("ref({HOLE}r) {{ {statement} }}"));
                                             continue;
@@ -1419,21 +1507,20 @@ impl<'a> Compiler<'a, '_> {
                                         Err(other) => e = other,
                                     }
                                 }
-                                let dynamic = is_dynamic(&e);
-                                let hole = g.hole(e);
-                                props.push(if dynamic {
+                                props.push(if is_dynamic(&e) {
+                                    let hole = g.accessor(|g| g.hole(e));
                                     format!("get {k}() {{ return {hole}; }}")
                                 } else {
-                                    format!("{k}: {hole}")
+                                    format!("{k}: {}", g.hole(e))
                                 });
                             }
                         }
                         Some(JSXAttributeValue::Element(child)) => {
-                            let value = self.element(child.unbox(), g);
+                            let value = g.accessor(|g| self.element(child.unbox(), g));
                             props.push(format!("get {k}() {{ return {value}; }}"));
                         }
                         Some(JSXAttributeValue::Fragment(f)) => {
-                            let value = self.fragment(f.unbox(), g);
+                            let value = g.accessor(|g| self.fragment(f.unbox(), g));
                             props.push(format!("get {k}() {{ return {value}; }}"));
                         }
                     }
@@ -1460,7 +1547,7 @@ impl<'a> Compiler<'a, '_> {
         } else {
             Mode::Getter
         };
-        let values = self.children(el.children, g, mode);
+        let values = g.accessor(|g| self.children(el.children, g, mode));
         if !values.is_empty() {
             let value = match values.as_slice() {
                 [one] => one.clone(),
@@ -1513,7 +1600,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     let value = match a.value {
                         None => "true".to_owned(),
-                        Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                        Some(JSXAttributeValue::StringLiteral(s)) => attr_string(&s),
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             let c = c.unbox();
                             // `<If>`'s `else` is a branch, kept as a child
@@ -1763,6 +1850,41 @@ mod tests {
         assert!(code.contains("A & 中文测试"), "{code}");
     }
 
+    /// The names TypeScript and Babel decode, in texts and in the string
+    /// attributes of host elements, templates, components and `<If>`; a
+    /// string in braces is JavaScript's and stays as it is written.
+    #[test]
+    fn named_entities_decode_in_text_and_attributes() {
+        assert_eq!(
+            decode_entities("&copy; 2026 &mdash; 3 &times; 4&hellip; &thetasym;"),
+            "© 2026 — 3 × 4… ϑ"
+        );
+        assert_eq!(
+            decode_entities("&nope; &Copy; ?a=1&copy=2 &; &#; &#x; &#xD800;"),
+            "&nope; &Copy; ?a=1&copy=2 &; &#; &#x; &#xD800;"
+        );
+        let code = compile(
+            r#"import { Text, View } from "nsh";
+            declare const Field: any, x: any, f: () => void;
+            export const a = <Text onPress={f} accessibilityLabel="Terms &amp; Privacy">&copy; NSH</Text>;
+            export const b = <View><Text testID="a &lt; b">3 &times; 4</Text></View>;
+            export const c = <Field label="Caf&eacute;" note={"R&amp;D"} />;
+            export const d = <If when={x} else="&mdash;"><Text>x</Text></If>;"#,
+        )
+        .unwrap();
+        for literal in [
+            r#""Terms & Privacy""#,
+            r#""© NSH""#,
+            r#""a < b""#,
+            r#""3 × 4""#,
+            r#""Café""#,
+            r#""R&amp;D""#,
+            r#""—""#,
+        ] {
+            assert!(code.contains(literal), "{literal} in {code}");
+        }
+    }
+
     #[test]
     fn import_meta_url_is_the_module_s_own() {
         let code =
@@ -1991,6 +2113,59 @@ mod tests {
             .unwrap(),
         );
         assert!(code.contains("get children() { return s(); }"), "{code}");
+    }
+
+    /// A getter has a `this` and `arguments` of its own, as has the method
+    /// that takes a ref; the app's expressions read those around the element.
+    #[test]
+    fn component_props_read_this_as_the_code_around_them() {
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            declare const Card: any, Row: any, wrap: any;
+            export class Screen {
+                card: unknown; title = ""; Cell: any;
+                label() { return this.title; }
+                props() {
+                    return <Card title={this.title} label={this.label()} onPress={() => this.label()} ref={this.card} />;
+                }
+                children() {
+                    return <Card><Text onPress={() => this.label()}>{this.title}</Text><this.Cell /></Card>;
+                }
+                nested() {
+                    return <Card>{this.title && <Row name={this.title} />}</Card>;
+                }
+                first(_: string) {
+                    return <Card first={arguments[0]} />;
+                }
+                own() {
+                    return <Card make={wrap(function () { return this.title; })} of={this} />;
+                }
+            }"#,
+            )
+            .unwrap(),
+        );
+        for expected in [
+            "return ((__nsh_hf0, __nsh_hf1, __nsh_hf2) => _$component(Card, { \
+             get title() { return __nsh_hf0(); }, get label() { return __nsh_hf1(); }, \
+             onPress: () => this.label(), ref(__nsh_hr) {",
+            r#"|| (__nsh_ho[__nsh_hk] = __nsh_hr))(__nsh_hf2(), "card"); } }))"#,
+            "(() => this.title, () => this.label(), () => this);",
+            r#"_$prop(__nsh_hv0, "onPress", __nsh_hf0());"#,
+            "_$insert(__nsh_hv0, () => __nsh_hf1());",
+            "_$component(__nsh_hf2().Cell, {})",
+            "(() => () => this.label(), () => this.title, () => this);",
+            "return ((__nsh_hf0) => _$component(Card, { get children() { return __nsh_hf0(); } }))\
+             (() => this.title && ((__nsh_hf0) => _$component(Row, { \
+             get name() { return __nsh_hf0(); } }))(() => this.title));",
+            "return ((__nsh_hf0) => _$component(Card, { get first() { return __nsh_hf0(); } }))\
+             (() => arguments[0]);",
+            // A function has its own, and a value is read in place.
+            "return _$component(Card, { get make() { return wrap(function() { \
+             return this.title; }); }, of: this });",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
     }
 
     /// A spread that may change (a call, a member) is a function `merge`

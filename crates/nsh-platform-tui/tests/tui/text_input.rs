@@ -232,6 +232,46 @@ fn placeholder_and_masked_text_draw_in_the_content_box_and_click_places_the_care
 }
 
 #[test]
+fn a_placeholder_lines_up_with_the_text_that_replaces_it() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        mount(() => <View>
+            <Input placeholder="Name" style={{ width: 160, height: 16, textAlign: "center" }} />
+            <Input placeholder="Name" style={{ width: 160, height: 16, textAlign: "right" }} />
+            <Input placeholder="Name" style={{ width: 160, height: 16, direction: "rtl" }} />
+            <Input placeholder={"漢字\nab"} multiline
+                style={{ width: 160, height: 32, textAlign: "right" }} />
+            <Text>ready</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let column = |terminal: &Terminal<TestBackend>, row: u16, symbol: &str| {
+        (0..40).find(|&x| terminal.backend().buffer()[(x, row)].symbol() == symbol)
+    };
+    assert_eq!(column(&terminal, 0, "N"), Some(7));
+    assert_eq!(column(&terminal, 1, "N"), Some(15));
+    assert_eq!(column(&terminal, 2, "N"), Some(15));
+    assert_eq!(column(&terminal, 3, "漢"), Some(15));
+    assert_eq!(column(&terminal, 4, "a"), Some(17));
+    // Where the caret of the focused, empty field is.
+    view.handle(key("Tab"));
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((9, 0));
+    assert_eq!(column(&terminal, 0, "N"), Some(7));
+}
+
+#[test]
 fn a_long_field_scrolls_the_caret_into_view_and_home_reveals_the_start() {
     let (mut view, mut terminal, rx) = field("");
     view.handle(Input::Paste("01234567890123456789012345".into()));
@@ -786,6 +826,79 @@ fn the_cursor_is_a_bar_while_a_field_is_edited() {
 }
 
 #[test]
+fn a_field_keeps_the_focus_while_the_terminals_window_is_in_the_background() {
+    // The app hears of no blur and nothing is selected again on the way
+    // back, as on the desktops.
+    let (mut view, mut terminal, rx) =
+        field("selectTextOnFocus onBlur={() => submitted.set(\"blurred\")}");
+    view.handle(key("a"));
+    draw_until(&mut view, &mut terminal, &rx, "\"a\"");
+    view.handle(Input::Focus(false));
+    super::app::draw_until_still(&mut view, &mut terminal, &rx);
+    assert!(!terminal.backend().cursor_visible());
+    assert_eq!(view.handle(key("x")), Handled::Ignored);
+    assert_eq!(view.handle(Input::Paste("x".into())), Handled::Ignored);
+    view.handle(Input::Focus(true));
+    let due = view.next_frame_deadline();
+    assert_eq!(view.handle(key("b")), Handled::Yes);
+    assert_eq!(view.handle(Input::Paste("c".into())), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "\"abc\"");
+    assert!(super::dock::dump(&terminal).contains("submit:no"));
+    assert!(terminal.backend().cursor_visible());
+    assert!(due.is_some(), "the cursor shows again before any key");
+}
+
+#[test]
+fn the_window_comes_back_to_the_field_the_app_focused_meanwhile_and_to_none_it_removed() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const first = signal(""), second = signal(""), at = signal("none"), shown = signal(true);
+        let other: { focus(): void } | undefined;
+        mount(() => <View>
+            <Input style={{ width: 160, height: 16 }} onFocus={() => at.set("first")}
+                onChange={({ value }) => first.set(value)} />
+            <If when={shown()}><Input ref={(node) => { other = node; }}
+                style={{ width: 160, height: 16 }} onFocus={() => at.set("second")}
+                onChange={({ value }) => second.set(value)} /></If>
+            <View style={{ width: 80, height: 16 }} onMouseEnter={() => other?.focus()}>
+                <Text>Focus</Text>
+            </View>
+            <View style={{ width: 80, height: 16 }} onMouseEnter={() => shown.set(false)}>
+                <Text>Remove</Text>
+            </View>
+            <Text>{`at:${at()} shown:${shown()} first:${first()} second:${second()}.`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "at:none");
+    view.handle(key("Tab"));
+    view.handle(key("a"));
+    draw_until(&mut view, &mut terminal, &rx, "at:first shown:true first:a");
+    let hover = |y| super::app::mouse(nsh_platform_tui::MouseKind::Move, 1, y);
+
+    view.handle(Input::Focus(false));
+    view.handle(hover(2));
+    draw_until(&mut view, &mut terminal, &rx, "at:second");
+    view.handle(Input::Focus(true));
+    assert_eq!(view.handle(key("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "first:a second:b.");
+
+    view.handle(Input::Focus(false));
+    view.handle(hover(3));
+    draw_until(&mut view, &mut terminal, &rx, "shown:false");
+    view.handle(Input::Focus(true));
+    assert_eq!(view.handle(key("c")), Handled::Ignored);
+}
+
+#[test]
 fn system_dialogs_and_popup_menus_hide_the_field_cursor_until_they_close() {
     use nsh_platform_tui::{AppView, CursorStyle};
 
@@ -1037,6 +1150,61 @@ fn killing_in_a_secure_field_deletes_text_without_writing_to_the_kill_ring() {
     view.handle(key("Tab"));
     view.handle(modified("y", true, false, false));
     draw_until(&mut view, &mut terminal, &rx, "plain:\"X\"");
+}
+
+#[test]
+fn a_single_line_field_yanks_killed_lines_as_one_line() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const many = signal(""), one = signal("");
+        mount(() => <View>
+            <Input multiline style={{ width: 160, height: 48 }}
+                onChange={({ value }) => many.set(value)} />
+            <Input defaultValue="ab" style={{ width: 160, height: 16 }}
+                onChange={({ value }) => one.set(value)} />
+            <Text>many:{JSON.stringify(many())} one:{JSON.stringify(one())}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\" one:\"\"");
+
+    // The whole text, killed at once. The multi-line field gets it back as it was.
+    view.handle(key("Tab"));
+    view.handle(Input::Paste("x\ny\n".into()));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, r#"many:"x\ny\n""#);
+
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(key("End"));
+    view.handle(modified("y", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx y\"");
+
+    // A line break alone leaves nothing to insert: the selection stays.
+    view.handle(modified("Tab", false, false, true));
+    view.handle(Input::Paste("\n".into()));
+    view.handle(key("ArrowUp"));
+    view.handle(modified("k", true, false, false));
+    draw_until(&mut view, &mut terminal, &rx, "many:\"\"");
+    view.handle(key("Tab"));
+    view.handle(modified("a", true, false, true));
+    view.handle(modified("y", true, false, false));
+    view.handle(key("End"));
+    view.handle(key("z"));
+    draw_until(&mut view, &mut terminal, &rx, "one:\"abx yz\"");
 }
 
 fn surface_with_clipboard() -> (

@@ -18,8 +18,9 @@ use std::rc::Rc;
 
 use super::task::AnswerSlot;
 use crate::{
-    desktop::Shortcut,
+    desktop::{MenuItem, MenuLabels, MenuRole, Shortcut, menu_bar},
     geometry::{Bounds, Points},
+    platform::Os,
 };
 
 /// A menu item's handler.
@@ -69,8 +70,48 @@ pub(crate) struct ViewMenus {
 /// menus NSH adds: what [`super::desktop::application_menu`] reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct AppMenu {
-    pub(crate) items: Option<std::sync::Arc<[crate::desktop::MenuItem]>>,
-    pub(crate) labels: crate::desktop::MenuLabels,
+    pub(crate) items: Option<std::sync::Arc<[MenuItem]>>,
+    pub(crate) labels: MenuLabels,
+}
+
+impl AppMenu {
+    /// The menu bar the platform shows for it: completed with the standard
+    /// menus and titled in the app's language, a role's item with the label
+    /// and shortcut the platform (`os`, in a `terminal` or not) gives it. Empty while no
+    /// menu is set.
+    pub(crate) fn bar(&self, os: Os, terminal: bool) -> Vec<MenuItem> {
+        let mac = os == Os::MacOs;
+        fn roles(items: &mut [MenuItem], labels: &MenuLabels, mac: bool) {
+            for item in items {
+                match item {
+                    MenuItem::Action(action) => {
+                        if let Some(role) = action.role {
+                            if action.label.is_empty() {
+                                action.label = labels.label(role).to_owned();
+                            }
+                            if action.shortcut.is_none() {
+                                action.shortcut = role.shortcut(mac);
+                            }
+                        }
+                    }
+                    MenuItem::Submenu { items, .. } => roles(items, labels, mac),
+                    MenuItem::Separator => {}
+                }
+            }
+        }
+        let Some(items) = &self.items else {
+            return Vec::new();
+        };
+        let mut bar = menu_bar(items, mac);
+        self.labels.title_menus(&mut bar);
+        roles(&mut bar, &self.labels, mac);
+        if let Some(quit) = MenuRole::quit_shortcut(os, terminal)
+            && MenuItem::lacks_quit(&bar, &quit)
+        {
+            MenuItem::give_quit(&mut bar, quit);
+        }
+        bar
+    }
 }
 
 /// The tray click's handler, given the icon's frame on the screen.
@@ -109,6 +150,19 @@ impl ViewMenus {
                     .find(|g| g.id == id)
                     .map(|g| g.on_press.clone())
             })
+    }
+
+    /// Whether item `id` is of the app's menus, which belong to no window:
+    /// the application menu's, the Dock's, the tray's or a global
+    /// shortcut (not a context menu's).
+    pub(crate) fn app_level(&self, id: u32) -> bool {
+        self.app
+            .iter()
+            .chain(&self.dock)
+            .chain(&self.tray)
+            .any(|(i, _)| *i == id)
+            || self.globals.iter().any(|g| g.id == id)
+            || self.tray_click.as_ref().is_some_and(|(i, _)| *i == id)
     }
 
     /// The tray click's handler, when `id` is its.

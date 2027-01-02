@@ -11,7 +11,7 @@ use nsh_core::{
     ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, PasteEvent, Size,
     platform::Os,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::{ChannelSink, rust_classes::shown};
 
@@ -40,6 +40,16 @@ fn start(
     data: Option<PathBuf>,
     paths: nsh_core::access::TrustedPaths,
 ) -> (Engine, Receiver<MountBatch>) {
+    start_with(body, capabilities, data, paths, None)
+}
+
+fn start_with(
+    body: &str,
+    capabilities: &str,
+    data: Option<PathBuf>,
+    paths: nsh_core::access::TrustedPaths,
+    network: Option<std::sync::Arc<dyn nsh_engine::Network>>,
+) -> (Engine, Receiver<MountBatch>) {
     let dir = scratch("app");
     let entry = dir.join("App.tsx");
     std::fs::write(
@@ -47,7 +57,7 @@ fn start(
         format!(
             r#"import {{ mount, signal, Text }} from "nsh";
 const shown = signal("waiting");
-const report = (text) => shown.set(`done ${{text}}`);
+const report = (text: string) => shown.set(`done ${{text}}`);
 {body}
 {mount}
 "#,
@@ -60,7 +70,7 @@ const report = (text) => shown.set(`done ${{text}}`);
         ),
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -69,7 +79,7 @@ const report = (text) => shown.set(`done ${{text}}`);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_app_id(Some(APP_ID))
         .with_system_paths(paths)
         .with_capabilities_json(Some(capabilities))
@@ -80,7 +90,7 @@ const report = (text) => shown.set(`done ${{text}}`);
         viewport: Size::new(nsh_core::geometry::px(400.0), nsh_core::geometry::px(300.0)),
         trace: false,
         content_culling: false,
-        network: None,
+        network,
         websocket: None,
         refuse_connections: None,
         filesystem: None,
@@ -137,10 +147,10 @@ fn probe(source: &str) -> String {
         .replace("import { div, View } from \"gpui-kit\";", "class View {}")
         .replace(
             "import { v_flex } from \"gpui-base\";",
-            "const v_flex = () => ({ child: (value) => value });",
+            "const v_flex = () => ({ child: (value: any) => value });",
         )
         .replace("export default class Probe", "class Probe")
-        + "\nconst probe = new Probe();\nprobe.init({}, { spawn: (task) => task({ notify() { report(probe.state); } }) });\n"
+        + "\nconst probe = new Probe();\nprobe.init({}, { spawn: (task: any) => task({ notify() { report(probe.state); } }) });\n"
 }
 
 /// The probe of `marker` in gpui-shell's `crates/shell/src/tests/fs.rs`,
@@ -174,9 +184,10 @@ import { v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 
 export default class Probe extends View {
-  init(_props, cx) {
+  state: any;
+  init(_props: any, cx: any) {
     this.state = "pending";
-    cx.spawn(async (cx) => {
+    cx.spawn(async (cx: any) => {
       try {
         await fs.writeFile("draft.txt", "hello");
         const file = await fs.stat("draft.txt");
@@ -230,10 +241,11 @@ import { v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 
 export default class Probe extends View {
-  init(_props, cx) {
+  state: any;
+  init(_props: any, cx: any) {
     this.state = "pending";
 
-    cx.spawn(async (cx) => {
+    cx.spawn(async (cx: any) => {
       try {
         await fs.writeFile("notes.txt", "hello");
         await fs.writeFile("bytes.bin", new Uint8Array([0, 255, 42]));
@@ -299,24 +311,24 @@ const absoluteLink = ABSOLUTE;
 (async () => {
   const expected = ["default", "exists", "lstat", "mkdir", "readFile", "readdir", "readlink", "rename", "rmdir", "stat", "unlink", "writeFile"];
   if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expected.sort())) throw Error("exports differ: " + Object.keys(namespace));
-  if (fs.readFile !== namespace.readFile) throw Error("default and named exports differ");
+  if ((fs as any).readFile !== (namespace as any).readFile) throw Error("default and named exports differ");
   // A function returning a promise never throws: wrong arguments reject
   // with a TypeError, a path no grant covers with ERR_ACCESS_DENIED.
   let usage = 0;
   for (const op of [
-    () => fs.readFile("invalid", "base64"),
-    () => fs.readFile("invalid", {}),
-    () => fs.readFile("invalid", { encoding: "utf8", other: true }),
-    () => fs.mkdir("never", { recursive: "yes" }),
-    () => fs.mkdir("never", { typo: true }),
-    () => fs.readdir(".", { withFileTypes: 1 }),
-    () => fs.readdir(".", { recursive: true }),
-    () => fs.writeFile("never", new ArrayBuffer(4)),
-    () => fs.writeFile("never", new Uint16Array(2)),
-    () => fs.readFile(1),
+    () => fs.readFile("invalid", "base64" as any),
+    () => fs.readFile("invalid", {} as any),
+    () => fs.readFile("invalid", { encoding: "utf8", other: true } as any),
+    () => fs.mkdir("never", { recursive: "yes" } as any),
+    () => fs.mkdir("never", { typo: true } as any),
+    () => fs.readdir(".", { withFileTypes: 1 } as any),
+    () => fs.readdir(".", { recursive: true } as any),
+    () => fs.writeFile("never", new ArrayBuffer(4) as any),
+    () => fs.writeFile("never", new Uint16Array(2) as any),
+    () => fs.readFile(1 as any),
   ]) {
     let promise;
-    try { promise = op(); } catch { throw Error("a promise function threw"); }
+    try { promise = CALL; } catch { throw Error("a promise function threw"); }
     await promise.then(() => {}, (e) => { if (e instanceof TypeError) usage++; });
   }
   if (usage !== 10) throw Error("usage rejections " + usage);
@@ -328,12 +340,12 @@ const absoluteLink = ABSOLUTE;
   let invalid = false;
   try { await fs.readFile("invalid", "utf8"); } catch (e) { invalid = e.constructor === Error && e.message.includes("invalid") && e.message.includes("UTF-8"); }
   if (!invalid) throw Error("UTF-8 error differs");
-  if ((await fs.readFile("invalid", { encoding: "UTF-8" }).catch((e) => e.message)).includes("UTF-8") !== true) throw Error("object encoding");
+  if ((await fs.readFile("invalid", { encoding: "UTF-8" } as any).catch((e) => e.message)).includes("UTF-8") !== true) throw Error("object encoding");
   const link = await fs.lstat("link");
   const target = await fs.readlink("link");
   if (!link.isSymbolicLink() || !target.endsWith("/secret")) throw Error("link was followed");
   let denied = false;
-  try { await fs.readFile("link"); } catch (e) { denied = e.constructor === Error && e.code !== "ERR_ACCESS_DENIED"; }
+  try { await fs.readFile("link"); } catch (e: any) { denied = e.constructor === Error && e.code !== "ERR_ACCESS_DENIED"; }
   if (!denied) throw Error("outside read allowed");
   if (!(await fs.exists("link"))) throw Error("link missed");
   if (!(await fs.exists("dangling")) || !(await fs.lstat("dangling")).isSymbolicLink()) throw Error("dangling link missed");
@@ -357,7 +369,16 @@ const absoluteLink = ABSOLUTE;
   report("ok");
 })().catch((e) => report(String(e)));
 "#
-    .replace("ABSOLUTE", &absolute);
+    .replace("ABSOLUTE", &absolute)
+    // (nshs checks what the app claims with `as any` before the call:
+    // that throws, and here rejects.)
+    .replace(
+        "CALL",
+        match crate::vm::nshs() {
+            true => "(async () => await op())()",
+            false => "op()",
+        },
+    );
     let (_engine, rx) = start(&body, DATA_GRANT, Some(root.clone()), Default::default());
     assert_eq!(shown(&rx, "done"), "done ok");
     assert_eq!(
@@ -412,6 +433,7 @@ import { writeFile, stat, readdir } from "fs/promises";
     && typeof info.mode === "number" && (info.mode & 0o170000) === 0o100000
     && info.mtime instanceof Date && Math.abs(info.mtime.getTime() - info.mtimeMs) < 1
     && info.atime instanceof Date && info.birthtime instanceof Date
+    && Object.keys(JSON.parse(JSON.stringify(info))).sort().join(",") === "atime,atimeMs,birthtime,birthtimeMs,mode,mtime,mtimeMs,size"
     && entries.map((e) => `${e.name}:${e.isDirectory()}`).join(",") === "binary:false,folder:true";
   report(ok ? "ok" : `bad ${JSON.stringify({ ...entries.map((e) => e.name), mode: info.mode, size: info.size })}`);
 })().catch((e) => report(String(e)));
@@ -465,8 +487,8 @@ fn read_and_write_limits_match_the_reference() {
 import fs from "fs/promises";
 (async () => {
   let read = false;
-  try { await fs.readFile("over-read-limit"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
-  const refused = (p) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
+  try { await fs.readFile("over-read-limit", "utf8"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
+  const refused = (p: Promise<any>) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
   const limit = 64 * 1024 * 1024;
   let write = await refused(fs.writeFile("not-created", "x".repeat(limit + 1))) === "RangeError:ERR_OUT_OF_RANGE";
   // Text counts in UTF-8 bytes, two for each of these characters.
@@ -486,6 +508,216 @@ import fs from "fs/promises";
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `writeFile` writes an async iterable's chunks as they come: more of them
+/// than one write holds, beside a write that uses the whole budget of file
+/// data up. The next chunk is asked for once the one before is written.
+#[test]
+fn a_stream_is_written_past_the_limit_of_one_write() {
+    let (root, app) = support_dir("streamed-write");
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const size = 16 * 1024 * 1024;
+  async function* chunks() {
+    for (let i = 1; i <= 5; i++) {
+      const written = i === 1 ? 0 : (await fs.stat("large")).size;
+      if (written !== (i - 1) * size) throw new Error(`${written} bytes before chunk ${i}`);
+      yield new Uint8Array(size).fill(i);
+    }
+    yield "end é";
+  }
+  await fs.writeFile("large", "what was there");
+  const streamed = fs.writeFile("large", chunks());
+  await fs.writeFile("beside", new Uint8Array(64 * 1024 * 1024));
+  await streamed;
+  await fs.writeFile("body", new Response("from a response").body!);
+  // Bytes are written whole, whatever they were given to iterate with.
+  const bytes = Object.defineProperty(new Uint8Array([104, 105]), Symbol.asyncIterator, {
+    get() { throw new Error("looked up"); },
+  });
+  await fs.writeFile("bytes", bytes);
+  await fs.writeFile("empty", "old");
+  await fs.writeFile("empty", (async function* () {})());
+  report("ok");
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(shown(&rx, "done"), "done ok");
+    let large = std::fs::read(app.join("large")).unwrap();
+    let size = 16 * 1024 * 1024;
+    assert_eq!(large.len(), 5 * size + "end é".len());
+    for (i, chunk) in large.chunks(size).take(5).enumerate() {
+        assert!(chunk.iter().all(|b| usize::from(*b) == i + 1), "chunk {i}");
+    }
+    assert_eq!(&large[5 * size..], "end é".as_bytes());
+    assert_eq!(std::fs::read(app.join("body")).unwrap(), b"from a response");
+    assert_eq!(std::fs::read(app.join("bytes")).unwrap(), b"hi");
+    assert_eq!(std::fs::read(app.join("empty")).unwrap(), b"");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A stream is written whatever the app's types say of it: as what it is, and
+/// as `any`, which nshs converts to what `writeFile` takes before the call. It
+/// must reach the core as the iterable, not as its text, and end when the
+/// write fails.
+#[test]
+fn a_stream_is_written_of_its_type_and_as_any() {
+    let (root, app) = support_dir("streamed-types");
+    let (_engine, rx) = start(
+        r#"
+import { writeFile } from "fs/promises";
+const ended: string[] = [];
+async function* chunks(name: string): AsyncGenerator<string | Uint8Array> {
+  try {
+    yield "a";
+    yield new Uint8Array([98, 99]);
+  } finally {
+    ended.push(name);
+  }
+}
+async function* wrong(name: string): AsyncGenerator<any> {
+  try {
+    yield "a";
+    yield 7;
+    yield "b";
+  } finally {
+    ended.push(name);
+  }
+}
+class Parts {
+  async *[Symbol.asyncIterator](): AsyncGenerator<string> {
+    yield "of ";
+    yield "a class";
+  }
+}
+async function fails(name: string, data: any): Promise<void> {
+  let why = "written";
+  try { await writeFile(name, data); } catch (e) { why = e instanceof TypeError ? "TypeError" : String(e); }
+  // `return()` runs in a turn of its own.
+  await new Promise<void>((r) => setTimeout(r, 0));
+  ended.push(why);
+}
+(async () => {
+  await writeFile("generator", chunks("typed"));
+  const generator: any = chunks("any");
+  await writeFile("generator-any", generator);
+  await writeFile("body", new Response("from a response").body!);
+  const body: any = new Response("from a response").body;
+  await writeFile("body-any", body);
+  await writeFile("class", new Parts());
+  const parts: any = new Parts();
+  await writeFile("class-any", parts);
+  let why = "written";
+  try { await writeFile("wrong", wrong("wrong")); } catch (e) { why = e instanceof TypeError ? "TypeError" : String(e); }
+  await new Promise<void>((r) => setTimeout(r, 0));
+  ended.push(why);
+  await fails("wrong-any", wrong("wrong any"));
+  await fails("object", { a: 1 });
+  // An iterator of the app's own that gives no result is ended too.
+  const empty: any = {
+    [Symbol.asyncIterator]: (): any => ({
+      next: async (): Promise<any> => undefined,
+      return: async (): Promise<any> => { ended.push("empty"); return { done: true }; },
+    }),
+  };
+  await fails("empty", empty);
+  class Throws { get [Symbol.asyncIterator](): any { throw new RangeError("looked up"); } }
+  const throws: any = new Throws();
+  await fails("throws", throws);
+  report(ended.join(","));
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        "done typed,any,wrong,TypeError,wrong any,TypeError,TypeError,empty,TypeError,\
+         RangeError: looked up"
+    );
+    for (name, expected) in [
+        ("generator", "abc"),
+        ("body", "from a response"),
+        ("class", "of a class"),
+        ("wrong", "a"),
+    ] {
+        for name in [name.to_owned(), format!("{name}-any")] {
+            let written = std::fs::read_to_string(app.join(&name)).unwrap();
+            assert_eq!(written, expected, "{name}");
+        }
+    }
+    assert!(!app.join("object").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A streamed write that fails rejects with why and lets go of the iterable:
+/// one that threw is over, one that gave no data is returned from, and one
+/// whose file did not open was never begun.
+#[test]
+fn a_failed_streamed_write_says_why_and_ends_the_iterable() {
+    let (root, app) = support_dir("streamed-write-fails");
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const seen = [];
+  const why = async (path: string, data: any) => {
+    try { await fs.writeFile(path, data); seen.push("written"); }
+    catch (e) { seen.push(`${e instanceof TypeError} ${e.name} ${e.code} ${e.message}`); }
+  };
+  await why("threw", (async function* () {
+    yield "kept";
+    throw Object.assign(new Error("line dropped"), { name: "AbortError", code: "ECONNRESET" });
+  })());
+  let ended = false;
+  const wrong = (async function* () { try { yield "a"; yield 7; } finally { ended = true; } })();
+  await why("wrong", wrong);
+  // `return()` runs in a turn of its own.
+  await new Promise((r) => setTimeout(r, 0));
+  seen.push(`ended ${ended}`);
+  let cancelled = false;
+  await why("wrong", new ReadableStream({ pull: (c) => c.enqueue(7), cancel: () => { cancelled = true; } }));
+  await new Promise((r) => setTimeout(r, 0));
+  seen.push(`cancelled ${cancelled}`);
+  await why("aborted", new ReadableStream({ start: (c) => c.error(AbortSignal.abort().reason) }));
+  const body = new Response("again").body!;
+  await why("missing/file", body);
+  seen.push(`locked ${body.locked}`);
+  await why("retried", body);
+  await why("/outside", new Response("x").body);
+  await why("number", 7);
+  report(seen.join("|"));
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    let shown = shown(&rx, "done");
+    let seen: Vec<&str> = shown.trim_start_matches("done ").split('|').collect();
+    assert_eq!(seen[0], "false AbortError ECONNRESET line dropped");
+    assert!(seen[1].starts_with("true TypeError undefined"), "{shown}");
+    assert_eq!(seen[2], "ended true");
+    assert!(seen[3].starts_with("true TypeError undefined"), "{shown}");
+    assert_eq!(seen[4], "cancelled true");
+    assert!(seen[5].starts_with("false AbortError"), "{shown}");
+    assert!(seen[6].starts_with("false Error ENOENT"), "{shown}");
+    assert_eq!(seen[7..9], ["locked false", "written"]);
+    assert!(
+        seen[9].starts_with("false Error ERR_ACCESS_DENIED"),
+        "{shown}"
+    );
+    assert!(seen[10].starts_with("true TypeError"), "{shown}");
+    assert_eq!(std::fs::read(app.join("threw")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(app.join("retried")).unwrap(), b"again");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `writeFile` takes as much as `readFile` returns, so an app can read back
 /// what it wrote. Such a write holds the VM's whole budget of file data
 /// until it settles.
@@ -502,7 +734,7 @@ import fs from "fs/promises";
   data[limit / 2] = 2;
   data[limit - 1] = 3;
   // Nothing settles within one turn: the second write finds no budget left.
-  const [large, small] = await Promise.allSettled([fs.writeFile("large", data), fs.writeFile("small", "x")]);
+  const [large, small]: any[] = await Promise.allSettled([fs.writeFile("large", data), fs.writeFile("small", "x")]);
   const budget = large.status === "fulfilled" && small.reason?.code === "ERR_NSH_QUOTA_EXCEEDED";
   await fs.writeFile("small", "x");
   const back = await fs.readFile("large");
@@ -643,7 +875,7 @@ import fs, {{ writeFile, readFile, exists }} from "fs/promises";
 (async () => {{
   let rejected = 0;
   for (const operation of [() => fs.writeFile({p}, "x"), () => writeFile({p}, "x"), () => fs.readFile({p}), () => readFile({p}), () => exists({p})]) {{
-    try {{ await operation(); }} catch (e) {{ if (e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === {p}) rejected++; }}
+    try {{ await operation(); }} catch (e: any) {{ if (e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === {p}) rejected++; }}
   }}
   report(rejected === 5 ? "ok" : `bad ${{rejected}}`);
 }})().catch((e) => report(String(e)));
@@ -736,7 +968,7 @@ mount(() => <Text>{shown()}</Text>);
 "#,
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -744,7 +976,7 @@ mount(() => <Text>{shown()}</Text>);
         ..Default::default()
     })
     .unwrap();
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_app_id(Some(APP_ID))
         .with_capabilities_json(Some(DATA_GRANT))
         .unwrap();
@@ -796,7 +1028,7 @@ fn failures_carry_node_s_codes() {
     let (_engine, rx) = start(
         r#"
 import fs from "fs/promises";
-const failure = (p) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.syscall}:${e.path}`);
+const failure = (p: Promise<any>) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.syscall}:${e.path}`);
 (async () => {
   const denied = await fs.readFile("/outside-every-root")
     .then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.permission}:${e.resource}`);
@@ -840,7 +1072,7 @@ fn a_read_root_that_does_not_exist_yet_has_no_entries() {
     let (_engine, rx) = start(
         r#"
 import fs from "fs/promises";
-const code = (p) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}`);
+const code = (p: Promise<any>) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}`);
 (async () => {
   const before = [await fs.exists("notes.txt"), await code(fs.readFile("notes.txt", "utf8")), await code(fs.readdir("."))];
   await fs.writeFile("notes.txt", "kept");
@@ -988,7 +1220,7 @@ fn pasted_and_dropped_files_are_readable_at_their_exact_paths() {
 import fs from "fs/promises";
 import {{ View }} from "nsh";
 import {{ Input }} from "nsh/base";
-const read = (path) => fs.readFile(path, "utf8").then((t) => t, (e) => e.code);
+const read = (path: string) => fs.readFile(path, "utf8").then((t) => t, (e) => e.code);
 const paths = {{ pasted: {pasted:?}, dropped: {dropped:?}, beside: {beside:?} }};
 let step = 0;
 const check = async () => {{
@@ -1120,5 +1352,315 @@ import fs from "fs/promises";
             .is_symlink()
     );
     assert!(!outside.join("made").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A network that reads each request's body to its end and answers with its
+/// length and a sum of its bytes.
+struct SumNetwork;
+
+impl nsh_engine::Network for SumNetwork {
+    fn fetch(
+        &self,
+        request: nsh_engine::HttpRequest,
+        mut events: nsh_engine::FetchEvents,
+    ) -> Box<dyn nsh_engine::FetchTask> {
+        use nsh_engine::{FetchEvent, HttpBody};
+        struct Task;
+        impl nsh_engine::FetchTask for Task {
+            fn send(&mut self, _: Vec<u8>) {}
+            fn finish(&mut self) {}
+            fn pause(&mut self, _: bool) {}
+            fn cancel(self: Box<Self>) {}
+        }
+        std::thread::spawn(move || {
+            let kind = match &request.body {
+                HttpBody::Pieces(_) => "pieces",
+                _ => "memory",
+            };
+            match request.body.in_memory() {
+                Ok(body) => {
+                    let bytes = body.as_bytes().unwrap_or_default();
+                    let sum = sum(bytes);
+                    events(FetchEvent::Head(nsh_engine::HttpHead {
+                        status: 200,
+                        ..Default::default()
+                    }));
+                    let answer = format!("{kind} {} {sum}", bytes.len());
+                    events(FetchEvent::Data(answer.into_bytes()));
+                    events(FetchEvent::End);
+                }
+                Err(e) => events(FetchEvent::Failed(e.to_string())),
+            }
+        });
+        Box::new(Task)
+    }
+}
+
+/// As the scripts below add up bytes.
+fn sum(bytes: &[u8]) -> u32 {
+    (bytes.iter()).fold(0, |sum, b| (sum * 31 + u32::from(*b)) % 65_521)
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// A file of `len` bytes that are nothing but `parts`, each at its place.
+fn sparse(path: &std::path::Path, len: usize, parts: &[(usize, &[u8])]) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::create(path).unwrap();
+    file.set_len(len as u64).unwrap();
+    for (at, bytes) in parts {
+        file.write_all_at(bytes, *at as u64).unwrap();
+    }
+}
+
+const BOTH_GRANTS: &str =
+    r#"{"fs":{"read":["${dataDir}"],"write":["${dataDir}"]},"network":{"hosts":["a.example"]}}"#;
+
+/// A file past what is read into memory is used like any `Uint8Array`: its
+/// bytes come from the file as they are used, and what the app writes to
+/// them stays with the array.
+#[test]
+fn a_large_file_is_used_like_an_array() {
+    let (root, app) = support_dir("large-read");
+    let size = 200 * MIB + 3;
+    let parts: [(usize, &[u8]); 3] = [(0, b"first"), (100 * MIB, b"middle"), (size - 4, b"last")];
+    sparse(&app.join("large"), size, &parts);
+    sparse(&app.join("too-large"), 2048 * MIB, &[]);
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+const text = (bytes) => new TextDecoder().decode(bytes);
+const code = (p) => p.then(() => "read", (e) => `${e.code} ${e.message.match(/over the (\d+)-byte/)?.[1]}`);
+const thrown = (f) => { try { return String(f()); } catch (e) { return e.constructor.name + (e.message.includes("slice()") ? " slice" : ""); } };
+(async () => {
+  const mib = 1024 * 1024;
+  const [bytes, other] = await Promise.all([fs.readFile("large"), fs.readFile("large")]);
+  const middle = bytes.subarray(100 * mib, 100 * mib + 6);
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i += mib) sum += bytes[i];
+  const lines = [
+    [bytes instanceof Uint8Array, bytes.constructor === Uint8Array, bytes.length, bytes.byteLength, middle.byteOffset, String(Object.prototype.toString.call(bytes))],
+    [sum, bytes[0], bytes.at(-1), bytes[bytes.length], bytes[-1], 5 in middle, 6 in middle],
+    [text(bytes.subarray(0, 5)), text(middle), text(bytes.subarray(-4)), text(middle.subarray(1, -1).subarray(1)), text(middle.slice(-3))],
+    [middle.slice().constructor === Uint8Array, ArrayBuffer.isView(middle.slice()), [...middle].join(), [...middle.entries()].length],
+    [middle.indexOf(100), middle.includes(1), middle.find((b) => b > 105), middle.join("-"), middle.reduce((a, b) => a + b)],
+    [thrown(() => bytes.buffer), thrown(() => bytes.sort()), thrown(() => bytes.map((b) => b)), thrown(() => `${middle}`), thrown(() => ({ ...middle })), thrown(() => { "use strict"; delete middle[0]; })],
+  ];
+  // Written to: this array and its parts see it, no other does.
+  middle[1] = 256 + 88;
+  middle[99] = 1;
+  bytes.set([89, 90], 100 * mib + 4);
+  bytes.set(new Uint8Array([81]), 100 * mib + 3);
+  const set = [thrown(() => middle.set([1, 2], 5)), thrown(() => bytes.subarray(-1).set(new Uint8Array(2), NaN)), thrown(() => middle.set([], NaN))];
+  lines.push([text(middle), text(bytes.subarray(100 * mib - 1, 100 * mib + 7)).length, text(other.subarray(100 * mib, 100 * mib + 6)), set]);
+  middle.fill(33, 4);
+  lines.push([text(middle), Object.getOwnPropertyDescriptor(middle, 1).value]);
+  const filled = thrown(() => { for (let i = 0; i < bytes.length; i += 65536) bytes[i] = 1; });
+  lines.push([filled, new Uint8Array(middle).length]);
+  // Too long to collect byte by byte, which a copy made this way does.
+  const mib5 = bytes.subarray(0, 5 * mib);
+  lines.push([thrown(() => new Uint8Array(bytes)), thrown(() => [...mib5]), typeof mib5.subarray(mib)[Symbol.iterator]().next, [...mib5.subarray(0, 5).values()].length, thrown(() => mib5.values().next().value)]);
+  // Gone from the directory, still there for the arrays.
+  await fs.unlink("large");
+  lines.push([text(other.subarray(0, 5)), await code(fs.readFile("too-large")), await code(fs.readFile("too-large", "utf8")), (await fs.readdir(".")).join()]);
+  report(lines.map((line) => line.join()).join("|"));
+})().catch((e) => report(String(e) + e.stack));
+"#,
+        BOTH_GRANTS,
+        Some(root.clone()),
+        Default::default(),
+    );
+    let expected = [
+        format!("true,true,{size},{size},{},[object Uint8Array]", 100 * MIB),
+        // The last whole MiB ends in the file's last word.
+        format!(
+            "{},102,116,,,true,false",
+            u32::from(b'f') + u32::from(b'm') + u32::from(b'a')
+        ),
+        "first,middle,last,ddl,dle".to_owned(),
+        "true,true,109,105,100,100,108,101,6".to_owned(),
+        "2,false,109,109-105-100-100-108-101,623".to_owned(),
+        "TypeError slice,TypeError slice,TypeError slice,TypeError slice,TypeError slice,TypeError"
+            .to_owned(),
+        "mXdQYZ,8,middle,RangeError,RangeError,undefined".to_owned(),
+        "mXdQ!!,88".to_owned(),
+        "Error slice,6".to_owned(),
+        "TypeError slice,TypeError slice,function,5,1".to_owned(),
+        "first,ERR_FS_FILE_TOO_LARGE 2147483647,ERR_FS_FILE_TOO_LARGE 67108864,too-large"
+            .to_owned(),
+    ];
+    assert_eq!(shown(&rx, "done"), format!("done {}", expected.join("|")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Parts of a large file go to bodies, blobs, forms and files as they are
+/// at that moment, several at once, and none is put into memory for it.
+#[test]
+fn parts_of_a_large_file_go_where_bytes_go() {
+    let (root, app) = support_dir("large-parts");
+    let size = 70 * MIB;
+    let content: Vec<u8> = (0..size as u32).map(|n| (n / 251) as u8).collect();
+    std::fs::write(app.join("large"), &content).unwrap();
+    let part = |n: usize| sum(&content[n * 8 * MIB..((n + 1) * 8 * MIB).min(size)]);
+    let (_engine, rx) = start_with(
+        r#"
+import fs from "fs/promises";
+const mib = 1024 * 1024;
+const sum = (bytes) => { let s = 0; for (const b of bytes) s = (s * 31 + b) % 65521; return s; };
+const send = async (body) => (await fetch("https://a.example/", { method: "PUT", body })).text();
+(async () => {
+  const bytes = await fs.readFile("large");
+  const lines = [];
+  const parts = [];
+  for (let at = 0; at < bytes.length; at += 8 * mib) parts.push(bytes.subarray(at, at + 8 * mib));
+  lines.push(...await Promise.all(parts.map(send)));
+  // As they were at the call, written to before it and after it.
+  const small = bytes.subarray(65530, 65545);
+  const plain = small.slice();
+  small[8] = plain[8] = 7;
+  const bodies = [new Response(small), new Blob([small, "x", small.subarray(0, 2)]), send(small)];
+  small[8] = small[2] = 9;
+  const was = [...plain].join();
+  const [response, blob, sent] = bodies;
+  const copy = response.clone();
+  lines.push(String((await response.bytes()).join() === was), String([...new Uint8Array(await copy.arrayBuffer())].join() === was), String(await sent === `pieces 15 ${sum(plain)}`));
+  lines.push(String((await blob.bytes()).join() === [was, 120, plain[0], plain[1]].join()), String(blob.size), String((await blob.slice(7, 17).bytes()).join() === [...plain.slice(7), 120, plain[0]].join()));
+  const chunks = [];
+  for await (const chunk of blob.stream()) chunks.push(...chunk);
+  lines.push(String(chunks.length), await send(blob) === `pieces 18 ${sum(chunks)}` ? "sent" : "not sent");
+  // A part is a chunk of an app's own stream, too.
+  const own = new ReadableStream({ start(c) { c.enqueue(small); c.enqueue(new Uint8Array([1])); c.close(); } });
+  lines.push(String((await new Response(own).bytes()).join() === [...small, 1].join()));
+  const form = new FormData();
+  form.append("name", "value");
+  form.append("file", new File([bytes.subarray(0, 300 * 1024)], "part.bin"));
+  const encoded = new Response(form);
+  const again = await encoded.formData();
+  const file = again.get("file");
+  lines.push(again.get("name"), file.name, String(sum(await file.bytes()) === sum(bytes.subarray(0, 300 * 1024))));
+  const whole = await new Response(bytes.subarray(0, 9 * mib)).bytes();
+  lines.push(String(whole.length === 9 * mib && whole[5 * mib] === bytes[5 * mib]));
+  // Many at once, and readers that go away in the middle.
+  const slices = Array.from({ length: 300 }, (_, i) => new Blob([bytes]).slice(i * 1000, i * 1000 + 700));
+  const read = await Promise.all(slices.map((slice) => slice.bytes()));
+  lines.push(String(read.every((part, i) => part.length === 700 && part[699] === bytes[i * 1000 + 699])));
+  for (let i = 0; i < 20; i++) await new Blob([bytes]).stream().getReader().read();
+  const canceled = new Blob([bytes]).stream().getReader();
+  await canceled.read();
+  await canceled.cancel();
+  lines.push(String((await canceled.read()).done));
+  // Written to a file, past what `writeFile` takes from memory.
+  await fs.writeFile("copy", bytes);
+  const wrote = await fs.readFile("copy");
+  lines.push(String(wrote.length), await send(wrote.subarray(8 * mib, 16 * mib)));
+  lines.push(await fs.writeFile("large", bytes.subarray(5)).then(() => "written", (e) => e.code), String((await fs.stat("large")).size));
+  // A part longer than a chunk may be, as a chunk of a stream.
+  await fs.writeFile("joined", (async function* () { yield "head"; yield bytes.subarray(0, 65 * mib); yield new Uint8Array([1]); })());
+  const joined = await fs.readFile("joined");
+  lines.push(String(joined.length), await send(joined.subarray(4 + 8 * mib, 4 + 16 * mib)), String(joined[joined.length - 1]));
+  report(lines.join("|"));
+})().catch((e) => report(String(e) + e.stack));
+"#,
+        BOTH_GRANTS,
+        Some(root.clone()),
+        Default::default(),
+        Some(std::sync::Arc::new(SumNetwork)),
+    );
+    let mut expected: Vec<String> = (0..9)
+        .map(|n| format!("pieces {} {}", (size - n * 8 * MIB).min(8 * MIB), part(n)))
+        .collect();
+    let rest = "true|true|true|true|18|true|18|sent|true|value|part.bin|true|true|true|true";
+    expected.extend(rest.split('|').map(str::to_owned));
+    expected.push(size.to_string());
+    expected.push(format!("pieces {} {}", 8 * MIB, part(1)));
+    expected.extend(["EBUSY".to_owned(), size.to_string()]);
+    expected.push((65 * MIB + 5).to_string());
+    expected.push(format!("pieces {} {}", 8 * MIB, part(1)));
+    expected.push("1".to_owned());
+    assert_eq!(shown(&rx, "done"), format!("done {}", expected.join("|")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Once the file changed, whoever still needs bytes of it gets an error: no
+/// one gets some of the old and some of the new, and the app goes on.
+#[test]
+fn a_large_file_that_changed_is_an_error() {
+    let (root, app) = support_dir("large-changed");
+    for name in ["written", "shortened"] {
+        sparse(&app.join(name), 70 * MIB, &[(0, b"first")]);
+    }
+    let (_engine, rx) = start_with(
+        r#"
+import fs from "fs/promises";
+const mib = 1024 * 1024;
+const outcome = async (f) => { try { return `ok ${await f()}`; } catch (e) { return `${e.constructor.name} ${e.code} ${/changed after it was read/.test(e.message)}`; } };
+const run = async (name, change) => {
+  const bytes = await fs.readFile(name);
+  const first = bytes[0];
+  const far = bytes.subarray(65 * mib, 66 * mib);
+  const [blob, response] = [new Blob([far]), new Response(far)];
+  await change();
+  return [
+    first,
+    await outcome(() => far[0]),
+    await outcome(() => far.slice(0, 4)),
+    await outcome(() => { for (const byte of far) return byte; }),
+    await outcome(() => blob.arrayBuffer()),
+    await outcome(() => response.text()),
+    await outcome(() => fetch("https://a.example/", { method: "PUT", body: far })),
+    await outcome(() => fs.writeFile("copy", far)),
+    // Not emptied for bytes that did not come.
+    (await fs.readFile("copy", "utf8")),
+  ].join();
+};
+(async () => {
+  await fs.writeFile("copy", "still here");
+  report([
+    await run("written", async () => { await fs.writeFile("written", new Uint8Array(1)); await fs.writeFile("written", (await fs.readFile("shortened")).subarray(0, 70 * mib)); }),
+    await run("shortened", () => fs.writeFile("shortened", "short")),
+  ].join("|"));
+})().catch((e) => report(String(e) + e.stack));
+"#,
+        BOTH_GRANTS,
+        Some(root.clone()),
+        Default::default(),
+        Some(std::sync::Arc::new(SumNetwork)),
+    );
+    let changed = "Error ERR_NSH_FILE_CHANGED true";
+    let expected = format!(
+        "102,{changed},{changed},{changed},{changed},{changed},TypeError undefined true,{changed},still here"
+    );
+    assert_eq!(shown(&rx, "done"), format!("done {expected}|{expected}"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An app keeps only so many large files open.
+#[test]
+fn large_files_in_use_are_bounded() {
+    let (root, app) = support_dir("large-open");
+    sparse(&app.join("large"), 65 * MIB, &[]);
+    let (_engine, rx) = start(
+        r#"
+import fs from "fs/promises";
+(async () => {
+  const held = [];
+  for (let i = 0; i < 64; i++) held.push(await fs.readFile("large"));
+  const more = () => fs.readFile("large").then((bytes) => bytes.length, (e) => e.code);
+  const refused = await more();
+  held[0] = held[0].subarray(1);
+  const kept = await more();
+  held[0] = null;
+  report([refused, kept, await more()].join());
+})().catch((e) => report(String(e)));
+"#,
+        BOTH_GRANTS,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        "done ERR_NSH_QUOTA_EXCEEDED,ERR_NSH_QUOTA_EXCEEDED,68157440"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

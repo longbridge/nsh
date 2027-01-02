@@ -120,6 +120,8 @@ Things that were found the hard way. Read the section of the area you change bef
   its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
   its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
   grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
+  A size worked out so is not one percentages are of, so a container whose own style gives its size (a dialog, a page)
+  must not take that step for an item's maximum: `a_percentage_maximum_in_a_layout_root_is_of_its_height`.
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
@@ -301,6 +303,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
   families need the OpenType coordinate. Use the face's selection through a generic family, not its private
   family name, to distinguish the two.
+- **Set a font's axes with a descriptor that has only those axes** (macOS and iOS): the system font takes its
+  optical size (`opsz`) from the font size, and a copy of its own descriptor with another `opsz`
+  (`CTFontDescriptorCreateCopyWithVariation`) comes back at the first one, without an error. A descriptor with
+  nothing but `kCTFontVariationAttribute`, passed to `CTFontCreateCopyWithAttributes`, sets it, and keeps the
+  weight, features, cascade list and CJK metrics (`with_axes` in `core_text.rs`).
 - **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
@@ -385,6 +392,17 @@ Things that were found the hard way. Read the section of the area you change bef
   range the text never had (`NSMutableRLEArray` out of bounds). Inserting other text from the delegate during that
   paste crashes the same way. An input with `maxLength` therefore pastes by itself (`input::paste_text`): it clips the
   text, asks the delegate and calls `insertText:`, whose undo is right.
+- **A subclass of `UITextField` does not hear typing in `insertText:` or `setMarkedText:selectedRange:`** (iOS 27.3):
+  a character comes by the private `insertFilteredText:`, an input method's text by
+  `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
+  of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
+  text there. It has no undo manager, as undoing text that has left crashes the app like above. The on-screen Return
+  asks the field's delegate. UIKit takes a hardware Backspace and Return the same ways, when the press goes on to it.
+- **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
+  with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
+  while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace. A `Terminal`'s field keeps the
+  line, and the program gets a Backspace for each letter that changed (`SinkText` in `nsh-base/src/term`).
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -424,17 +442,26 @@ Things that were found the hard way. Read the section of the area you change bef
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
-  candidates are placed by its marked text's rect (`sink_text_rect`).
+  candidates are placed by its marked text's rect (`sink_text_rect`). Without the prompt UIKit does not make the
+  correction either as a touch elsewhere ends, which it does in a field that shows one, and a Send button or a menu's
+  item read the word as it was typed. So NSH makes it: UIKit asks for the rect when it would show the prompt, about
+  250 ms after the last letter, and from then on a gesture recognizer that recognizes nothing waits in the window
+  (`PendingCorrection`). As the next touch there ends, or VoiceOver presses a view, the keyboard hears from the sink that
+  the selection changes, and finishes the word. Any touch counts, as in a field, a scroll's too, but not one that UIKit
+  cancels. A press on the bar over the keyboard leaves the word alone in both: the bar is in another window. Without a
+  correction to make the keyboard must not hear of it: that takes milliseconds, and a Korean keyboard, which corrects
+  nothing and marks no text, ends the syllable being typed (하 and ㄴ for 한).
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
-  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
-  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
-  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
-  lines stay closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets it by
+  the core's space around the glyphs. TextKit sets the glyphs on the bottom of a line taller than the font, so the space
+  above them is negative, and that is the scroll view's `contentInset`: UIKit counts a negative `textContainerInset` as
+  none (iOS 27.3), and a baseline offset takes from TextKit 2's lines (28 points became 26). Spacing between lines also
+  goes under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading, such as Hiragino Sans, without a `lineHeight`) TextKit's lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -470,7 +497,11 @@ Things that were found the hard way. Read the section of the area you change bef
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
   `otool -L` on a release `nsh-ios-app` afterwards (only UIKit, Foundation, CoreFoundation, CoreGraphics, CoreText, QuartzCore, ImageIO).
 - **`TextView` uses `UIViewContentMode::Redraw`**: list cells can get their text before their frame; without redrawing on
-  resize the text stays drawn at zero size.
+  resize the text stays drawn at zero size. It also stretches the picture over the box, and a layout animation draws a
+  text once, at the size it ends with: its letters were out of shape on the way. So a text that an animation resizes
+  keeps its picture in its own size, at the side its lines are flush with (`TextView::pin`). Only then: doing that for
+  every text on every update costs several times the rest of `set_layout`. Setting a content mode turns
+  `needsDisplayOnBoundsChange` off, so it is set again after it. `tests/text_resize` checks it.
 - **UINavigationController breaks transitions started during another one**: stack changes that arrive while
   `transitionCoordinator()` is set wait for the transition's end (`didShow`, or the coordinator's completion: a modal
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
@@ -706,6 +737,25 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, what is above the app's activity**: in the launch mode `singleTask` the system closes it whenever
+  something starts the activity, also the app's icon: a sign-in page or a file picker was gone when the user came
+  back. So `AppActivity` and `DevActivity` are `singleTop`, and `OpenActivity`, which is `singleTask` and has no window,
+  takes links, shares and files for them. It hands each on in the extras of the icon's intent (`AppTask.handOn`): a
+  task keeps the intent it started with, and the system only brings the task back, with what is above the app, when
+  that intent comes again. So the icon brings the app back however it was started, and a link arrives each time it is
+  opened. `relinquishTaskIdentity` leaves the task's identity to the app's activity, and `resumeWhilePausing` starts
+  the app without waiting for the sender's activity to pause. The system shows no splash screen for an activity
+  without a window, so a link that starts the app shows none. A press in the system's shade, on a notification or the
+  media controls, closes what is above the app too (`Notifications.launch`). Where the system makes a second activity
+  of the app all the same, for an SDK's intent above such a page or a link that names the activity, that one hands on
+  what it was opened with and finishes (`AppTask.leavesToFirst`). An activity made again for a configuration change
+  never does, as it runs the app. `OpenActivity` finishes in `onResume`, not in `onCreate`: a second link that comes
+  while the process starts goes to the same activity (`onNewIntent`), and the system drops it for a finished one.
+  Up to Android 10 the activities have no task affinity (`nsh_task_affinity`, a string by version), so that no other
+  app's page opens in the app's task; `OpenActivity` then runs in a task of its own. From Android 11 an affinity is the
+  app's own, and they keep the default one: without it each link took about 25 ms more, and a page that an SDK starts
+  for a new task was gone when the user came back by the icon.
+  `tests/recents/run.py` checks this on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
@@ -845,6 +895,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
+  plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -949,6 +1001,12 @@ Things that were found the hard way. Read the section of the area you change bef
   frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
   (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
   around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A card that blurs its own content moves with what is behind it, so its recording stays as it is while only the page
+  scrolls (`Backdrop.carrier`, #9269): everything behind the view has to be in the scroll view's content, over one
+  opaque color (or in an opaque box that covers the view), which is looked at again on every frame, and a change in that
+  content that may show in the view, on screen or not, records anew. Such a recording holds all of the view, also what is
+  off screen, so what a picture cannot draw is looked for there too (`Backdrop.whole`). Over a gradient or an image that
+  does not scroll, what is behind the card does change, and it records on every frame as before.
   A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
   (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
   a skew and a shared element's scale are not in `getMatrix()`).
@@ -982,12 +1040,17 @@ Things that were found the hard way. Read the section of the area you change bef
   frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
   large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
   `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
-  (`ScrollBox.deferBackdropScroll`). Only a hardware recording consumes the scroller's invalidation.
-  `ScrollBox.flushDeferredScroll` restores it there so the frame's own draw advances the fling or snap.
-  A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
-  even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
-  (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
-  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
+  (`ScrollBox.skipsScroll`). A software picture leaves the scroller's invalidation, so the frame's own draw advances
+  the fling or snap. A hardware recording consumes it: `ScrollBox.drawn` reports that to `Backdrop.owe`, and at the
+  end of the window's last backdrop's pre-draw `Backdrop.repay` runs the skipped `computeScroll()` once
+  (`ScrollBox.step`) and invalidates the scroller only if it moved or asked for another frame. At rest, dragged or
+  held past an end, the frame shows the display list the backdrops recorded. Do not decide by `isDirty()`:
+  `View.draw` clears the dirty flag of a view a backdrop draws, so with several backdrops a later one found a clean
+  scroller, took the invalidation and left the frame no draw. A fling handed to the platform scroller at an end then
+  stood still for 0.4 s or more before its stretch (#9262). Do not invalidate between two backdrops either: the next
+  one records the scroller anew, so three blurs drew it four times a frame. A label changing in a resting scroll view
+  must take one traversal (#8876). The same stretch test checks all of it. `ZScroll` reports in `dispatchDraw`
+  because a `FrameLayout` with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -1114,7 +1177,11 @@ Things that were found the hard way. Read the section of the area you change bef
   (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
   (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
   `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
-  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
+  windows. A view whose context leads to no activity (in a service's window, as a custom keyboard's) follows its window's
+  visibility instead, and needs no focus to be active when the window never takes it (`FLAG_NOT_FOCUSABLE`). Such a
+  window stays visible while the device sleeps, so the view also asks whether its display is on; `onScreenStateChanged`
+  would miss an always-on display, which dozes and never turns off.
+  `tests/lifecycle-focus/run.py` checks the shade, an alert, a menu, such a view and sleep on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).
@@ -1172,6 +1239,17 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
+  Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
+  commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
+  `sendKeyEvent` arrives after the text committed next. So the connection of a view that listens with `onTextInput`
+  (`Box.CustomTextInputConnection`) keeps the last thousand characters or more of what the keyboard has typed, compares
+  them after each batch (`TypedChange`) and dispatches the Backspaces itself, before the new text. The keyboard's caret
+  always goes back to the end, where the app types, but a selection up to the end stays: sliding from Backspace selects
+  the words that are deleted when the finger lifts. A keyboard counts where its own keys leave the caret, and
+  `updateSelection` passes on no position it has told before: when the text starts anew, the keyboard is told of the
+  empty text first, or Gboard ends the next Korean syllable at its first letter. The system asks for connections it does
+  not use (two for one focus), so the one edited through counts (`tests/input-composition/run.py`).
 - **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
   `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
   `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
@@ -1357,7 +1435,8 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
-  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  `audioSession` says it is to be heard there; Android can refuse the audio focus (in a call, and from Android 15 to an app in the
+  background), so `VideoBox` asks for it before `start` (`play`), checked by `tests/video-focus/run.py`; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
   `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
   clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
@@ -1384,6 +1463,10 @@ Things that were found the hard way. Read the section of the area you change bef
   with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
   level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
   (`tracking-tight`).
+- **Pango, negative letter spacing**: Pango puts half the letter spacing on each side of a cluster and leaves it out at the edges
+  of a line, but counts all of it where it breaks lines. A tightened span then starts half a spacing back, over the text before it,
+  and a line is wider than it was broken. CoreText and DirectWrite take all of a cluster's spacing off after it: `text.rs` of
+  `nsh-platform-linux` moves it there (`tighten_after`) and counts it at the edges (`edge_tightening`), for measuring and drawing.
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,
@@ -1495,6 +1578,19 @@ Things that were found the hard way. Read the section of the area you change bef
 - **GTK delivers pointer events by allocation**, ignoring NSH's clipping (`overflow: hidden` in `snapshot`), `hidden`
   and `pointerEvents`: a hosted widget (a web view's page) gets clicks and wheels outside what is drawn of it unless
   the root's capture controller stops them (`input.rs`'s `shields_page`).
+- **A popup is placed after every batch** (`popup::sync`, on Linux and macOS), whatever changed: what it measures there,
+  an open menu costs every update of the window. The room round its frame takes in what each view of the overlay draws
+  and where its transforms put it, so each view keeps what it was measured to draw (`nsh_core::overlay::room`). One
+  whose state changes is noted (`Mark::touch`, from `state_mut`) and compared after the batch (`room::settle`): a color
+  ends there, a larger area goes into those of the views above it. The room never shrinks while the popup is open, so a
+  smaller one asks no sibling how far it reaches: what is above it stays, noted as holding maybe more than is drawn
+  (`loose`), and is measured again only where that would ask for more room (`room::outgrown`). On Linux a view that
+  comes in is settled as one that was hidden and shows (`room::child_added`), and one that goes as one that hides
+  (`room::child_left`), so no sibling is read again; on macOS, which walks the popup after each batch anyway, its parent
+  is measured again (`room::children_changed`). State written around `state_mut` would be missed. On Linux the room
+  grows in steps of 16 points, as each new one resizes the popup's surface and adds a rule to the popups' one style
+  sheet (`popup::shadow_class`), which restyles the display. It ends at the longer side of the display (on macOS at the
+  screen's, side by side), past which nothing of it shows.
 - **GTK sizes a window only as it shows it, and drops the size while it is hidden**: a window maps, and may take the
   focus, a frame before it has a size (its width reads 0 until then), and showing it again need not allocate the
   root again when its size is the one it had. The main window's state reads it shown once it is sized
@@ -1574,10 +1670,22 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **A view can drop after NSH's thread locals**: a Rust host that keeps its `AppView` in a thread local and exits with
+  it alive drops it while the main thread's locals are destroyed, last registered first, so NSH's are gone. `with`
+  panics then, and a panic there aborts the process (exit 134). Code a drop reaches uses `try_with`
+  (`tests/native/host_exit.rs`).
 - **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
   own, which AppKit leaves alone.
+- **Core Graphics takes a shadow's offset and blur in the context's base space**, which no transform reaches: points, y down,
+  in the context of a layer with flipped contents (a view's) and in UIKit's; points, y up, in another layer's; pixels, y up, in a
+  bitmap context. A fixed sign or scale is wrong in one of them: pass the transform to the base space along with the context
+  (`text::paint`, `canvas.rs`), and compare the pictures of each.
+- **Apple, a text layer's space is its view's, and its origin may be negative**: a text with a shadow draws in a layer
+  larger than its view (`text_shadow.rs`), whose `bounds.origin` is then negative. On macOS its anchor point keeps its
+  `position` at the view's origin. Use its `bounds`, never `0..size`, and draw it again when that origin moves: a kept
+  picture is pinned to the layer's top left.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window
@@ -1622,9 +1730,9 @@ Things that were found the hard way. Read the section of the area you change bef
 
 - **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
   answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
-  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
-  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
-  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
+  lost the focus to a press on itself or on the page. The root refuses it while a press that selects no text is on its
+  way (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks
+  again to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
@@ -1643,6 +1751,9 @@ Things that were found the hard way. Read the section of the area you change bef
   candidates at the screen's bottom-left corner (macOS 27.2, a standalone probe). A point-wide input, as the editors'
   sinks, wraps a line per character and soon holds such text. `TextArea` answers its visible part instead
   (`text_input.rs`).
+- **Pinyin keeps its candidates where its first question put them**: `NSTextView` calls
+  `invalidateCharacterCoordinates` on every `setMarkedText:`, and with the right answer from the second key on the
+  window still stayed at the first one's (macOS 27.2, Pinyin - Simplified, up to the fourth key). The first answer has to be right.
 
 - **`NSTextView::setDefaultParagraphStyle:` updates neither `typingAttributes` nor existing `textStorage` attributes**:
   a multiline input sets all three so typing into an empty view or at index 0 keeps its line height. Undo and redo
@@ -1794,6 +1905,13 @@ Things that were found the hard way. Read the section of the area you change bef
   (`beginWithCompletionHandler:`); `NSAlert` shows on its own only app-modal (`runModal`), as Electron's message boxes
   do without a visible parent (electron/electron#22671). How that modal loop is entered and ended, so the app's batches
   go on while it shows, is in `system::run_alone` and its neighbours' comments (`tests/native/window_alert.rs`).
+- **`+[NSOpenPanel openPanel]` and `+[NSSavePanel savePanel]` can return `nil`** despite AppKit's nonnull header
+  annotations: both are backed by `com.apple.appkit.xpc.openAndSavePanelService`, which can fail to initialize (for
+  example when an app bundle is replaced in place on disk while an older process is still running). Decoding them as
+  non-null `Retained<AnyObject>` panics across ObjC FFI callbacks (`displayLinkDidFire:`, `WKUIDelegate`) and aborts
+  the process. Create panels through `file_requests::new_open_panel` / `new_save_panel` (`Option<Retained<AnyObject>>`,
+  logging a warning on `nil`) and read `-[NSOpenPanel URLs]` through `file_requests::panel_urls`
+  (`Option<Retained<NSArray<NSURL>>>`).
 - While the screen is locked an app cannot become active (`activateIgnoringOtherApps:` does nothing), its windows are
   occluded and the display link stops; events posted to the app's own queue, `sendEvent:` and in-process drawing
   keep working. `CGSessionCopyCurrentDictionary`'s `CGSSessionScreenIsLocked` (present only while locked) and

@@ -1370,8 +1370,9 @@ fn field_css(c: &InputConfig) -> String {
 fn behavior_json(b: &ScrollBehavior) -> String {
     let offsets: Vec<String> = b.snap_offsets.iter().map(|o| o.0.to_string()).collect();
     format!(
-        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"fade\":[{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
+        "{{\"paging\":{},\"oneStep\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"fade\":[{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
         b.paging,
+        b.one_step,
         b.snap_interval.0,
         offsets.join(","),
         json_str(enum_name(&b.snap_alignment)),
@@ -2309,7 +2310,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .num(*request)
                     .str(&notification.id)
                     .str(&notification.title)
-                    .str(&notification.body)
+                    .str(&notification.text())
                     .bool(notification.silent)
                     .opt_str(image_uri(&notification.icon))
                     .end(),
@@ -2563,6 +2564,8 @@ pub(crate) fn encode_media_session(
                 .bool(actions.play)
                 .bool(actions.pause)
                 .bool(actions.stop)
+                .bool(actions.next_track)
+                .bool(actions.previous_track)
                 .end();
         }
         _ => {}
@@ -3560,5 +3563,32 @@ mod tests {
         let real_json = props_json(&real);
         assert!(real_json.contains("\"disabled\":true"));
         assert!(real_json.contains("\"viewDisabled\":true"));
+    }
+
+    #[test]
+    fn behavior_json_serializes_one_step() {
+        let default_json: serde_json::Value =
+            serde_json::from_str(&behavior_json(&ScrollBehavior::default())).unwrap();
+        assert_eq!(default_json["paging"], false);
+        assert_eq!(default_json["oneStep"], false);
+
+        let one_step = ScrollBehavior {
+            snap_interval: Points(300.0),
+            one_step: true,
+            ..Default::default()
+        };
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ScrollBehavior {
+                id: 7,
+                behavior: Box::new(one_step),
+            },
+        );
+        let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+        assert_eq!(batch[0][0], "sbh");
+        assert_eq!(batch[0][1], 7);
+        assert_eq!(batch[0][2]["oneStep"], true);
+        assert_eq!(batch[0][2]["snapInterval"], 300);
     }
 }

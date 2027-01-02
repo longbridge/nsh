@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether a `Command::LayoutAnimation` was queued since the last
+    /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
+    /// for that turn so frame animations never run across different items.
+    pub(crate) has_layout_animation: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -707,7 +711,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         if self.fatal().is_some() || !self.cx.is_live() {
             return;
@@ -1000,6 +1004,22 @@ impl Host {
         .unwrap_or(ListItemKey::Failed)
     }
 
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
+    /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
+    pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_type(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    0
+                })
+            })
+        })
+        .unwrap_or(0)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
@@ -1066,6 +1086,7 @@ impl Host {
             out.append(&mut ops);
         }
         drop(ops);
+        self.shared.has_layout_animation.set(false);
         let mut releases = self.shared.releases.borrow_mut();
         out.extend(releases.drain(..).map(|id| Op::Release { id }));
         drop(releases);
@@ -1935,8 +1956,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 Some(button) => obj.set("pressedButton", button.name())?,
                 None => obj.set("pressedButton", Value::new_null(cx.clone()))?,
             }
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             match e.button {
                 Some(button) => obj.set("button", button.name())?,
                 None => obj.set("button", Value::new_null(cx.clone()))?,
@@ -3984,6 +4005,33 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), expected);
     }
 
+    /// A formatter and `toLocaleDateString` both write a month without a day
+    /// by its stand-alone name.
+    #[test]
+    fn formats_a_month_without_a_day_by_its_stand_alone_name() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        let data = nsh_i18n::language_data("ru").unwrap();
+        languages.insert("ru".into(), serde_json::from_str(data).unwrap());
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const at = Date.UTC(2026, 0, 15);
+            const month = {{ timeZone: "UTC", month: "long", year: "numeric" }};
+            const day = {{ ...month, day: "numeric" }};
+            report(new Intl.DateTimeFormat("ru", month).format(at));
+            report(new Date(at).toLocaleDateString("ru", month));
+            report(new Intl.DateTimeFormat("ru", day).format(at));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["январь 2026", "январь 2026", "15 января 2026"]
+        );
+    }
+
     /// `Intl` and the `toLocaleString`s format natively, in the device's
     /// locale by default.
     #[test]
@@ -4060,7 +4108,7 @@ const report = (v) => text(String(v));
     fn formats_lists() {
         let host = Host::new().unwrap();
         let mut languages = serde_json::Map::new();
-        for lang in ["de", "ja", "tr"] {
+        for lang in ["de", "es", "ja", "tr"] {
             let data = nsh_i18n::language_data(lang).unwrap();
             languages.insert(lang.into(), serde_json::from_str(data).unwrap());
         }
@@ -4087,6 +4135,8 @@ const report = (v) => text(String(v));
             report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("es").format(["Ana", "Iñaki"]));
+            report(new Intl.ListFormat("es", {{ type: "disjunction" }}).format(["6", "7", "8"]));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
             try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
@@ -4108,6 +4158,8 @@ const report = (v) => text(String(v));
                 "Ali, Ayşe ve Mehmet",
                 "Ali, Ayşe und Mehmet",
                 "Ali、Ayşe、Mehmet",
+                "Ana e Iñaki",
+                "6, 7 u 8",
                 r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
                 r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
                 "TypeError",
@@ -4808,6 +4860,36 @@ const report = (v) => text(String(v));
         assert_eq!(
             reported(&host),
             ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// Zones elsewhere have North America's abbreviations (China's and
+    /// Cuba's `CST`, the Philippines' `PST`) at offsets of their own, and
+    /// its zones have names of other forms (`US/Eastern`).
+    #[test]
+    fn only_north_american_zones_are_written_by_name() {
+        let host = host_with_zones(&[
+            "America/Havana",
+            "Asia/Manila",
+            "Asia/Shanghai",
+            "US/Eastern",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["Asia/Shanghai", "Asia/Manila", "America/Havana", "US/Eastern"])
+                report(["short", "long"]
+                    .map(style => time(zone, style).format(Date.UTC(2026, 0, 15, 12, 0))).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "07:00 GMT-5,07:00 GMT-05:00",
+                "07:00 EST,07:00 Eastern Standard Time",
+            ]
         );
     }
 

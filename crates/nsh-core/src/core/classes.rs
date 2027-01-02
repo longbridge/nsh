@@ -8,11 +8,14 @@
 //! children joined or left, so mounting a long list styles each row once.
 //! Ordinary restyling takes the position its node was last styled at while
 //! its parent's children did not move since (`known_position`).
+//! A lazy `each` row replacing a placeholder can take its settled slot
+//! before the first restyle under the new parent. That restyle resolves
+//! position, direction, groups and container queries together.
 //! A group's state change restyles only the nodes inside it that read the
 //! group name and state bits that changed, and walks only the subtrees that
 //! hold such readers (`restyle_group_readers`).
 
-use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit};
+use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit, prop_bit};
 use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
@@ -385,6 +388,94 @@ impl<M: TextEngine> Core<M> {
         self.apply_class_environment(env);
     }
 
+    /// The environment `key`'s classes resolve in: the app's, with the dark
+    /// appearance of the window it shows in where that has a color scheme
+    /// of its own ([`Core::own_scheme_of`]). Class resolutions ask: inlined
+    /// there, it costs one check while no window has one.
+    #[inline(always)]
+    pub(super) fn class_env_for(&self, key: Key) -> ClassEnvironment {
+        if self.window_schemes.is_empty() {
+            return self.class_env;
+        }
+        self.class_env_in_window(key)
+    }
+
+    /// [`Core::class_env_for`] once a window has a color scheme of its own.
+    #[inline(never)]
+    fn class_env_in_window(&self, key: Key) -> ClassEnvironment {
+        let mut env = self.class_env;
+        if let Some(scheme) = self.own_scheme_of(key) {
+            env.dark = scheme == ColorScheme::Dark;
+        }
+        env
+    }
+
+    /// The dark appearance `key` is styled with where it is now; `None`
+    /// while no window has a color scheme of its own (it is the app's).
+    pub(super) fn styled_dark(&self, key: Key) -> Option<bool> {
+        (!self.window_schemes.is_empty()).then(|| self.class_env_for(key).dark)
+    }
+
+    /// `key` went into the tree, or moved in it, from where it was styled
+    /// `was` dark ([`Core::styled_dark`], taken before: out of the tree, the
+    /// appearance of the window it was taken out of, else the app's): where
+    /// the window it shows in now has another appearance, its views that
+    /// read it are styled again.
+    /// Each insert asks: inlined, it costs one check while no window has a
+    /// color scheme of its own.
+    #[inline(always)]
+    pub(super) fn window_scheme_moved(&mut self, key: Key, was: Option<bool>) {
+        if self.window_schemes.is_empty() {
+            return;
+        }
+        self.window_scheme_moved_in(key, was);
+    }
+
+    /// [`Core::window_scheme_moved`] once a window has a color scheme of
+    /// its own.
+    #[inline(never)]
+    fn window_scheme_moved_in(&mut self, key: Key, was: Option<bool>) {
+        // In the tree, it has its window's.
+        self.taken_out_schemes.remove(&key);
+        let was = was.unwrap_or(self.class_env.dark);
+        if self.class_env_for(key).dark != was {
+            self.restyle_dark_in(key);
+        }
+    }
+
+    /// Restyles `key` and the views inside it whose classes, or whose
+    /// parts' classes, read the appearance (`dark:`, theme colors).
+    pub(super) fn restyle_dark_in(&mut self, key: Key) {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            self.flush_detached_node(k);
+            let node = &self.nodes[k as usize];
+            stack.extend_from_slice(&node.children);
+            if node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::DARK != 0)
+            {
+                keys.push(k);
+            }
+            if let Some(node_parts) = node.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & deps::DARK != 0 {
+                        parts.push((k, *part));
+                    }
+                }
+            }
+        }
+        for k in keys {
+            self.restyle(k);
+        }
+        for (k, part) in parts {
+            self.part_changed(k, part);
+        }
+    }
+
     /// Dark appearance as shown: the app's, else the system's.
     pub(super) fn shown_dark(&self) -> bool {
         let system = if self.system_dark {
@@ -634,6 +725,7 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         if focused {
             self.focus = (key != self.root).then_some((key, id));
+            self.tab_beside.due = true;
             self.focus_visible = self.focus_shows(key);
             // The focus a dialog gave its first control as it opened: no
             // hint for it (`Core::modal_focus_given`).
@@ -650,6 +742,7 @@ impl<M: TextEngine> Core<M> {
             self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
+            self.tab_beside.due = true;
             self.blur_held = true;
         } else {
             return;
@@ -832,6 +925,7 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
         if focus.is_none() {
             self.focus = None;
+            self.tab_beside.due = true;
         }
         let mut chain = std::mem::take(&mut self.focus_scratch);
         chain.clear();
@@ -850,6 +944,7 @@ impl<M: TextEngine> Core<M> {
         {
             chain.clear();
             self.focus = None;
+            self.tab_beside.due = true;
             self.blur_detached_focus(key, id);
         }
         if chain == self.focus_chain {
@@ -980,6 +1075,7 @@ impl<M: TextEngine> Core<M> {
         }
         if node.states != before {
             self.disabled_focus |= disabled;
+            self.tab_beside.goes_stale();
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }
@@ -1110,12 +1206,11 @@ impl<M: TextEngine> Core<M> {
     /// `group-data-*:` classes inside it when it is a group. A node whose
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
-        let node = &mut self.nodes[key as usize];
-        if node.rare().data == data {
+        if self.nodes[key as usize].rare().data == data {
             return;
         }
-        node.set_rare(data, |r| &mut r.data);
-        let Some(classes) = node.classes.clone() else {
+        self.nodes.set_data(key, data);
+        let Some(classes) = self.nodes[key as usize].classes.clone() else {
             return;
         };
         if classes.deps() & deps::DATA != 0 {
@@ -1435,7 +1530,7 @@ impl<M: TextEngine> Core<M> {
             Some(classes) => {
                 let group = |_: &str| 0;
                 let cx = Context {
-                    env: self.class_env,
+                    env: self.class_env_for(key),
                     window: self.class_window(),
                     rtl,
                     states: 0,
@@ -1749,7 +1844,11 @@ impl<M: TextEngine> Core<M> {
         let tracked = node
             .classes
             .as_ref()
-            .map_or(0, |c| c.tracked_states() & REPORTED);
+            .map_or(0, |c| c.tracked_states() & REPORTED)
+            | match node.prop_bits & prop_bit::TRACKS_PRESS {
+                0 => 0,
+                _ => state::PRESSED,
+            };
         if tracked != node.tracked {
             node.tracked = tracked;
             // The platform stops reporting the states it no longer tracks,
@@ -1925,7 +2024,8 @@ impl<M: TextEngine> Core<M> {
 
     /// `key` joined its parent (`linked`) or is about to leave it: the
     /// group readers in it count in the nodes around it, or no longer.
-    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) {
+    /// Returns whether there are any.
+    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) -> bool {
         let node = &self.nodes[key as usize];
         // Counts wrap like the other subtree counts (`subtree_overlays`):
         // a node holds fewer than `i32::MAX` of anything.
@@ -1935,6 +2035,7 @@ impl<M: TextEngine> Core<M> {
         if n != 0 {
             self.count_group_readers(key, if linked { n } else { n.wrapping_neg() });
         }
+        n != 0
     }
 
     /// Adds `delta` to the group readers counted inside each node around
@@ -1985,15 +2086,12 @@ impl<M: TextEngine> Core<M> {
     /// `group-*:` classes in it were resolved with the groups it had, which
     /// only matters while one of them, or of the new ones, is in a state (a
     /// disabled row, a pressed card). A leaf that reads no group skips the
-    /// walk.
-    pub(super) fn groups_changed(&mut self, key: Key, parent: Key) {
+    /// walk. A row already styled under this parent still needs to update its
+    /// parts and descendants. Returns whether this call restyled the row.
+    pub(super) fn groups_changed(&mut self, key: Key, parent: Key, styled: bool) -> bool {
         let node = &self.nodes[key as usize];
-        let reads = node
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & deps::GROUP != 0);
         if !group_reader(node) && node.group_inside == 0 {
-            return;
+            return false;
         }
         // The one reader is `key`, by its classes: it looks as it did unless
         // they read a state that a group is in (a disabled handle's line,
@@ -2005,7 +2103,7 @@ impl<M: TextEngine> Core<M> {
         let mut k = parent;
         loop {
             if k == NO_KEY {
-                return;
+                return false;
             }
             let n = &self.nodes[k as usize];
             let data = !n.rare().data.is_empty();
@@ -2025,7 +2123,12 @@ impl<M: TextEngine> Core<M> {
             }
             k = n.parent;
         }
-        if reads {
+        let restyle = !styled
+            && node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::GROUP != 0);
+        if restyle {
             self.group_work(0, 1);
             self.restyle(key);
         }
@@ -2051,6 +2154,7 @@ impl<M: TextEngine> Core<M> {
                 data: true,
             },
         );
+        restyle
     }
 
     /// `parent`'s children moved (one joined or left): their positions are
@@ -2185,17 +2289,72 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|c| c.deps() & deps::POSITION != 0)
     }
 
-    /// `old`, a child of `parent`, gave its slot to `new` in place
-    /// ([`Core::replace_placeholder_node_in_place`]): no child came or went,
-    /// so the positions settled for `parent` hold, with `new` as its last
-    /// element where `old` was. Otherwise `positions_changed` would read
-    /// `old`'s key after the next append, freed by then or another node's.
-    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key) {
-        if let Some(state) = self.positional_parents.get_mut(&parent)
-            && state.last_element == old
-        {
-            state.last_element = new;
+    /// A plain placeholder gave its slot to `new`. Keep the settled prefix
+    /// when the element indices still hold, including its tail for the next append.
+    ///
+    /// Cache the slot before direction, group or container changes can ask
+    /// for it. Return the position still to apply in [`Core::apply_position`].
+    #[inline]
+    pub(super) fn child_replaced_in_place(
+        &mut self,
+        parent: Key,
+        old: Key,
+        new: Key,
+        pos: usize,
+    ) -> Option<u8> {
+        let node = &self.nodes[new as usize];
+        let reads = node
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & deps::POSITION != 0)
+            || (node.positional.has(Positional::PASS) && node.positional.has(Positional::CHILDREN));
+        if reads {
+            self.reads_positions(parent);
+        } else if node.positional.has(Positional::PASS) {
+            // Children added later must not inherit a previous parent's position.
+            self.nodes[new as usize].position_used = 0;
         }
+        if !self.nodes[parent as usize]
+            .positional
+            .has(Positional::CHILDREN)
+        {
+            return None;
+        }
+
+        if self.is_element_child(new)
+            && let Some(state) = self.positional_parents.get_mut(&parent)
+        {
+            if state.last_element == old {
+                state.last_element = new;
+            }
+            // Appends already queued the unsettled tail and the former last child.
+            if !reads || pos >= state.settled_len {
+                return None;
+            }
+            if state.settled_len == state.element_count {
+                let bits = Self::position_at(pos, state.element_count);
+                let node = &mut self.nodes[new as usize];
+                let was = std::mem::replace(&mut node.position_used, bits);
+                // Out of the tree it was styled as an only child: a row made
+                // for its placeholder was in no list before. Many look the
+                // same here: an odd one with `odd:`, the last with `last:`.
+                let was = if was == 0 {
+                    Self::position_at(0, 1)
+                } else {
+                    was
+                };
+                if !node.positional.has(Positional::PASS)
+                    && node.classes.as_ref().is_some_and(|c| c.same_at(was, bits))
+                {
+                    return None;
+                }
+                return Some(bits);
+            }
+        }
+        // A changed element count or a mixed prefix needs a shared pass.
+        self.positional_parents.remove(&parent);
+        self.queue_positions(parent);
+        None
     }
 
     /// Restyles the children of `parent` that depend on their position.
@@ -2314,7 +2473,13 @@ impl<M: TextEngine> Core<M> {
         if node.position_used == bits {
             return;
         }
-        if node.positional.has(Positional::PASS) {
+        self.apply_position(key, bits, false);
+    }
+
+    /// A replacement may have already resolved its classes at `bits` when
+    /// it joined the parent. It still passes its position on to its children.
+    pub(super) fn apply_position(&mut self, key: Key, bits: u8, styled: bool) {
+        if self.passes_position(key) {
             self.nodes[key as usize].position_used = bits;
             if self.nodes[key as usize]
                 .positional
@@ -2323,10 +2488,11 @@ impl<M: TextEngine> Core<M> {
                 self.pass_to_children(key, bits);
             }
         }
-        if self.nodes[key as usize]
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & deps::POSITION != 0)
+        if !styled
+            && self.nodes[key as usize]
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::POSITION != 0)
         {
             self.restyle_at(key, Some(bits));
         }
@@ -2564,10 +2730,11 @@ impl<M: TextEngine> Core<M> {
     /// those under it were resolved under its previous containers, so if it
     /// was detached from a container, or either `old_parent` or its new parent
     /// sits in an `@container`, those reading a container resolve again.
-    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+    /// Returns whether `key` itself was restyled.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key, styled: bool) -> bool {
         let new_parent = self.nodes[key as usize].parent;
         if old_parent == new_parent {
-            return;
+            return false;
         }
         let left = self.nodes[key as usize].left_container();
         if left {
@@ -2577,16 +2744,18 @@ impl<M: TextEngine> Core<M> {
             && !self.has_container_or_left(old_parent)
             && self.container_from(new_parent, "").is_none()
         {
-            return;
+            return false;
         }
-        if self.nodes[key as usize]
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & deps::CONTAINER != 0)
-        {
+        let restyle = !styled
+            && self.nodes[key as usize]
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::CONTAINER != 0);
+        if restyle {
             self.restyle(key);
         }
         self.restyle_subtree(key, deps::CONTAINER);
+        restyle
     }
 
     /// Registers `key` as an `@container` when its classes make it one:
@@ -2689,10 +2858,17 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// A child that counts among its siblings (`:last-child`, `first:`):
-    /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
+    /// not a raw text, a tooltip's overlay, a scroll view's built-in bar or
+    /// a menu's component, which draws nothing.
     pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
+        node.kind != Kind::RawText
+            && !node.decoration
+            && !self.is_tooltip_overlay(key)
+            && !(node.kind == Kind::Native
+                && node.rare().component.as_ref().is_some_and(|c| {
+                    c.name.as_deref() == Some(crate::platform::CONTEXT_MENU_COMPONENT)
+                }))
     }
 
     /// `parent`'s children changed (`moved` joined it, or one left): the
@@ -2798,9 +2974,20 @@ impl<M: TextEngine> Core<M> {
         // step with `update_direction`: if its final parent differs from
         // `node.rtl`, `flip_direction` refreshes its parts on insert.
         let rtl = node.rtl;
+        // The app's environment where it is while no window has a color
+        // scheme of its own, as the cache key reads a few of its fields: a
+        // copy for each resolution cost a scheme switch 0.2% more
+        // instructions.
+        let in_window;
+        let env = if self.window_schemes.is_empty() {
+            &self.class_env
+        } else {
+            in_window = self.class_env_in_window(key);
+            &in_window
+        };
         let cache_key = ResolvedKey::new(
             &classes,
-            &self.class_env,
+            env,
             self.class_window(),
             rtl,
             states,
@@ -2814,7 +3001,7 @@ impl<M: TextEngine> Core<M> {
             self.work.style_cache_misses += 1;
             let group = |_: &str| 0;
             let cx = Context {
-                env: self.class_env,
+                env: *env,
                 window: self.class_window(),
                 rtl,
                 states,
@@ -3137,7 +3324,7 @@ impl<M: TextEngine> Core<M> {
             let positional = pos != 0 && node.parent != NO_KEY;
             let window = self.class_window();
             let cx = Context {
-                env: self.class_env,
+                env: self.class_env_for(key),
                 window,
                 // The direction it lays out in once styled (a node created
                 // detached takes the root's), so its sided classes land

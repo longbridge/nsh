@@ -401,7 +401,7 @@ impl Host {
 
     /// Has the view launch the app in `dir` of the APK's assets again
     /// (`NshView.relaunch`, UI thread).
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn relaunch(&self, dir: &str) {
         with_env(|env| {
             let dir = env.new_string(dir)?;
@@ -675,7 +675,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1622,7 +1622,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     let mut bundle = if bytecode != 0 {
         // SAFETY: Java passes bytecode only from the APK's own (signed)
         // assets (`NshView.loadAssetBundle`).
-        unsafe { Bundle::bytecode(code) }
+        match unsafe { Bundle::compiled(code) } {
+            Ok(bundle) => bundle,
+            Err(err) => return log::error!("cannot load the bundle: {err}"),
+        }
     } else {
         // A file from outside the APK (`NshView.loadBundleFile`): it has no
         // updater configuration, whatever its assets hold.
@@ -1646,14 +1649,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "nshs")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     if bytecode != 0 && !updater.is_null() {
         // The updates are the running app's until its engine stops: its
         // trial ends with it, and its package's files may go.
@@ -1673,7 +1676,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
             });
         }
     }
-    #[cfg(not(feature = "js"))]
+    #[cfg(not(any(feature = "js", feature = "nshs")))]
     let _ = (updater, extensions, dir);
     host.load(bundle);
 }
@@ -2750,6 +2753,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     url: JString<'_>,
     filename: JString<'_>,
     mime_type: JString<'_>,
+    bytes: jlong,
     source: JString<'_>,
 ) {
     use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
@@ -2763,6 +2767,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     };
     let source = match java_string(&mut env, &source).as_deref() {
         Some("request") => WebDownloadSource::Request,
+        Some("page") => WebDownloadSource::Page,
         _ => WebDownloadSource::None,
     };
     let offer = DownloadOffer {
@@ -2770,9 +2775,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
         url,
         filename: java_string(&mut env, &filename).unwrap_or_default(),
         mime_type: java_string(&mut env, &mime_type),
-        // Not the WebView's length: maybe a compressed one, and the core
-        // holds the file to a declared size.
-        bytes: None,
+        // -1 when nothing says.
+        bytes: u64::try_from(bytes).ok(),
         // The listener does not say how the page asked.
         method: None,
         source,
@@ -3471,7 +3475,8 @@ fn direct_bytes<'a>(env: &JNIEnv<'_>, buffer: &'a JObject<'_>) -> &'a [u8] {
 
 /// Shader view `id`'s picture of `input` (0 content, 1 backdrop, 2 from,
 /// 3 to): `height` rows of `width` premultiplied RGBA pixels in `pixels`,
-/// `stride` bytes apart (null: none). Whether frames should come.
+/// `stride` bytes apart (null: not taken, too large for the GPU). Whether
+/// frames should come.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
@@ -3496,8 +3501,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
         height.max(0) as u32,
         stride.max(0) as u32,
     );
-    let picture =
-        crate::shader::picture_fits(bytes.len(), w, h, stride).then_some((bytes, w, h, stride));
+    // One not taken goes on with its size: the renderer refuses it and says why.
+    let picture = (pixels.is_null() || crate::shader::picture_fits(bytes.len(), w, h, stride))
+        .then_some((bytes, w, h, stride));
     let mut ui = host.ui.lock().expect("ui");
     ui.shaders.input(id as u32, input, picture);
     ui.shaders.wants_frame().into()

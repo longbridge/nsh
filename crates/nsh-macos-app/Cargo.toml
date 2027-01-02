@@ -17,6 +17,9 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 # JS apps (the bundle in the app's resources). Without it the runner runs a
 # Rust app only (`run_rust`) and links no QuickJS.
 js = ["nsh-platform-macos/js", "nsh-engine/js-core"]
+# Apps compiled by nshs (`nsh package --nshs`) in place of `js`, with
+# every part: built with `--no-default-features --features nshs`.
+nshs = ["nsh-platform-macos/nshs", "nsh-engine/nshs", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"]
 # Shaders, on naga and wgpu. Without them, the runner links neither.
 shader = ["nsh-platform-macos/shader"]
 # The large parts of `nsh/base` and the standard JS modules
@@ -36,9 +39,9 @@ websocket = ["nsh-platform-macos/websocket"]
 updater = ["nsh-platform-macos/updater"]
 # SVG images and (Linux, Windows) HTTP for `fetch` and remote images.
 svg = ["nsh-platform-macos/svg"]
-# Route `zlib`, `crypto`, `shader`, `websocket`, and `nsh-extra` through Link
-# Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
-link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, `highlight`, `math` and
+# `nsh-extra` through Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true

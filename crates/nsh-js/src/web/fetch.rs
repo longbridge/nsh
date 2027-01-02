@@ -17,9 +17,10 @@
 
 use std::{
     cell::{Cell, RefMut},
-    ops::Deref,
     rc::Rc,
 };
+
+use nsh_core::{pieces::Pieces, web_body};
 
 use super::{
     Class, Key, Object, Spec,
@@ -35,6 +36,9 @@ use crate::net::{FetchEvent, FetchOp, HttpBody, HttpCache, HttpHead, HttpRequest
 
 /// Response bytes waiting unread before the request is paused.
 const QUEUE_LIMIT: f64 = (1 << 20) as f64;
+
+/// Bytes of a file read for a stream at a time.
+const READ: u64 = 256 << 10;
 
 // --- Headers --------------------------------------------------------------
 
@@ -350,15 +354,17 @@ enum BodyBytes {
     /// A `Blob`'s, shared with it: a `File`'s may be a file mapped into
     /// memory, which a copy would load whole.
     Blob(nsh_core::ImageData),
+    /// With parts of large files, which are read as they are used.
+    Pieces(Pieces),
 }
 
-impl Deref for BodyBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
+impl BodyBytes {
+    /// Its bytes, or where they are when they are not all in memory.
+    fn memory(&self) -> Result<&[u8], &Pieces> {
         match self {
-            BodyBytes::Own(b) => b,
-            BodyBytes::Blob(b) => b,
+            BodyBytes::Own(b) => Ok(b),
+            BodyBytes::Blob(b) => Ok(b),
+            BodyBytes::Pieces(pieces) => Err(pieces),
         }
     }
 }
@@ -405,14 +411,27 @@ fn body<'a>(cx: Ctx, v: Raw) -> R<RefMut<'a, Body>> {
 fn extract_body(cx: Ctx, init: Raw) -> R<(Body, Option<String>)> {
     if let Some(b) = blob::blob_of(cx, init)? {
         let mime = (!b.mime.is_empty()).then(|| b.mime.clone());
-        return Ok((Body::known(BodyBytes::Blob(b.image_data())), mime));
+        let bytes = match b.bytes() {
+            Ok(_) => BodyBytes::Blob(b.image_data()),
+            Err(pieces) => BodyBytes::Pieces(pieces.clone()),
+        };
+        return Ok((Body::known(bytes), mime));
     }
-    if let Some(bytes) = js::buffer_source(cx, init) {
-        return Ok((Body::bytes(bytes), None));
+    // SAFETY: copied before any JS runs.
+    if let Some(bytes) = unsafe { js::bytes_of(cx, init) } {
+        return Ok((Body::known(BodyBytes::Own(bytes.into())), None));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, init) {
+        return Ok((Body::known(BodyBytes::Pieces(pieces)), None));
     }
     if blob::is_form_data(cx, init) {
         let (bytes, mime) = blob::encode_multipart(cx, init)?;
-        return Ok((Body::bytes(bytes), Some(mime)));
+        let body = match bytes {
+            Ok(bytes) => Body::bytes(bytes),
+            Err(pieces) => Body::known(BodyBytes::Pieces(pieces)),
+        };
+        return Ok((body, Some(mime)));
     }
     if super::url::is_params(cx, init) {
         let s = super::url::params_string(cx, init)?;
@@ -453,7 +472,10 @@ fn body_stream(cx: Ctx, owner: Raw) -> R<V> {
     let Some(bytes) = bytes else {
         return Ok(V::null());
     };
-    let s = super::streams::bytes_stream(cx, bytes.to_vec())?;
+    let s = match bytes.memory() {
+        Ok(bytes) => super::streams::bytes_stream(cx, bytes.to_vec())?,
+        Err(pieces) => pieces_stream(cx, pieces.clone())?,
+    };
     let mut b = body(cx, owner)?;
     if b.used {
         // Consumed: its stream is an empty, disturbed one.
@@ -497,7 +519,12 @@ fn consume(cx: Ctx, owner: Raw) -> R<V> {
             return js::rejected(cx, e.raw());
         }
         body(cx, owner)?.used = bytes.is_some();
-        let out = js::uint8_array(cx, bytes.as_deref().unwrap_or_default())?;
+        let bytes = match bytes.as_ref().map(BodyBytes::memory) {
+            Some(Err(pieces)) => return read_pieces(cx, pieces.clone()),
+            Some(Ok(bytes)) => bytes,
+            None => &[],
+        };
+        let out = js::uint8_array(cx, bytes)?;
         return js::resolved(cx, out.raw());
     }
     if readable::is_disturbed(cx, stream.raw())? || readable::is_locked(cx, stream.raw())? {
@@ -623,7 +650,7 @@ native!(
                     let essence = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
                     let entries = match essence.as_str() {
                         "multipart/form-data" => {
-                            let boundary = blob::header_param(&mime, "boundary")
+                            let boundary = web_body::header_param(&mime, "boundary")
                                 .ok_or_else(|| js::type_error(cx, "the multipart body has no boundary"))?;
                             blob::parse_multipart(cx, b, &boundary)?
                                 .ok_or_else(|| js::type_error(cx, "the multipart body is malformed"))?
@@ -1336,6 +1363,8 @@ pub(crate) struct Inflight {
     /// The response has no body (HEAD, 204, ...).
     null_body: bool,
     redirect_error: bool,
+    /// No request, but bytes read from a file ([`pieces_stream`]).
+    reading: Option<Reading>,
     paused: bool,
     /// Set when the request completed (the guard then does nothing).
     done: Rc<Cell<bool>>,
@@ -1348,6 +1377,14 @@ trace!(Inflight {
     body_reader,
     signal
 });
+
+/// Bytes read from a file as their stream is.
+struct Reading {
+    /// What was not asked for yet.
+    rest: Pieces,
+    /// Whether a part was asked for that has not come.
+    asked: bool,
+}
 
 /// Cancels the request when the body stream is collected unfinished.
 struct DropGuard {
@@ -1434,85 +1471,11 @@ fn cancel_upload(cx: Ctx, body: Option<V>, reason: Raw) -> R<()> {
     Ok(())
 }
 
-/// The data: URL `url` as a response (`None`: not a valid one).
-fn data_url(url: &str) -> Option<(Vec<u8>, String)> {
-    let rest = url.strip_prefix("data:")?;
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let (meta, data) = rest.split_once(',')?;
-    let mut mime = meta.trim().to_owned();
-    let bytes: Vec<u8> = percent_encoding::percent_decode_str(data).collect();
-    let base64 = mime
-        .to_ascii_lowercase()
-        .trim_end()
-        .strip_suffix("base64")
-        .is_some_and(|m| m.trim_end().ends_with(';'));
-    let bytes = if base64 {
-        let cut = mime
-            .to_ascii_lowercase()
-            .rfind("base64")
-            .unwrap_or(mime.len());
-        mime.truncate(cut);
-        let m = mime.trim_end().trim_end_matches(';').trim_end().to_owned();
-        mime = m;
-        forgiving_base64(&bytes)?
-    } else {
-        bytes
-    };
-    if mime.starts_with(';') {
-        mime = format!("text/plain{mime}");
-    }
-    if mime.is_empty() || !mime.contains('/') {
-        mime = "text/plain;charset=US-ASCII".to_owned();
-    }
-    Some((bytes, mime))
-}
-
-/// The infra standard's forgiving-base64 decode.
-fn forgiving_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let mut data: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if data.len().is_multiple_of(4) {
-        if data.ends_with(b"==") {
-            data.truncate(data.len() - 2);
-        } else if data.ends_with(b"=") {
-            data.truncate(data.len() - 1);
-        }
-    }
-    if data.len() % 4 == 1 {
-        return None;
-    }
-    let value = |b: u8| -> Option<u32> {
-        Some(match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
-    let (mut buffer, mut bits) = (0u32, 0u32);
-    for b in data {
-        buffer = (buffer << 6) | value(b)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 /// A local response (data: and blob: URLs).
-fn local_response(cx: Ctx, url: &str, bytes: Vec<u8>, mime: &str) -> R<V> {
-    let len = bytes.len().to_string();
+fn local_response(cx: Ctx, url: &str, body: Body, len: usize, mime: &str) -> R<V> {
     let mut list = vec![("content-type".to_owned(), mime.to_owned())];
     if url.starts_with("blob:") {
-        list.push(("content-length".to_owned(), len));
+        list.push(("content-length".to_owned(), len.to_string()));
     }
     let h = new_headers(cx, list, Guard::Immutable)?;
     instance(
@@ -1526,7 +1489,7 @@ fn local_response(cx: Ctx, url: &str, bytes: Vec<u8>, mime: &str) -> R<V> {
             status: 200,
             status_text: "OK".to_owned(),
             headers: h,
-            body: Body::bytes(bytes),
+            body,
         },
     )
 }
@@ -1569,10 +1532,11 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         .to_ascii_lowercase();
     match scheme.as_str() {
         "data" => {
-            let Some((bytes, mime)) = data_url(&url) else {
+            let Some((bytes, mime)) = web_body::data_url(&url) else {
                 return js::rejected(cx, network_error(cx, "invalid data: URL").raw());
             };
-            let r = local_response(cx, &url, bytes, &mime)?;
+            let len = bytes.len();
+            let r = local_response(cx, &url, Body::bytes(bytes), len, &mime)?;
             return js::resolved(cx, r.raw());
         }
         "blob" => {
@@ -1583,7 +1547,11 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
                 return js::rejected(cx, network_error(cx, "no such blob").raw());
             };
             let mime = b.mime.clone();
-            let r = local_response(cx, &url, b.bytes().to_vec(), &mime)?;
+            let body = match b.bytes() {
+                Ok(bytes) => Body::bytes(bytes.to_vec()),
+                Err(pieces) => Body::known(BodyBytes::Pieces(pieces.clone())),
+            };
+            let r = local_response(cx, &url, body, b.len(), &mime)?;
             return js::resolved(cx, r.raw());
         }
         // The engine answers `asset:` from the host's assets.
@@ -1615,9 +1583,11 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         HttpBody::Stream
     } else {
         match body_bytes {
-            Some(b) if b.is_empty() => HttpBody::Empty,
+            Some(b) if b.memory().is_ok_and(<[u8]>::is_empty) => HttpBody::Empty,
             Some(BodyBytes::Own(b)) => HttpBody::Bytes(b.to_vec()),
             Some(BodyBytes::Blob(b)) => HttpBody::Shared(b),
+            Some(BodyBytes::Pieces(pieces)) if pieces.is_empty() => HttpBody::Empty,
+            Some(BodyBytes::Pieces(pieces)) => HttpBody::Pieces(pieces),
             None => HttpBody::Empty,
         }
     };
@@ -1649,6 +1619,7 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
             abort_algorithm,
             null_body: method == "HEAD",
             redirect_error: redirect == "error",
+            reading: None,
             paused: false,
             done: Rc::default(),
         },
@@ -1718,6 +1689,8 @@ pub(crate) fn event(cx: Ctx, id: RequestId, event: FetchEvent) -> R<()> {
         FetchEvent::BodyWanted => send_body_chunk(cx, id),
         FetchEvent::Head(head) => on_head(cx, id, head),
         FetchEvent::Data(bytes) => on_data(cx, id, &bytes),
+        // Of one part.
+        FetchEvent::End if web(cx).fetches[&id].reading.is_some() => Ok(()),
         FetchEvent::End => {
             let Some(entry) = finish(cx, id)? else {
                 return Ok(());
@@ -1726,6 +1699,12 @@ pub(crate) fn event(cx: Ctx, id: RequestId, event: FetchEvent) -> R<()> {
                 readable::close_controller(cx, c.raw())?;
             }
             cancel_upload(cx, active_upload(cx, &entry)?, js::UNDEFINED)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        FetchEvent::Failed(message) if web(cx).fetches[&id].reading.is_some() => {
+            let (code, message) = message.split_once(' ').unwrap_or(("EIO", &message));
+            let e = super::file_bytes::coded(cx, &format!("cannot read {message}"), code)?;
+            fail(cx, id, e)
         }
         FetchEvent::Failed(message) => {
             let e = network_error(cx, &message);
@@ -1775,7 +1754,9 @@ fn finish(cx: Ctx, id: RequestId) -> R<Option<Inflight>> {
         return Ok(None);
     };
     entry.done.set(true);
-    super::event::remove_algorithm(cx, entry.signal.raw(), entry.abort_algorithm)?;
+    if entry.reading.is_none() {
+        super::event::remove_algorithm(cx, entry.signal.raw(), entry.abort_algorithm)?;
+    }
     Ok(Some(entry))
 }
 
@@ -1817,34 +1798,9 @@ fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
     let body = if null_body || is_null_body_status(head.status) {
         Body::null()
     } else {
-        // The body's stream: filled as chunks arrive; pulls resume a
-        // paused request.
-        let guard = Rc::new(DropGuard {
-            id,
-            shared: crate::dom::shared(cx),
-            done,
-        });
-        let g = guard.clone();
-        let pull = js::closure(cx, Vec::new(), move |cx, _, args| {
-            let _ = &g;
-            on_pull(cx, id, args.get(0))?;
-            Ok(V::undefined())
-        })?;
-        let cancel = js::closure(cx, Vec::new(), move |cx, _, args| {
-            let _ = &guard;
-            let upload = cancel_response(cx, id)?;
-            cancel_upload(cx, upload, args.get(0))?;
-            Ok(V::undefined())
-        })?;
-        let (stream, controller) =
-            readable::new_byte_stream(cx, Algo::native(pull), Algo::native(cancel), 0.0)?;
-        let weak = super::weak_ref(cx, controller.raw())?;
-        if let Some(e) = web(cx).fetches.get_mut(&id) {
-            e.weak_controller = weak;
-        }
         Body {
             bytes: None,
-            stream,
+            stream: response_stream(cx, id, done)?,
             used: false,
         }
     };
@@ -1866,6 +1822,68 @@ fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
     Ok(())
 }
 
+/// The stream of the body request `id` receives: filled as chunks arrive;
+/// pulls resume a paused request.
+fn response_stream(cx: Ctx, id: RequestId, done: Rc<Cell<bool>>) -> R<V> {
+    let guard = Rc::new(DropGuard {
+        id,
+        shared: crate::dom::shared(cx),
+        done,
+    });
+    let g = guard.clone();
+    let pull = js::closure(cx, Vec::new(), move |cx, _, args| {
+        let _ = &g;
+        on_pull(cx, id, args.get(0))?;
+        Ok(V::undefined())
+    })?;
+    let cancel = js::closure(cx, Vec::new(), move |cx, _, args| {
+        let _ = &guard;
+        let upload = cancel_response(cx, id)?;
+        cancel_upload(cx, upload, args.get(0))?;
+        Ok(V::undefined())
+    })?;
+    let (stream, controller) =
+        readable::new_byte_stream(cx, Algo::native(pull), Algo::native(cancel), 0.0)?;
+    let weak = super::weak_ref(cx, controller.raw())?;
+    if let Some(e) = web(cx).fetches.get_mut(&id) {
+        e.weak_controller = weak;
+    }
+    Ok(stream)
+}
+
+/// A byte stream of `pieces`, which the engine reads off its thread, a part
+/// each time the stream is read ([`FetchOp::Read`]).
+pub(crate) fn pieces_stream(cx: Ctx, pieces: Pieces) -> R<V> {
+    let id = next_id(cx);
+    let done = Rc::<Cell<bool>>::default();
+    web(cx).fetches.insert(
+        id,
+        Inflight {
+            deferred: None,
+            weak_controller: V::undefined(),
+            controller: V::undefined(),
+            body_reader: V::undefined(),
+            signal: V::undefined(),
+            abort_algorithm: 0,
+            null_body: false,
+            redirect_error: false,
+            reading: Some(Reading {
+                rest: pieces,
+                asked: false,
+            }),
+            paused: false,
+            done: done.clone(),
+        },
+    );
+    response_stream(cx, id, done)
+}
+
+/// All of `pieces` in memory: a promise of a `Uint8Array`.
+pub(crate) fn read_pieces(cx: Ctx, pieces: Pieces) -> R<V> {
+    let stream = pieces_stream(cx, pieces)?;
+    readable::read_all_bytes(cx, stream.raw())
+}
+
 /// Someone reads the body: hold it strongly, and go on reading.
 fn on_pull(cx: Ctx, id: RequestId, c: Raw) -> R<()> {
     let resume = {
@@ -1874,6 +1892,21 @@ fn on_pull(cx: Ctx, id: RequestId, c: Raw) -> R<()> {
         };
         if e.controller.is_undefined() {
             e.controller = V::dup(cx, c);
+        }
+        if let Some(reading) = &mut e.reading {
+            if reading.asked {
+                return Ok(());
+            }
+            if reading.rest.is_empty() {
+                finish(cx, id)?;
+                return readable::close_controller(cx, c);
+            }
+            let (len, part) = (reading.rest.len(), reading.rest.len().min(READ));
+            let now = reading.rest.slice(0..part);
+            reading.rest = reading.rest.slice(part..len);
+            reading.asked = true;
+            push_op(cx, id, FetchOp::Read(now));
+            return Ok(());
         }
         std::mem::replace(&mut e.paused, false)
     };
@@ -1885,13 +1918,19 @@ fn on_pull(cx: Ctx, id: RequestId, c: Raw) -> R<()> {
 
 fn on_data(cx: Ctx, id: RequestId, bytes: &[u8]) -> R<()> {
     let (strong, weak) = {
-        let Some(e) = web(cx).fetches.get(&id) else {
+        let Some(e) = web(cx).fetches.get_mut(&id) else {
             return Ok(());
         };
         if e.null_body {
             return Ok(());
         }
-        (e.controller.clone_ref(), e.weak_controller.clone_ref())
+        let held = (e.controller.clone_ref(), e.weak_controller.clone_ref());
+        if let Some(reading) = &mut e.reading {
+            // Until the next part is asked for, a stream nobody has goes.
+            reading.asked = false;
+            e.controller = V::undefined();
+        }
+        held
     };
     let Some(c) = deref_controller(cx, &strong, &weak)? else {
         // The response was collected unread.
@@ -1899,6 +1938,9 @@ fn on_data(cx: Ctx, id: RequestId, bytes: &[u8]) -> R<()> {
         return cancel_upload(cx, upload, js::UNDEFINED);
     };
     readable::enqueue_bytes(cx, c.raw(), bytes)?;
+    if (web(cx).fetches.get(&id)).is_some_and(|e| e.reading.is_some()) {
+        return Ok(());
+    }
     // Too much waits unread: pause until the next pull.
     let queued = -readable::desired_size(cx, c.raw())?.unwrap_or(0.0);
     if queued > QUEUE_LIMIT
@@ -1924,18 +1966,14 @@ fn send_body_chunk(cx: Ctx, id: RequestId) -> R<()> {
             if !web(cx).fetches.contains_key(&id) {
                 return Ok(());
             }
-            // SAFETY: the kind is read inline and the bytes copied before running JS.
-            let bytes = unsafe {
-                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
-                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as std::ffi::c_int)
-                    .then(|| js::bytes_of(cx, chunk))
-                    .flatten()
+            // SAFETY: copied before any JS runs.
+            let bytes =
+                unsafe { js::chunk_bytes(cx, chunk, "a request body chunk must be a Uint8Array") };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => return abort_fetch(cx, id, e.raw()),
             };
-            let Some(bytes) = bytes else {
-                let e = js::type_error_value(cx, "a request body chunk must be a Uint8Array");
-                return abort_fetch(cx, id, e.raw());
-            };
-            push_op(cx, id, FetchOp::Send(bytes.to_vec()));
+            push_op(cx, id, FetchOp::Send(bytes.into_owned()));
             Ok(())
         },
         move |cx, _, _| {
@@ -2175,22 +2213,3 @@ interface ResponseInit {
   headers?: HeadersInit;
 }
 "#;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn data_urls_and_base64() {
-        assert_eq!(super::forgiving_base64(b"aGk=").unwrap(), b"hi");
-        assert_eq!(super::forgiving_base64(b" aG k ").unwrap(), b"hi");
-        assert!(super::forgiving_base64(b"a").is_none());
-        let (b, m) = super::data_url("data:text/plain;base64,aGk=").unwrap();
-        assert_eq!((b.as_slice(), m.as_str()), (&b"hi"[..], "text/plain"));
-        let (b, m) = super::data_url("data:,a%20b").unwrap();
-        assert_eq!(
-            (b.as_slice(), m.as_str()),
-            (&b"a b"[..], "text/plain;charset=US-ASCII")
-        );
-        let (_, m) = super::data_url("data:;charset=utf-8,x").unwrap();
-        assert_eq!(m, "text/plain;charset=utf-8");
-    }
-}

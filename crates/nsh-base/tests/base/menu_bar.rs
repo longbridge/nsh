@@ -7,6 +7,7 @@ use std::time::Duration;
 use nsh_base::menu_bar;
 use nsh_core::{
     Size,
+    desktop::MenuRole,
     element::{
         Root,
         desktop::{MenuItem, set_application_menu},
@@ -33,19 +34,23 @@ fn start(os: Os) -> Headless {
     start_with(nsh_testing::windowed_root::<Bar>(), os)
 }
 
-/// A File menu with Open, which counts its choices, and a View menu with
-/// a checkable Sidebar item, drawn by a `MenuBar`.
+/// A File menu with Open and About, which count their choices, and a View
+/// menu with a checkable Sidebar item, drawn by a `MenuBar`.
 #[component]
 fn Bar() -> impl IntoElement {
     let opened = signal(0);
+    let told = signal(0);
     let sidebar = signal(true);
     effect(move || {
         set_application_menu(vec![
             MenuItem::submenu(
                 "File",
-                [MenuItem::new("Open")
-                    .shortcut("mod+o")
-                    .on_select(move || opened.update(|n| *n += 1))],
+                [
+                    MenuItem::new("Open")
+                        .shortcut("mod+o")
+                        .on_select(move || opened.update(|n| *n += 1)),
+                    MenuItem::role(MenuRole::About).on_select(move || told.update(|n| *n += 1)),
+                ],
             ),
             MenuItem::submenu(
                 "View",
@@ -58,6 +63,7 @@ fn Bar() -> impl IntoElement {
     view()
         .child(menu_bar().title_class("px-2"))
         .child(text(move || format!("Opened {}", opened.get())))
+        .child(text(move || format!("Told {}", told.get())))
         .child(text(move || format!("Sidebar {}", sidebar.get())))
 }
 
@@ -70,6 +76,7 @@ fn a_menu_bar_draws_the_application_menu_with_the_standard_menus() {
     app.press("File").unwrap();
     app.wait_for("Ctrl+O").unwrap();
     app.wait_for("Quit").unwrap();
+    app.wait_for("Ctrl+Q").unwrap();
     app.press("Open").unwrap();
     app.wait_for("Opened 1").unwrap();
 }
@@ -79,7 +86,13 @@ fn a_checked_item_chosen_from_the_bar_runs_the_apps_handler() {
     let mut app = start(Os::Windows);
     app.wait_for("View").unwrap();
     app.press("File").unwrap();
-    app.wait_for("Alt+F4").unwrap();
+    app.wait_for("Quit").unwrap();
+    // Windows has no key for it; Alt+F4 closes the window.
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|t| *t == "Ctrl+Q" || *t == "Alt+F4"),
+        "{texts:?}"
+    );
     app.press("File").unwrap();
     app.press("View").unwrap();
     app.press("Sidebar").unwrap();
@@ -88,6 +101,15 @@ fn a_checked_item_chosen_from_the_bar_runs_the_apps_handler() {
     app.press("View").unwrap();
     app.press("Sidebar").unwrap();
     app.wait_for("Sidebar true").unwrap();
+}
+
+#[test]
+fn an_item_with_a_role_runs_the_apps_handler_too() {
+    let mut app = start(Os::Windows);
+    app.wait_for("File").unwrap();
+    app.press("File").unwrap();
+    app.press("About").unwrap();
+    app.wait_for("Told 1").unwrap();
 }
 
 #[test]
@@ -184,4 +206,55 @@ fn a_disabled_nested_submenu_renders_disabled_and_does_not_open() {
     app.press_key("enter").unwrap();
     app.wait_for("Export 1").unwrap();
     app.wait_for("Recent 0").unwrap();
+}
+
+/// File, a disabled Format menu and View, drawn by a `MenuBar`; an item of
+/// File enables Format.
+#[component]
+fn DisabledMenuBar() -> impl IntoElement {
+    let format = signal(false);
+    effect(move || {
+        set_application_menu(vec![
+            MenuItem::submenu(
+                "File",
+                [MenuItem::new("Allow format").on_select(move || format.set(true))],
+            ),
+            MenuItem::submenu("Format", [MenuItem::new("Bold")]).disabled(!format.get()),
+            MenuItem::submenu("View", [MenuItem::new("Sidebar")]),
+        ]);
+    });
+    view().child(menu_bar().title_class("px-2"))
+}
+
+#[test]
+fn a_disabled_menu_of_the_bar_does_not_open_until_it_is_enabled() {
+    let mut app = start_with(nsh_testing::windowed_root::<DisabledMenuBar>(), Os::Linux);
+    app.wait_for("Format").unwrap();
+    assert!(!app.screen().enabled("Format").unwrap());
+    assert!(app.press("Format").is_err());
+    assert!(!app.shows("Bold"));
+
+    // The keyboard passes it over: Right goes from File to Edit, then View.
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Sidebar").unwrap();
+    assert!(!app.shows("Bold"));
+    app.press_key("escape").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+
+    // With a menu open, the pointer over its title leaves that menu open.
+    app.press("File").unwrap();
+    app.wait_for("Allow format").unwrap();
+    app.hover("Format").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(app.shows("Allow format"));
+    assert!(!app.shows("Bold"));
+
+    app.press("Allow format").unwrap();
+    app.wait(Duration::from_millis(250)).unwrap();
+    assert!(app.screen().enabled("Format").unwrap());
+    app.press("Format").unwrap();
+    app.wait_for("Bold").unwrap();
 }

@@ -5,12 +5,16 @@
 use std::{
     borrow::Cow,
     cell::LazyCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
 };
 
 use resvg::usvg::roxmltree::{Document, Node};
 
-use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers, matching};
+use super::{
+    Error, MAX_BYTES, MAX_DEPTH, SVG_NS,
+    arcs::{find, find_in},
+    href, layers, matching,
+};
 
 /// The attributes of one element: the XML parser compares each with all the
 /// others, by the namespaces of those with one local name.
@@ -57,13 +61,66 @@ const READ: u64 = 8;
 /// through all that a use copies once more, which seldom hold much else.
 const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 
-/// Whether `text` is too short for what is refused here, as most icons are:
-/// only an entity or a `<use>` makes the parsers take much for so little. The
-/// rules of so short a stylesheet take 40 MB at most.
+/// Whether `text` is too short for what is refused here, as most icons are, unless
+/// a `<use>` copies its styles: only that and an entity make the parsers take much
+/// for so little. The rules of so short a stylesheet take 40 MB at most.
 pub(super) fn is_short(text: &str) -> bool {
     // Entities are declared before the root, which many start with.
     let has_entities = || !text.starts_with("<svg") && text.contains("<!ENTITY");
-    text.len() <= SHORT && !has_entities() && !text.contains("use")
+    text.len() <= SHORT && !has_entities()
+}
+
+with_avx2!(
+    find_namespace,
+    look_for_namespace(text: &str) -> Option<usize>
+);
+
+/// Where the first "xmlns" is in `text`. This is faster than to search for it.
+#[inline(always)]
+fn look_for_namespace(text: &str) -> Option<usize> {
+    const NAME: &str = "xmlns";
+    // Few of them, as there may be megabytes.
+    const LOT: usize = 256;
+
+    /// Whether the name may start in the first [`LOT`] bytes.
+    #[inline(always)]
+    fn may_hold(lot: &[u8; LOT + 2]) -> bool {
+        let (mut has_x, mut has_pair) = (false, false);
+        for byte in lot.first_chunk::<LOT>().unwrap() {
+            has_x |= *byte == b'x';
+        }
+        // Path data has no `x`, which takes less to tell.
+        if has_x {
+            for [first, second] in lot[1..].array_windows() {
+                // Two letters that few other words have.
+                has_pair |= (*first == b'm') & (*second == b'l');
+            }
+        }
+        has_pair
+    }
+
+    let mut at = 0;
+    loop {
+        while let Some(lot) = text.as_bytes()[at..].first_chunk()
+            && !may_hold(lot)
+        {
+            at += LOT;
+        }
+        let end = text.len().min(at + LOT + NAME.len());
+        let part = &text.as_bytes()[at..end];
+        let mut next = 0;
+        while let Some(found) = find::<0>(&part[next..], b'x') {
+            next += found;
+            if part[next..].starts_with(NAME.as_bytes()) {
+                return Some(at + next);
+            }
+            next += 1;
+        }
+        if end == text.len() {
+            return None;
+        }
+        at += LOT;
+    }
 }
 
 /// Whether `text` holds `word`, in any case. The word is in lower case, of
@@ -109,12 +166,16 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         return Err(Error::TooLarge);
     }
     // A value holds no `<`.
-    let crowded = |tag: &str| tag.len() > SHORT && attributes(tag) > MAX_ATTRIBUTES;
+    let crowded = |tag: &str| tag.len() > SHORT && attributes(tag).0 > MAX_ATTRIBUTES;
     if declared.split('<').any(crowded) {
         return Err(Error::TooManyNodes);
     }
-    let mut rest = &text[root..];
-    while let Some(at) = rest.find('<') {
+    // Most documents of so many bytes have many tags, and no long one.
+    let mut rest = match has_long_tag(&text[root..]) {
+        true => &text[root..],
+        false => "",
+    };
+    while let Some(at) = find_byte(rest, b'<') {
         rest = &rest[at + 1..];
         // What looks like a tag in these is none.
         let hidden = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
@@ -123,9 +184,12 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         if let Some((start, end)) = hidden.find(|(start, _)| rest.starts_with(start)) {
             rest = &rest[start.len()..];
             rest = rest.find(end).map_or("", |at| &rest[at..]);
+        } else if let Some(end) = find_byte(near(rest), b'<') {
+            rest = &rest[end..];
         } else {
-            let (tag, after) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
-            if crowded(tag) {
+            // A path may take megabytes, so its end is not looked for first.
+            let (count, after) = attributes(rest);
+            if count > MAX_ATTRIBUTES {
                 return Err(Error::TooManyNodes);
             }
             rest = after;
@@ -135,17 +199,49 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
     check_namespaces(text, repeated, longest.saturating_mul(nested))
 }
 
+/// Where the first `byte` is in `text`.
+fn find_byte(text: &str, byte: u8) -> Option<usize> {
+    find::<0>(text.as_bytes(), byte)
+}
+
+/// Whether there may be more than [`SHORT`] bytes from a `<` in `text` to the next
+/// one, or to the end.
+fn has_long_tag(text: &str) -> bool {
+    const LOT: usize = 256;
+    const { assert!(SHORT.is_multiple_of(LOT)) };
+
+    let mut rest = text.as_bytes();
+    while rest.len() > SHORT {
+        // The last one there is. Several bytes at a time, as there may be none.
+        let (_, lots) = rest[1..=SHORT].as_rchunks::<LOT>();
+        let has_tag = |lot: &[u8; LOT]| {
+            // With a 0 for a tag, which takes fewer instructions than to compare.
+            let least = lot.iter().map(|byte| byte ^ b'<');
+            least.fold(u8::MAX, u8::min) == 0
+        };
+        let Some(lot) = lots.iter().rposition(has_tag) else {
+            return true;
+        };
+        let (words, _) = lots[lot].as_chunks::<8>();
+        let Some(word) = words.iter().rposition(|word| find_in(word, b'<', 0) != 0) else {
+            return true;
+        };
+        let byte = words[word].iter().rposition(|byte| *byte == b'<');
+        let byte = byte.unwrap_or(0);
+        rest = &rest[1 + LOT * lot + 8 * word + byte..];
+    }
+    false
+}
+
 /// Refuses many or long namespaces: an element that declares one gets a copy
 /// of all those around it. Entities may add `repeated` declarations, and
 /// `entity` bytes for each reference.
 fn check_namespaces(text: &str, repeated: usize, entity: usize) -> Result<(), Error> {
-    let mut prefixes = HashSet::new();
+    // A hash takes more for so few.
+    let mut prefixes = BTreeSet::new();
     let mut count = 0usize;
     let mut next = 0;
-    // Whether there is one more takes less to tell than where it is.
-    while text[next..].contains("xmlns")
-        && let Some(at) = text[next..].find("xmlns")
-    {
+    while let Some(at) = find_namespace(&text[next..]) {
         next += at + "xmlns".len();
         let rest = &text[next..];
         // Text may hold the word too.
@@ -240,20 +336,27 @@ fn unquoted(text: &str, ends: [char; 2]) -> Option<usize> {
     }
 }
 
-/// The attributes of the tag that `text` starts in.
-fn attributes(text: &str) -> usize {
+/// The first bytes of `text`, of which a tag has more if it has too many attributes.
+fn near(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHORT + 1)]
+}
+
+/// The attributes of the tag that `text` starts in, and what is after the last one. A
+/// tag that has no end is over where the next one starts, or each would be looked for
+/// to the end of the document.
+fn attributes(text: &str) -> (usize, &str) {
     let mut count = 0;
     let mut rest = text;
-    while let Some(at) = rest.find(['"', '\'', '>']) {
-        let quote = &rest[at..=at];
+    while let Some(at) = rest.find(['"', '\'', '>', '<']) {
+        let quote = rest.as_bytes()[at];
         let after = &rest[at + 1..];
-        let Some(close) = after.find(quote).filter(|_| quote != ">") else {
+        let Some(close) = find_byte(after, quote).filter(|_| !matches!(quote, b'>' | b'<')) else {
             break;
         };
         count += 1;
         rest = &after[close + 1..];
     }
-    count
+    (count, rest)
 }
 
 /// The references to declared entities in `text`.
@@ -267,8 +370,25 @@ fn references(text: &str) -> usize {
 
 /// All nodes of a document, and how deep each is: 0 for its root.
 pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
+    levels_of(doc, |_| true)
+}
+
+/// How deep the deepest node of a document is.
+pub(super) fn deepest(doc: &Document<'_>) -> u32 {
+    // Most have nothing in them, and it takes less to tell than how deep they are.
+    let around = levels_of(doc, Node::has_children);
+    around.map(|(_, level)| level + 1).max().unwrap_or(0)
+}
+
+/// The nodes that are `wanted`, and how deep each is. All that have one of those in them
+/// have to be.
+fn levels_of<'a>(
+    doc: &'a Document<'_>,
+    wanted: impl Fn(&Node<'a, 'a>) -> bool,
+) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
     let (mut level, mut last) = (0, doc.root());
-    doc.descendants().map(move |node| {
+    let nodes = doc.descendants().filter(wanted);
+    nodes.map(move |node| {
         if let Some(parent) = node.parent() {
             // The parent is the node before this, or around that.
             while last != parent {
@@ -283,8 +403,8 @@ pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
-/// Returns what it read of the stylesheets, if it had to.
-pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
+/// Returns what it read of the stylesheets, if it had to, and whether there are any.
+pub(super) fn check_css(doc: &Document<'_>) -> Result<(Option<CssRead>, bool), Error> {
     let (mut again, mut longest) = (0u64, 0u64);
     let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
@@ -319,7 +439,7 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<Option<CssRead>, Error> {
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
-    Ok(read)
+    Ok((read, !sheets.is_empty()))
 }
 
 /// Whether the rules of stylesheets take few enough bytes, and are read again
@@ -563,7 +683,7 @@ pub(super) fn each_element<'a>(
 }
 
 /// Whether usvg reads an element: it skips others with all they hold.
-fn is_known(node: &Node<'_, '_>) -> bool {
+pub(super) fn is_known(node: &Node<'_, '_>) -> bool {
     let tag = node.tag_name();
     matches!(tag.namespace(), None | Some(SVG_NS))
         && match tag.name().strip_prefix("fe") {
@@ -1157,4 +1277,31 @@ fn named<'a>(attribute: &'a str, rest: &'a str) -> Option<Name<'a>> {
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_namespaces_are_found_wherever_they_are() {
+        for (filler, name) in [
+            (".", "xmlns"),
+            ("x", "xmlns"),
+            ("ml", "xmlns"),
+            ("xmln", "xmlns:a"),
+            (".", "xmln"),
+            (".", "xxmlns"),
+        ] {
+            for before in 0..600 {
+                for after in [0, 1, 2, 5, 251, 252, 253, 600] {
+                    let filled = |length| filler.repeat(length)[..length].to_owned();
+                    let text = [filled(before), name.to_owned(), filled(after)].concat();
+                    let expected = text.find("xmlns");
+                    assert_eq!(look_for_namespace(&text), expected, "{text}");
+                    assert_eq!(find_namespace(&text), expected, "{text}");
+                }
+            }
+        }
+    }
 }

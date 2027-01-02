@@ -4,6 +4,7 @@
 //! Java libraries an app lists).
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env, fs,
     io::{Read as _, Write as _},
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod deflate;
 mod dev_route;
 mod libraries;
 mod library_manifest;
@@ -78,6 +80,12 @@ pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// the 64-bit and 32-bit processes of phones (`--run` adds the device's,
 /// an emulator's `x86_64`).
 pub(crate) const DEFAULT_ABIS: [&str; 2] = ["arm64-v8a", "armeabi-v7a"];
+
+/// Whether nshs (`--nshs`) runs on `abi`: it is made for 64-bit processors
+/// only. The development library of another ABI has QuickJS alone.
+pub(crate) fn has_nshs(abi: &str) -> bool {
+    abi != "armeabi-v7a"
+}
 
 /// The Android SDK.
 pub(crate) struct Sdk {
@@ -255,7 +263,11 @@ impl Sdk {
 
     /// The NDK's `ld.lld`, when an NDK is installed.
     pub(crate) fn ndk_linker(&self) -> Option<PathBuf> {
-        let name = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
+        let name = if cfg!(windows) {
+            "ld.lld.exe"
+        } else {
+            "ld.lld"
+        };
         let lld = self.ndk_toolchain().ok()?.join("bin").join(name);
         lld.is_file().then_some(lld)
     }
@@ -778,6 +790,21 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The task affinity the manifest names.
+    let mut files = Vec::new();
+    for (dir, xml) in task_affinity_resources(apk.package) {
+        let dir = work.join("res").join(dir);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_task_affinity.xml");
+        fs::write(&path, xml)?;
+        files.push(path);
+    }
+    flat.extend(compile_resources(
+        sdk,
+        &files,
+        &work.join("compiled-task-affinity"),
+    )?);
+
     // The data extraction rules the manifest names when backups are off.
     if data_extraction_rules(apk) {
         let dir = work.join("res").join("xml");
@@ -1104,6 +1131,22 @@ fn label_resources(label: &str, localized: &BTreeMap<String, String>) -> Vec<(St
         files.push((format!("values-{}", locale_qualifier(language)), file(name)));
     }
     files
+}
+
+/// The task affinity of the app's activities, by directory under `res/`:
+/// none up to Android 10, where the system opens an activity of any app in
+/// the task with its affinity. From Android 11 (API 30) an affinity is the
+/// app's own, and the activities have the default one, the package: links
+/// then open in the app's task, and so does an SDK's page that is started
+/// for a new task.
+fn task_affinity_resources(package: &str) -> [(&'static str, String); 2] {
+    [("values", ""), ("values-v30", package)].map(|(dir, affinity)| {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"nsh_task_affinity\" translatable=\"false\">{affinity}</string>\n</resources>\n"
+        );
+        (dir, xml)
+    })
 }
 
 /// The qualifier of a `values-` directory for a language as Xcode names it
@@ -1434,14 +1477,6 @@ fn manifest_xml(
         "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
-    // A link opens the running app (`onNewIntent`), not another activity in
-    // the caller's task.
-    let launch_mode =
-        if apk.schemes.is_empty() && apk.links.is_empty() && apk.share_mime_types.is_empty() {
-            ""
-        } else {
-            r#" android:launchMode="singleTask""#
-        };
     let screen_orientation = match apk.screen_orientation {
         Some(orientation) => format!(
             " android:screenOrientation=\"{}\"",
@@ -1518,6 +1553,26 @@ fn manifest_xml(
             })
             .collect()
     };
+    let filters = format!("{schemes}{links}{shares}");
+    let opened = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"
+        <!-- Takes the links, shares and files other apps open the app with,
+            in the app's task, and hands them to its parent. That one gives
+            the task its identity. -->
+        <activity android:name="com.longbridge.nsh.OpenActivity" android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="@string/nsh_task_affinity"
+            android:parentActivityName="{activity}"
+            android:relinquishTaskIdentity="true"
+            android:resumeWhilePausing="true"
+            android:theme="@android:style/Theme.NoDisplay">{filters}
+        </activity>"#,
+            activity = apk.activity
+        )
+    };
     // What `AppActivity` accepts of a share: the manifest's own list, as
     // the intent filters are not readable at run time.
     let share_meta = if apk.share_mime_types.is_empty() {
@@ -1566,14 +1621,19 @@ fn manifest_xml(
             android:authorities="{package}.files"
             android:exported="false"
             android:grantUriPermissions="true" />{updater_provider}
-        <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
+        <!-- `singleTask` would close another app's page above it, a sign-in
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
+        <activity android:name="{activity}" android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>{schemes}{links}{shares}
-        </activity>{components}
+            </intent-filter>
+        </activity>{opened}{components}
     </application>
 </manifest>
 "#,
@@ -1813,17 +1873,12 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    // Level 9 shrinks the compressed native library by about 4% over the
-    // default level 6. Decompression speed does not depend on the level.
+    // Smaller than the default level 6. Decompression speed does not depend
+    // on the level.
     let deflate = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let lib = if compressed_libraries {
-        deflate
-    } else {
-        stored
-    };
     zip.start_file(layout.dex, deflate)?;
     let mut dex = Vec::new();
     fs::File::open(apk.runtime.join("classes.dex"))
@@ -1871,6 +1926,7 @@ fn add_files(
     } else {
         apk.abis
     };
+    let mut to_deflate = Vec::new();
     for abi in abis {
         if !available.contains(abi) {
             bail!(
@@ -1878,13 +1934,24 @@ fn add_files(
                 available.join(", ")
             );
         }
-        let so = libs.join(abi).join("libnsh.so");
-        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), lib)?;
-        zip.write_all(&fs::read(&so)?)?;
+        let mut files = vec![(
+            format!("{}/{abi}/libnsh.so", layout.lib),
+            Cow::Owned(fs::read(libs.join(abi).join("libnsh.so"))?),
+        )];
         for (name, bytes) in libraries::native_for(&java.native, abi)? {
-            zip.start_file(format!("{}/{abi}/{name}", layout.lib), lib)?;
-            zip.write_all(bytes)?;
+            files.push((format!("{}/{abi}/{name}", layout.lib), Cow::Borrowed(bytes)));
         }
+        if compressed_libraries {
+            to_deflate.push(files);
+            continue;
+        }
+        for (name, bytes) in files {
+            zip.start_file(name, stored)?;
+            zip.write_all(&bytes)?;
+        }
+    }
+    for mut library in deflate::deflate_libraries(&to_deflate)? {
+        zip.raw_copy_file(library.by_index_raw(0)?)?;
     }
     for (path, bytes) in &apk.assets {
         // Bytecode and images are compressed already or small.
@@ -2179,28 +2246,38 @@ pub(crate) fn device_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>
 }
 
 /// The ABI to build an app for device `serial`, whose ABIs are `device`
-/// (preferred first): the first one NSH builds for.
-pub(crate) fn preferred_abi(serial: &str, device: &[String]) -> anyhow::Result<String> {
-    device
+/// (preferred first): the first one NSH builds for. An error for an app on
+/// nshs (`nshs`) where that ABI has no nshs: its host would run the app on
+/// QuickJS instead.
+pub(crate) fn preferred_abi(serial: &str, device: &[String], nshs: bool) -> anyhow::Result<String> {
+    let abi = device
         .iter()
         .find(|abi| ABIS.contains(&abi.as_str()))
         .cloned()
-        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))
+        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))?;
+    if nshs && !has_nshs(&abi) {
+        bail!("{serial} runs {abi}, which nshs does not support: run without --nshs");
+    }
+    Ok(abi)
 }
 
 /// The ABIs a development build for device `serial` takes
 /// ([`dev_abis_of`] its ABIs).
 pub(crate) fn dev_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>> {
-    dev_abis_of(serial, device_abis(sdk, serial).ok().as_deref())
+    dev_abis_of(
+        serial,
+        device_abis(sdk, serial).ok().as_deref(),
+        crate::nshs::packages_apps(),
+    )
 }
 
 /// The ABIs a development build for device `serial`, whose ABIs are
 /// `device`, takes: its preferred one ([`preferred_abi`]), as a debug
 /// library per ABI makes the APK too large to build. When the device's ABIs
 /// can't be read (`None`): every ABI of the runtime (empty).
-fn dev_abis_of(serial: &str, device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+fn dev_abis_of(serial: &str, device: Option<&[String]>, nshs: bool) -> anyhow::Result<Vec<String>> {
     match device {
-        Some(device) => Ok(vec![preferred_abi(serial, device)?]),
+        Some(device) => Ok(vec![preferred_abi(serial, device, nshs)?]),
         None => Ok(Vec::new()),
     }
 }
@@ -2866,7 +2943,7 @@ mod tests {
     fn an_app_is_built_for_the_devices_preferred_abi() {
         let abi = |list: &[&str]| {
             let device: Vec<String> = list.iter().map(|abi| abi.to_string()).collect();
-            super::preferred_abi("emulator-5554", &device).ok()
+            super::preferred_abi("emulator-5554", &device, false).ok()
         };
         assert_eq!(
             abi(&["arm64-v8a", "armeabi-v7a", "armeabi"]).as_deref(),
@@ -2878,6 +2955,17 @@ mod tests {
         assert_eq!(abi(&[]), None);
     }
 
+    /// An app on nshs is refused by a 32-bit device, whose host would run it
+    /// on QuickJS, and runs on every other.
+    #[test]
+    fn a_32_bit_device_runs_no_app_on_nshs() {
+        let abi = |device: &str| super::preferred_abi("emulator-5554", &[device.to_owned()], true);
+        assert_eq!(abi("arm64-v8a").unwrap(), "arm64-v8a");
+        assert_eq!(abi("x86_64").unwrap(), "x86_64");
+        let error = abi("armeabi-v7a").unwrap_err().to_string();
+        assert!(error.contains("--nshs"), "{error}");
+    }
+
     /// A development build takes the device's preferred ABI alone, every
     /// ABI of the runtime when the device's ABIs can't be read, and none
     /// for a device that runs none NSH builds for.
@@ -2886,7 +2974,7 @@ mod tests {
         let abis = |list: Option<&[&str]>| {
             let device: Option<Vec<String>> =
                 list.map(|list| list.iter().map(|abi| abi.to_string()).collect());
-            super::dev_abis_of("emulator-5554", device.as_deref()).ok()
+            super::dev_abis_of("emulator-5554", device.as_deref(), false).ok()
         };
         assert_eq!(
             abis(Some(&["x86_64", "arm64-v8a"])),
@@ -3285,9 +3373,9 @@ mod tests {
             assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
-        // The running app gets the share (`onNewIntent`), and `AppActivity`
-        // checks it against the same list.
-        assert!(manifest.contains(r#"android:launchMode="singleTask""#));
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 3);
+        assert_eq!(filters_of(&manifest, "AppActivity"), 1);
+        // `AppActivity` checks what it is handed against the same list.
         assert!(manifest.contains(
             r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
@@ -3308,7 +3396,7 @@ mod tests {
             assert!(!filters.contains("action.VIEW"), "{none}");
             assert_eq!(none.matches("action.VIEW").count(), 1, "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
-            assert!(!none.contains("singleTask"), "{none}");
+            assert!(!none.contains("OpenActivity"), "{none}");
         }
     }
 
@@ -3399,11 +3487,57 @@ mod tests {
         // Every path of the other.
         assert!(filters[1].contains(r#"<data android:host="*.shop.example" />"#));
         assert!(!filters[1].contains("android:path"), "{}", filters[1]);
-        // A link opens the running app, as a scheme's does.
-        assert!(manifest.contains(r#"android:launchMode="singleTask""#));
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 2);
         let none = manifest_of(&apk(false, false));
         assert!(!none.contains("autoVerify"), "{none}");
-        assert!(!none.contains("singleTask"), "{none}");
+        assert!(!none.contains("OpenActivity"), "{none}");
+    }
+
+    /// The activity `name` of `manifest`.
+    fn activity_of<'a>(manifest: &'a str, name: &str) -> &'a str {
+        let name = format!(r#"<activity android:name="com.longbridge.nsh.{name}""#);
+        let activity = manifest.split(&name).nth(1).expect(manifest);
+        activity.split("</activity>").next().unwrap()
+    }
+
+    fn filters_of(manifest: &str, name: &str) -> usize {
+        activity_of(manifest, name)
+            .matches("</intent-filter>")
+            .count()
+    }
+
+    /// With the launch mode `singleTask` the system closes another app's
+    /// page above the app's activity when the user comes back by the icon.
+    /// An activity that only hands links and shares on has it (`AppTask` in
+    /// Java).
+    #[test]
+    fn links_and_shares_come_to_an_activity_of_their_own() {
+        let schemes = ["demo".to_owned()];
+        let manifest = manifest_of(&super::Apk {
+            schemes: &schemes,
+            ..apk(false, false)
+        });
+        assert_eq!(filters_of(&manifest, "AppActivity"), 1);
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 1);
+        for (name, mode) in [("AppActivity", "singleTop"), ("OpenActivity", "singleTask")] {
+            let mode = format!(r#"android:launchMode="{mode}""#);
+            assert!(activity_of(&manifest, name).contains(&mode), "{manifest}");
+            let affinity = r#"android:taskAffinity="@string/nsh_task_affinity""#;
+            assert!(
+                activity_of(&manifest, name).contains(affinity),
+                "{manifest}"
+            );
+        }
+        // None up to Android 10, the package from Android 11.
+        let [(all, none), (from_11, package)] = super::task_affinity_resources("com.example.app");
+        assert_eq!((all, from_11), ("values", "values-v30"));
+        assert!(none.contains("></string>"), "{none}");
+        assert!(package.contains(">com.example.app</string>"), "{package}");
+        let parent = r#"android:parentActivityName="com.longbridge.nsh.AppActivity""#;
+        assert!(
+            activity_of(&manifest, "OpenActivity").contains(parent),
+            "{manifest}"
+        );
     }
 
     /// A runtime of one dex and one ABI and what `aapt2 link` writes, in a
@@ -3901,7 +4035,12 @@ mod tests {
             android:authorities="com.example.app.files"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- `singleTask` would close another app's page above it, a sign-in
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>
@@ -4176,19 +4315,6 @@ mod tests {
             let at = manifest.find(&attribute).expect(&manifest);
             assert!(activity < at && at < intent_filter, "{manifest}");
         }
-        // Combines cleanly with `android:launchMode` when schemes are also set.
-        let schemes = ["demo".to_owned()];
-        let manifest = manifest_of(&super::Apk {
-            schemes: &schemes,
-            screen_orientation: Some("sensorLandscape"),
-            ..apk(false, false)
-        });
-        assert!(
-            manifest.contains(
-                r#"android:launchMode="singleTask" android:screenOrientation="sensorLandscape""#
-            ),
-            "{manifest}"
-        );
     }
 
     #[test]

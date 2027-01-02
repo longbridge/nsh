@@ -9,7 +9,7 @@
 //! the task reads as its `HTTPBodyStream` (sent chunked).
 
 use std::{
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -18,17 +18,18 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::image::loader::Transport;
+use nsh_core::{image::loader::Transport, pieces::Pieces};
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
+    body_stream::body_stream,
     head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
 };
 use objc2::{
-    AnyThread, DefinedClass, define_class, msg_send,
+    AnyThread, DefinedClass, Message, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{NSObject, ProtocolObject},
 };
@@ -79,6 +80,8 @@ struct Reporting {
     events: FetchEvents,
     keep: Keep,
     head: Option<HeadDeadline>,
+    /// The body when it is still in a file: a task may ask for it again.
+    pieces: Option<Pieces>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -104,7 +107,10 @@ fn cache_policy(cache: HttpCache) -> NSURLRequestCachePolicy {
 /// Reports `event` for the task (dropped when the task is not known: it
 /// was cancelled or already completed).
 fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
-    let key = (session, task.taskIdentifier());
+    report_of((session, task.taskIdentifier()), event);
+}
+
+fn report_of(key: TaskKey, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
@@ -319,11 +325,19 @@ impl UrlSessionNetwork {
         for (name, value) in &request.headers {
             ns.addValue_forHTTPHeaderField(&NSString::from_str(value), &NSString::from_str(name));
         }
-        let mut writer = None;
+        let (mut writer, mut pieces) = (None, None);
         match &request.body {
             HttpBody::Empty => {}
             HttpBody::Bytes(bytes) => ns.setHTTPBody(Some(&NSData::with_bytes(bytes))),
             HttpBody::Shared(bytes) => ns.setHTTPBody(Some(&shared_data(bytes.clone()))),
+            // The delegate gives the stream they are sent from.
+            HttpBody::Pieces(parts) => {
+                ns.setValue_forHTTPHeaderField(
+                    Some(&NSString::from_str(&parts.len().to_string())),
+                    &NSString::from_str("Content-Length"),
+                );
+                pieces = Some(parts.clone());
+            }
             HttpBody::Stream => {
                 let (mut input, mut output) = (None, None);
                 NSStream::getBoundStreamsWithBufferSize_inputStream_outputStream(
@@ -344,7 +358,10 @@ impl UrlSessionNetwork {
             true => &sessions.follow,
             false => &sessions.manual,
         };
-        let task = session.session.dataTaskWithRequest(&ns);
+        let task = match &pieces {
+            Some(_) => Retained::into_super(session.session.uploadTaskWithStreamedRequest(&ns)),
+            None => session.session.dataTaskWithRequest(&ns),
+        };
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
@@ -360,7 +377,15 @@ impl UrlSessionNetwork {
             HEAD_LIMIT,
         ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep, head });
+        (tasks().lock().expect("tasks")).insert(
+            key,
+            Reporting {
+                events,
+                keep,
+                head,
+                pieces,
+            },
+        );
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -516,12 +541,20 @@ define_class!(
         fn need_new_body_stream(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             completion: &block2::DynBlock<dyn Fn(*mut NSInputStream)>,
         ) {
-            // A streamed body cannot be sent again (after an authentication
-            // challenge or a 307 / 308): the task fails.
-            completion.call((std::ptr::null_mut(),));
+            let key = (self.ivars().session, task.taskIdentifier());
+            let pieces = (tasks().lock().expect("tasks").get(&key)).and_then(|t| t.pieces.clone());
+            let stream = pieces.and_then(|pieces| {
+                let failed = move |why| report_of(key, FetchEvent::Failed(why));
+                body_stream(task.retain(), pieces, failed)
+            });
+            // Another streamed body cannot be sent again (after an
+            // authentication challenge or a 307 / 308): the task fails.
+            completion.call((stream
+                .as_deref()
+                .map_or(std::ptr::null_mut(), |s| ptr::from_ref(s).cast_mut()),));
         }
 
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
@@ -847,7 +880,10 @@ mod tests {
         assert_eq!(stores.settle(signed_in, &response, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Nothing, &response, signs_in), Keep::Nothing);
+        assert_eq!(
+            stores.settle(Keep::Nothing, &response, signs_in),
+            Keep::Nothing
+        );
         assert_eq!(stores.settle(Keep::Allowed, &response, signs_in), once);
         // Another response signed the user in or out while it was under way.
         assert_eq!(stores.settle(keep, &response, plain), once);
@@ -1256,5 +1292,100 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// Bytes in a file go out with their length, not chunked, one
+    /// request after the other; a file that changed fails the request.
+    #[test]
+    fn pieces_are_sent_at_their_length() {
+        use std::io::Read;
+
+        use nsh_core::pieces::SourceFile;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, received) = channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let (mut socket, tx) = (socket.unwrap(), tx.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    loop {
+                        let (mut length, mut chunked) = (0, false);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if let Some(n) = line.strip_prefix("content-length: ") {
+                                length = n.parse().unwrap();
+                            }
+                            chunked |= line.starts_with("transfer-encoding");
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
+                        let mut body = Vec::new();
+                        let _ = reader.by_ref().take(length).read_to_end(&mut body);
+                        let _ = tx.send((length, body, chunked));
+                        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        if socket.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let path = std::env::temp_dir().join(format!("nsh-mac-pieces-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n / 3) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let file = SourceFile::new(file, "big".into(), Default::default()).unwrap();
+        let whole = Pieces::file(file.into(), 0..3_000_000);
+        let send = |pieces: Pieces| {
+            let mut request = HttpRequest::new("PUT", url.as_str());
+            request.body = HttpBody::Pieces(pieces);
+            let (tx, rx) = channel();
+            let task = network().fetch(request, Box::new(move |event| drop(tx.send(event))));
+            (task, rx)
+        };
+        for _ in 0..3 {
+            let (_task, rx) = send(whole.slice(1..2_900_000));
+            let (length, body, chunked) = received.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!((length, chunked), (2_899_999, false));
+            assert!(body == bytes[1..2_900_000]);
+            let head = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(head, FetchEvent::Head(head) if head.status == 200));
+        }
+        // A canceled one lets go of the file, whether it had begun or not.
+        let file = SourceFile::new(
+            std::fs::File::open(&path).unwrap(),
+            "gone".into(),
+            Default::default(),
+        );
+        let file = Arc::new(file.unwrap());
+        let quiet = TcpListener::bind("127.0.0.1:0").unwrap();
+        for wait in [0, 0, 1, 20, 200] {
+            let mut request =
+                HttpRequest::new("PUT", format!("http://{}/", quiet.local_addr().unwrap()));
+            request.body = HttpBody::Pieces(Pieces::file(file.clone(), 0..3_000_000));
+            let task = network().fetch(request, Box::new(|_| {}));
+            std::thread::sleep(Duration::from_millis(wait));
+            task.cancel();
+        }
+        let start = Instant::now();
+        while Arc::strong_count(&file) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(20), "still in use");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(&path, b"short").unwrap();
+        let (_task, rx) = send(whole);
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            FetchEvent::Failed(why) => {
+                assert!(why.contains("`big` changed after it was read"), "{why}");
+            }
+            _ => panic!("a changed file was sent"),
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

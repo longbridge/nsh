@@ -169,14 +169,22 @@ impl<M: TextEngine> Core<M> {
             }
             return;
         }
-        let node = &self.nodes[key as usize];
+        let mut node = &self.nodes[key as usize];
         let unrounded = *self.layout.unrounded_layout(layout);
         let ratio = self.frame_ratio();
         // A scroll that moves a table's rows walks the rows' origin, not
         // each cell.
-        if self.frames_stand(key, layout, origin, ratio) {
-            self.nodes[key as usize].emitted = Some((origin, ratio));
+        if self.frames_stand(key, layout, &origin, ratio) {
+            let node = &mut self.nodes[key as usize];
+            node.emitted = Some((origin, ratio));
+            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 && node.kind == Kind::Text {
+                self.queue_if_wider(key, layout);
+            }
             return;
+        }
+        if node.scroll.is_some() && !self.resized_roots.is_empty() {
+            self.anchor_before_frames(key);
+            node = &self.nodes[key as usize];
         }
         self.layout.emitted(layout);
         // A scroll view's bar is not mirrored: it sits over the viewport,
@@ -262,11 +270,16 @@ impl<M: TextEngine> Core<M> {
             // that stays (a box of a fixed width), which `set_frame` leaves,
             // and a box that rounds to the same frame can have room for all
             // of it now.
-            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && (cx.content_box != content_box(&l)
-                    || cx.whole_again(|| content_box(&unrounded).size.width.0))
-            {
-                self.queue_text(key);
+            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
+                let cut = cx.cut != Cut::Around;
+                if cx.content_box != content_box(&l)
+                    || cx.whole_again(|| content_box(&unrounded).size.width.0)
+                {
+                    self.queue_text(key);
+                }
+                if cut {
+                    self.queue_widened(key, layout);
+                }
             }
             let rare = self.nodes[key as usize].rare();
             let attached = !rare.attached.is_empty();
@@ -367,7 +380,7 @@ impl<M: TextEngine> Core<M> {
         }
         let unrounded = *self.layout.unrounded_layout(layout);
         let ratio = self.frame_ratio();
-        if self.frames_stand(key, layout, Origin::default(), ratio) {
+        if self.frames_stand(key, layout, &Origin::default(), ratio) {
             self.nodes[key as usize].emitted = Some((Origin::default(), ratio));
             return;
         }
@@ -418,7 +431,7 @@ impl<M: TextEngine> Core<M> {
         &self,
         key: Key,
         layout: LayoutId,
-        origin: Origin,
+        origin: &Origin,
         ratio: taffy::Size<f32>,
     ) -> bool {
         let node = &self.nodes[key as usize];

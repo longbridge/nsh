@@ -112,11 +112,85 @@ videos and sounds show ([sandbox](../docs/sandbox-and-capabilities.md#network)).
 
 A file the user pastes into an input or drops on a view is readable at its exact path for the rest of the app's run, whatever the `read` roots say: once the `onPaste` or `onFileDrop` handler gets its `file:` URL in `uris`, `readFile`, `stat`, `exists` and the other `read` operations accept that path (as the URL names it, or resolved), as a file chosen in a picker would be. Only that path: a dropped folder lists its own entries but nothing in it is granted, nothing beside a file is, a drag that only entered (`onFileDragEnter`) grants nothing, and no `write` operation is granted. An embedding host that narrows `fs.read` narrows these too. The file is opened without listing its folder, so it reads even where the app may not list that folder, as with a screenshot's floating thumbnail dragged in on macOS.
 
-Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the host), `${pluginDir}` (the app's directory), `${homeDir}`, `${cacheDir}` (this app's cache directory, as `cache_dir()` reports it; nothing is granted where the app has none, such as the web or with disk caching off), or paths relative to the app's directory. `"/"` is the whole file system: every local drive on Windows (not network shares). An absolute path only one platform has (`C:/` on Windows, `/Users` on macOS) grants nothing on the others, and `nsh check` warns about it. A relative path in a call is resolved in each granted root in turn. An embedding host may narrow the grants further. Every operation stays inside its granted root, symlinks included; an absolute path is checked as written, so a root is reached by its own path (or its resolved one), not through a link outside it. `lstat`, `readlink`, `exists`, `unlink`, `rename` and `rmdir` act on a symlink itself: `exists` is `true` for a symlink whose target is missing, and `unlink` removes the link and keeps its target.
+Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the host), `${pluginDir}` (the app's directory), `${homeDir}`, `${cacheDir}` (this app's cache directory, as `cache_dir()` reports it; nothing is granted where the app has none, such as the web or with disk caching off), or paths relative to the app's directory. `"/"` is the whole file system: on Windows, every local drive and the installed WSL distributions (`\\wsl.localhost\Ubuntu\…` or `\\wsl$\Ubuntu\…`), not network shares. An absolute path only one platform has (`C:/` on Windows, `/Users` on macOS) grants nothing on the others, and `nsh check` warns about it. A relative path in a call is resolved in each granted root in turn. `updates` in the app's data directory, where NSH keeps installed updates, can be read but never written, moved or deleted, whatever is granted (`ERR_ACCESS_DENIED`). An embedding host may narrow the grants further. Every operation stays inside its granted root, symlinks included; an absolute path is checked as written, so a root is reached by its own path (or its resolved one), not through a link outside it. `lstat`, `readlink`, `exists`, `unlink`, `rename` and `rmdir` act on a symlink itself: `exists` is `true` for a symlink whose target is missing, and `unlink` removes the link and keeps its target.
 
 Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `ELOOP`, `EACCES`, `EPERM`, ...; `EILSEQ` for text that is not UTF-8, `ERR_FS_FILE_TOO_LARGE` past the read limit), `syscall` and `path`, so `error.code === "ENOENT"` tells a missing file apart. A path outside the grants rejects with `ERR_ACCESS_DENIED`, a call in a browser without OPFS with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and a wrong argument (an unknown encoding or option) with a `TypeError`.
 
-`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB. `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes.
+`readFile` returns a `Uint8Array`, or a string with `"utf8"`, and reads files up to 64 MiB as text and up to 2 GiB as bytes (2 GiB less one byte, [large files](#large-files)). `writeFile` writes a string or `Uint8Array` of up to 64 MiB (text counts in UTF-8 bytes), creating or replacing a regular file. Like Node's, it also takes an async iterable of them, such as a `fetch` response's `body`, and writes each chunk as it comes, so a download of any size goes to disk without being held in memory ([below](#large-downloads)). `readdir` lists up to 10 000 names (1 MiB of them; a larger directory rejects with a `RangeError`, `code` `ERR_OUT_OF_RANGE`), sorted, or `Dirent`s (`name`, `isDirectory()`) with `{ withFileTypes: true }`. `stat` and `lstat` resolve a `Stats` with `size`, `mode`, `mtimeMs` / `atimeMs` / `birthtimeMs`, `mtime` / `atime` / `birthtime` as `Date`s, and `isFile()`, `isDirectory()` and `isSymbolicLink()`. `rmdir` removes one empty directory. One VM runs up to 1024 operations at a time and holds up to 64 MiB of file data in flight (data handed to `writeFile` until it is written, data read until its promise settles); a call past these limits rejects with `ERR_NSH_QUOTA_EXCEEDED`, and a `writeFile` past 64 MiB with a `RangeError` (`code` `ERR_OUT_OF_RANGE`). Reads and writes share the 64 MiB, so await a large `writeFile` before starting other reads or writes. The chunks of an iterable are counted apart, up to another 64 MiB.
+
+### Large downloads
+
+```tsx
+import { rename, writeFile } from "fs/promises";
+
+async function download(url: string, path: string) {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  await writeFile(`${path}.part`, response.body);
+  await rename(`${path}.part`, path);
+}
+```
+
+The next chunk is read once the one before is written. Any async iterable works, so an `async function*` can report progress, or go on with a `Range` request when the connection drops. This one is for a file the server sends as it is, without a `Content-Encoding`; `If-Range` makes it fail, not mix two versions, when the file changed meanwhile:
+
+```tsx
+async function* resumable(url: string, onProgress: (bytes: number) => void) {
+  let at = 0;
+  let etag = "";
+  for (let tries = 0; ; tries++) {
+    try {
+      const response = await fetch(url, { headers: at > 0 ? { Range: `bytes=${at}-`, "If-Range": etag } : {} });
+      if (response.status !== (at > 0 ? 206 : 200) || !response.body) {
+        await response.body?.cancel();
+        tries = 5; // The server answered: asking again does not help.
+        throw new Error(`HTTP ${response.status}`);
+      }
+      etag = response.headers.get("etag") ?? "";
+      for await (const chunk of response.body) {
+        yield chunk;
+        onProgress((at += chunk.length));
+      }
+      return;
+    } catch (error) {
+      if (tries === 5 || (at > 0 && !etag)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** tries));
+    }
+  }
+}
+
+await writeFile(path, resumable(url, setProgress));
+```
+
+When the iterable fails, `writeFile` rejects with its error (the message, `name` and `code`) and the file keeps the chunks written so far. When a write fails, the iterable is ended, which stops a download. When the file does not open, the iterable is not used: give it to another call, or `cancel()` a response's body. Each chunk is at most 64 MiB, except a part of a [large file](#large-files), which has no limit. The file is emptied before the first chunk is asked for, so to rewrite a file from its own bytes, write another one and `rename` it. In a browser the chunks are gathered and stored at the end, at most 64 MiB for all such writes together, so a failed one leaves the file empty.
+
+### Large files
+
+A file past 64 MiB is not read into memory. `readFile` keeps it open, and its bytes are read as they are used, so an upload can cut its parts with `subarray`:
+
+```tsx
+import { readFile } from "fs/promises";
+
+const PART = 64 * 1024 * 1024;
+
+async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
+  const bytes = await readFile(path);
+  for (let at = 0; at < bytes.length; at += PART) await put(bytes.subarray(at, at + PART), at / PART);
+}
+```
+
+Given to `fetch`, `Request`, `Response`, `Blob`, `FormData` or `writeFile`, a part goes from the file to where it is needed a little at a time, whatever its length: not on the app's thread, and with a `Content-Length` in a request. `writeFile` has no limit for one. As a chunk of your own `ReadableStream` that is a body, a part is read whole and on the app's thread (and not taken by a `type: "bytes"` stream), so give it to `fetch` itself.
+
+The bytes are used like those of any `Uint8Array`, with these differences:
+
+- `bytes[i]`, a loop, `indexOf`, `TextDecoder` and `slice` read the file on the app's thread, 256 KiB at a time. Use them for a header or an index, not for the whole file.
+- **Copy a part with `slice()`, not with `new Uint8Array(part)`**, which goes over the bytes one by one. `for of`, `[...part]`, `Uint8Array.from(part)` and `new Uint8Array(part)` take parts of up to 4 MiB and throw a `TypeError` for a longer one; a loop over indices has no limit.
+- `Buffer`, `crypto` and `zlib` take a `slice()` only: `createHash("sha256").update(part.slice())`.
+- `slice(start, end)` gives a `Uint8Array` in memory. Only that has a `buffer`, is an `ArrayBuffer.isView`, and has the methods that need all bytes at once (`sort`, `reverse`, `map`, `filter`, ...); on the file's bytes these throw a `TypeError`. For a `DataView`: `new DataView(bytes.slice(0, 64).buffer)`.
+- Writing to the bytes does not change the file. What you write is kept in memory, up to 64 MiB for all files of a VM.
+- **The file must not change while its bytes are in use.** After that, reading them throws and a request, a `Blob` or a `writeFile` of a part fails, with `code` `ERR_NSH_FILE_CHANGED` (a `fetch` with a `TypeError`, as for any failed request). Read the file again. Renaming or deleting it does no harm.
+- **On Windows, a file on any drive but a local NTFS one** (FAT32, exFAT, ReFS, a network drive) cannot be opened for writing while its bytes are in use, by another program or by the app itself: it fails with a sharing violation, a `writeFile` with `code` `EBUSY`. The file is let go once the bytes and all parts of them are collected as garbage. If someone has it open for writing already, `readFile` rejects with `EBUSY`.
+
+A VM can use 64 such files at once; a read past that rejects with `ERR_NSH_QUOTA_EXCEEDED`. A larger file, and one past 64 MiB read as text, in a browser or in an app run with [`--nshs`](../docs/nshs.md), rejects with `ERR_FS_FILE_TOO_LARGE`. On a drive that keeps file times in whole seconds (FAT32, HFS+), reading a file that was written just now takes up to 2 seconds longer, so that a later change is noticed.
 
 Browser storage is scoped to the page's origin and the app's own namespace, with the same file grants and size limits checked in Rust. OPFS requires a secure context, such as HTTPS or localhost. File modification times come from browser metadata; unknown access/birth times and modes are zero. `rename` uses an atomic browser handle move and reports `ENOTSUP` when the browser does not provide it. Browser entries are regular files or directories, and `readlink` reports `EINVAL`.
 
@@ -135,7 +209,7 @@ Browser storage is scoped to the page's origin and the app's own namespace, with
 
 An app runs the programs it ships ([Programs and other files](../docs/packaging.md#programs-and-other-files)) without a grant: `process.run("asset:/worker/worker")`. Any other command matches `process.execute` exactly: `git` and `/usr/bin/git` are separate grants. Bare commands resolve through the absolute directories of the host's `PATH`; on Windows a bare command also finds `<name>.com` and `<name>.exe` there. A batch file (`.cmd`, `.bat`) runs through `cmd.exe`: grant its absolute path (`C:\Windows\System32\cmd.exe`) and pass `/d`, `/c` and the script as arguments. A child's environment is `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec` and `ProgramFiles` from the host (the Windows names are set only there), plus the names `process.env` grants (matched exactly, ignoring case only on Windows, whose environment does). A child runs in the app's data directory (created when missing), or in `cwd`, an existing directory within an `fs.write` root, since the child may write where it runs. An embedding host can narrow the grants.
 
-A command or an argument written as `asset:/<path>` is a file the app ships, whose path the program gets: `process.run("node", ["asset:/daemon/main.mjs"])` runs a script of the app's. A program that came with an [OTA update](../docs/ota-updates.md) or an extension, or one an embedded app runs, needs a grant of that URL. One the app does not ship fails with `ENOENT`, as does any under `nsh run`, which serves the app's files over HTTP: run the packaged app.
+A command or an argument written as `asset:/<path>` is a file the app ships, whose path the program gets: `process.run("node", ["asset:/daemon/main.mjs"])` runs a script of the app's. A program that came with an [OTA update](../docs/ota-updates.md) or an extension, or one an embedded app runs, needs a grant of that URL. If a file of the update or the extension was changed on disk, none of its files run: they fail with `EACCES`, and the app's next start restores them. One the app does not ship fails with `ENOENT`, as does any under `nsh run`, which serves the app's files over HTTP: run the packaged app.
 
 ```tsx tabs
 import process from "process";
@@ -183,6 +257,31 @@ spawn(async move {
 | Output in flight per VM | 8 MiB; readers wait for JS to take it |
 | Pending stdin per child | 1 MiB; `write` throws `ERR_NSH_QUOTA_EXCEEDED` past it |
 | Listeners | 64 per event per child |
+
+To send a child more than 1 MiB, write it in pieces and retry a piece that does not fit. A `write` that throws `ERR_NSH_QUOTA_EXCEEDED` has queued nothing, so writing the same piece again loses and repeats no data:
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+Keep each piece under 1 MiB of UTF-8, since a larger one never fits. Any other error means the child no longer takes input, for example because it has exited. Pass it on, as the example does.
 
 `process.exit(code?)` requests that the host close this app surface. Grant it with `"exit": true` in `capabilities.process`; the engine forwards the request through the platform's app-exit command. A call the grant does not cover throws `ERR_ACCESS_DENIED` (`permission` `"process"`, `resource` `"exit"`). Hosts take exit requests through an exit handler they install; elsewhere the call throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. On macOS, this closes the surface window. In a browser, it stops the app and clears its surface while keeping the host page open. An embedding host controls how its surface handles the request. Gallery denies this capability so its **Request host exit** action demonstrates permission handling and keeps the demo open.
 

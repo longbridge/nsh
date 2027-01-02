@@ -120,6 +120,20 @@ pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Op
     Some((composing?, text.unwrap_or(""), start))
 }
 
+/// Where a composition that starts puts its text in the text the input
+/// holds without it (UTF-16), from a platform that reports the two apart
+/// (GTK, RichEdit, GPUI).
+#[cfg(feature = "rich-editor")]
+pub(crate) fn composed_at(payload: &EventPayload) -> Option<usize> {
+    let EventPayload::Map(fields) = payload else {
+        return None;
+    };
+    fields.iter().find_map(|(key, value)| match (*key, value) {
+        ("at", PayloadValue::Number(n)) if *n >= 0.0 => Some(*n as usize),
+        _ => None,
+    })
+}
+
 /// What a change of the sink's text does at the editor's caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkEdit {
@@ -355,33 +369,9 @@ pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
         .unwrap_or_else(|| a.len().min(b.len()))
 }
 
-/// What of an input method's composition `composed` the editor draws at
-/// its caret: the part the document does not hold yet. The sink holds
-/// `held`, the composition at its end, over `set`, the text before the
-/// caret the editor set it to (Android, iOS): a keyboard that composes
-/// the word before the caret again (FlorisBoard's `setComposingRegion`
-/// over "notes" in "Release notes") marks text the document already
-/// shows, which drawn whole after the caret reads twice ("notesnotes").
-/// The document takes the composition's change when it ends, from `held`.
-#[cfg(any(feature = "rich-editor", test))]
-pub(crate) fn composed_beyond<'a>(set: &str, held: &str, composed: &'a str) -> &'a str {
-    let Some(start) = held.len().checked_sub(composed.len()) else {
-        return composed;
-    };
-    if !held.ends_with(composed) {
-        return composed;
-    }
-    let kept = common_prefix(set, held);
-    // `kept` stands on a character boundary of `held`, past `start`, which
-    // is one too: so the cut is one of `composed`.
-    composed
-        .get(kept.saturating_sub(start)..)
-        .unwrap_or(composed)
-}
-
 /// The length in bytes of the common end of `a` and `b`, on a character
 /// boundary.
-fn common_suffix(a: &str, b: &str) -> usize {
+pub(crate) fn common_suffix(a: &str, b: &str) -> usize {
     a.chars()
         .rev()
         .zip(b.chars().rev())
@@ -634,34 +624,6 @@ mod tests {
         assert_eq!(utf16_to_byte("a😀b", 2), None);
         assert_eq!(utf16_to_byte("a😀b", 3), Some(5));
         assert_eq!(utf16_to_byte("", 0), Some(0));
-    }
-
-    #[test]
-    fn a_composition_over_held_text_draws_only_what_is_new() {
-        // FlorisBoard composes the word before the caret again.
-        assert_eq!(
-            composed_beyond("Release notes", "Release notes", "notes"),
-            ""
-        );
-        // Then types on it.
-        assert_eq!(
-            composed_beyond("Release notes", "Release notesx", "notesx"),
-            "x"
-        );
-        // Or deletes in it: what it deleted shows until the commit.
-        assert_eq!(composed_beyond("Release notes", "Release note", "note"), "");
-        // A composition typed after the text the sink was set to is drawn whole.
-        assert_eq!(composed_beyond("Release ", "Release no", "no"), "no");
-        assert_eq!(composed_beyond("aa", "aaa", "a"), "a");
-        assert_eq!(composed_beyond("", "にほ", "にほ"), "にほ");
-        assert_eq!(composed_beyond("中文", "中文字", "文字"), "字");
-        // A composition the sink does not hold at its end (reported before
-        // its text) is drawn whole.
-        assert_eq!(
-            composed_beyond("Release notes", "Release notes", "notesx"),
-            "notesx"
-        );
-        assert_eq!(composed_beyond("ab", "ab", "abc"), "abc");
     }
 
     #[test]

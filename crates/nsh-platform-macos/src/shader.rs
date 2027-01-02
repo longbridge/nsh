@@ -901,6 +901,35 @@ fn display_tree(layer: &CALayer) {
     }
 }
 
+/// Has `layer`'s tree draw y down, as its views do, until it drops. AppKit
+/// flips a window's layers only as it first shows them: in a picture taken
+/// before (a popover's, as it opens), images would be upside down, and stay
+/// so until something else in it changed.
+struct Upright<'a>(Option<&'a CALayer>);
+
+impl<'a> Upright<'a> {
+    fn new(layer: &'a CALayer) -> Self {
+        let upright = layer.contentsAreFlipped();
+        let turned = (!upright).then_some(layer);
+        if let Some(layer) = turned {
+            Self::turn(layer);
+        }
+        Self(turned)
+    }
+
+    fn turn(layer: &CALayer) {
+        crate::surface::quiet(|| layer.setGeometryFlipped(!layer.isGeometryFlipped()));
+    }
+}
+
+impl Drop for Upright<'_> {
+    fn drop(&mut self) {
+        if let Some(layer) = self.0 {
+            Self::turn(layer);
+        }
+    }
+}
+
 /// A picture's pixels: premultiplied RGBA, its width, height and stride.
 type Pixels<'a> = (&'a [u8], u32, u32, u32);
 
@@ -926,6 +955,7 @@ fn backdrop_picture<'a>(
         over.clear();
         return None;
     }
+    let _upright = Upright::new(root);
     let at = reader.convertRect_toLayer(reader.bounds(), Some(root));
     let area = grow(at, overflow as CGFloat);
     // The layers it lists are left out anyway; [`cull`] adds after them.
@@ -1295,6 +1325,7 @@ impl Canvas {
         origin: (f64, f64),
         draw: impl FnOnce(&objc2_core_graphics::CGContext),
     ) -> Pixels<'_> {
+        let _upright = Upright::new(layer);
         display_tree(layer);
         self.draw(origin, draw)
     }
@@ -1508,10 +1539,8 @@ fn share_backdrops(
         if s != scale {
             continue;
         }
-        let area = grow(
-            layer.convertRect_toLayer(layer.bounds(), Some(&root)),
-            overflow as CGFloat,
-        );
+        let at = layer.convertRect_toLayer(layer.bounds(), Some(&root));
+        let area = grow(at, overflow as CGFloat);
         if !finite(area) {
             continue;
         }
@@ -1587,6 +1616,7 @@ fn shared_picture<'a>(
     union: CGRect,
     hide: &mut Layers,
 ) -> Pixels<'a> {
+    let _upright = Upright::new(root);
     let listed = hide.len();
     cull(root, union, hide, listed);
     let pixels = canvas.draw((union.origin.x, union.origin.y), |context| {
@@ -2007,9 +2037,20 @@ fn drive_on_link(surface: &Rc<Surface>) {
     });
 }
 
+/// The GPU device opened (`device`; else there is none), for unit tests
+/// that run no main queue; whether there is one.
+#[cfg(test)]
+pub(crate) fn open_for_tests(surface: &Rc<Surface>, device: bool) -> bool {
+    opened(
+        surface,
+        device.then(|| Renderer::new(PixelFormat::Rgba)).flatten(),
+    );
+    surface.shaders.renderer().is_some()
+}
+
 /// One pass over the views off the display link, then what renders them
 /// next.
-fn pass(surface: &Rc<Surface>) {
+pub(crate) fn pass(surface: &Rc<Surface>) {
     frame(surface);
     match next_drive(surface) {
         Drive::Link => drive_on_link(surface),
@@ -2070,6 +2111,44 @@ fn needs(surface: &Surface) -> Need {
         .map(need)
         .max()
         .unwrap_or(Need::None)
+}
+
+/// Whether a shader in sight waits for a picture while nothing on the
+/// display link says so: its device opens, its pipeline compiles, or its
+/// frame is queued or with the GPU ([`Drive`]). Each of those ends by
+/// itself. On the link the views are one of its frame callbacks, which
+/// [`Surface::animating`] counts already.
+///
+/// A window that is covered still counts: a test pictures it all the same,
+/// and these frames need no display link, which stops for it.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn picture_due(surface: &Surface) -> bool {
+    let shaders = &surface.shaders;
+    if shaders.drive.get() == Drive::Link || shaders.missing() {
+        return false;
+    }
+    // Only views with something left are in the list: none, without
+    // shaders or once they rest.
+    shaders
+        .views
+        .borrow()
+        .iter()
+        .any(|view| need(view) != Need::None && in_sight(surface, view))
+}
+
+/// Whether `view`'s shader may show: it is in sight (a screen's draws over
+/// its window's root, wherever it is itself), in a window that is neither
+/// ordered out nor in the Dock.
+#[cfg(any(feature = "dev", test))]
+fn in_sight(surface: &Surface, view: &NshView) -> bool {
+    let Some(role) = view.state().shader.as_ref().map(|s| s.role) else {
+        return false;
+    };
+    (is_screen(role) || view.shown())
+        && host(surface, view, role)
+            .ns()
+            .window()
+            .is_none_or(|w| w.isVisible() && !w.isMiniaturized())
 }
 
 /// What `view` has left ([`ShaderState::need`]).
@@ -3483,6 +3562,51 @@ mod tests {
             .0
             .to_vec();
         assert_eq!(pixels[..4], [255, 0, 0, 255], "the frame is in the picture");
+    }
+
+    /// AppKit flips the tree of a window's layers as it first shows it, and
+    /// a picture may be taken before (a popover's, as it opens).
+    #[test]
+    fn a_picture_draws_an_image_upright_before_appkit_flips_the_tree() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let (red, blue) = (RED.repeat(10), BLUE.repeat(10));
+        let rows = (0..10).map(|y| if y < 5 { &red[..] } else { &blue[..] });
+        let image = rgba_image(10, 10, rows).unwrap();
+        let size = nsh_core::Size::new(nsh_core::Points(10.0), nsh_core::Points(10.0));
+        for flipped in [false, true] {
+            let window = sublayer(None, (0.0, 0.0, 10.0, 10.0));
+            window.setGeometryFlipped(flipped);
+            let root = sublayer(Some(&window), (0.0, 0.0, 10.0, 10.0));
+            let shown = sublayer(Some(&root), (0.0, 0.0, 10.0, 10.0));
+            // SAFETY: a CGImage is a valid `contents` object.
+            unsafe { shown.setContents(Some(&crate::decor::image_object(&image))) };
+            let reader = sublayer(Some(&root), (0.0, 5.0, 10.0, 5.0));
+            let ends = |(pixels, ..): Pixels| -> [[u8; 4]; 2] {
+                [
+                    pixels[..4].try_into().unwrap(),
+                    pixels[pixels.len() - 4..].try_into().unwrap(),
+                ]
+            };
+            let picture = picture_size(size, 0.0, 1.0).unwrap();
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture).unwrap();
+            let content = canvas.render(&root, (0.0, 0.0), |context| root.renderInContext(context));
+            assert_eq!(ends(content), [RED, BLUE], "content, flipped {flipped}");
+            // The reader is over the lower half.
+            let half = nsh_core::Size::new(nsh_core::Points(10.0), nsh_core::Points(5.0));
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(half, 0.0, 1.0).unwrap()).unwrap();
+            let backdrop = backdrop_picture(canvas, &root, &reader, 0.0, &mut Vec::new()).unwrap();
+            assert_eq!(ends(backdrop), [BLUE, BLUE], "backdrop, flipped {flipped}");
+            // And as readers that share a picture take it.
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(half, 0.0, 1.0).unwrap()).unwrap();
+            let lower = CGRect::new(CGPoint::new(0.0, 5.0), CGSize::new(10.0, 5.0));
+            let shared = shared_picture(canvas, &root, lower, &mut vec![reader.clone()]);
+            assert_eq!(ends(shared), [BLUE, BLUE], "shared, flipped {flipped}");
+            assert_eq!(root.contentsAreFlipped(), flipped, "as it was");
+        }
     }
 
     #[test]

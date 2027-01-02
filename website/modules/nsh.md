@@ -414,6 +414,32 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+The runtime that runs the app: `version` is NSH's, `engine` the JS engine that runs the app's code and `engineVersion`
+that engine's own version, `null` in browsers. It reports what runs the app now, whichever command built or started it,
+so it is worth a line in bug reports and logs. A later release may add engines: give a `switch` a `default`.
+`engine` is `"nshs"` for an app run with [`--nshs`](../docs/nshs.md). Rust: `runtime_info()`, whose `engine` is `None`
+in an app written in Rust only.
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View, Text, Scroll, Overlay
 
 ```ts
@@ -2344,6 +2370,25 @@ Rust code calls `request_notification_permission`, `show_notification`, `close_n
 shows while the app is in front as it does behind it. Showing another with the same `id` replaces it, and
 `Notifications.close(id)` removes it.
 
+`subtitle` is a line between the title and the text, such as a message's subject: the title says who, the subtitle what
+about, and the text how it begins.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| Platform | Where the subtitle shows |
+| --- | --- |
+| macOS, iOS | The system's own line for it, under the title |
+| Android | The first line of the text. In bold up to Android 14; later versions show the text in one style |
+| Windows | A line of its own, in the style of the text |
+| Linux | The first line of the text, in bold where the notification daemon reads markup (its `body-markup` capability) |
+| Web | The first line of the text |
+
 `silent: true` shows it without a sound or vibration, as the web's `Notification` does; by default it plays the
 system's sound. Apple platforms show it with no sound, Android in a group that does not alert (no sound, vibration or
 pop-up banner), Windows with a silent toast, Linux with the daemon's `suppress-sound` hint, and the web passes `silent`
@@ -2546,9 +2591,21 @@ video player so system transport controls show the matching play or pause button
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
-`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
-`metadata = null` and `playbackState = "none"` releases the platform media session.
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
+`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
+one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+
+The app decides what “previous” does and when each track control is available. Update both handlers when
+the queue or current track changes. For example, pass `null` for next at the end of the queue.
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+On Android, the compact notification shows previous, play or pause, and next when all three are available.
+Stop remains available in the expanded notification if registered.
 
 ## UrlScheme
 
@@ -2610,7 +2667,7 @@ can claim `mailto` ([Email links](#email-links)).
 | --- | --- |
 | macOS | `CFBundleURLTypes` in the app's `Info.plist`; the system opens the app, or hands the link to the one that runs |
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
-| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, checked when it starts. A system entry in `XDG_DATA_DIRS` (such as `/usr/share/applications`) that already starts this executable with its schemes is left unshadowed (and any stale NSH-generated copy in `~/.local/share/applications` is removed); otherwise NSH writes or updates `~/.local/share/applications/<app id>.desktop`. An entry an installer or the user put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
 
@@ -2680,7 +2737,7 @@ Until it does, the system opens the links in the browser.
 | --- | --- |
 | iOS | `applinks:<host>` in the `com.apple.developer.associated-domains` entitlement `nsh package` signs the app with, after those `ios.entitlements` lists; a device build's provisioning profile must grant Associated Domains. The link that launched the app and those that come while it runs |
 | macOS | The same entitlement, which macOS honors only under a provisioning profile: an unsigned or ad hoc signed app (`nsh package` without `--sign`, or `--sign -`) leaves it out, so list it in `macos.entitlements` and sign the app with a profile that grants it. The app then takes the links |
-| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; a link reaches the running app |
 | Web | The page is the link: `nsh package` leaves `links` out, with a warning |
 | Windows, Linux | No app links: the browser opens them, and `nsh package` leaves `links` out, with a warning |
 
@@ -2828,7 +2885,11 @@ and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_
 imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
-`"paused"`, and `play()` goes on.
+`"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
+call, a navigation prompt) the player pauses, and plays on once the focus comes back, unless the headphones were
+unplugged meanwhile. Where Android refuses it the focus, as during a call, `play()` leaves it `"paused"`, and its
+promise waits until the player plays. In the background, where Android 15 refuses the focus to every app without a
+foreground service, `play()` still plays, so a playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3581,12 +3642,14 @@ The key is a letter, digit or punctuation key, written as the character it types
 
 Shortcuts work with any keyboard layout: on a Cyrillic or Greek layout, `mod+k` is the key that types K on a US layout, as menu shortcuts are.
 
+On iPhone and iPad, Command-period is Escape, for keyboards without that key. It fires the bindings on `escape`, and none on `mod+.`.
+
 `bind` throws a `TypeError` that says what is wrong with an invalid keystroke (`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`), and refuses the keystrokes the system keeps for itself, so an app can never break them:
 
 | Platform | Reserved |
 |---|---|
 | macOS, iOS | Cmd+Q (quit), Cmd+H (hide), Option+Cmd+H (hide others), Cmd+M (minimize), Ctrl+Cmd+F (full screen) |
-| Linux, Windows, Android | Ctrl+Q (quit), Alt+F4 (close), F11 (full screen) |
+| Linux, Windows, Android | Ctrl+Q (quit, on Linux), Alt+F4 (close), F11 (full screen) |
 | Web | None (the browser keeps its own keys) |
 
 ### While typing
@@ -3975,7 +4038,9 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS, Android and the web today; the other platforms show their style and children while their support lands.
+
+On the web, a published app draws with WebGPU, and with WebGL 2 in browsers without it: only they download the code for it. WebGL 2 has no compute passes or storage buffers. A renderer that needs them reports `onError` there instead of drawing; one that can do without them reads `cx.adapter()`'s `get_info().backend` and `cx.device().limits()` in `prepare`. A view with a side longer than `max_texture_dimension_2d` pixels also reports `onError` there, and draws again once it is smaller.
 
 ## Accessibility
 
