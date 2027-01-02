@@ -100,7 +100,106 @@ impl Typed {
         self.keep(serial, text.to_owned(), false);
         Some(moved)
     }
+
+    /// An edit made elsewhere changed the text from `old`: what the platform
+    /// shows is kept for an edit made before it hears of that.
+    fn moved_in(&mut self, serial: u32, old: String) {
+        let shown = self.shown.take();
+        if !std::mem::replace(&mut self.unsent, true) {
+            self.keep(serial, old, false);
+        } else if let Some(shown) = shown {
+            self.keep(serial, shown, false);
+        }
+    }
 }
+
+/// An input released with the keyboard focus. Its platform view goes only
+/// with the batch, and takes the keys typed until then.
+#[derive(Debug)]
+pub(super) struct Replacement {
+    old: NodeId,
+    /// What the app held for it: it follows the one of an input made with the
+    /// same.
+    value: String,
+    typed: Option<Box<Typed>>,
+    serial: u32,
+    /// Its platform view was not sent the value yet.
+    unsent: bool,
+    /// An input method composed in it.
+    composing: bool,
+    secret: bool,
+    /// Known with the first edit: most are released with no key on its way.
+    late: Option<Late>,
+    window: NodeId,
+    /// The input made in the same commit that takes the focus.
+    new: Option<NodeId>,
+    /// An edit of it was made in `new`: the app hears of that one
+    /// ([`Core::event_target`]).
+    moved: bool,
+}
+
+/// The inputs released with the focus since the platform last reported one.
+#[derive(Debug, Default)]
+pub(super) struct ReplacedInputs {
+    inputs: Vec<Replacement>,
+    /// The focus as the last of them was released: another since is that of a
+    /// new input, which ends them.
+    focus: Option<(Key, NodeId)>,
+    /// The focused view last taken out of its parent, itself or with a view
+    /// around it, and the window it left: kept in an app with windows of its
+    /// own only.
+    taken_from: Option<(NodeId, NodeId)>,
+}
+
+impl ReplacedInputs {
+    /// Forgets the inputs once the platform reported another focus: nothing
+    /// is typed in them any more.
+    fn forget_before(&mut self, focus: Option<(Key, NodeId)>) {
+        if focus.is_some() && focus != self.focus {
+            self.inputs.clear();
+        }
+    }
+}
+
+/// What the late edits of a replaced input are made of.
+#[derive(Debug)]
+struct Late {
+    /// What its platform view may show, by the serial of the value it took
+    /// last.
+    shows: Vec<(u32, String)>,
+    /// What was typed at the end of the new input, when that is another field.
+    ahead: String,
+    /// An input method composed in it: what that ends with was meant for it.
+    composing: bool,
+}
+
+impl Late {
+    fn of(input: &mut Replacement) -> Self {
+        let mut composing = input.composing;
+        let mut shows = Vec::new();
+        if let Some(typed) = input.typed.take() {
+            composing |= typed.composing;
+            shows.extend(typed.replaced.into_iter().map(|r| (r.serial, r.text)));
+        }
+        // Else what the platform shows was not kept.
+        if !input.unsent && shows.iter().all(|(serial, _)| *serial != input.serial) {
+            shows.push((input.serial, input.value.clone()));
+        }
+        Self {
+            shows,
+            ahead: String::new(),
+            composing,
+        }
+    }
+}
+
+/// In `Node::states`, beside those of its classes (`tailwind::state`): an
+/// input made in the place of a focused one, which may be typed in before its
+/// focus is reported.
+pub(super) const AWAITS_FOCUS: u16 = 1 << 15;
+
+/// The most inputs replaced before the platform reports the new focus.
+const REPLACEMENTS: usize = 4;
 
 impl InputState {
     /// The app's `value` takes the text's place, in an input whose view the
@@ -247,6 +346,37 @@ fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> Option<Str
     Some([head, typed, tail].concat())
 }
 
+/// A password, hidden or shown: no other field takes what is typed in it.
+fn is_secret(config: &InputConfig) -> bool {
+    config.secure || config.visible_password()
+}
+
+/// The edit that made `old` into `text`, made at the end of `value`, another
+/// field's text, of which `ahead` was typed the same way before: text typed
+/// in, or a part of `ahead` taken out. `None` for any other edit: it was of
+/// the text in the old field.
+fn type_ahead(
+    old: &str,
+    text: &str,
+    value: &str,
+    ahead: &mut String,
+    max: Option<u32>,
+) -> Option<String> {
+    let (start, end, typed_end) = difference(old, text);
+    let (out, typed) = (&old[start..end], &text[start..typed_end]);
+    if !out.is_empty() && !(value.ends_with(ahead.as_str()) && ahead.ends_with(out)) {
+        return None;
+    }
+    let head = &value[..value.len() - out.len()];
+    let typed = match max {
+        Some(max) => clip_chars(typed, (max as usize).saturating_sub(char_len(head))),
+        None => typed,
+    };
+    ahead.truncate(ahead.len() - out.len());
+    ahead.push_str(typed);
+    Some([head, typed].concat())
+}
+
 impl<M: TextEngine> Core<M> {
     /// A paste into input `id` (`onPaste`): its files larger than the
     /// input's `pasteMaxSize` go to [`crate::PasteEvent::too_large`],
@@ -273,9 +403,13 @@ impl<M: TextEngine> Core<M> {
     /// platform drops that value, as the user typed since. The edit is then
     /// made on the app's text instead, which is sent again; the app hears of
     /// that text ([`Self::event_target`]), as if its value had arrived before
-    /// the key.
+    /// the key. So is an edit of an input the app replaced with one that takes
+    /// its focus: it is made in that one.
     pub fn input_changed(&mut self, id: NodeId, text: &str, count: u32) {
-        let Ok(key) = self.key(id) else { return };
+        let Ok(key) = self.key(id) else {
+            self.replaced_input_changed(id, text, count);
+            return;
+        };
         let node = &mut self.nodes[key as usize];
         let resent = node.dirty & dirty::INPUT_VALUE != 0;
         let Some(input) = node.input.as_mut() else {
@@ -311,23 +445,39 @@ impl<M: TextEngine> Core<M> {
 
     /// What the app hears of an input's event `kind`, in place of what its
     /// platform reports: an edit or a Return of a text the app had replaced is
-    /// one of the app's text.
+    /// one of the app's text, and an edit of an input it had replaced one of
+    /// the input in its place. The input it is of.
     #[inline]
-    pub(super) fn input_event(&mut self, id: NodeId, kind: EventKind, payload: &mut EventPayload) {
+    pub(super) fn input_event(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        payload: &mut EventPayload,
+    ) -> NodeId {
         if kind == EventKind::CompositionChange {
-            return self.composition_event(id, payload);
+            self.composition_event(id, payload);
+            return id;
         }
         let EventPayload::Text { text, count } = payload else {
-            return;
+            return id;
         };
-        let input = (self.key(id).ok()).and_then(|key| self.nodes[key as usize].input.as_ref());
+        let Ok(key) = self.key(id) else {
+            return match self.moved_edit(id) {
+                Some((new, value, edits)) => {
+                    (*text, *count) = (value, edits);
+                    new
+                }
+                None => id,
+            };
+        };
         // Most often the app has replaced nothing.
-        if let Some(input) = input
+        if let Some(input) = &self.nodes[key as usize].input
             && let Some(typed) = &input.typed
             && !typed.replaced.is_empty()
         {
             input.app_text(typed, kind, text, *count);
         }
+        id
     }
 
     #[inline(never)]
@@ -337,6 +487,206 @@ impl<M: TextEngine> Core<M> {
                 .any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true));
             self.composition_told(id, composing);
         }
+    }
+
+    /// The view with the keyboard focus was released, `input` of it, or one
+    /// that waits for the focus: what is typed in it until its platform view
+    /// goes is for the input that takes its focus in this commit
+    /// ([`Self::input_changed`]).
+    #[cold]
+    pub(super) fn note_replaced_input(&mut self, view: (Key, NodeId), input: &mut InputState) {
+        let replaced = self.replaced_inputs.get_or_insert_default();
+        replaced.forget_before(self.focus);
+        let id = view.1;
+        // One made in another's place whose focus is not reported yet counts.
+        let waited_for = replaced.inputs.iter().find(|r| r.new == Some(id));
+        let window = match waited_for {
+            Some(r) => r.window,
+            None if self.focus != Some(view) => return,
+            None => match replaced.taken_from {
+                Some((of, window)) if of == id => window,
+                _ if self.window_ids.is_empty() => crate::ROOT_ID,
+                _ => return,
+            },
+        };
+        // One more round of focus work in the commit, for the pairing.
+        self.disabled_focus = true;
+        for r in &mut replaced.inputs {
+            if r.new == Some(id) {
+                r.new = None;
+            }
+        }
+        let c = &input.config;
+        if !c.editable || c.caret_hidden || input.value.len() > REPLACED_LEN {
+            return;
+        }
+        if replaced.inputs.len() == REPLACEMENTS {
+            replaced.inputs.remove(0);
+        }
+        let unsent = input.typed.as_ref().is_some_and(|typed| typed.unsent);
+        input.value_sent();
+        replaced.focus = self.focus;
+        replaced.inputs.push(Replacement {
+            old: id,
+            value: std::mem::take(&mut input.value),
+            typed: input.typed.take(),
+            serial: input.serial,
+            unsent,
+            composing: input.composing.is_some(),
+            secret: is_secret(&input.config),
+            late: None,
+            window,
+            new: None,
+            moved: false,
+        });
+    }
+
+    /// View `taken`, which may have the focus in it, is taken out of
+    /// `parent`: which window the focus leaves.
+    #[cold]
+    pub(super) fn focus_taken_out(&mut self, taken: Key, parent: Key) {
+        // The focus left the views around it with it.
+        let states = self.nodes[taken as usize].states;
+        self.focus_moved |= states & crate::tailwind::state::FOCUS_WITHIN != 0;
+        let Some((mut k, id)) = self.focus.filter(|_| !self.window_ids.is_empty()) else {
+            return;
+        };
+        // Out of the tree already: the window is the one it left then.
+        while let Some(node) = self.nodes.get(k as usize) {
+            let window = |(window, _): &(NodeId, bool)| *window == node.id;
+            if k == self.root || self.window_ids.values().any(window) {
+                let window = node.id;
+                let replaced = self.replaced_inputs.get_or_insert_default();
+                replaced.taken_from = Some((id, window));
+                return;
+            }
+            k = if k == taken { parent } else { node.parent };
+        }
+    }
+
+    /// The commit is made: pairs the inputs it released with the one it made
+    /// that takes their focus. Without one, what is typed in them is dropped.
+    #[cold]
+    pub(super) fn pair_replaced_inputs(&mut self) {
+        let Some(mut replaced) = self.replaced_inputs.take() else {
+            return;
+        };
+        for r in replaced.inputs.iter_mut().filter(|r| r.new.is_none()) {
+            let Some(key) = self.takes_focus_in(r.window) else {
+                continue;
+            };
+            let node = &mut self.nodes[key as usize];
+            let Some(input) = node.input.as_ref() else {
+                continue;
+            };
+            let to = &input.config;
+            if to.caret_hidden || r.secret && !is_secret(to) {
+                continue;
+            }
+            node.states |= AWAITS_FOCUS;
+            r.new = Some(node.id);
+        }
+        replaced.inputs.retain(|r| r.new.is_some());
+        self.replaced_inputs = Some(replaced);
+    }
+
+    /// The input this commit makes that takes the focus in `window`, and text
+    /// at once.
+    fn takes_focus_in(&self, window: NodeId) -> Option<Key> {
+        let here = |key: &Key| self.window_of(*key) == window;
+        // The app's own move wins over `autoFocus`, the last over those
+        // before it.
+        let mut auto = None;
+        for (at, item) in self.mount.iter().enumerate().rev() {
+            match item {
+                MountItem::Command { .. } => {
+                    let Some(key) = self.focused_by(item).filter(here) else {
+                        continue;
+                    };
+                    let id = self.nodes[key as usize].id;
+                    let made =
+                        |m: &MountItem| matches!(m, MountItem::Create { id: to, .. } if *to == id);
+                    return (self.takes_text_now(key) && self.mount.iter().any(made))
+                        .then_some(key);
+                }
+                MountItem::Input { config, .. } if config.auto_focus && auto.is_none() => {
+                    auto = self
+                        .auto_focused_by(item, &self.mount[..at])
+                        .filter(|key| here(key) && self.shows_now(*key));
+                }
+                _ => {}
+            }
+        }
+        auto.filter(|&key| {
+            (self.nodes[key as usize].input.as_ref()).is_some_and(|input| input.config.editable)
+        })
+    }
+
+    /// An edit left `text` in input `id`, which is gone. When the app had
+    /// replaced it with a new one that takes the focus, the edit is made
+    /// there, as if it had the focus already, with the caret at the end if its
+    /// text is another.
+    #[cold]
+    fn replaced_input_changed(&mut self, id: NodeId, text: &str, count: u32) -> Option<()> {
+        let replaced = self.replaced_inputs.as_mut()?;
+        replaced.forget_before(self.focus);
+        let replaced = replaced.inputs.iter_mut().rfind(|r| r.old == id)?;
+        let new = replaced.new?;
+        let key = *self.slots.get(new as usize)?;
+        if replaced.late.is_none() {
+            replaced.late = Some(Late::of(replaced));
+        }
+        let late = replaced.late.as_mut()?;
+        let serial = crate::input_count::serial(count);
+        let shown = late.shows.iter().position(|(s, _)| *s == serial)?;
+        let old = late.shows.swap_remove(shown).1;
+        late.shows.clear();
+        late.shows.push((serial, text.to_owned()));
+        let composed = std::mem::take(&mut late.composing);
+
+        let input = self.nodes[key as usize].input.as_mut()?;
+        let max = input.config.max_length;
+        // The same draft in both, or another field.
+        let same = replaced.value == input.value;
+        let whole = || {
+            // The app's own text is not cut.
+            let max = max.map(|max| (max as usize).max(char_len(&input.value)));
+            max.map_or(text, |max| clip_chars(text, max)).to_owned()
+        };
+        let edited = if composed && !same {
+            None
+        } else if old == input.value {
+            Some(whole())
+        } else if same {
+            rebase(&old, text, &input.value, max).or_else(|| Some(whole()))
+        } else {
+            type_ahead(&old, text, &input.value, &mut late.ahead, max)
+        }?;
+        if edited == input.value {
+            return None;
+        }
+        if same {
+            edited.clone_into(&mut replaced.value);
+        }
+        replaced.moved = true;
+        let typed = input.typed.get_or_insert_default();
+        typed.reported(&edited);
+        typed.moved_in(input.serial, std::mem::replace(&mut input.value, edited));
+        self.measure_input(key);
+        self.mark(key, dirty::INPUT_VALUE);
+        self.typed_over(new);
+        Some(())
+    }
+
+    /// The input an edit of input `id`, which is gone, was made in, its text
+    /// and the count of its edits.
+    #[cold]
+    fn moved_edit(&mut self, id: NodeId) -> Option<(NodeId, String, u32)> {
+        let replaced = self.replaced_inputs.as_mut()?;
+        let replaced = replaced.inputs.iter_mut().rfind(|r| r.old == id)?;
+        let new = (replaced.new).filter(|_| std::mem::take(&mut replaced.moved))?;
+        let input = self.nodes[self.key(new).ok()? as usize].input.as_ref()?;
+        Some((new, input.value.clone(), input.count))
     }
 
     /// An input method composes in input `id`: `shown` is what the input

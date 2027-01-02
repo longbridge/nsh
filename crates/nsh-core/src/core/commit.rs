@@ -174,7 +174,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.ready_focused();
         if std::mem::take(&mut self.disabled_focus) {
-            self.blur_disabled_input();
+            if self.focus.is_some() {
+                self.blur_disabled_input();
+            } else if self.replaced_inputs.is_some() {
+                self.pair_replaced_inputs();
+            }
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();

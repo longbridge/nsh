@@ -1683,6 +1683,33 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    /** How far short of what the batch {@link #shortBatch} asked by {@code scrollByPx} the view is (px), and that batch. */
+    private int shortX, shortY, shortBatch;
+
+    /** The view went so much less than {@code scrollByPx} asked, or more: it paid what it owed before. */
+    private void fellShort(int x, int y) {
+        if (shortBatch != mounter.batch) {
+            shortBatch = mounter.batch;
+            mounter.missed.add(this);
+            shortX = shortY = 0;
+        }
+        shortX += x;
+        shortY += y;
+    }
+
+    /**
+     * How far short of what this batch's {@code scrollByPx} asked the view is, when it is in {@link Mounter#missed}. A
+     * list's rows are led by what it asked, to stay where they show: {@link Mounter} takes this back from where they
+     * start to slide.
+     */
+    int shortX() {
+        return shortX;
+    }
+
+    int shortY() {
+        return shortY;
+    }
+
     void scrollByPx(float dx, float dy) {
         applied++;
         int ix = carry.stepX(dx), iy = carry.stepY(dy);
@@ -1691,13 +1718,15 @@ final class ScrollBox extends FrameLayout implements Node {
             rescaledY += iy;
             return;
         }
-        if (owedX == 0 && owedY == 0) owedToCommand = false;
+        boolean owed = owedX != 0 || owedY != 0;
+        if (!owed) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
         int x = fromX + ix + owedX, y = fromY + iy + owedY;
         if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollByTo(x, y);
         else scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        if (owedX != 0 || owedY != 0) owed = true;
         capOwed();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
@@ -1705,6 +1734,7 @@ final class ScrollBox extends FrameLayout implements Node {
         else if (scroller instanceof ZScroll) {
             ((ZScroll) scroller).shiftGlide(scroller.getScrollX() - fromX, scroller.getScrollY() - fromY);
         }
+        if (owed) fellShort(ix - (scroller.getScrollX() - fromX), iy - (scroller.getScrollY() - fromY));
     }
 
     /**
@@ -1858,7 +1888,9 @@ final class ScrollBox extends FrameLayout implements Node {
         int end = Math.max(0, content.contentHeight - view);
         int past = scroller.getScrollY() + owedY - end;
         if (past <= 0) return;
+        int from = scroller.getScrollY();
         scroller.scrollTo(scroller.getScrollX(), end);
+        fellShort(0, from - scroller.getScrollY());
         owedY = past;
         capOwed();
     }
@@ -1866,11 +1898,13 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Pays what clamping kept back, as far as the current size allows. */
     private void payOwed() {
         if (rescaling || (owedX == 0 && owedY == 0)) return;
-        int x = scroller.getScrollX() + owedX, y = scroller.getScrollY() + owedY;
+        int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
+        int x = fromX + owedX, y = fromY + owedY;
         if (scroller instanceof ZScroll) ((ZScroll) scroller).scrollByTo(x, y);
         else scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        fellShort(fromX - scroller.getScrollX(), fromY - scroller.getScrollY());
         capOwed();
     }
 
