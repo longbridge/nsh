@@ -8,8 +8,9 @@
 //! on the keys the user presses to record). The next key pressed with its modifiers is the new value, as
 //! `nsh/keymap` writes a keystroke (`ctrl+shift+t`, `cmd+k`, `f11`):
 //!
-//! - modifier keys alone, input-method composition keys, dead keys, and bare
-//!   AltGr change nothing: the recording waits for a key;
+//! - modifier keys alone, input-method composition keys, and dead keys or
+//!   AltGr without Ctrl, Alt or Command change nothing: the recording waits
+//!   for a key;
 //! - Escape without modifiers ends the recording and keeps the value;
 //! - Backspace or Delete without modifiers clears it (`onChange("")`);
 //! - Tab and Shift+Tab without other modifiers move the focus as usual.
@@ -174,12 +175,15 @@ pub(crate) enum Recorded {
 }
 
 pub(crate) fn recorded(e: &KeyEvent) -> Recorded {
+    let m = e.modifiers;
     // Keys handled by an input method or dead-key composition do not name a
-    // shortcut, even when the physical `code` is a regular key.
-    if e.is_composing || matches!(e.key.as_str(), "Process" | "Dead") {
+    // shortcut, even when the physical `code` is a regular key. A dead key
+    // held with Ctrl, Alt or Command types no accent: it is a shortcut like
+    // any other (Ctrl+^ on a German layout).
+    let accent = e.key == "Dead" && !(m.ctrl || m.alt || m.cmd);
+    if e.is_composing || e.key == "Process" || accent {
         return Recorded::Nothing;
     }
-    let m = e.modifiers;
     // Linux XKB Level3 Shift (AltGr) sets `alt_graph` without `ctrl`/`alt`;
     // `Keystroke` cannot represent AltGr alone, and falling back to `code`
     // would record an unmodified single key. When `ctrl`/`alt`/`cmd` are also
@@ -409,6 +413,28 @@ mod tests {
             recorded(&key_event("Process", "KeyK", ctrl, false)),
             Recorded::Nothing
         );
+    }
+
+    #[test]
+    fn records_a_dead_key_held_as_a_shortcut() {
+        let held = |ctrl, alt, cmd| Modifiers {
+            ctrl,
+            alt,
+            cmd,
+            ..Default::default()
+        };
+        for (code, modifiers, expected) in [
+            ("Backquote", held(true, false, false), "ctrl+`"),
+            ("Quote", held(true, false, false), "ctrl+'"),
+            ("KeyE", held(false, true, false), "alt+e"),
+            ("BracketLeft", held(false, false, true), "cmd+["),
+        ] {
+            assert_eq!(
+                recorded(&key_event("Dead", code, modifiers, false)),
+                stroke(expected),
+                "{expected}"
+            );
+        }
     }
 
     #[test]
