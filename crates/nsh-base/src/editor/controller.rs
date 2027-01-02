@@ -2456,13 +2456,6 @@ pub(crate) fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| SharedString::from("monospace"))
 }
 
-/// The line height of the rows, for what holds their text. Not for the root:
-/// a text size in the app's classes there brings a line height of its own, and
-/// the rows are placed by this one.
-pub(crate) fn row_line(height: Prop<Points>) -> impl Fn() -> nsh_core::LineHeight + 'static {
-    move || nsh_core::LineHeight::from(crate::terminal::row_height(height.get()))
-}
-
 /// The font as the platform draws a code view's texts: the app's size and
 /// row height grown by the user's text size, as the core grows every
 /// text's (`fontScale`; a terminal's Cells stay as they are). Columns, rows

@@ -1044,9 +1044,8 @@ impl ClassList {
                         layer.get_or_insert(rule.layer);
                     }
                     Decl::Default(StyleKey::LineHeight, value) if applies() => {
-                        if *layer.get_or_insert(rule.layer) == rule.layer {
-                            size = size.or(Some(value));
-                        }
+                        let of_size = *layer.get_or_insert(rule.layer) == rule.layer;
+                        size = size.or(of_size.then_some(value));
                     }
                     _ => {}
                 }

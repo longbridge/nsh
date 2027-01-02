@@ -107,12 +107,14 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
         // the controller's `drawn_font` measures it.
         .font_family(move || super::controller::font_family(props.font_family.get()))
         .text_size(move || Length::from(props.font_size.get()))
+        .__row_line_height(move || {
+            nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
+        })
         .child(
             scroll()
                 .element_ref(&ed.vscroll)
                 .absolute()
                 .inset_0()
-                .line_height(super::controller::row_line(props.line_height))
                 // The editor's own taps keep its keyboard, as `RichEditor`'s:
                 // its caret sink is a 1 px input under no tap, so Android's
                 // scroll views took a tap on the text, to place the caret or
@@ -1789,7 +1791,6 @@ fn sink(ed: Ed) -> impl IntoElement {
         .h(move || Length::from(at.get().1))
         // Presses at the caret are the rows' (a click there places it).
         .pointer_events(PointerEvents::None)
-        .line_height(super::controller::row_line(props.line_height))
         .p_0()
         .border(px(0.0))
         .bg(AdaptiveColor::TRANSPARENT)

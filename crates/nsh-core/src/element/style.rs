@@ -427,6 +427,9 @@ pub(crate) enum Declaration {
     /// declaration of that property overrides wherever it is (an outline
     /// width's solid style).
     Default(StyleKey, PropertyValue),
+    /// A property's value that a [`Self::Default`] of the classes over the
+    /// element's styles leaves, where it goes over a [`Self::Value`].
+    Firm(StyleKey, PropertyValue),
     Color(StyleKey, AdaptiveColor),
     /// Tailwind's `text-*` size and line height.
     TextPreset(&'static str),
@@ -568,6 +571,10 @@ impl Declaration {
                 if *key == StyleKey::OutlineWidth {
                     out.push(Decl::CurrentColor(StyleKey::OutlineColor));
                 }
+            }
+            // Not as a `Decl::Set`, which `ClassList::line_height` goes by.
+            Declaration::Firm(key, value) => {
+                out.push(Decl::Style(crate::StyleDecl::Set(*key, value.clone())))
             }
             Declaration::Color(key, c) => out.push(if c.light == c.dark {
                 Decl::Set(*key, color_value(*key, c.light))
@@ -4288,6 +4295,19 @@ pub trait Styled: Sized {
     fn line_height(mut self, height: impl IntoReactive<LineHeight>) -> Self {
         self.style().bind_value(height, |s, height: LineHeight| {
             s.value(StyleKey::LineHeight, PropertyValue::LineHeight(height));
+        });
+        self
+    }
+
+    /// [`line_height`](Self::line_height) of rows that are placed by it: a
+    /// text size in the app's classes brings no line height over it.
+    #[doc(hidden)]
+    fn __row_line_height(mut self, height: impl IntoReactive<LineHeight>) -> Self {
+        self.style().bind_value(height, |s, height: LineHeight| {
+            s.push(Declaration::Firm(
+                StyleKey::LineHeight,
+                PropertyValue::LineHeight(height),
+            ));
         });
         self
     }
