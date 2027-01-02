@@ -108,14 +108,14 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
 /// with the hash it would be given on its own.
 #[test]
 fn new_inputs_of_one_style_share_their_width_sample() {
-    fn sample(c: &mut Core<ApproxTextEngine>, id: NodeId) -> Arc<AttributedText> {
+    fn sample(c: &mut Core<crate::ApproxTextEngine>, id: NodeId) -> Arc<AttributedText> {
         let key = c.key(id).unwrap();
         let layout = c.nodes[key as usize].layout.unwrap();
         let field = c.text_cx(layout).field.as_ref().unwrap();
         assert_eq!(field.layout_hash, field.text.layout_hash_for(false));
         field.text.clone()
     }
-    let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
     let inputs = [
         ("text-sm", false),
         ("text-sm", false),
