@@ -302,11 +302,17 @@ function runTouch(id: number, name: string, e: ResponderEvent): any {
   try {
     return h(e);
   } catch (error) {
-    // (The others still run: the gesture goes on.)
-    const node = nodeOf(id);
-    if (!caughtFor(node === undefined ? null : node.owner, error)) uncaught(error);
+    touchThrew(id, error);
     return undefined;
   }
+}
+
+/** A touch handler of view `id` threw `error`: the error boundary around the
+ * view shows it and the gesture goes on; without one it ends what the event
+ * still had to do, as on QuickJS and the web. */
+function touchThrew(id: number, error: Error): void {
+  const node = nodeOf(id);
+  if (!caughtFor(node === undefined ? null : node.owner, error)) throw error;
 }
 
 function release(): void {
@@ -362,7 +368,12 @@ function negotiate(kind: string, path: number[], e: ResponderEvent, ours: Ours):
     const h: any = touchHandler(id, name);
     if (typeof h !== "function") return false;
     if (gs === null) gs = gesture.state();
-    return h(e, gs) === true;
+    try {
+      return h(e, gs) === true;
+    } catch (error) {
+      touchThrew(id, error);
+      return false;
+    }
   };
   let wanting = -1;
   const capture = kind + "Capture";
@@ -490,7 +501,12 @@ export function terminateRemoved(): void {
   const gone = removed;
   if (gone === null) return;
   removed = null;
-  untracked((): void => runTouch(gone.id, "onResponderTerminate", gone.event));
+  try {
+    untracked((): void => runTouch(gone.id, "onResponderTerminate", gone.event));
+  } catch (error) {
+    // (The change is made: what made it goes on.)
+    uncaught(error);
+  }
 }
 
 /** Makes the files `event` tells of `File`s, over the bytes of `handles`

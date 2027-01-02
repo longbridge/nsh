@@ -67,6 +67,49 @@ function App() {
 mount(App);
 "#;
 
+const THROWING_APP: &str = r#"import { ErrorBoundary, mount, signal, Text, View } from "nsh";
+
+const log = signal<string[]>([]);
+const note = (s: string) => log.update((l) => [...l, s]);
+
+mount(() => (
+  <View>
+    <View
+      testID="grant"
+      onMoveShouldSetResponder={() => true}
+      onResponderGrant={() => {
+        note("grant");
+        throw new Error("in the grant");
+      }}
+      onResponderMove={() => note("move")}
+      onResponderRelease={() => note("release")}
+    />
+    <View
+      testID="raw"
+      onTouchStart={() => {
+        note("down");
+        throw new Error("as the finger goes down");
+      }}
+      onStartShouldSetResponder={() => {
+        note("asked");
+        return true;
+      }}
+      onTouchEnd={() => note("up")}
+    />
+    <ErrorBoundary fallback={(e) => <Text>{`caught ${(e as Error).message}`}</Text>}>
+      <View
+        testID="boundary"
+        onStartShouldSetResponder={() => {
+          throw new Error("as it was asked");
+        }}
+        onTouchEnd={() => note("up")}
+      />
+    </ErrorBoundary>
+    <Text>{"log " + log().join("|")}</Text>
+  </View>
+));
+"#;
+
 fn start() -> (Engine, Receiver<MountBatch>) {
     start_app("touch", APP)
 }
@@ -250,6 +293,56 @@ fn a_js_view_waits_for_its_pan_and_negotiations_get_the_gesture() {
     until_log(&rx, "|ask 10,3 of 1");
     send(TouchPhase::Move, swipe, 30.0, 4.0, 132.0, None);
     until_log(&rx, "|ask 30,4 of 1|swipe grant");
+}
+
+/// A touch handler that throws outside an error boundary ends what its event
+/// does: a view whose grant threw is not made the platform's responder, and
+/// none is asked after a raw handler threw. Inside one, the boundary shows
+/// its fallback.
+#[test]
+fn a_touch_handler_that_throws_ends_its_event() {
+    let (engine, rx) = start_app("touch-throws", THROWING_APP);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let id = |wanted: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let send = |phase, target, t| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Touch,
+            touch(phase, target, 10.0, 10.0, t, None),
+        );
+    };
+
+    send(TouchPhase::Start, id("grant"), 0.0);
+    send(TouchPhase::Move, id("grant"), 16.0);
+    send(TouchPhase::End, id("grant"), 32.0);
+    let batches = until_log(&rx, "release");
+    assert_eq!(commands(&batches), []);
+
+    send(TouchPhase::Start, id("raw"), 100.0);
+    send(TouchPhase::End, id("raw"), 116.0);
+    until_log(&rx, "log grant|release|down|up");
+
+    send(TouchPhase::Start, id("boundary"), 200.0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let caught = |batch: &MountBatch| {
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text == "caught as it was asked"),
+        )
+    };
+    while !caught(&rx.recv_deadline(deadline).expect("the fallback shows")) {}
 }
 
 /// The event mask of `id` in the first batch within a few seconds that
