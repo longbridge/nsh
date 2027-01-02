@@ -366,6 +366,13 @@ impl<T> LongLine<T> {
         let start = self.around(*of.start()..*of.start(), 2)?.start;
         let near = start..self.character(*of.end())?.end;
         let whole = places(line, &near)?;
+        // A character drawn as one with the character before it, as in a
+        // ligature, has no glyph, and a piece does not always have its caret
+        // where the line has it.
+        let drawn = |index| index == self.end || whole.iter().any(|glyph| glyph.index == index);
+        if !drawn(*of.start()) || !drawn(*of.end()) {
+            return None;
+        }
         MORE.iter().find_map(|&more| {
             let part = self.around(near.clone(), more)?;
             let part = CFRange {

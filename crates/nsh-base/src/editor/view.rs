@@ -14,7 +14,7 @@
 //! move the text, its backgrounds and the blocks together in the frame they
 //! scroll.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use nsh_core::{
     element::{ContextMenuEvent, Cursor, EventKind, EventPayload, Style},
@@ -217,9 +217,10 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
     let top = ed.rows_top;
     when(shown, move || {
         let height = height.clone();
-        let row_ed = ed.clone();
-        let paint_ed = ed.clone();
-        let press_ed = ed.clone();
+        // One for the closures of every row, as in `rows`.
+        let row_ed = Rc::new(ed.clone());
+        let paint_ed = row_ed.clone();
+        let press_ed = row_ed.clone();
         // What shows, over the markers that take the pointer.
         let painted = view()
             .absolute()
@@ -291,7 +292,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
 
 /// The decorations' marks in the strip of display row `slot`'s gutter.
 fn gutter_marks(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
@@ -323,7 +324,7 @@ fn gutter_marks(
                 GutterPlace::Top => el.top(px(-1.0)).h(px(2.0)),
                 GutterPlace::Bottom => el.bottom(px(-1.0)).h(px(2.0)),
             };
-            decoration_mark(el, ed.clone(), mark.item, |d| {
+            decoration_mark(el, Ed::clone(&ed), mark.item, |d| {
                 d.gutter
                     .as_ref()
                     .map(|g| (g.class.clone(), g.style.clone()))
@@ -475,7 +476,7 @@ fn row_box(ed: &Ed, row: usize) -> (Points, Points) {
 /// What takes the pointer for the fold marker of the display row in
 /// `slot`, when it has one: a clear box over the painted marker.
 fn fold_hit(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
     number_width: impl Fn() -> Points + Clone + 'static,
@@ -536,7 +537,7 @@ fn fold_hit(
 
 /// The gutter of the display row in `slot`.
 fn gutter_row(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
     numbers: LineNumbers,
@@ -1320,6 +1321,9 @@ fn row_texts(ed: Ed) -> AnyElement {
 /// The rows of text in view.
 fn rows(ed: Ed) -> impl IntoElement {
     let list = visible_rows(ed.clone());
+    // One for the closures of every row: each row in view has several, and an
+    // `Ed` is large.
+    let ed = Rc::new(ed);
     each(
         list,
         |slot: &(usize, usize)| slot.0,
@@ -1328,7 +1332,7 @@ fn rows(ed: Ed) -> impl IntoElement {
 }
 
 /// The display row in `slot`.
-fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
+fn row_view(ed: Rc<Ed>, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
     let props = ed.props;
     let row = move || slot.get().1;
     // What an input method composes in this row: only the row it shows in
@@ -1475,12 +1479,12 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
                     style
                 })
             })
-            .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
+            .child(dynamic(move || spans(&span_ed, slot, content.get()))),
     )
 }
 
 /// The spans of the content of the row in `slot`.
-fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<AnyElement> {
+fn spans(ed: &Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<AnyElement> {
     let props = ed.props;
     let mut out: Vec<AnyElement> = Vec::with_capacity(content.spans.len() + 1);
     {
@@ -1488,7 +1492,7 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
         for span in content.spans {
             if let Some(label) = span.label {
                 if let Some(d) = st.decoration_items.get(label.item) {
-                    out.push(label_box(&ed, label, d, span.font, span.text).into_element());
+                    out.push(label_box(ed, label, d, span.font, span.text).into_element());
                 }
                 continue;
             }

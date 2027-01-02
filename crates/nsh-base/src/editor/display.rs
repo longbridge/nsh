@@ -161,11 +161,26 @@ struct PlacedRow {
     /// inner `None` when the layout is of another text. Empty until asked,
     /// and again when the rows change.
     text: OnceCell<Option<RowText>>,
+    /// The last offset asked for and its x, while `text` stands: a key that
+    /// moves no caret asks for the same one, and finding it reads the row up
+    /// to there.
+    last: Cell<Option<(usize, f32)>>,
 }
 
 impl PlacedRow {
+    /// The row or its text changed.
+    fn forget_text(&mut self) {
+        self.text.take();
+        self.last.set(None);
+    }
+
     /// The x of buffer offset `offset`, the row's indent left out.
     fn x(&self, text: &RowText, offset: usize) -> Option<f32> {
+        if let Some((of, x)) = self.last.get()
+            && of == offset
+        {
+            return Some(x);
+        }
         let at = text.display_offset(offset);
         let units = text.text[..at].encode_utf16().count() as u32;
         // With the character before it: at the end of the text as well.
@@ -176,6 +191,7 @@ impl PlacedRow {
         let caret = self
             .geometry
             .caret_rect(TextPosition::new(units, affinity))?;
+        self.last.set(Some((offset, caret.origin.x.0)));
         Some(caret.origin.x.0)
     }
 
@@ -1583,7 +1599,7 @@ impl DisplayMap {
             };
             if placed.row != slots[at].1 {
                 placed.row = slots[at].1;
-                placed.text.take();
+                placed.forget_text();
             }
             true
         });
@@ -1602,6 +1618,7 @@ impl DisplayMap {
             row,
             geometry,
             text: OnceCell::new(),
+            last: Cell::new(None),
         });
     }
 
@@ -1611,7 +1628,7 @@ impl DisplayMap {
         *self.places.get_mut() = None;
         self.drawn_end.set(None);
         for placed in self.placed.get_mut() {
-            placed.text.take();
+            placed.forget_text();
         }
     }
 
@@ -4709,6 +4726,45 @@ mod tests {
         assert_eq!(map.row_height(0), px(20.0));
         assert_eq!(map.row_top(1), px(35.0));
         assert_same(&map, &buffer);
+    }
+
+    /// An edit above a row leaves its layout, and another character at the
+    /// offset last asked for.
+    #[test]
+    fn a_row_forgets_the_offset_it_was_asked_for_with_an_edit_above() {
+        use std::sync::Mutex;
+
+        use nsh_core::prelude::*;
+
+        static XS: Mutex<Option<[Option<f32>; 3]>> = Mutex::new(None);
+        const ROW: &str = "：（中文";
+
+        #[component]
+        fn Laid() -> impl IntoElement {
+            text(ROW).on_text_layout(|geometry: &TextGeometry| {
+                let mut buffer = Buffer::new(&format!("中\n{ROW}"));
+                let mut map = map(&buffer, None, Vec::new());
+                map.place_row(1, 1, geometry.clone());
+                let x = |map: &DisplayMap, buffer: &Buffer, offset| {
+                    let placed = map.is_placed(buffer, 1);
+                    placed.then(|| map.x_in(buffer, 1, offset).0)
+                };
+                let one_in = x(&map, &buffer, 7);
+                let two_in = x(&map, &buffer, 10);
+                edit(&mut buffer, &mut map, 0..0, "写");
+                *XS.lock().unwrap() = Some([one_in, two_in, x(&map, &buffer, 10)]);
+            })
+        }
+
+        let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<Laid>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let [one_in, two_in, after] = XS.lock().unwrap().expect("a layout");
+        assert!(
+            one_in.is_some() && one_in < two_in,
+            "{one_in:?}, {two_in:?}"
+        );
+        assert_eq!(after, one_in);
     }
 
     #[test]
