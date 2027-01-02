@@ -185,7 +185,7 @@ fn scan_near(points: &[Point<Points>], x: f32) -> Option<Point<Points>> {
 /// Where a hidden dot waits: above the plot (no scroll view reaches there),
 /// so far that it stays out of sight while a domain moves, unless that
 /// narrows by some hundred thousand times.
-pub(super) const DOT_ASIDE: f32 = -1e8;
+const DOT_ASIDE: f32 = -1e8;
 
 /// A mark's own part of the hover's dots (`hoverDotClass` /
 /// `hoverDotStyle`).
@@ -215,6 +215,23 @@ impl Mark {
     /// nearest to the plot's.
     pub(super) fn at(&self, row: u32, x: f32) -> Option<Point<Points>> {
         self.edges?.try_get()?.at(row, x)
+    }
+
+    /// Puts its dot out of sight and its key on the list of the `hidden`
+    /// ones. By its place: unlike a fade for each dot, that takes no node
+    /// of the animation graph.
+    pub(super) fn hide_dot(&self, hidden: &mut Vec<u64>) {
+        if self.edges.is_some() && !hidden.contains(&self.key) {
+            hidden.push(self.key);
+            self.dot_y.set(DOT_ASIDE);
+        }
+    }
+
+    /// Takes its dot off the `hidden` ones as it gets a place again;
+    /// whether it was one.
+    pub(super) fn show_dot(&self, hidden: &mut Vec<u64>) -> bool {
+        let at = hidden.iter().position(|key| *key == self.key);
+        at.map(|at| hidden.swap_remove(at)).is_some()
     }
 }
 

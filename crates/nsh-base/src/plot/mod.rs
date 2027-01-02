@@ -1212,21 +1212,6 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let place = TooltipPlace::new(props.tooltip_placement, props.tooltip_offset);
     // The marks whose dot is hidden: they have no value at the hovered row.
     let hidden = stored(Vec::<u64>::new());
-    // Puts a mark's dot out of sight, by its place: unlike a fade for each
-    // dot, that takes no node of the animation graph.
-    let hide_dot = move |mark: &Mark| {
-        if mark.edges.is_some() && !hidden.with(|all| all.contains(&mark.key)) {
-            hidden.with(|all| all.push(mark.key));
-            mark.dot_y.set(series::DOT_ASIDE);
-        }
-    };
-    // Whether a mark's dot was hidden, as it is shown again.
-    let show_dot = move |mark: &Mark| {
-        hidden.with(|all| {
-            let at = all.iter().position(|key| *key == mark.key);
-            at.map(|at| all.swap_remove(at)).is_some()
-        })
-    };
     // `pointer_x`: a radial mark found the row, and the parts follow the
     // pointer rather than the row (`gpui-base`'s pie puts the cross line at
     // the cursor, and `gpui-component`'s pie tooltip follows it). `keys`:
@@ -1293,21 +1278,23 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         // The dots of the series through the row (bars have none).
         if !across {
             marks.with_untracked(|all| {
-                for mark in all {
-                    let Some(p) = mark.at(index, at) else {
-                        hide_dot(mark);
-                        continue;
-                    };
-                    // Hidden before, at a row without a value, the dot takes
-                    // the point at once rather than glide there.
-                    if show_dot(mark) {
-                        mark.dot_x.set(p.x.0);
-                        mark.dot_y.set(p.y.0);
-                    } else {
-                        to(mark.dot_x, p.x.0);
-                        to(mark.dot_y, p.y.0);
+                hidden.with(|hidden| {
+                    for mark in all {
+                        let Some(p) = mark.at(index, at) else {
+                            mark.hide_dot(hidden);
+                            continue;
+                        };
+                        // Hidden before, at a row without a value, the dot
+                        // takes the point at once rather than glide there.
+                        if mark.show_dot(hidden) {
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        } else {
+                            to(mark.dot_x, p.x.0);
+                            to(mark.dot_y, p.y.0);
+                        }
                     }
-                }
+                });
             });
         }
         if entering {
@@ -1352,16 +1339,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         place.row_at(at);
         cross.x.set(at);
         marks.with_untracked(|all| {
-            for mark in all {
-                match mark.at(index, at) {
-                    Some(p) => {
-                        show_dot(mark);
-                        mark.dot_x.set(p.x.0);
-                        mark.dot_y.set(p.y.0);
+            hidden.with(|hidden| {
+                for mark in all {
+                    match mark.at(index, at) {
+                        Some(p) => {
+                            mark.show_dot(hidden);
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        }
+                        None => mark.hide_dot(hidden),
                     }
-                    None => hide_dot(mark),
                 }
-            }
+            });
         });
     });
     let interactive = props.interactive;
