@@ -4225,6 +4225,8 @@ class Player {
     this.shaderFrameQueued = false;
     clearTimeout(this.stillPicturesTimer);
     this.stillPicturesTimer = null;
+    for (const el of [...(this.videoViews ?? [])]) this.dropVideo(el);
+    this.leftPlaying?.clear();
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
@@ -5258,6 +5260,7 @@ class Player {
       video.className = "nsh-fill";
       el.append(video);
       el._video = video;
+      (this.videoViews ??= new Set()).add(el);
       this.wireVideo(el, video);
     } else {
       el = document.createElement("div");
@@ -5348,6 +5351,21 @@ class Player {
       this.leftPlaying.delete(v);
       if (v._paused === false && v._src && v._video.paused && v.isConnected) this.playVideo(v, v._video);
     }
+  }
+
+  /** Stops playback, clears progress timers, and drops tracking for a `<Video>` view. */
+  dropVideo(el) {
+    const video = el._video;
+    if (!video) return;
+    el._video = null;
+    this.videoViews?.delete(el);
+    this.leftPlaying?.delete(el);
+    // A removed media element keeps playing until it is collected.
+    clearInterval(el._progressTimer);
+    el._progressTimer = 0;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
   }
 
   /** `placeChild` for a sticky cell with the focus in it. Chromium scrolls to
@@ -5528,14 +5546,7 @@ class Player {
     this.dropComponent(el);
     this.dropValue(el);
     this.contentChanged(el);
-    if (el._video) {
-      this.leftPlaying?.delete(el);
-      // A removed media element keeps playing until it is collected.
-      clearInterval(el._progressTimer);
-      el._video.pause();
-      el._video.removeAttribute("src");
-      el._video.load();
-    }
+    this.dropVideo(el);
     if (el._kind === "modal") {
       this.goneModals?.delete(el);
       this.dismiss(el);
@@ -14301,7 +14312,7 @@ class Player {
 
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
-    const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
+    const emit = (name, payload) => el._video === video && el._events.has(name) && this.event(el._id, name, payload);
     // JSON has no Infinity: a live stream's duration is one.
     const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
     const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
@@ -14321,13 +14332,18 @@ class Player {
     });
     video.addEventListener("loadedmetadata", () =>
       emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
-    video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
+    video.addEventListener("loadeddata", () => {
+      if (el._video !== video) return;
+      video.removeAttribute("poster");
+    });
     video.addEventListener("playing", () => {
+      if (el._video !== video) return;
       buffer(false);
       stopProgress();
       if (el._events.has("onProgress")) el._progressTimer = setInterval(progress, el._progressInterval ?? 250);
     });
     video.addEventListener("pause", () => {
+      if (el._video !== video) return;
       stopProgress();
       progress();
       // Out of the document, the browser paused it: one the app has not
