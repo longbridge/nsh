@@ -49,7 +49,7 @@
 //! own digits. A language without them writes Latin digits and pays one
 //! comparison.
 
-use std::{collections::HashMap, rc::Rc, sync::OnceLock};
+use std::{borrow::Cow, collections::HashMap, rc::Rc, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -830,29 +830,34 @@ fn read(
     let over = data
         .get("regions")
         .and_then(|r| r.get(region_data(lang, region)));
+    // Copied only where the region has fields of its own.
     let merged = |key: &str| {
-        let mut base = data.get(key).cloned().unwrap_or(Value::Null);
-        overlay(&mut base, over.and_then(|o| o.get(key)));
-        base
+        let base = data.get(key).unwrap_or(&Value::Null);
+        let Some(own) = over.and_then(|o| o.get(key)) else {
+            return Cow::Borrowed(base);
+        };
+        let mut base = base.clone();
+        overlay(&mut base, Some(own));
+        Cow::Owned(base)
     };
     let mut numbers_value = merged("numbers");
     let mut numbering = Numbering::read(&numbers_value)?;
     if let Some(system) = system.filter(|(name, _)| numbering.system != *name) {
         let own = data.get("numberingSystems");
-        overlay(&mut numbers_value, own.and_then(|s| s.get("latn")));
+        overlay(numbers_value.to_mut(), own.and_then(|s| s.get("latn")));
         let root = root(system, &numbers_value);
-        overlay(&mut numbers_value, root.as_ref());
-        overlay(&mut numbers_value, own.and_then(|s| s.get(system.0)));
+        overlay(numbers_value.to_mut(), root.as_ref());
+        overlay(numbers_value.to_mut(), own.and_then(|s| s.get(system.0)));
         // A region's fields for the system come last, as Chinese as written
         // in Taiwan signs differently from `zh`.
         overlay(
-            &mut numbers_value,
+            numbers_value.to_mut(),
             over.and_then(|o| o.get("numberingSystems"))
                 .and_then(|s| s.get(system.0)),
         );
         numbering = Numbering::of(system);
     }
-    let mut numbers = Numbers::deserialize(numbers_value)?;
+    let mut numbers: Numbers = deserialize(numbers_value)?;
     numbers.numbering = numbering;
     numbers.currencies = currencies(data, lang, region)?;
     if numbers.compact_long.is_empty() {
@@ -864,10 +869,20 @@ fn read(
     } else {
         format!("{lang}-{region}")
     };
-    let dates = Dates::deserialize(merged("dates"))?;
+    let dates: Dates = deserialize(merged("dates"))?;
     let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
     lists.spanish = lang == "es";
     Ok((numbers, dates, lists))
+}
+
+/// Reads `value`, moving its text where it is a copy already.
+fn deserialize<T: serde::de::DeserializeOwned>(
+    value: Cow<'_, Value>,
+) -> Result<T, serde_json::Error> {
+    match value {
+        Cow::Borrowed(value) => T::deserialize(value),
+        Cow::Owned(value) => T::deserialize(value),
+    }
 }
 
 /// `data`'s relative time patterns in `region`: the region's, all of them,
