@@ -714,6 +714,10 @@ impl<M: TextEngine> Core<M> {
             let patches = std::mem::take(&mut *self.components.patches.borrow_mut());
             let rewritten = self.components.runtime.take_rewritten();
             if emits.is_empty() && patches.is_empty() && rewritten.is_empty() {
+                // Every region that may take a lifted row ran.
+                if self.release_lifted_rows() {
+                    continue;
+                }
                 return any;
             }
             any = true;
@@ -926,6 +930,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Sets the elements of rows lifted out of region `region` aside
+    /// (`row_moves.rs`). Their nodes stay where they are until another region
+    /// inserts them in its parent.
+    #[cold]
+    fn lift_rows(&mut self, region: u32, elements: Vec<RegionElement>) {
+        let Some(state) = self.components.regions.get_mut(&region) else {
+            return;
+        };
+        let (host, parent) = (state.host, state.parent);
+        let owners: FxHashMap<SharedString, Owner> = (elements.into_iter())
+            .filter_map(|element| match element {
+                RegionElement::Kept { owner, key } => Some((key, owner)),
+                RegionElement::Made { .. } => None,
+            })
+            .collect();
+        state.placeholder_index = None;
+        let lifted: Vec<Expanded> = (state.children)
+            .extract_if(.., |e| {
+                e.key.as_ref().is_some_and(|key| owners.contains_key(key))
+            })
+            .collect();
+        for element in lifted {
+            let Some(&owner) = element.key.as_ref().and_then(|key| owners.get(key)) else {
+                continue;
+            };
+            debug_assert!(
+                !matches!(element.part, Part::Region(_)),
+                "a row on a shelf has a view of its own"
+            );
+            self.lift_row(host, parent, owner, element);
+        }
+    }
+
     /// Region `region`'s new elements, matched with the old ones as an
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
@@ -936,6 +973,10 @@ impl<M: TextEngine> Core<M> {
     /// the views shown hold something of theirs ([`Self::item_held`]); else
     /// they take the item's look at once ([`Self::show_new_items`]).
     fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
+        if matches!(run, Run::Lift) {
+            self.lift_rows(region, elements);
+            return;
+        }
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -975,6 +1016,7 @@ impl<M: TextEngine> Core<M> {
                 (None, InItem::New)
             }
             Run::Item(_) => (None, InItem::Same),
+            Run::Lift => unreachable!("lifted above"),
         };
         let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
@@ -1757,11 +1799,16 @@ fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> 
     let mut skip = rustc_hash::FxHashSet::default();
     for (i, patch) in patches.iter().enumerate().rev() {
         let Patch::Region {
-            region, elements, ..
+            region,
+            elements,
+            run,
         } = patch
         else {
             continue;
         };
+        if matches!(run, Run::Lift) {
+            continue;
+        }
         if !later.insert(*region)
             && !elements.is_empty()
             && elements.iter().all(|element| !element.applies())

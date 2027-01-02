@@ -169,6 +169,23 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
 
+RichEditor lines that go into a list or out of one (`nsh-base` `rich_editor/view/moved.rs`, `nsh-core`
+`core/row_moves.rs`, 2027-01-02, Apple M1 Pro, against `04b94662e`): they keep their views, which were made again.
+Headless, release without LTO in 16 codegen units; instructions of the process, medians of five alternating runs.
+
+| | Before | After |
+|---|---:|---:|
+| Tab and Shift+Tab in a list of 30 | 14.4 M | 7.4 M |
+| 30 lines into a list | 37.1 M | 18.0 M |
+| 30 lines out of it | 29.8 M | 10.9 M |
+| 290 lines into a list | 640 M | 387 M |
+| 290 lines out of it | 487 M | 206 M |
+
+Peak memory with 290 lines: 58 → 47 MB. Where no line moves: opening 290 lines +0.1 % and 290 list items +0.2 %
+(each list signs up on the shelf), a typed character and Enter +0.2–0.3 %, the whole document replaced +0.4–0.7 %. An
+app's own `each` of 400 rows updates with +0.5–0.6 %, which is how the compiler splits the crate: in one codegen unit
+it is −0.03–0.2 %, as far as two runs of the same build are apart.
+
 RichEditor word steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-30, Apple M5, against
 `9d81f1660`). Looking up the next word edge halfway through a 13,000 UTF-16 unit paragraph of mixed text,
 including resolving the position and building the paragraph text, took 143.07 µs before and 53.83 µs after

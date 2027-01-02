@@ -19,7 +19,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityValue, PropertyValue, StyleDecl, StyleKey, TextLineBreak,
-    element::{EventKind, EventPayload, Style},
+    element::{__each_on, EventKind, EventPayload, Style},
     keymap::Modifiers,
     platform::Idiom,
     prelude::*,
@@ -519,6 +519,19 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
     )
 }
 
+/// A view for each block of `list`, of container `parent`. One that goes into
+/// another container takes its view along ([`super::moved`]).
+fn block_rows(rv: Rv, parent: u64, list: impl IntoReactive<Vec<BlockItem>>) -> AnyElement {
+    let shelf = rv.tree.borrow().shelf.clone().expect("the editor's shelf");
+    __each_on(
+        &shelf,
+        parent,
+        list,
+        |b: &BlockItem| b.id,
+        move |item, _| block(rv.clone(), item),
+    )
+}
+
 /// The blocks of container `parent`, by id.
 fn blocks(rv: Rv, parent: u64) -> AnyElement {
     let list_rv = rv.clone();
@@ -532,11 +545,7 @@ fn blocks(rv: Rv, parent: u64) -> AnyElement {
             .cloned()
             .unwrap_or_default()
     });
-    each(
-        list,
-        |b: &BlockItem| b.id,
-        move |item, _| block(rv.clone(), item),
-    )
+    block_rows(rv, parent, list)
 }
 
 /// A `details` block: its marker and its summary line (edited in place),
@@ -962,15 +971,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
             })
         })
     };
-    vec![
-        spacer(true),
-        each(
-            list,
-            |b: &BlockItem| b.id,
-            move |item, _| block(rv.clone(), item),
-        ),
-        spacer(false),
-    ]
+    vec![spacer(true), block_rows(rv, DOC, list), spacer(false)]
 }
 
 /// What the block's view is.
@@ -988,7 +989,10 @@ enum Kind {
 /// A block: its node's part, and its content.
 fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let first = item.get_untracked();
-    let (id, parent) = (first.id, first.parent);
+    let id = first.id;
+    // The box its frame is in: another one once it goes into another
+    // container.
+    let parent = move || item.with_untracked(|it| it.parent);
     let kind = match rv.node_view(first.node.ty().name()) {
         Some(v) => Kind::View(v),
         None if first.node.is_textblock() => Kind::Text,
@@ -1007,7 +1011,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     // hairline (`h-px`) has no row there, so its look stays out.
     if terminal && matches!(kind, Kind::Atom) && dom_tag(&first.node) == Some("hr") {
         return view()
-            .on_layout(move |b: &Bounds<Points>| rv.set_frame(id, Some(parent), *b))
+            .on_layout(move |b: &Bounds<Points>| rv.set_frame(id, Some(parent()), *b))
             .child(crate::terminal::rule_line())
             .into_element();
     }
@@ -1040,9 +1044,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let wrapper = wrapper.on_layout(move |b: &Bounds<Points>| {
         if let Some(frame) = scroll_frame {
             frame.update(|parts| parts.1 = *b);
-            update_scrolled_table(&layout_rv, id, parent, frame);
+            update_scrolled_table(&layout_rv, id, parent(), frame);
         } else {
-            layout_rv.set_frame(id, Some(parent), *b);
+            layout_rv.set_frame(id, Some(parent()), *b);
         }
         if let Some((_, size)) = slotted
             && size.get_untracked() != b.size
@@ -1172,14 +1176,14 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             .test_id("rich-editor-table-scroll")
             .on_layout(move |b: &Bounds<Points>| {
                 frame.update(|parts| parts.0 = *b);
-                update_scrolled_table(&layout_rv, id, parent, frame);
+                update_scrolled_table(&layout_rv, id, parent(), frame);
             })
             .on_scroll(move |e: &ScrollEvent| {
                 if frame.with_untracked(|parts| parts.2 == e.offset.x) {
                     return;
                 }
                 frame.update(|parts| parts.2 = e.offset.x);
-                update_scrolled_table(&rv, id, parent, frame);
+                update_scrolled_table(&rv, id, parent(), frame);
                 rv.cx.emit(super::RichEditorEvent::TableScroll);
             })
             .child(block)
@@ -1390,6 +1394,11 @@ fn list_marker(rv: &Rv, it: &BlockItem) -> Option<ListMarker> {
     let state = rv.st.borrow();
     let at = state.doc().resolve(pos).ok()?;
     marker_kind(at.parent())
+}
+
+/// Whether the children of `node` have a marker each.
+pub(super) fn marks_items(node: &Node) -> bool {
+    marker_kind(node).is_some()
 }
 
 fn marker_kind(node: &Node) -> Option<ListMarker> {

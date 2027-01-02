@@ -18,7 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
-    element::KeyBindingHandle,
+    element::{KeyBindingHandle, RowShelf},
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -37,6 +37,7 @@ use super::{
     },
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
+    moved::{find_moved, has_same_shape, match_blocks},
     node_view::{NodeView, NodeViewEvent},
     render::{
         WINDOWED_BLOCKS, block_index, estimate_block_rect, render_kind, unmounted_block_index,
@@ -147,7 +148,15 @@ pub(crate) struct Tree {
     pub(crate) walked: usize,
     /// The size of the document's content the tree is of.
     doc_size: usize,
+    /// What the blocks' views go from one container to another by.
+    pub(crate) shelf: Option<Rc<BlockShelf>>,
+    /// The blocks a walk finds in another container than they were in, by
+    /// their new position: their views are lifted ([`lift_moved`]).
+    moved: FxHashMap<usize, u64>,
 }
+
+/// The views of blocks, which their containers hand to one another.
+pub(crate) type BlockShelf = RowShelf<BlockItem, u64>;
 
 impl Tree {
     pub(crate) fn pos(&self, id: u64) -> Option<usize> {
@@ -1070,6 +1079,7 @@ impl Rv {
             node_sel_pos: signal(None),
             details: Rc::default(),
         };
+        rv.tree.borrow_mut().shelf = Some(Rc::default());
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
         rv.sync_active_blocks();
@@ -6353,6 +6363,10 @@ fn sync_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Nod
 
 /// [`sync_blocks`] over the whole document.
 fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
+    if let Some(old) = tree.children.remove(&DOC) {
+        lift_moved(tree, &old, &child_blocks(doc, 0));
+        tree.children.insert(DOC, old);
+    }
     let prev_blocks = tree.positions.len();
     let prev_texts = geo.texts.len();
     tree.positions.clear();
@@ -6487,6 +6501,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
     let first_mid = by_pos.partition_point(|&(pos, _)| pos < mid_start);
 
     let mut items = tree.children.remove(&DOC).unwrap_or_default();
+    lift_moved(tree, &items[head..old_end], &new);
     let mut alive = FxHashSet::default();
     let mut texts = FxHashMap::default();
     let mut text_order = Vec::new();
@@ -6552,6 +6567,30 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         geo.flush_shifts();
     }
     true
+}
+
+/// Lifts the views of the blocks among `old`, and in them, that `new` has in
+/// other containers, and notes them for the walk, which gives them their ids
+/// again. `old` and `new` are top-level blocks.
+fn lift_moved(tree: &mut Tree, old: &[BlockItem], new: &[(Node, usize)]) {
+    let Some(shelf) = tree.shelf.clone() else {
+        return;
+    };
+    if has_same_shape(tree, old, new.iter().map(|(node, _)| node)) {
+        return;
+    }
+    let moved = find_moved(tree, DOC, old, new);
+    let mut lists: FxHashMap<u64, FxHashSet<u64>> = FxHashMap::default();
+    for block in &moved {
+        lists.entry(block.list).or_default().insert(block.id);
+    }
+    for (list, ids) in &mut lists {
+        shelf.lift(*list, ids);
+    }
+    tree.moved = (moved.iter())
+        .filter(|block| lists[&block.list].contains(&block.id))
+        .map(|block| (block.pos, block.id))
+        .collect();
 }
 
 /// How many shifts [`sync_changed_blocks`] leaves pending before applying
@@ -6709,7 +6748,7 @@ fn walk(
 
 /// The blocks among `node`'s children (content starting at `start`), with
 /// their positions.
-fn child_blocks(node: &Node, start: usize) -> Vec<(Node, usize)> {
+pub(super) fn child_blocks(node: &Node, start: usize) -> Vec<(Node, usize)> {
     // A table's children are its cells, row after row: rows have no view,
     // the table is the grid its cells are placed in.
     if is_table(node) {
@@ -6751,48 +6790,19 @@ fn walk_items(
     text_order: &mut Vec<(usize, u64)>,
     atoms: &mut FxHashMap<u64, usize>,
 ) -> Vec<BlockItem> {
-    let mut used = vec![false; old.len()];
-    let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
+    // The same node first, then the node at its index with its type.
+    let matched = match_blocks(old, children);
     let mut items = Vec::with_capacity(children.len());
     for (index, (child, pos)) in children.iter().enumerate() {
-        let (child, pos) = (child, *pos);
+        let pos = *pos;
         tree.walked += 1;
-        // The same node first (at the same index in O(1), else indexed by
-        // pointer), then the node at its index with its type.
-        let same_ptr = if old
-            .get(index)
-            .is_some_and(|b| !used[index] && b.node.ptr_eq(child))
-        {
-            Some(index)
-        } else {
-            let map = by_ptr.get_or_insert_with(|| {
-                let mut m: rustc_hash::FxHashMap<usize, VecDeque<usize>> =
-                    rustc_hash::FxHashMap::default();
-                for (i, b) in old.iter().enumerate() {
-                    if !used[i] {
-                        m.entry(b.node.as_ptr()).or_default().push_back(i);
-                    }
-                }
-                m
-            });
-            map.get_mut(&child.as_ptr()).and_then(|q| {
-                while let Some(i) = q.pop_front() {
-                    if !used[i] {
-                        return Some(i);
-                    }
-                }
-                None
-            })
-        };
-        let matched = same_ptr.or_else(|| {
-            old.get(index)
-                .filter(|b| !used[index] && b.node.ty() == child.ty())
-                .map(|_| index)
-        });
-        let child_id = match matched {
-            Some(i) => {
-                used[i] = true;
-                old[i].id
+        let child_id = match matched.get(index).copied().flatten() {
+            Some(i) => old[i].id,
+            // One of another container, whose view comes along.
+            None if !tree.moved.is_empty()
+                && let Some(id) = tree.moved.remove(&pos) =>
+            {
+                id
             }
             None => {
                 tree.next += 1;
@@ -8172,6 +8182,7 @@ mod tests {
             next: tree.next,
             walked: tree.walked,
             doc_size: tree.doc_size,
+            ..Tree::default()
         };
         let copied = Geometry {
             texts: geo.texts.clone(),

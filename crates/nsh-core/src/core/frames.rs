@@ -522,6 +522,7 @@ impl<M: TextEngine> Core<M> {
         self.cull_epoch += 1;
         self.invalidate_parent_column(key);
         self.note_resized(key, resized);
+        self.note_row_frame(key, old);
         // What views follow may have moved.
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];

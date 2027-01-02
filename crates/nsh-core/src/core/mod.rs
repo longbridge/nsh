@@ -40,6 +40,7 @@ mod props;
 mod relations;
 mod renders;
 mod resize_anchor;
+mod row_moves;
 mod scrollbars;
 mod selection_ends;
 mod services;
@@ -2770,6 +2771,8 @@ pub struct Core<M: TextEngine> {
     /// Nodes whose change animates the frames it moves in the next commit,
     /// or their own frame alone when true (`layout_scope.rs`).
     scoped_layout: Vec<(NodeId, crate::LayoutTransition, bool)>,
+    /// The rows going from one `each` to another (`row_moves.rs`).
+    row_moves: row_moves::RowMoves,
     /// Nodes that changed size while `scoped_layout` waits.
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.

@@ -9,10 +9,10 @@
 use std::{
     cell::{Cell, RefCell},
     hash::Hash,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     AnyElement, ElNode, IntoElement, IntoReactive, Owner, Reactive, ReadSignal, SharedString,
@@ -75,6 +75,9 @@ pub(crate) enum Run {
     Branch(bool),
     /// An item's, of a [`Region::Item`].
     Item(ItemRun),
+    /// None: the elements given are rows lifted out of the region, set aside
+    /// for another region of the same shelf to take ([`RowShelf::lift`]).
+    Lift,
 }
 
 /// A run of an item's content ([`Region::Item`]).
@@ -459,6 +462,40 @@ where
     K: Hash + Eq + Clone + 'static,
     E: IntoElements,
 {
+    rows(Ids::Own(Cell::new(0)), items, key, row)
+}
+
+/// [`each`], whose rows other lists of `shelf` can take over: a row lifted
+/// out of one ([`RowShelf::lift`]) goes to the one whose items have its key
+/// next, with its views and what it holds. `list` names it on the shelf.
+/// Internal: for `nsh-base`; not part of the public API.
+#[doc(hidden)]
+pub fn __each_on<T, K, E>(
+    shelf: &Rc<RowShelf<T, K>>,
+    list: u64,
+    items: impl IntoReactive<Vec<T>>,
+    key: impl Fn(&T) -> K + 'static,
+    row: impl Fn(ReadSignal<T>, ReadSignal<usize>) -> E + 'static,
+) -> AnyElement
+where
+    T: Clone + PartialEq + 'static,
+    K: Hash + Eq + Clone + 'static,
+    E: IntoElements,
+{
+    rows(Ids::Shelf(shelf.clone(), list), items, key, row)
+}
+
+fn rows<T, K, E>(
+    ids: Ids<T, K>,
+    items: impl IntoReactive<Vec<T>>,
+    key: impl Fn(&T) -> K + 'static,
+    row: impl Fn(ReadSignal<T>, ReadSignal<usize>) -> E + 'static,
+) -> AnyElement
+where
+    T: Clone + PartialEq + 'static,
+    K: Hash + Eq + Clone + 'static,
+    E: IntoElements,
+{
     region(Region::Each(Rc::new(Rows {
         items: items.into_reactive(),
         key: Box::new(key),
@@ -472,8 +509,80 @@ where
         asks: Cell::new(None),
         owner: Cell::new(None),
         distinct: Cell::new(true),
-        next: Cell::new(0),
+        ids,
     })))
+}
+
+/// What lists whose rows go from one to another share: the rows lifted out
+/// of one and not taken yet. Lists are made with [`__each_on`].
+#[doc(hidden)]
+pub struct RowShelf<T: 'static, K: 'static> {
+    /// The lists, by the name each was made with.
+    lists: RefCell<FxHashMap<u64, Shelved<T, K>>>,
+    /// The rows lifted, by key. One no list took goes with the commit, which
+    /// disposes its owner.
+    lifted: RefCell<FxHashMap<K, Row<T, K>>>,
+    /// The id of the next row: a row's is its own in every list.
+    next: Cell<u64>,
+}
+
+/// A list on a shelf.
+struct Shelved<T: 'static, K: 'static> {
+    rows: Weak<Rows<T, K>>,
+    /// What shows its elements, for the rows lifted between its runs.
+    show: Show,
+}
+
+/// What gives the rows of a list their ids.
+enum Ids<T: 'static, K: 'static> {
+    /// The id of the next row made.
+    Own(Cell<u64>),
+    /// The shelf its rows go to other lists by, and its name there.
+    Shelf(Rc<RowShelf<T, K>>, u64),
+}
+
+impl<T: 'static, K: 'static> Ids<T, K> {
+    fn next(&self) -> u64 {
+        let next = match self {
+            Self::Own(next) => next,
+            Self::Shelf(shelf, _) => &shelf.next,
+        };
+        next.replace(next.get() + 1)
+    }
+}
+
+impl<T: 'static, K: 'static> Default for RowShelf<T, K> {
+    fn default() -> Self {
+        Self {
+            lists: RefCell::default(),
+            lifted: RefCell::default(),
+            next: Cell::new(0),
+        }
+    }
+}
+
+impl<T: 'static, K: Hash + Eq + Clone + 'static> RowShelf<T, K> {
+    /// Takes the rows of `keys` out of `list`, each for the list whose items
+    /// have its key next. Before the items change. The keys left in `keys`
+    /// are of the rows taken: one that is not made (a placeholder stands for
+    /// it) stays.
+    pub fn lift(&self, list: u64, keys: &mut FxHashSet<K>) {
+        let on = (self.lists.borrow().get(&list))
+            .and_then(|on| Some((on.rows.upgrade()?, on.show.clone())));
+        let rows = on.map_or_else(Vec::new, |(rows, show)| rows.lift(keys, &show));
+        keys.clear();
+        let mut lifted = self.lifted.borrow_mut();
+        lifted.retain(|_, row| row.is_live());
+        for row in rows {
+            keys.insert(row.key.clone());
+            lifted.insert(row.key.clone(), row);
+        }
+    }
+
+    #[inline(never)]
+    fn take(&self, key: &K) -> Option<Row<T, K>> {
+        (self.lifted.borrow_mut().remove(key)).filter(Row::is_live)
+    }
 }
 
 /// The rows of an [`Each`], with their type erased.
@@ -507,7 +616,7 @@ impl<T: 'static, K> Default for RowsState<T, K> {
     }
 }
 
-struct Rows<T: 'static, K> {
+struct Rows<T: 'static, K: 'static> {
     items: Reactive<Vec<T>>,
     key: Box<dyn Fn(&T) -> K>,
     row: RowFn<T>,
@@ -525,8 +634,8 @@ struct Rows<T: 'static, K> {
     /// whose key comes in its place again is then the row of that key,
     /// found without a map of them all ([`Rows::update`]).
     distinct: Cell<bool>,
-    /// The id of the next row made (its elements' keys).
-    next: Cell<u64>,
+    /// The ids of the rows made (their elements' keys).
+    ids: Ids<T, K>,
 }
 
 struct Row<T: 'static, K> {
@@ -577,6 +686,45 @@ impl<T: PartialEq + 'static, K> Row<T, K> {
         if let Live::Made { owner, .. } = &self.live {
             owner.dispose();
         }
+    }
+}
+
+impl<T: 'static, K> Row<T, K> {
+    fn is_live(&self) -> bool {
+        matches!(&self.live, Live::Made { owner, .. } if owner.is_live())
+    }
+}
+
+impl<T: 'static, K: Hash + Eq> Rows<T, K> {
+    /// Takes the rows of `keys` out, their elements set aside in the core.
+    fn lift(&self, keys: &FxHashSet<K>, show: &Show) -> Vec<Row<T, K>> {
+        let mut out = Vec::new();
+        let mut state = self.state.borrow_mut();
+        // The places of the rows left, by the places they had.
+        let mut places = Vec::with_capacity(state.rows.len());
+        let mut left = 0;
+        let lifted: Vec<Row<T, K>> = (state.rows)
+            .extract_if(.., |row| {
+                let owner = match &row.live {
+                    Live::Made { owner, .. } if keys.contains(&row.key) => Some(*owner),
+                    _ => None,
+                };
+                places.push(left);
+                match owner {
+                    Some(owner) => keep_row(&mut out, owner, &row.elements),
+                    None => left += 1,
+                }
+                owner.is_some()
+            })
+            .collect();
+        for place in state.pending.values_mut() {
+            *place = places[*place];
+        }
+        drop(state);
+        if !lifted.is_empty() {
+            show(out, Run::Lift);
+        }
+        lifted
     }
 }
 
@@ -676,9 +824,23 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         let asks = lazy.then(|| signal(0u32));
         self.asks.set(asks);
         self.owner.set(Some(Owner::current()));
+        if let Ids::Shelf(shelf, list) = &self.ids {
+            let on = Shelved {
+                rows: Rc::downgrade(&self),
+                show: show.clone(),
+            };
+            shelf.lists.borrow_mut().insert(*list, on);
+        }
         // The rows go with the region's owner.
         let rows = self.clone();
         cleanup(move || {
+            if let Ids::Shelf(shelf, list) = &rows.ids {
+                let mut lists = shelf.lists.borrow_mut();
+                // Another list may have the name by now.
+                if (lists.get(list)).is_some_and(|on| on.rows.as_ptr() == Rc::as_ptr(&rows)) {
+                    lists.remove(list);
+                }
+            }
             let state = rows.state.take();
             for row in state.rows {
                 row.dispose();
@@ -861,8 +1023,21 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                         rows.push(row);
                     }
                     None => {
-                        let id = self.next.get();
-                        self.next.set(id + 1);
+                        // One lifted out of another list, as it was there.
+                        let lifted = match &self.ids {
+                            Ids::Own(_) => None,
+                            Ids::Shelf(shelf, _) => shelf.take(&key),
+                        };
+                        if let Some(mut row) = lifted {
+                            row.follow_item(item);
+                            row.follow_index(index);
+                            if made.len() <= MADE_COMPARED {
+                                made.push(rows.len());
+                            }
+                            rows.push(self.keep(row, index, &asked, &mut out));
+                            continue;
+                        }
+                        let id = self.ids.next();
                         let (live, elements) = if self.lazy.get() && index >= EAGER_ROWS {
                             let elements = placeholder_row(
                                 &mut out,

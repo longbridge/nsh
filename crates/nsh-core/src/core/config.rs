@@ -187,6 +187,7 @@ impl<M: TextEngine> Core<M> {
             pointer_focus_back: None,
             layout_animation: None,
             scoped_layout: Vec::new(),
+            row_moves: Default::default(),
             resized: Vec::new(),
             restructured: Vec::new(),
             put_back: Vec::new(),

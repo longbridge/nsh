@@ -212,6 +212,13 @@ with the next one made there) and on each new state: gives the document's blocks
 keeps its id while it is the same node, or the node at its index with its type), collects the plugins' decorations
 and reports `change` (the revision only: the document is read on demand, `docJson()`) and `selectionChange`.
 
+A block that goes into another container (a line made a list, an item a level in or out) keeps its id and its view
+(`moved.rs`): the same node, or the lines left when as many went as came, in order. Before the new blocks are read its
+view is lifted out of the container's `each` and the other container's takes it (`RowShelf`, internal to `nsh-core` and
+`nsh-base`; `core/row_moves.rs`). It is made again when only one of the two containers marks its children
+(`extra.listMarker`), and in a table, whose cells are placed in its grid. A change that leaves every container with the
+same types in the same places, as typing does, is not searched.
+
 Rendering (`render.rs`): a scroll view of the content box, holding the selection's boxes, the blocks, the
 placeholder and the caret. The scroll view is `flex: 1 1 auto` in the root, so the root sizes as CSS's `height:
 auto`: without a height it is the content's height (the core lays the blocks' texts out in the same commit as the
