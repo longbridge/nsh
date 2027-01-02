@@ -20,7 +20,8 @@
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
   any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
-  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down using the text's
+  height after any font size adjustment), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
   Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
   The setting affects drawing only and stays out of
@@ -85,8 +86,10 @@
   (each line's characters spread evenly over its width). The headless engine hit-tests whole characters, 0.55 em
   each (and each attachment's own width), on its one line. CoreText retains original offsets for the visible suffix of head / middle
   truncations and omits the ellipsis from range boxes; mixed-direction ranges split by visual run on both Apple
-  backends. Web hit testing measures cluster rectangles in the complete drawn DOM run on first use, keeps both
-  edges at bidi boundaries and caches them with the layout. Linux selection drawing reuses its rectangle buffer.
+  backends. There, selections, backgrounds, decoration lines and focus rings all go from caret to caret, so the space
+  CoreText adds beside CJK is inside them. Web hit testing measures cluster rectangles in the complete drawn DOM run
+  on first use, keeps both edges at bidi boundaries and caches them with the layout. Linux selection drawing reuses
+  its rectangle buffer.
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.

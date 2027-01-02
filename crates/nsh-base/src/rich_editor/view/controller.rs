@@ -4407,6 +4407,7 @@ impl Rv {
     /// of it would (the paste hooks see it), one undo step, as editors such
     /// as ProseMirror insert dropped text.
     pub(crate) fn drop_text(&self, text: &str, html: &str, page: Point<Points>) {
+        self.text_drag_left();
         self.settle_drawn();
         if !self.editable() || (text.is_empty() && html.is_empty()) {
             return;
@@ -4419,6 +4420,29 @@ impl Rv {
         }
         self.focus();
         self.paste(text, html);
+    }
+
+    /// Text dragged from another app is over `page` (the root view's
+    /// coordinates): the drop cursor shows where [`Rv::drop_text`] would put
+    /// it.
+    pub(crate) fn text_drag_over(&self, page: Point<Points>) {
+        let state = self.session.state();
+        let at = self
+            .editable()
+            .then(|| self.session.pos_at_page_coords(page))
+            .flatten()
+            .and_then(|pos| state.doc().resolve(pos).ok())
+            .map(|at| Selection::near(&at, 1).head());
+        if self.drop_at.get_untracked() != at {
+            self.drop_at.set(at);
+        }
+    }
+
+    /// The text drag left the editor, or ended.
+    pub(crate) fn text_drag_left(&self) {
+        if self.drop_at.get_untracked().is_some() {
+            self.drop_at.set(None);
+        }
     }
 
     /// Replaces the selection of `state` (the current one) with `slice`.

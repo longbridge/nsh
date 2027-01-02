@@ -2131,14 +2131,23 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 /// lives. Late wakes do not pile up runs.
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
+    // A zero period would otherwise reschedule at `now`, which `Delay::poll`
+    // resolves without yielding, spinning forever before cancellation can run.
+    let step = if period.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        period
+    };
     spawn(async move {
         let mut next = crate::time::now().checked_add(period);
         while let Some(at) = next {
             timer_until(at).await;
-            next = at
-                .checked_add(period)
-                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
+            let now = crate::time::now();
+            next = at
+                .checked_add(step)
+                .filter(|&due| due > now)
+                .or_else(|| now.checked_add(step));
         }
     })
 }
@@ -3147,6 +3156,8 @@ pub(crate) fn login_item_request(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
     use crate::{element::Runtime, geometry::px};
 
@@ -3191,5 +3202,107 @@ mod tests {
         assert!(executor.take_actions().is_empty());
         assert_eq!(runs.get(), 0);
         drop(spawned);
+    }
+
+    #[test]
+    fn a_late_interval_runs_once_and_honors_self_cancel() {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _time = clock.enter();
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+
+        let period = Duration::from_millis(50);
+        let runs = Rc::new(Cell::new(0));
+        let slot: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+        let interval_runs = runs.clone();
+        let interval_slot = slot.clone();
+        let spawned = set_interval(period, move || {
+            let n = interval_runs.get() + 1;
+            interval_runs.set(n);
+            if n == 2
+                && let Some(task) = interval_slot.borrow_mut().take()
+            {
+                task.cancel();
+            }
+        });
+        slot.borrow_mut().replace(spawned);
+
+        let start = crate::time::now();
+        assert!(executor.poll_ready());
+        assert_eq!(runs.get(), 0);
+        assert_eq!(executor.next_timer(), Some(start + period));
+
+        // Wake after more than two periods: must fire only once and wait a
+        // full period from the late wake instead of doubling up.
+        let late = start + Duration::from_millis(120);
+        clock.advance_to(late);
+        executor.fire_timers(late);
+        assert!(executor.poll_ready());
+        assert_eq!(runs.get(), 1);
+        assert_eq!(executor.next_timer(), Some(late + period));
+
+        // Another late wake during which the callback cancels itself must not
+        // run a second time synchronously or leave a timer behind.
+        let later = late + Duration::from_millis(130);
+        clock.advance_to(later);
+        executor.fire_timers(later);
+        assert!(executor.poll_ready());
+        assert_eq!(runs.get(), 2);
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+    }
+
+    #[test]
+    fn an_interval_overrun_or_zero_period_yields_between_runs() {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _time = clock.enter();
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+
+        // Callback that takes longer than `period` must reschedule after it
+        // finishes rather than spinning synchronously in one poll.
+        let period = Duration::from_millis(50);
+        let runs = Rc::new(Cell::new(0));
+        let overrun_runs = runs.clone();
+        let overrun_clock = clock.clone();
+        let overrun = set_interval(period, move || {
+            overrun_runs.set(overrun_runs.get() + 1);
+            overrun_clock.advance_to(crate::time::now() + Duration::from_millis(80));
+        });
+
+        let start = crate::time::now();
+        assert!(executor.poll_ready());
+        let first_due = start + period;
+        clock.advance_to(first_due);
+        executor.fire_timers(first_due);
+        assert!(executor.poll_ready());
+        assert_eq!(runs.get(), 1);
+        assert_eq!(
+            executor.next_timer(),
+            Some(first_due + Duration::from_millis(80) + period)
+        );
+        overrun.cancel();
+
+        // Zero-duration period must run once per turn and yield instead of hanging.
+        let zero_runs = Rc::new(Cell::new(0));
+        let z = zero_runs.clone();
+        let zero = set_interval(Duration::ZERO, move || {
+            z.set(z.get() + 1);
+        });
+        assert!(executor.poll_ready());
+        assert_eq!(zero_runs.get(), 1);
+        let next = executor
+            .next_timer()
+            .expect("zero interval armed for next turn");
+        assert!(next > crate::time::now());
+        clock.advance_to(next);
+        executor.fire_timers(next);
+        assert!(executor.poll_ready());
+        assert_eq!(zero_runs.get(), 2);
+        zero.cancel();
     }
 }

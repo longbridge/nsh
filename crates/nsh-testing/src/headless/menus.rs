@@ -415,7 +415,7 @@ impl Headless {
     /// Drops `text` (and `html`, the same as HTML, when not empty) at the
     /// middle of what `selector` names, on the closest view around it that
     /// takes text drops (a Rust component's such as `RichEditor`'s,
-    /// [`EventKind::TextDrop`]), as iOS delivers a drag of text.
+    /// [`EventKind::TextDrop`]), as a drag of text arrives.
     pub fn drop_text(&mut self, selector: &str, text: &str, html: &str) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("dropText({selector})"));

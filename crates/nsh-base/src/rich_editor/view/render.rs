@@ -274,7 +274,7 @@ fn content(rv: Rv) -> impl IntoElement {
     let over = rv.clone();
     let secondary = rv.clone();
     let hovered = rv.hovered_table_cell;
-    let dropped = rv.clone();
+    let (dropped, dragged_over, dragged_out) = (rv.clone(), rv.clone(), rv.clone());
     let claim = rv.clone();
     let placed = rv.clone();
     let height = rv.content_height;
@@ -317,11 +317,21 @@ fn content(rv: Rv) -> impl IntoElement {
         }
     })
     // Text dragged in from another app or view goes in where it is let go
-    // (backends that deliver text drops: iOS).
+    // (every backend but GPUI's and the terminal's).
     .on(EventKind::TextDrop, move |p: &EventPayload| {
         if let EventPayload::TextDrop(drop) = p {
             dropped.drop_text(&drop.text, &drop.html, drop.page_position);
         }
+    })
+    // The desktops and the web tell where such a drag is, for the drop
+    // cursor. The editor takes no file drops, so no file drag comes here.
+    .on(EventKind::FileDragOver, move |p: &EventPayload| {
+        if let EventPayload::Mouse(e) = p {
+            dragged_over.text_drag_over(e.page_position);
+        }
+    })
+    .on(EventKind::FileDragLeave, move |_: &EventPayload| {
+        dragged_out.text_drag_left();
     })
     // Where the pointer is, for drags the app starts from a page point.
     .on(EventKind::MouseMove, move |p: &EventPayload| {

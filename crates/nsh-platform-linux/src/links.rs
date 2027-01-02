@@ -1249,7 +1249,6 @@ mod tests {
     /// again in its own, with tools that write down how they are called.
     #[test]
     fn another_app_keeps_the_types_it_opens() {
-        use std::os::unix::fs::PermissionsExt as _;
         const CHILD: &str = "NSH_LINKS_TEST";
         // What the user chose: another application with a spare one, and this
         // app, before it was removed.
@@ -1311,8 +1310,16 @@ mod tests {
             }
             for (tool, script) in tools {
                 let path = bin.join(tool);
-                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // A shell writes it: were it open for writing here, a process
+                // another test starts meanwhile would inherit it, and it would
+                // not start ("Text file busy").
+                let written = std::process::Command::new("/bin/sh")
+                    .args(["-ec", r#"printf '%s' "$2" > "$1"; chmod 755 "$1""#, "sh"])
+                    .arg(&path)
+                    .arg(format!("#!/bin/sh\n{script}\n"))
+                    .status()
+                    .unwrap();
+                assert!(written.success());
             }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([

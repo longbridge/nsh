@@ -119,6 +119,9 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   packages, verifies it with the extension roots, checks `host`, `api` against the shipped (or running OTA) app's,
   `min_runtime`, capabilities; the chosen ones go to the engine as code entries `ext/<id>.js` (the chunk table, with a
   wider name rule) and their assets under `asset:/ext/<id>/…` (`AssetBase::Directories`).
+  `AssetBase::file` knows an extension's directory by its place (`extensions/<id>/assets/<identity>`) and looks in it
+  for `ext/<id>/…` alone, so no other file there stands in for one of the app's. `process` finds `asset:/` programs and
+  arguments in the same directories (`AssetBase::directories_for`).
   Android reads its resources from the APK, so its launcher does the steps itself (`package.rs`, `extensions`): the
   shipped `.nshpkg` files are copied to the cache directory once per install of the APK, and `NshView` looks
   `ext/<id>/…` up in the extensions' directories before the app's assets.

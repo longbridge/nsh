@@ -2,7 +2,9 @@
 //! anything else: a bundle opens many modules at once, and a shell's soft
 //! limit can be as low as 256. Processes it starts inherit the raised limit.
 
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, process::Command};
+
+use crate::test_program;
 
 #[test]
 fn soft_open_file_limit_is_raised_at_startup() {
@@ -19,8 +21,7 @@ fn soft_open_file_limit_is_raised_at_startup() {
     // A platform outside NSH (`nsh run --target <name>`) is a process `nsh`
     // starts: it reports the soft limit it got.
     let platform = root.join("nsh-platform-openfiles");
-    fs::write(&platform, "#!/bin/sh\nulimit -S -n\n").unwrap();
-    fs::set_permissions(&platform, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(&platform, "#!/bin/sh\nulimit -S -n\n");
     let path = format!(
         "{}:{}",
         root.display(),

@@ -3473,6 +3473,13 @@ mod tests {
         // The last block after a paragraph. (The last `<details>` is never
         // closed: nothing after it would be final either.)
         assert_eq!(grows(HTML), HTML.find("<blockquote>").unwrap());
+        // Closing tags right above other tags close their elements: what
+        // follows a paragraph after them is read on its own.
+        let source = "Intro.\n\n<details>\n<summary>A</summary>\n\ntext **A**\n\n</details>\n<details>\n<summary>B</summary>\n\ntext B\n\n</details>\n\nBetween.\n\n<details>\n\n<details>\n\ninner\n\n</details>\n</details>\n\nThe end.\n";
+        assert_eq!(
+            grows(source),
+            source.find("<details>\n\n<details>").unwrap()
+        );
     }
 
     #[test]

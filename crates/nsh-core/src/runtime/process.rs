@@ -447,6 +447,14 @@ mod native {
     /// Output one VM holds in flight, and what `run` captures per stream
     /// (and the longest line `lines: true` delivers).
     const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+    /// The most a reader takes once its child has exited: what a full pipe
+    /// holds (1 MiB, the largest a Linux process may make its own), so a
+    /// process outside the tree that goes on writing does not hold the exit
+    /// back.
+    const PIPE_BYTES: usize = 1024 * 1024;
+    /// The longest an exit waits for a VM to take the child's last output. The
+    /// room is the whole VM's, and another child may keep it full.
+    const LAST_OUTPUT: Duration = Duration::from_secs(10);
     const MAX_CHILDREN: usize = 32;
     /// The [`crate::element::Quotas`] kind children count under.
     const CHILDREN: &str = "process.children";
@@ -700,7 +708,7 @@ mod native {
         // The first directory that has the file, which must still be one of
         // their files once the links of both are resolved.
         let mut found = None;
-        for dir in base.directories() {
+        for dir in base.directories_for(path) {
             let file = dir.join(path);
             // Any file of a package that was changed counts, as a program may
             // read others beside it. The one named may be gone.
@@ -903,6 +911,8 @@ mod native {
             queued: children.inner.queued.clone(),
             stopped: children.inner.stopped.clone(),
             unreadable: Arc::new(AtomicBool::new(false)),
+            waiting: AtomicUsize::new(0),
+            exited: AtomicBool::new(false),
         };
         let queued_input = Arc::new(AtomicUsize::new(0));
         let worker_input = queued_input.clone();
@@ -1223,21 +1233,36 @@ mod native {
         queued: Arc<AtomicUsize>,
         stopped: Arc<AtomicBool>,
         unreadable: Arc<AtomicBool>,
+        /// The readers waiting for the VM to take output.
+        waiting: AtomicUsize,
+        /// Set once the child has exited: its last output is in the pipes.
+        exited: AtomicBool,
     }
 
     impl Mailbox {
         /// Queues output, waiting while the VM already holds [`QUEUE_BYTES`].
         fn output(&self, stderr: bool, chunk: String) -> bool {
             let len = chunk.len();
-            loop {
+            let mut waits = false;
+            let room = loop {
                 if self.stopped.load(Ordering::Acquire) {
-                    return false;
+                    break false;
                 }
                 if self.queued.fetch_add(len, Ordering::AcqRel) + len <= QUEUE_BYTES {
-                    break;
+                    break true;
                 }
                 self.queued.fetch_sub(len, Ordering::AcqRel);
+                if !waits {
+                    waits = true;
+                    self.waiting.fetch_add(1, Ordering::AcqRel);
+                }
                 thread::sleep(Duration::from_millis(5));
+            };
+            if waits {
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
+            if !room {
+                return false;
             }
             if self.tx.send(Event::Output(stderr, chunk)).is_err() {
                 self.queued.fetch_sub(len, Ordering::AcqRel);
@@ -1314,13 +1339,18 @@ mod native {
         }
         let mut buffer = [0; 4096];
         let mut pending = Vec::new();
+        let mut after_exit = 0;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if after_exit >= PIPE_BYTES || stop.load(Ordering::Acquire) {
                 break;
             }
+            let exited = mailbox.exited.load(Ordering::Acquire);
             match pipe.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if exited {
+                        after_exit += n;
+                    }
                     pending.extend_from_slice(&buffer[..n]);
                     loop {
                         match std::str::from_utf8(&pending) {
@@ -1836,12 +1866,19 @@ mod native {
         // not keep inherited pipe handles (and therefore VM teardown) alive
         // forever. The output of a VM being torn down goes nowhere and is not
         // waited for.
-        let drain_until = Instant::now() + Duration::from_millis(100);
+        mailbox.exited.store(true, Ordering::Release);
+        let drain = Duration::from_millis(100);
+        let mut drain_until = Instant::now() + drain;
+        let give_up = Instant::now() + LAST_OUTPUT;
         while !(writer.is_finished() && out.is_finished() && err.is_finished())
             && Instant::now() < drain_until
             && !mailbox.stopped.load(Ordering::Acquire)
         {
             thread::sleep(Duration::from_millis(5));
+            // A reader that waits for a busy VM still has output to hand over.
+            if mailbox.waiting.load(Ordering::Acquire) != 0 {
+                drain_until = (Instant::now() + drain).min(give_up);
+            }
         }
         io_stop.store(true, Ordering::Release);
         join_by(
@@ -2287,6 +2324,88 @@ mod tests {
         assert!(launch("asset:/b.mjs", &["asset:/b.mjs"]).is_ok());
         extracted::written(&package);
         assert!(launch("node", &["asset:/a.mjs"]).is_ok());
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    /// `process` finds a file where `AssetBase::file` does: in the directory
+    /// an extension is unpacked in, that extension's `ext/<id>/…` alone.
+    #[test]
+    fn an_extension_directory_gives_process_its_own_files_alone() {
+        use super::native::Launch;
+        use crate::{
+            access::{Access, Capabilities, ProcessGrants},
+            element::{JsError, System},
+            extracted,
+            image::AssetBase,
+        };
+
+        let temp = std::env::temp_dir().join(format!("nsh-extension-run-{}", std::process::id()));
+        let extension = temp
+            .join("extensions")
+            .join("tools")
+            .join("assets")
+            .join("1f".repeat(32));
+        let app = temp.join("app");
+        for file in [
+            extension.join("a.mjs"),
+            extension.join("only.mjs"),
+            extension.join("ext/tools/b.mjs"),
+            app.join("a.mjs"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let (shared, only, own) = ("asset:/a.mjs", "asset:/only.mjs", "asset:/ext/tools/b.mjs");
+        let sys = System {
+            access: std::sync::Arc::new(Access {
+                declared: Capabilities {
+                    process: ProcessGrants {
+                        execute: ["node", shared, only, own].map(Into::into).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                granted: None,
+            }),
+            data_dir: Some(temp.join("data")),
+            asset_base: Some(AssetBase::Directories(vec![extension.clone(), app.clone()])),
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        };
+        // The file `name` is as the program and as an argument, or the code
+        // it is refused with.
+        let found = |name: &str| {
+            let program =
+                Launch::new(&sys, name.into(), Vec::new(), None, None).map(|launch| launch.command);
+            let argument = Launch::new(&sys, "node".into(), vec![name.into()], None, None)
+                .map(|mut launch| launch.args.remove(0));
+            let [program, argument] = [program, argument].map(|found| {
+                found.map_err(|error| match error {
+                    JsError::Fields(fields) => fields.fields,
+                    _ => Vec::new(),
+                })
+            });
+            assert_eq!(program, argument, "{name}");
+            program
+        };
+        let path = |dir: &std::path::Path, parts: &[&str]| {
+            let file = parts
+                .iter()
+                .fold(dir.to_owned(), |dir, part| dir.join(part));
+            Ok(file.to_string_lossy().into_owned())
+        };
+        let code = |code: &str| Err(vec![("code", code.into())]);
+        let of_app = path(&app, &["a.mjs"]);
+        assert_eq!(found(shared), of_app);
+        assert_eq!(found(only), code("ENOENT"));
+        assert_eq!(found(own), path(&extension, &["ext", "tools", "b.mjs"]));
+
+        // The extension's files were changed: its own are refused, the
+        // app's still run.
+        extracted::compare(&extension).changed(["ext/tools/b.mjs".to_owned()]);
+        assert_eq!(found(own), code("EACCES"));
+        assert_eq!(found(shared), of_app);
+        extracted::written(&extension);
         std::fs::remove_dir_all(&temp).unwrap();
     }
 

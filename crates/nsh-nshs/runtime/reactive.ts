@@ -16,11 +16,16 @@
 export type Cleanup = () => void;
 
 /** Up to date. */
-const CLEAN = 0;
+export const CLEAN = 0;
+/** A memo whose last run threw: nothing it read changed since, but reading it
+ * runs it again ([`current`]). */
+const FAILED = 1;
 /** A memo it reads, itself or through others, may change. */
-const PENDING = 1;
+const PENDING = 2;
+/** [`PENDING`], and its last run threw: `FAILED + PENDING`. */
+const FAILED_PENDING = 3;
 /** What it read changed: it runs again. */
-const STALE = 2;
+const STALE = 4;
 
 /** [`Computation.reads`] of a computation that does not run. */
 const ALL = 0x7fffffff;
@@ -33,7 +38,7 @@ export class Owner {
   cleanups: Cleanup[] | null = null;
   context: Map<object, unknown> | null = null;
   disposed: boolean = false;
-  /** `CLEAN`, `PENDING` or `STALE` (computations only). */
+  /** `CLEAN` to `STALE` (computations only). */
   state: number = CLEAN;
   constructor(owner: Owner | null) {
     this.owner = owner;
@@ -181,8 +186,8 @@ function queue(c: Computation): void {
 function markDownstream(s: Source): void {
   for (let link = s.observers; link !== null; link = link.nextObserver) {
     const o = link.target;
-    if (o.state !== CLEAN || o.disposed || link.slot >= o.reads) continue;
-    o.state = PENDING;
+    if (o.state > FAILED || o.disposed || link.slot >= o.reads) continue;
+    o.state += PENDING;
     queue(o);
     const out = o.output;
     if (out !== null) markDownstream(out);
@@ -195,7 +200,7 @@ export function notify(s: Source): void {
   for (let link = s.observers; link !== null; link = link.nextObserver) {
     const o = link.target;
     if (o.disposed || link.slot >= o.reads) continue;
-    const clean = o.state === CLEAN;
+    const clean = o.state <= FAILED;
     o.state = STALE;
     if (clean) {
       queue(o);
@@ -203,13 +208,15 @@ export function notify(s: Source): void {
       if (out !== null) markDownstream(out);
     }
   }
+  // (It would do nothing for a write in a batch, as in an event, or a run.)
+  if (batchDepth > 0 || running > 0) return;
   settleRound();
 }
 
 export function write<T>(cell: Cell<T>, value: T): void {
-  if (edits.length > 0) noteWritten(cell);
+  if (edits !== null) noteWritten(cell, edits);
   if (!cell.changes(value)) {
-    if (edits.length > 0) settleRound();
+    if (edits !== null) settleRound();
     return;
   }
   cell.value = value;
@@ -256,15 +263,32 @@ function update(c: Computation): void {
 /** Brings `c` up to date: runs it if it is stale, or if it is pending and a
  * memo it reads changes. */
 export function settle(c: Computation): void {
-  if (c.state === PENDING && !c.disposed) {
-    c.state = CLEAN;
+  const state = c.state;
+  if (state <= FAILED || c.disposed) return;
+  if (state !== STALE) {
+    const rest = state - PENDING;
+    c.state = rest;
     // (A memo that changes marks `c` stale; one may also dispose it.)
-    for (let link = c.sources; link !== null && c.state === CLEAN; link = link.nextSource) {
+    for (let link = c.sources; link !== null && c.state === rest; link = link.nextSource) {
       const from = link.source.from;
-      if (from !== null && from.state !== CLEAN) update(from);
+      if (from !== null && from.state > FAILED) update(from);
     }
+    if (c.state !== STALE || c.disposed) return;
   }
-  if (c.state === STALE && !c.disposed) run(c);
+  run(c);
+}
+
+/** Brings `c`, which is not `CLEAN`, up to date for the app reading its value:
+ * one whose last run threw runs again, as what it threw for may be something
+ * the graph does not know of. */
+export function current(c: Computation): void {
+  const state = c.state;
+  if ((state !== FAILED && state !== FAILED_PENDING) || c.disposed) {
+    settle(c);
+    return;
+  }
+  // (In a batch: what its cleanups write may have others read it.)
+  batch((): void => run(c));
 }
 
 /** Removes `c` from the observers of what it read after `last` (`null`: of
@@ -424,7 +448,7 @@ function settleRound(): void {
     batchDepth--;
     flush();
   }
-  if (edits.length > 0) rewrite();
+  if (edits !== null) rewrite(edits);
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
@@ -447,10 +471,15 @@ class Edit {
   }
 }
 
-/** The edits no write answered yet (nearly always none). A write that leaves
- * a value as it was runs nothing again, so the graph alone would never tell
- * an input to go back to the text the app gives it. */
-let edits: Edit[] = [];
+/** The edits no write answered yet, `null` for none (nearly always: every
+ * write asks). A write that leaves a value as it was runs nothing again, so
+ * the graph alone would never tell an input to go back to the text the app
+ * gives it. */
+let edits: Edit[] | null = null;
+
+function keepEdits(list: Edit[]): void {
+  edits = list.length > 0 ? list : null;
+}
 
 /** The user typed over the text effect `text` gives: once something it reads,
  * itself or through memos, is written, whatever is written, `send` gives the
@@ -458,31 +487,33 @@ let edits: Edit[] = [];
  * nothing is written for stays as it is: the app may take it later. */
 export function edited(text: Computation, send: () => void): void {
   // (What was written before this edit was written without it.)
-  edits = edits.filter((e: Edit): boolean => e.text !== text && !e.text.disposed);
-  if (!text.disposed && text.sources !== null) edits.push(new Edit(text, send));
+  const before = edits;
+  const list = before === null ? [] : before.filter((e: Edit): boolean => e.text !== text && !e.text.disposed);
+  if (!text.disposed && text.sources !== null) list.push(new Edit(text, send));
+  keepEdits(list);
 }
 
 /** Effect `text` gave its input another text, which replaced what the user
  * typed. */
 export function answered(text: Computation): void {
-  if (edits.length > 0) edits = edits.filter((e: Edit): boolean => e.text !== text);
+  if (edits !== null) keepEdits(edits.filter((e: Edit): boolean => e.text !== text));
 }
 
 /** Text effect `text` gives an input its text in place of `old`, which went
  * with the run that made it. An edit over the old one's text is over the new
  * one's when that is the `same`; another text replaced what the user typed. */
 export function rebound(old: Computation, text: Computation, send: () => void, same: boolean): void {
-  if (edits.length === 0) return;
-  edits = edits.filter((e: Edit): boolean => {
+  if (edits === null) return;
+  keepEdits(edits.filter((e: Edit): boolean => {
     if (e.text !== old) return true;
     e.text = text;
     e.send = send;
     return same && (e.written || text.sources !== null);
-  });
+  }));
 }
 
-function noteWritten(s: Source): void {
-  for (const e of edits) if (!e.written && readsOf(e.text, s, new Set<Computation>())) e.written = true;
+function noteWritten(s: Source, list: Edit[]): void {
+  for (const e of list) if (!e.written && readsOf(e.text, s, new Set<Computation>())) e.written = true;
 }
 
 /** Whether `c` read `s`, itself or through the memos in what it read, but for
@@ -500,10 +531,10 @@ function readsOf(c: Computation, s: Source, seen: Set<Computation>): boolean {
 
 /** Gives the texts again whose effects had nothing to give, what they read
  * being what it was. */
-function rewrite(): void {
-  const written = edits.filter((e: Edit): boolean => e.written);
+function rewrite(list: Edit[]): void {
+  const written = list.filter((e: Edit): boolean => e.written);
   if (written.length === 0) return;
-  edits = edits.filter((e: Edit): boolean => !e.written);
+  keepEdits(list.filter((e: Edit): boolean => !e.written));
   for (const e of written) {
     if (e.text.disposed) continue;
     try {
@@ -534,6 +565,18 @@ export function dispose(o: Owner): void {
   o.disposed = true;
 }
 
+/** Memo `c` threw: what it made goes now, and reading it runs it again. */
+function memoFailed(c: Computation, out: Source): void {
+  const owned = c.owned;
+  if (owned !== null) {
+    c.owned = null;
+    for (let i = owned.length - 1; i >= 0; i--) dispose(owned[i]);
+  }
+  // (A write in the run may have marked it meanwhile.)
+  if (c.state === CLEAN || c.state === PENDING) c.state += FAILED;
+  if (out.empty()) tellsNext(c, out);
+}
+
 /** `c` threw before it had a value: what read `out` meanwhile is told of the
  * first one, which a first run does not do. */
 function tellsNext(c: Computation, out: Source): void {
@@ -562,7 +605,7 @@ export function run(c: Computation): void {
   } catch (e) {
     if (!caughtFor(c, e) && uncaught === null) uncaught = e;
     const out = c.output;
-    if (out !== null && out.empty()) tellsNext(c, out);
+    if (out !== null) memoFailed(c, out);
   } finally {
     const last = c.lastRead;
     if ((last === null ? c.sources : last.nextSource) !== null) unlink(c, last);
