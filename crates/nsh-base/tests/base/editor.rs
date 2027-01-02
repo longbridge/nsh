@@ -6972,3 +6972,91 @@ fn font_and_tall_decoration_changes_above_the_viewport_keep_visible_line_anchore
     wait_offset_where(&mut app, "reset font restored", |y| (y - off0).abs() < 1.0);
     assert_drawn_row_y(&mut app, "line 040", y40, "reset font metrics");
 }
+
+/// Repeated `softWrap` width changes and folds above the viewport renumber the
+/// anchored row in place instead of feeding fast-scroll lead rows into
+/// `RowWindow`, keeping the laid-out node count flat.
+#[test]
+fn soft_wrap_and_folding_above_viewport_do_not_grow_row_window() {
+    #[component]
+    fn StableWindow() -> impl IntoElement {
+        let width = signal(560.0f32);
+        let ed = component_ref::<Editor>();
+        let source = (0..3000)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("line {i:04}: alpha beta gamma delta epsilon zeta eta theta iota")
+                } else {
+                    format!("line {i:04}: short text")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let button = move |id: &'static str, f: Box<dyn Fn()>| {
+            view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f)
+        };
+        view()
+            .child(
+                view()
+                    .test_id("editor")
+                    .w(move || px(width.get()))
+                    .h(px(400.0))
+                    .child(
+                        editor()
+                            .component_ref(&ed)
+                            .default_value(source)
+                            .line_height(px(20.0))
+                            .soft_wrap(true)
+                            .folding(true)
+                            .read_only(true)
+                            .size_full(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .child(button(
+                        "scroll",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_scroll_offset(point(px(0.0), px(24_000.0)));
+                            }
+                        }),
+                    ))
+                    .child(button("narrow", Box::new(move || width.set(360.0))))
+                    .child(button("widen", Box::new(move || width.set(560.0))))
+                    .child(button(
+                        "fold",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_folds(vec![EditorFoldRange::new(100, 300)]);
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "unfold",
+                        Box::new(move || {
+                            if let Some(api) = ed.api::<EditorApi>() {
+                                api.set_folds(Vec::new());
+                            }
+                        }),
+                    )),
+            )
+    }
+
+    let mut app = start_sized::<StableWindow>((), 640.0, 520.0);
+    wait_drawn_row_y(&mut app, "line 0000:");
+    app.press("id:scroll").unwrap();
+    let y_mid = wait_drawn_row_y(&mut app, "line 1200:");
+    let baseline_nodes = app.screen().layout_nodes().len();
+
+    for step in ["narrow", "widen", "narrow", "widen", "fold", "unfold"] {
+        app.press(&format!("id:{step}")).unwrap();
+        assert_drawn_row_y(&mut app, "line 1200:", y_mid, step);
+        let nodes = app.screen().layout_nodes().len();
+        assert!(
+            nodes <= baseline_nodes + 20,
+            "step `{step}` grew laid-out nodes from {baseline_nodes} to {nodes}"
+        );
+    }
+}
