@@ -93,7 +93,7 @@ impl UnderValue {
     }
 
     /// The text and its caret, when the input has to show it again.
-    fn to_show(&mut self) -> Option<(String, u32)> {
+    fn take_typed(&mut self) -> Option<(String, u32)> {
         let typed = std::mem::take(&mut self.typed);
         typed.then(|| {
             (
@@ -3194,6 +3194,9 @@ impl Input {
                 selected: match &self.editor {
                     Editor::Line(_) => None,
                     Editor::Area { view, .. } => {
+                        // Deprecated for `selectedRanges` (iOS 26), which older
+                        // systems lack.
+                        #[allow(deprecated)]
                         let NSRange { location, length } = view.selectedRange();
                         Some((location, location.saturating_add(length)))
                     }
@@ -3213,7 +3216,7 @@ impl Input {
         let mut typed = false;
         // Another key may come as the text is set again.
         while let Some((text, caret)) = ivars_of(self.editor_view())
-            .and_then(|ivars| ivars.under_value.borrow_mut().as_mut()?.to_show())
+            .and_then(|ivars| ivars.under_value.borrow_mut().as_mut()?.take_typed())
         {
             typed = true;
             self.set_text(&text);
