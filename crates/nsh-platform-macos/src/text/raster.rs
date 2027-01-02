@@ -1439,8 +1439,15 @@ impl Job {
 
     /// How many pixels past each side of its picture (left, top, right,
     /// bottom) ink may stand whose `shadow` falls into it: none past a side
-    /// nothing reaches (`inked`), nor farther than a glyph is large.
-    fn room_past(&self, inked: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
+    /// nothing reaches (`inked`), nor farther than a glyph is large. Above and
+    /// below a line shorter than its font there may be some past a gap: an
+    /// accent over its letter.
+    fn room_past(&self, mut inked: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
+        // A view that does not clip has room for it in its layer.
+        let mut spans = self.text.spans.iter();
+        if self.clips && spans.any(|s| super::glyph_rise(&s.style) > 0.0) {
+            (inked[1], inked[3]) = (true, true);
+        }
         if inked == [false; 4] {
             return [0; 4];
         }
@@ -1458,8 +1465,8 @@ impl Job {
         })
     }
 
-    /// Casts `shadow` into `pixels` from its glyphs drawn again in a picture
-    /// with room for what stands `past` them.
+    /// Casts `shadow` into `pixels` from them and from strips around them, in
+    /// which its glyphs are drawn again: what stands `past` them.
     ///
     /// # Safety
     ///
@@ -1472,35 +1479,48 @@ impl Job {
         shadow: blur::Shadow,
         [left, top, right, bottom]: [usize; 4],
     ) -> Option<()> {
-        let (w, h) = (pixels.size.0 + left + right, pixels.size.1 + top + bottom);
-        let mut glyphs = vec![0u8; w * h * 4];
-        let base = glyphs.as_mut_ptr();
-        // SAFETY: `h` rows of `w` pixels of its own.
-        unsafe {
-            paint_at(base.cast(), w * 4, (w, h), scale, |cx| {
-                let c = Some(cx);
-                let origin = self.layer().origin;
-                CGContext::translate_ctm(
-                    c,
-                    left as CGFloat / scale - origin.x,
-                    top as CGFloat / scale - origin.y,
-                );
-                let (text, content) = (&self.text, self.content);
-                super::paint_in(cx, text, laid, content, None, None, None, self.size);
-            })?;
+        let (w, h) = pixels.size;
+        let wide = left + w + right;
+        let strips = [
+            (0, 0, wide, top),
+            (0, top + h, wide, bottom),
+            (0, top, left, h),
+            (left + w, top, right, h),
+        ];
+        let origin = self.layer().origin;
+        let mut memory = Vec::new();
+        let mut source = vec![(pixels, left, top)];
+        for (x, y, w, h) in strips {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let mut glyphs = vec![0u8; w * h * 4];
+            let base = glyphs.as_mut_ptr();
+            // SAFETY: `h` rows of `w` pixels of its own.
+            unsafe {
+                paint_at(base.cast(), w * 4, (w, h), scale, |cx| {
+                    CGContext::translate_ctm(
+                        Some(cx),
+                        (left as CGFloat - x as CGFloat) / scale - origin.x,
+                        (top as CGFloat - y as CGFloat) / scale - origin.y,
+                    );
+                    let (text, content) = (&self.text, self.content);
+                    super::paint_in(cx, text, laid, content, None, None, None, self.size);
+                })?;
+            }
+            let (row, size) = (w * 4, (w, h));
+            source.push((Picture { base, row, size }, x, y));
+            memory.push(glyphs);
         }
-        let from = Picture {
-            base,
-            row: w * 4,
-            size: (w, h),
-        };
         let shadow = blur::Shadow {
             dx: shadow.dx - left as isize,
             dy: shadow.dy - top as isize,
             ..shadow
         };
-        // SAFETY: as the caller's, and the glyphs' own memory.
-        unsafe { blur::cast(from, pixels, shadow) };
+        // SAFETY: as the caller's, and the strips' own memory, kept until
+        // here.
+        unsafe { blur::cast(blur::Source(&source), pixels, shadow) };
+        drop(memory);
         Some(())
     }
 
@@ -1539,7 +1559,7 @@ impl Job {
                     .cast_from_past(laid, scale, pixels, shadow, past)
                     .is_none()
             {
-                blur::cast(pixels, pixels, shadow);
+                blur::cast(blur::Source(&[(pixels, 0, 0)]), pixels, shadow);
             }
         }
         if text.has_backgrounds() {
@@ -2507,14 +2527,18 @@ mod tests {
         CGContext::end_transparency_layer(c);
     }
 
-    /// Accents above a line shorter than its font and a leaning letter pass
-    /// the view of a clipped text: their shadow falls into it as when Core
-    /// Animation draws it. Boxes of lines that overlap stack as it stacks
-    /// them.
+    /// Accents above a line shorter than its font (cut or past a gap) and a
+    /// leaning letter pass the view of a clipped text: their shadow falls
+    /// into it as when Core Animation draws it. Boxes of lines that overlap
+    /// stack as it stacks them.
     #[test]
     fn a_blurred_shadow_has_what_passes_the_picture() {
         let engine = CoreTextEngine::default();
-        for (offset, radius) in [((0.0, 8.0), 4.0), ((6.0, 6.0), 1.0), ((-4.0, -5.0), 3.0)] {
+        let shadows = [((0.0, 8.0), 4.0), ((6.0, 6.0), 1.0), ((-4.0, -5.0), 3.0)];
+        let cases = shadows
+            .into_iter()
+            .flat_map(|(offset, radius)| [(offset, radius, 22.0), (offset, radius, 28.0)]);
+        for (offset, radius, line_height) in cases {
             let mut text = AttributedText {
                 shadow: Some(nsh_core::TextShadow {
                     color: Color(0xff00_00ff),
@@ -2532,7 +2556,7 @@ mod tests {
                     words,
                     ResolvedTextStyle {
                         font_size: Points(40.0),
-                        line_height: Points(22.0),
+                        line_height: Points(line_height),
                         italic: true,
                         background: Some(nsh_core::TextBackground {
                             color: [Color(0x00ff_00ff), Color(0x0000_ffff)][i],

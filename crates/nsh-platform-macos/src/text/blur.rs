@@ -109,6 +109,11 @@ impl Mask {
     fn row(&self, y: usize) -> &[u8] {
         &self.data[y * self.w..][..self.w]
     }
+
+    /// Row `y` of what is inside `pad` pixels on every side.
+    fn middle(&mut self, y: usize, pad: usize) -> &mut [u8] {
+        &mut self.data[(y + pad) * self.w + pad..][..self.w - 2 * pad]
+    }
 }
 
 /// The rows and columns of `h` rows of `w` pixels `row` bytes apart that
@@ -169,29 +174,32 @@ fn mul(a: u8, b: u8) -> u8 {
     ((n + (n >> 8)) >> 8) as u8
 }
 
-/// `mask` at half its density, each pixel the mean of four, in the middle of
-/// `pad` empty ones on every side.
+/// Half of two rows of samples: each the mean of four, past the end none.
+fn halve(a: &[u8], b: &[u8], to: &mut [u8]) {
+    let (a, a_end) = a.as_chunks::<2>();
+    let (b, b_end) = b.as_chunks::<2>();
+    for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
+        let sum = a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16;
+        *to = ((sum + 2) >> 2) as u8;
+    }
+    if let ([a], [b]) = (a_end, b_end) {
+        to[to.len() - 1] = ((*a as u16 + *b as u16 + 2) >> 2) as u8;
+    }
+}
+
+/// `mask` at half its density, in the middle of `pad` empty pixels on every
+/// side.
 fn halved(mask: &Mask, pad: usize) -> Mask {
     let (w, h) = (mask.w.div_ceil(2), mask.h.div_ceil(2));
     let mut out = Mask::new(w + 2 * pad, h + 2 * pad);
     let empty = vec![0; mask.w];
     for y in 0..h {
-        let a = mask.row(2 * y);
-        let b = if 2 * y + 1 < mask.h {
+        let below = if 2 * y + 1 < mask.h {
             mask.row(2 * y + 1)
         } else {
             &empty
         };
-        let to = &mut out.data[(y + pad) * (w + 2 * pad) + pad..][..w];
-        let (a, a_end) = a.as_chunks::<2>();
-        let (b, b_end) = b.as_chunks::<2>();
-        for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
-            let sum = a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16;
-            *to = ((sum + 2) >> 2) as u8;
-        }
-        if let ([a], [b]) = (a_end, b_end) {
-            to[w - 1] = ((*a as u16 + *b as u16 + 2) >> 2) as u8;
-        }
+        halve(mask.row(2 * y), below, out.middle(y, pad));
     }
     out
 }
@@ -252,38 +260,64 @@ unsafe fn convolve(to: &mut [u8], kernel: &Kernel, near: impl Fn(isize) -> *cons
     }
 }
 
-/// Blurs `mask`, which has the kernel's taps empty on every side.
-fn blurred(mask: Mask, kernel: &Kernel) -> Mask {
-    let (w, h, taps) = (mask.w, mask.h, kernel.taps);
-    // A margin of the taps left and right of each row, for the second pass.
-    let stride = w + 2 * taps;
-    let mut across = vec![0u8; stride];
-    let empty = vec![0u8; w];
-    let mut out = Mask::new(w, h);
-    for y in 0..h {
-        let rows = |k: isize| match y.checked_add_signed(k) {
-            Some(y) if y < h => mask.row(y).as_ptr(),
-            _ => empty.as_ptr(),
-        };
-        // SAFETY: rows of `w` samples.
-        unsafe { convolve(&mut across[taps..taps + w], kernel, rows) };
-        // SAFETY: the row starts after its left margin.
-        let middle = unsafe { across.as_ptr().add(taps) };
-        // SAFETY: `k` is within the taps, the row's margins.
-        unsafe { convolve(&mut out.data[y * w..][..w], kernel, |k| middle.offset(k)) };
-    }
-    out
+/// Blurs a mask that has the kernel's taps empty on every side, row by row.
+struct Blur<'a> {
+    mask: &'a Mask,
+    kernel: Kernel,
+    /// A row blurred up and down, with a margin of the taps left and right
+    /// for the other way.
+    across: Vec<u8>,
+    empty: Vec<u8>,
 }
 
-/// `mask` at twice its density, between its pixels' centers.
-fn doubled(mask: &Mask) -> Mask {
-    let (w, h) = (mask.w, mask.h);
-    let mut out = Mask::new(2 * w, 2 * h);
-    // One sample past each end, as the last.
-    let mut line = vec![0u16; w + 2];
-    for y in 0..2 * h {
-        let near = mask.row(y / 2);
-        let far = mask.row(if y % 2 == 0 {
+impl<'a> Blur<'a> {
+    fn new(mask: &'a Mask, kernel: Kernel) -> Self {
+        Blur {
+            mask,
+            kernel,
+            across: vec![0; mask.w + 2 * kernel.taps],
+            empty: vec![0; mask.w],
+        }
+    }
+
+    /// Row `y`, into `to`, as wide as the mask.
+    fn row(&mut self, y: usize, to: &mut [u8]) {
+        let (w, h, taps) = (self.mask.w, self.mask.h, self.kernel.taps);
+        assert_eq!(to.len(), w);
+        let rows = |k: isize| match y.checked_add_signed(k) {
+            Some(y) if y < h => self.mask.row(y).as_ptr(),
+            _ => self.empty.as_ptr(),
+        };
+        // SAFETY: rows of `w` samples.
+        unsafe { convolve(&mut self.across[taps..taps + w], &self.kernel, rows) };
+        // SAFETY: the row starts after its left margin.
+        let middle = unsafe { self.across.as_ptr().add(taps) };
+        // SAFETY: `k` is within the taps, the row's margins.
+        unsafe { convolve(to, &self.kernel, |k| middle.offset(k)) };
+    }
+}
+
+/// A mask at twice its density, between its pixels' centers, row by row.
+struct Double<'a> {
+    mask: &'a Mask,
+    /// A row between two of the mask's, and one sample past each end, as the
+    /// last.
+    line: Vec<u16>,
+}
+
+impl<'a> Double<'a> {
+    fn new(mask: &'a Mask) -> Self {
+        Double {
+            mask,
+            line: vec![0; mask.w + 2],
+        }
+    }
+
+    /// Row `y`, into `to`, twice as wide as the mask.
+    fn row(&mut self, y: usize, to: &mut [u8]) {
+        let (w, h, line) = (self.mask.w, self.mask.h, &mut self.line);
+        let near = self.mask.row(y / 2);
+        let far = self.mask.row(if y.is_multiple_of(2) {
             (y / 2).saturating_sub(1)
         } else {
             (y / 2 + 1).min(h - 1)
@@ -293,7 +327,7 @@ fn doubled(mask: &Mask) -> Mask {
         }
         line[0] = line[1];
         line[w + 1] = line[w];
-        let pairs = out.data[y * 2 * w..][..2 * w].as_chunks_mut::<2>().0;
+        let pairs = to.as_chunks_mut::<2>().0;
         let (before, at, after) = (&line[..w], &line[1..=w], &line[2..]);
         for (((to, before), at), after) in pairs.iter_mut().zip(before).zip(at).zip(after) {
             *to = [
@@ -301,6 +335,14 @@ fn doubled(mask: &Mask) -> Mask {
                 ((3 * at + after + 8) >> 4) as u8,
             ];
         }
+    }
+}
+
+/// A mask of `w` × `h` whose rows `row` writes.
+fn whole((w, h): (usize, usize), mut row: impl FnMut(usize, &mut [u8])) -> Mask {
+    let mut out = Mask::new(w, h);
+    for y in 0..h {
+        row(y, out.middle(y, 0));
     }
     out
 }
@@ -354,70 +396,161 @@ impl Picture {
     }
 }
 
-/// Casts `shadow` from what covers `from` under what is in `to`, which is the
-/// same picture, or one with its top left at `from`'s (the offset makes up
-/// for any other place).
+/// What casts a shadow: pictures beside each other, each with the place of
+/// its top left, that leave nothing out of the box around them.
+///
+/// Kept apart rather than drawn as one: what stands around a text's picture
+/// is a narrow strip of a few sides ([`raster`]).
+///
+/// [`raster`]: super::raster
+pub(super) struct Source<'a>(pub(super) &'a [(Picture, usize, usize)]);
+
+impl Source<'_> {
+    /// As [`ink`], of all of them.
+    ///
+    /// # Safety
+    ///
+    /// They are readable memory.
+    unsafe fn ink(&self) -> Option<(usize, usize, usize, usize)> {
+        let mut all: Option<(usize, usize, usize, usize)> = None;
+        for (picture, px, py) in self.0 {
+            // SAFETY: as the caller's.
+            let Some((x, y, w, h)) = (unsafe { ink(picture.base, picture.row, picture.size) })
+            else {
+                continue;
+            };
+            let (x, y) = (x + px, y + py);
+            let (l, t, r, b) = all.unwrap_or((x, y, x + w, y + h));
+            all = Some((l.min(x), t.min(y), r.max(x + w), b.max(y + h)));
+        }
+        all.map(|(l, t, r, b)| (l, t, r - l, b - t))
+    }
+
+    /// How much covers row `y` from `left` on, into `to`.
+    ///
+    /// # Safety
+    ///
+    /// They are readable memory.
+    unsafe fn row(&self, y: usize, left: usize, to: &mut [u8]) {
+        for (picture, px, py) in self.0 {
+            let (w, h) = picture.size;
+            let (from, end) = (left.max(*px), (left + to.len()).min(px + w));
+            if y < *py || y >= py + h || from >= end {
+                continue;
+            }
+            // SAFETY: as the caller's; the row and its part are inside.
+            let pixels = unsafe {
+                let at = picture.base.add((y - py) * picture.row + (from - px) * 4);
+                std::slice::from_raw_parts(at.cast::<[u8; 4]>(), end - from)
+            };
+            for (to, px) in to[from - left..end - left].iter_mut().zip(pixels) {
+                *to = px[3];
+            }
+        }
+    }
+}
+
+/// Casts `shadow` from what covers `from` under what is in `to`, the picture
+/// whose top left is at `from`'s (the offset makes up for any other place).
+/// It keeps no mask at the picture's density but for a radius under 6.
 ///
 /// # Safety
 ///
-/// Both are memory of `h` rows of `row` bytes, the first `w * 4` of each
-/// this call's alone; `to` is writable.
-pub(super) unsafe fn cast(from: Picture, to: Picture, shadow: Shadow) {
-    let Picture { base, row, size } = from;
+/// All are memory of `h` rows of `row` bytes, the first `w * 4` of each this
+/// call's alone; `to` is writable.
+pub(super) unsafe fn cast(from: Source<'_>, to: Picture, shadow: Shadow) {
     // SAFETY: as the caller's.
-    let Some((left, top, ink_w, ink_h)) = (unsafe { ink(base, row, size) }) else {
+    let Some((left, top, ink_w, ink_h)) = (unsafe { from.ink() }) else {
         return;
     };
+    // SAFETY: as the caller's.
+    let row = |y: usize, to: &mut [u8]| unsafe { from.row(top + y, left, to) };
     let (levels, kernel) = Kernel::of(shadow.radius);
-    // The glyphs, with room for the blur at the density it is done at.
-    let room = if levels == 0 { kernel.taps } else { 0 };
-    let mut mask = Mask::new(ink_w + 2 * room, ink_h + 2 * room);
-    for y in 0..ink_h {
-        // SAFETY: as the caller's; the ink is inside the picture.
-        let from = unsafe {
-            std::slice::from_raw_parts(
-                base.add((top + y) * row + left * 4).cast::<[u8; 4]>(),
-                ink_w,
-            )
-        };
-        let to = &mut mask.data[(y + room) * (ink_w + 2 * room) + room..][..ink_w];
-        for (to, px) in to.iter_mut().zip(from) {
-            *to = px[3];
+    let corner = |pad: usize| {
+        (
+            left as isize - pad as isize + shadow.dx,
+            top as isize - pad as isize + shadow.dy,
+        )
+    };
+    if levels == 0 {
+        // The glyphs, with room for the blur.
+        let room = kernel.taps;
+        let mut mask = Mask::new(ink_w + 2 * room, ink_h + 2 * room);
+        for y in 0..ink_h {
+            row(y, mask.middle(y, room));
         }
-    }
-    for level in 1..=levels {
-        // One more than the taps, which doubling spreads it to.
-        let pad = if level == levels { kernel.taps + 1 } else { 0 };
-        mask = halved(&mask, pad);
-    }
-    mask = blurred(mask, &kernel);
-    for _ in 0..levels {
-        mask = doubled(&mask);
-    }
-    let Picture { base, row, size } = to;
-    let (w, h) = size;
-    let pad = if levels == 0 {
-        room
-    } else {
-        (kernel.taps + 1) << levels
-    } as isize;
-    let x = left as isize - pad + shadow.dx;
-    let y = top as isize - pad + shadow.dy;
-    let (from, to) = (x.max(0), (x + mask.w as isize).min(w as isize));
-    if from >= to {
+        let (size, mut blur) = ((mask.w, mask.h), Blur::new(&mask, kernel));
+        // SAFETY: as the caller's.
+        unsafe {
+            put(to, corner(room), size, shadow.color, |y, to| {
+                blur.row(y, to)
+            })
+        };
         return;
     }
-    for line in y.max(0)..(y + mask.h as isize).min(h as isize) {
+    // One more than the taps, which doubling spreads it to.
+    let room = kernel.taps + 1;
+    let pad = |level| if level == levels { room } else { 0 };
+    let (w, h) = (ink_w.div_ceil(2), ink_h.div_ceil(2));
+    let mut mask = Mask::new(w + 2 * pad(1), h + 2 * pad(1));
+    let mut lines = [vec![0; ink_w], vec![0; ink_w]];
+    for y in 0..h {
+        row(2 * y, &mut lines[0]);
+        if 2 * y + 1 < ink_h {
+            row(2 * y + 1, &mut lines[1]);
+        } else {
+            lines[1].fill(0);
+        }
+        halve(&lines[0], &lines[1], mask.middle(y, pad(1)));
+    }
+    for level in 2..=levels {
+        mask = halved(&mask, pad(level));
+    }
+    let mut blur = Blur::new(&mask, kernel);
+    let mut mask = whole((mask.w, mask.h), |y, to| blur.row(y, to));
+    for _ in 1..levels {
+        let mut double = Double::new(&mask);
+        mask = whole((2 * mask.w, 2 * mask.h), |y, to| double.row(y, to));
+    }
+    let (size, mut double) = ((2 * mask.w, 2 * mask.h), Double::new(&mask));
+    // SAFETY: as the caller's.
+    unsafe {
+        put(to, corner(room << levels), size, shadow.color, |y, to| {
+            double.row(y, to);
+        });
+    }
+}
+
+/// Puts `color` under `to` as strong as a mask of `w` × `h` with its top left
+/// at `x` and `y`, whose rows `row` writes.
+///
+/// # Safety
+///
+/// As [`cast`]'s, of `to`.
+unsafe fn put(
+    to: Picture,
+    (x, y): (isize, isize),
+    (w, h): (usize, usize),
+    color: [u8; 4],
+    mut row: impl FnMut(usize, &mut [u8]),
+) {
+    let (left, right) = (x.max(0), (x + w as isize).min(to.size.0 as isize));
+    if left >= right {
+        return;
+    }
+    let mut mask = vec![0; w];
+    for line in y.max(0)..(y + h as isize).min(to.size.1 as isize) {
+        row((line - y) as usize, &mut mask);
         // SAFETY: as the caller's; inside the picture.
         let pixels = unsafe {
-            std::slice::from_raw_parts_mut(
-                base.add(line as usize * row + from as usize * 4)
-                    .cast::<[u8; 4]>(),
-                (to - from) as usize,
-            )
+            let at = to.base.add(line as usize * to.row + left as usize * 4);
+            std::slice::from_raw_parts_mut(at.cast::<[u8; 4]>(), (right - left) as usize)
         };
-        let mask = &mask.row((line - y) as usize)[(from - x) as usize..(to - x) as usize];
-        under(pixels, mask, shadow.color);
+        under(
+            pixels,
+            &mask[(left - x) as usize..(right - x) as usize],
+            color,
+        );
     }
 }
 
@@ -438,7 +571,7 @@ mod tests {
     unsafe fn cast_in(base: *mut u8, row: usize, size: (usize, usize), shadow: Shadow) {
         let picture = Picture { base, row, size };
         // SAFETY: as the caller's.
-        unsafe { cast(picture, picture, shadow) };
+        unsafe { cast(Source(&[(picture, 0, 0)]), picture, shadow) };
     }
 
     /// The alpha of a few shapes with a shadow, by Core Graphics and by
