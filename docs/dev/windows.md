@@ -227,10 +227,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   and 8 windows missed about 0.3% more of their frames.
 - **Device before the first frame** (`startup.rs`): loading the graphics driver is most of the first frame's time, so a
   standalone app makes its device on a worker while it loads (`gfx::prepare`), when its last launch with the same
-  arguments drew a window; `Gfx::new` takes it, waiting for the rest, and makes its own when the worker failed. An app
+  arguments drew a window; `Gfx::new` takes it, waiting for the rest, and makes its own when the worker failed. The
+  worker asks for high QoS: Windows otherwise moves it to efficiency cores, where it takes a third more CPU time. An app
   that starts in the tray must not pay for the driver (about 50 MB), so the data directory's `nsh-launches` keeps which
-  arguments drew. A launch that loaded its app and drew nothing within 3 s releases the device, and its arguments are not
-  guessed again. Headless runs, forwarded launches and development servers make none early.
+  arguments drew. A launch that drew nothing within 3 s and had its app loaded for 1 s releases the device, and its
+  arguments are not guessed again; one that is not that far is asked again 3 s later. Headless runs, forwarded launches and development servers make none early.
 - **The standalone app** (`run_app`, `app.rs`) runs the window and its message loop on a thread of its own
   (`nsh-ui`, 8 MiB of stack for deep trees) and joins it: the devices, font faces and bitmaps cached in that thread's
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,

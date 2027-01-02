@@ -5,8 +5,9 @@
 //! that starts in the tray is left alone: the graphics driver takes about
 //! 50 MB, which a launch without a window never needs.
 //!
-//! Arguments are guessed wrong once: a launch whose app has loaded and drew
-//! nothing within [`DRAWS_WITHIN`] releases the device, and while that is
+//! Arguments are guessed wrong once: a launch that drew nothing within
+//! [`DRAWS_WITHIN`] releases the device when its app has been loaded for
+//! [`SETTLES_WITHIN`] (asked again after as long otherwise), and while that is
 //! remembered ([`KEPT`]) no launch with them makes one ahead of time, also
 //! when it draws (an app may choose the tray in its own code, for some of its
 //! launches). A slow start, a failed one and an app that quits first say
@@ -28,6 +29,10 @@ use windows::Win32::{
 /// user opens later, from the tray, says nothing about the launch.
 const DRAWS_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long an app must have been loaded to count as one that draws nothing: its
+/// first frame comes a little after its views.
+const SETTLES_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long a launch may take to load before its device is released anyway.
 const LOADS_WITHIN: Duration = Duration::from_secs(30);
 
@@ -43,8 +48,8 @@ const FILE: &str = "nsh-launches";
 thread_local! {
     /// This launch, until it drew or is known not to.
     static LAUNCH: RefCell<Option<Launch>> = const { RefCell::new(None) };
-    /// Whether the app's first views arrived.
-    static LOADED: Cell<bool> = const { Cell::new(false) };
+    /// When the app's first views arrived.
+    static LOADED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 struct Launch {
@@ -71,7 +76,7 @@ pub(crate) fn begin(id: Option<&str>, data_dir: Option<&Path>) {
     };
     let file = dir.join(FILE);
     let key = key(std::env::args_os().skip(1));
-    LOADED.set(false);
+    LOADED.set(None);
     let timer = if known(&read(&file), &key) == Some(true) {
         // SAFETY: a timer of this, the UI thread, without a window.
         let timer = unsafe { SetTimer(None, 0, DRAWS_WITHIN.as_millis() as u32, Some(tick)) };
@@ -94,10 +99,12 @@ pub(crate) fn begin(id: Option<&str>, data_dir: Option<&Path>) {
     });
 }
 
-/// Views of the app arrived: from now on, a launch without a window is one
-/// that stays so.
+/// Views of the app arrived: [`SETTLES_WITHIN`] after the first ones, a launch
+/// without a window is one that stays so.
 pub(crate) fn loaded() {
-    LOADED.set(true);
+    if LOADED.get().is_none() {
+        LOADED.set(Some(Instant::now()));
+    }
 }
 
 /// This thread makes its graphics device, to draw with.
@@ -124,7 +131,9 @@ pub(crate) fn end() {
 
 /// Nothing was drawn for [`DRAWS_WITHIN`], again each time it passes.
 unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
-    let loading = !LOADED.get();
+    let loading = LOADED
+        .get()
+        .is_none_or(|loaded| loaded.elapsed() < SETTLES_WITHIN);
     let waits = LAUNCH.with(|l| {
         let launch = l.borrow();
         launch
@@ -260,9 +269,17 @@ mod tests {
             begin(None, Some(&dir));
             tick();
             assert!(crate::gfx::is_prepared());
+            // Nor one whose views just came: its first frame is on the way.
+            loaded();
+            tick();
+            assert!(crate::gfx::is_prepared());
+            assert_eq!(known(&read(&file), &this), Some(true));
+            LOADED.set(Instant::now().checked_sub(SETTLES_WITHIN));
+            // Later views do not start the wait again.
             loaded();
             tick();
             assert!(!crate::gfx::is_prepared());
+            assert_eq!(known(&read(&file), &this), Some(false));
             // Guessed wrong: no device ahead of time from now on.
             begin(None, Some(&dir));
             assert!(!crate::gfx::is_prepared());

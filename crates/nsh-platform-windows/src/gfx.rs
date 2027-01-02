@@ -61,8 +61,10 @@ use windows::{
             Gdi::InvalidateRect,
         },
         System::Threading::{
-            RegisterWaitForSingleObject, UnregisterWait, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD,
-            WT_EXECUTEONLYONCE, WaitForSingleObject,
+            GetCurrentThread, RegisterWaitForSingleObject, SetThreadInformation,
+            THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling, UnregisterWait, UnregisterWaitEx,
+            WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::PostMessageW,
     },
@@ -259,10 +261,37 @@ pub(crate) fn prepare() {
     }
     let worker = std::thread::Builder::new()
         .name("nsh-d3d".into())
-        .spawn(make_d3d);
+        .spawn(|| {
+            prefer_performance_cores();
+            make_d3d()
+        });
     match worker {
         Ok(worker) => PREPARED.with(|p| *p.borrow_mut() = Some(worker)),
         Err(err) => log::debug!("no thread to make the graphics device early: {err}"),
+    }
+}
+
+/// Asks for high QoS for this thread. The first frame waits for the driver, but
+/// Windows moves a background thread of an app without a window to efficiency
+/// cores, where loading it takes about a third more CPU time.
+fn prefer_performance_cores() {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the information class takes this struct, which outlives the call.
+    let set = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+    if let Err(err) = set {
+        // Windows before 10 1709 has none: the device is made all the same.
+        log::debug!("the graphics device is made at the default QoS: {err}");
     }
 }
 
