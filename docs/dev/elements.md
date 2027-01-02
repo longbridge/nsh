@@ -548,8 +548,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (PanResponder's default) sends `SetJsResponder`: scroll
   views around stop taking the touches (UIKit: their pan recognizer is disabled; Android: `ScrollBox.jsBlocked`), so do
   the pans of the views around it (`pan` values, `onPan*`: UIKit disables their pan recognizer; Android `Box.blockPan`,
-  until the finger lifts; web `blockPans`; the desktops `nsh_core::input::in_responder`; one that started first ends
-  cancelled), and the
+  until the finger lifts; web `blockPans`; the desktops and the terminal `nsh_core::input::in_responder`; one that
+  started first ends cancelled), and the
   presses of the views around it end with no long press or press after them (UIKit: their `PressRecognizer`s are
   cancelled; Android: `Box.cancelPress`, `Pressable.cancel`); a native scroll view that starts dragging first cancels the
   JS touches. The `…ShouldSetResponder` handlers also get a

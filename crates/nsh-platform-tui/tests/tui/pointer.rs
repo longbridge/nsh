@@ -180,6 +180,51 @@ fn a_native_pan_reports_values_and_a_drag_does_not_press() {
     draw_until(&mut view, &mut terminal, &rx, "pan 32:42 presses:0");
 }
 
+/// The responder around it has the touches: it keeps only the pans around
+/// itself from starting.
+#[test]
+fn a_pan_inside_a_responder_starts() {
+    use nsh_platform_tui::MouseButton::Left;
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, PanResponder, View, Text } from "nsh";
+        const result = signal("ready"), around = signal(0), releases = signal(0);
+        const responder = PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => result.set("granted"),
+            onPanResponderRelease: () => releases.set(releases() + 1),
+        });
+        mount(() => <View onPanStart={() => around.set(around() + 1)}>
+            <View {...responder.panHandlers}>
+                <View style={{ width: 80, height: 32 }}
+                    onPanStart={() => result.set("panning")}
+                    onPanEnd={e => result.set(`pan ${e.translation.x}`)} />
+                <View style={{ width: 80, height: 32 }} />
+            </View>
+            <Text>{result()} around:{around()} releases:{releases()}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready around:0");
+    for (row, moving, released) in [
+        (0, "panning around:0", "pan 32 around:0 releases:1"),
+        (2, "granted around:0", "granted around:0 releases:2"),
+    ] {
+        view.handle(mouse(MouseKind::Down(Left), 1, row));
+        draw_until(&mut view, &mut terminal, &rx, "granted around:0");
+        view.handle(mouse(MouseKind::Move, 5, row));
+        draw_until(&mut view, &mut terminal, &rx, moving);
+        view.handle(mouse(MouseKind::Up(Left), 5, row));
+        draw_until(&mut view, &mut terminal, &rx, released);
+    }
+}
+
 #[test]
 fn dragging_scroll_content_reveals_later_rows_without_pressing_them() {
     use nsh_platform_tui::MouseButton::Left;
