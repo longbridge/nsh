@@ -69,7 +69,9 @@ colored with the theme's tokens; the app restyles each part over it.
 - **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
   view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
   the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
-  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
+  viewport's overscan asks for the original rows at the next frame (not in the render). Each deferred list
+  registers once. For a match without a text target, `revealRange` finds its run on demand, shows it and reveals the text
+  in the same commit, so wrapped items need no height estimate. Which runs a row has shown
   is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
   First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
   made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
@@ -410,6 +412,8 @@ checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` cl
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
 cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`). Copied as
 Markdown, a short header is filled up: a header with fewer cells than the line under it is no table.
+A cell with a `rowspan` leaves an empty cell in each row it goes on into, so the row's own cells stay in their columns
+(64 such columns of a row at most).
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a
 `<span>` whose style has a `color`, or a `<font>` with a `color` style or attribute (the style first, as a browser

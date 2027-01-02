@@ -21,7 +21,6 @@
 //! asks [`Animation::frame`] for the frame its timeline shows.
 
 use std::{
-    collections::VecDeque,
     io::{BufRead, Cursor, Seek},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::Duration,
@@ -375,8 +374,8 @@ struct Shared<F> {
 struct State<F> {
     /// The frame showing (asked for last).
     wanted: usize,
-    /// Decoded frames from `wanted` on, in playing order.
-    ready: VecDeque<(usize, F)>,
+    /// Decoded frames within [`AHEAD`] of `wanted`, excluding `shown`.
+    ready: Vec<(usize, F)>,
     /// The frame handed out last, shown until the next one is decoded.
     shown: (usize, F),
     /// A worker runs, holding its share of the working memory.
@@ -394,13 +393,47 @@ fn ahead(from: usize, to: usize, len: usize) -> usize {
     (to + len - from) % len
 }
 
+/// How many frames ahead of `wanted` a stream of `len` frames may hold.
+fn lookahead(len: usize) -> usize {
+    AHEAD.min(len.saturating_sub(1))
+}
+
 impl<F> State<F> {
-    /// The frame the worker decodes next.
-    fn next(&self, len: usize) -> usize {
-        match self.ready.back() {
-            Some(&(last, _)) => (last + 1) % len,
-            None if self.shown.0 == self.wanted => (self.wanted + 1) % len,
-            None => self.wanted,
+    /// Updates `wanted` to `index`, promoting it from `ready` if decoded and
+    /// dropping frames outside its lookahead window.
+    fn select(&mut self, index: usize, len: usize) {
+        self.wanted = index;
+        self.asked = true;
+        if self.shown.0 != index
+            && let Some(pos) = self.ready.iter().position(|&(at, _)| at == index)
+        {
+            self.shown = self.ready.swap_remove(pos);
+        }
+        let window = lookahead(len);
+        let shown = self.shown.0;
+        self.ready
+            .retain(|&(at, _)| at != shown && ahead(index, at, len) <= window);
+    }
+
+    /// The earliest frame within [`AHEAD`] of `wanted` that is neither shown
+    /// nor decoded yet.
+    fn next(&self, len: usize) -> Option<usize> {
+        (0..=lookahead(len))
+            .map(|offset| (self.wanted + offset) % len)
+            .find(|&target| {
+                target != self.shown.0 && self.ready.iter().all(|&(at, _)| at != target)
+            })
+    }
+
+    /// Keeps a decoded frame if it still belongs in the current lookahead
+    /// window and is neither shown nor already queued.
+    fn push_ready(&mut self, index: usize, frame: F, len: usize) {
+        if !self.dropped
+            && ahead(self.wanted, index, len) <= lookahead(len)
+            && self.shown.0 != index
+            && self.ready.iter().all(|&(at, _)| at != index)
+        {
+            self.ready.push((index, frame));
         }
     }
 }
@@ -413,7 +446,7 @@ impl<F: Clone + Send + 'static> Stream<F> {
                 working,
                 state: Mutex::new(State {
                     wanted: 0,
-                    ready: VecDeque::new(),
+                    ready: Vec::new(),
                     shown: (0, first),
                     running: false,
                     asked: false,
@@ -429,20 +462,7 @@ impl<F: Clone + Send + 'static> Stream<F> {
         let shared = &self.shared;
         let len = shared.source.len;
         let mut s = shared.lock();
-        s.wanted = index;
-        s.asked = true;
-        // Frames the timeline passed (it skips frames when behind) go; the
-        // one asked for shows once decoded.
-        while let Some(&(at, _)) = s.ready.front() {
-            if at == index {
-                s.shown = s.ready.pop_front().expect("front");
-                break;
-            }
-            if ahead(index, at, len) <= AHEAD {
-                break;
-            }
-            s.ready.pop_front();
-        }
+        s.select(index, len);
         if !s.running && !s.failed && reserve(shared.working) {
             s.running = true;
             let worker = shared.clone();
@@ -496,12 +516,7 @@ fn run<F: Clone + Send + 'static>(running: Running<F>) {
                 if s.dropped {
                     return;
                 }
-                let next = s.next(source.len);
-                if ahead(s.wanted, next, source.len) <= AHEAD
-                    && s.ready.len() <= AHEAD
-                    && s.ready.iter().all(|&(at, _)| at != next)
-                    && s.shown.0 != next
-                {
+                if let Some(next) = s.next(source.len) {
                     break next;
                 }
                 s.asked = false;
@@ -524,10 +539,11 @@ fn run<F: Clone + Send + 'static>(running: Running<F>) {
             }
         };
         let mut s = shared.lock();
-        // Kept unless the timeline moved past it meanwhile.
-        if s.next(source.len) == next && ahead(s.wanted, next, source.len) <= AHEAD {
-            s.ready.push_back((next, frame));
+        if s.dropped {
+            return;
         }
+        // Kept unless the timeline moved past it meanwhile.
+        s.push_ready(next, frame, source.len);
     }
 }
 
@@ -803,5 +819,187 @@ mod tests {
         }
         assert!(working_bytes((1600, 920), 1200).is_some());
         assert!(working_bytes((8192, 8192), 8192).is_none());
+    }
+
+    fn test_state() -> State<usize> {
+        State {
+            wanted: 0,
+            ready: Vec::new(),
+            shown: (0, 0),
+            running: false,
+            asked: false,
+            failed: false,
+            dropped: false,
+        }
+    }
+
+    fn test_stream(count: u8) -> Stream<Arc<RgbaImage>> {
+        let bytes = gif(4, count);
+        let first = rgba(RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255])));
+        Stream::new(
+            Source {
+                bytes: Arc::from(bytes),
+                format: ImageFormat::Gif,
+                longest: 4,
+                len: count as usize,
+                convert: rgba,
+            },
+            0,
+            first,
+        )
+    }
+
+    fn stream_frame_when_ready(stream: &Stream<Arc<RgbaImage>>, index: usize) -> Arc<RgbaImage> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = stream.frame(index);
+            if frame.get_pixel(0, 0)[0] == index as u8 {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "frame {index} never decoded");
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_for_ready_len(stream: &Stream<Arc<RgbaImage>>, wanted: usize, target: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if stream.shared.lock().ready.len() == target {
+                return;
+            }
+            stream.frame(wanted);
+            assert!(
+                Instant::now() < deadline,
+                "stream never filled {target} ready frames for {wanted}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn stream_state_handles_skips_backward_seeks_and_stale_decodes() {
+        // Two-frame animation: lookahead clamps to 1.
+        let mut s = test_state();
+        assert_eq!(s.next(2), Some(1));
+        s.push_ready(1, 1, 2);
+        assert_eq!(s.next(2), None);
+        s.select(1, 2);
+        assert_eq!(s.shown, (1, 1));
+        assert!(s.ready.is_empty());
+        assert_eq!(s.next(2), Some(0));
+
+        // Three-frame ring skip: jumping 0 -> 2 promotes already-decoded frame 2
+        // immediately, keeps frame 1 (ahead(2, 1, 3) == 2), and schedules 0.
+        let mut s = test_state();
+        assert_eq!(s.next(3), Some(1));
+        s.push_ready(1, 1, 3);
+        assert_eq!(s.next(3), Some(2));
+        s.push_ready(2, 2, 3);
+        assert_eq!(s.next(3), None);
+        s.select(2, 3);
+        assert_eq!(s.shown, (2, 2));
+        assert_eq!(s.ready, vec![(1, 1)]);
+        assert_eq!(s.next(3), Some(0));
+        s.push_ready(0, 0, 3);
+        assert_eq!(s.next(3), None);
+        s.select(0, 3);
+        assert_eq!(s.shown, (0, 0));
+        assert_eq!(s.ready, vec![(1, 1)]);
+        assert_eq!(s.next(3), Some(2));
+
+        // Backward seek behind ready queue: from shown=1, ready=[2, 3], seeking
+        // back to 0 evicts 3, preserves 2, and schedules 0 without stalling.
+        let mut s = test_state();
+        s.push_ready(1, 1, 14);
+        s.select(1, 14);
+        s.push_ready(2, 2, 14);
+        s.push_ready(3, 3, 14);
+        assert_eq!(s.next(14), None);
+        s.select(0, 14);
+        assert_eq!(s.shown, (1, 1));
+        assert_eq!(s.ready, vec![(2, 2)]);
+        assert_eq!(s.next(14), Some(0));
+        s.push_ready(0, 0, 14);
+        assert_eq!(s.next(14), None);
+        s.select(0, 14);
+        assert_eq!(s.shown, (0, 0));
+        assert_eq!(s.ready, vec![(2, 2)]);
+        assert_eq!(s.next(14), Some(1));
+        s.push_ready(1, 1, 14);
+        assert_eq!(s.next(14), None);
+        s.select(1, 14);
+        assert_eq!(s.shown, (1, 1));
+        s.select(2, 14);
+        assert_eq!(s.shown, (2, 2));
+        assert!(s.ready.is_empty());
+
+        // Memory bound when shown is outside the lookahead window: ready holds
+        // at most AHEAD + 1 frames, and jumping back to shown evicts stale frames.
+        let mut s = test_state();
+        s.select(5, 14);
+        for frame in 5..=7 {
+            assert_eq!(s.next(14), Some(frame));
+            s.push_ready(frame, frame, 14);
+        }
+        assert_eq!(s.ready.len(), AHEAD + 1);
+        assert_eq!(s.next(14), None);
+        s.select(3, 14);
+        assert_eq!(s.ready, vec![(5, 5)]);
+        assert_eq!(s.next(14), Some(3));
+        s.push_ready(3, 3, 14);
+        assert_eq!(s.next(14), Some(4));
+        s.push_ready(4, 4, 14);
+        assert_eq!(s.ready.len(), AHEAD + 1);
+        assert_eq!(s.next(14), None);
+        s.select(0, 14);
+        assert_eq!(s.shown, (0, 0));
+        assert!(s.ready.is_empty());
+        assert_eq!(s.next(14), Some(1));
+
+        // Concurrent mid-decode races: discard out-of-window, duplicate, shown,
+        // and dropped results; retain an in-flight frame still inside the window.
+        let mut s = test_state();
+        s.select(10, 14);
+        s.push_ready(1, 1, 14);
+        assert!(s.ready.is_empty());
+        s.shown = (1, 1);
+        s.select(0, 14);
+        s.push_ready(2, 2, 14);
+        s.push_ready(2, 2, 14);
+        s.push_ready(1, 1, 14);
+        assert_eq!(s.ready, vec![(2, 2)]);
+        assert_eq!(s.next(14), Some(0));
+        s.dropped = true;
+        s.push_ready(0, 0, 14);
+        assert_eq!(s.ready, vec![(2, 2)]);
+    }
+
+    #[test]
+    fn streamed_three_frame_animation_advances_across_skipped_frame() {
+        let stream = test_stream(3);
+        wait_for_ready_len(&stream, 0, AHEAD);
+
+        // Skipping frame 1 hits already-decoded frame 2 immediately.
+        let frame = stream.frame(2);
+        assert_eq!(frame.get_pixel(0, 0)[0], 2);
+
+        // Worker stays alive and continues decoding 0 and 1 around the ring.
+        assert_eq!(stream_frame_when_ready(&stream, 0).get_pixel(0, 0)[0], 0);
+        assert_eq!(stream_frame_when_ready(&stream, 1).get_pixel(0, 0)[0], 1);
+        assert!(stream.shared.lock().ready.len() <= AHEAD + 1);
+    }
+
+    #[test]
+    fn streamed_animation_recovers_after_seeking_behind_ready_queue() {
+        let stream = test_stream(14);
+        assert_eq!(stream_frame_when_ready(&stream, 1).get_pixel(0, 0)[0], 1);
+        wait_for_ready_len(&stream, 1, AHEAD);
+
+        // Seeking back to 0 leaves a front gap behind ready [2, 3]; frame 0
+        // must decode without stalling and playback must continue cleanly.
+        assert_eq!(stream_frame_when_ready(&stream, 0).get_pixel(0, 0)[0], 0);
+        assert_eq!(stream_frame_when_ready(&stream, 1).get_pixel(0, 0)[0], 1);
+        assert_eq!(stream_frame_when_ready(&stream, 2).get_pixel(0, 0)[0], 2);
+        assert!(stream.shared.lock().ready.len() <= AHEAD + 1);
     }
 }
