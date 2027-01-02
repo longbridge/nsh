@@ -4371,7 +4371,10 @@ final class Mounter {
         String fontFeatures = optString(b, objects), fontAxes = optString(b, objects);
         float lineHeight = b.getFloat();
         if (!(v instanceof InputBox)) return;
-        if (autoFocus && !((InputBox) v).isConfigured()) focusAsked = true;
+        if (autoFocus && !((InputBox) v).isConfigured()) {
+            focusesAsked++;
+            autoFocusing = (InputBox) v;
+        }
         ((InputBox) v).pasteInserts = pasteInserts;
         ((InputBox) v).pasteMaxSize = pasteMaxSize;
         ((InputBox) v).setScrollbar(scrollbarVisible, reportScroll);
@@ -4398,8 +4401,15 @@ final class Mounter {
      */
     private View keyboardLeaving, keyboardWindow;
     private android.os.IBinder keyboardToken;
-    /** A field asked for the focus in this batch (`focus()`, or a new field's `autoFocus`): the keyboard is its. */
-    private boolean focusAsked;
+    /** How often a field asked for the focus in this batch (`focus()`, or a new one's `autoFocus`): the keyboard is its. */
+    private int focusesAsked;
+    /** The last new field with {@code autoFocus} in this batch. */
+    private InputBox autoFocusing;
+    /**
+     * The new field that gets the focus of one removed in the same batch, until its {@code autoFocus} runs: that is
+     * after the next layout, and a key that comes before would reach no field.
+     */
+    private InputBox replacing;
 
     private void noteKeyboardLeaving(View v) {
         View f = v == null ? null : v.findFocus();
@@ -4423,10 +4433,14 @@ final class Mounter {
     private void settleKeyboardLeaving() {
         View window = keyboardWindow;
         android.os.IBinder token = keyboardToken;
-        boolean asked = focusAsked;
-        focusAsked = false;
+        int asked = focusesAsked;
+        InputBox next = autoFocusing;
+        focusesAsked = 0;
+        autoFocusing = null;
         forgetKeyboardLeaving();
-        if (window == null || asked) return;
+        // With another request in the batch, the one that runs last has the focus.
+        if (asked > 0 && (window != null || replacing != null)) replacing = asked == 1 ? next : null;
+        if (window == null || asked > 0) return;
         host.post(() -> {
             if (pendingFocus.id() != 0) return;
             View now = window.findFocus();
@@ -4435,6 +4449,19 @@ final class Mounter {
             imm.hideSoftInputFromWindow(token, 0);
             focusWindowRoot(window);
         });
+    }
+
+    /** A key comes to the window of {@code root}: the field that waits for the focus there takes it first. */
+    void focusReplacing(View root) {
+        InputBox next = replacing;
+        if (next == null || next.getRootView() != root.getRootView()) return;
+        replacing = null;
+        next.takeKey();
+    }
+
+    /** The {@code autoFocus} of {@code input} runs now. */
+    void autoFocusRuns(InputBox input) {
+        if (replacing == input) replacing = null;
     }
 
     /** Leaves the focus at the root of {@code window}, where the keyboard's field was: the host's or a dialog's. */
@@ -5828,7 +5855,7 @@ final class Mounter {
 
     /** `Command::Focus`: the latest request wins over one still waiting. */
     private void focus(int id, View v) {
-        focusAsked = true;
+        focusesAsked++;
         dropPendingFocus();
         // A field not shown yet waits on its own and reports that wait
         // (`inputFocusWaits`), so a newer request or a blur ends it.
