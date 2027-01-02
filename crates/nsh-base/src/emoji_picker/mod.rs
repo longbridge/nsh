@@ -37,7 +37,7 @@
 mod data;
 mod grid;
 
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use nsh_core::{
     element::{InputPartStyle, Style, TextPartStyle, input, layout_rtl},
@@ -1073,6 +1073,8 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
             root_focused.get()
         }
     });
+    let owner = Owner::current();
+    let list_rtl = OnceCell::new();
     effect(move || {
         if !focused.get() {
             return;
@@ -1086,7 +1088,11 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
         // Left and Right are the caret's while there is a query to move it
         // in.
         let along = !searchable || !searching.get();
-        let rtl = layout_rtl();
+        let rtl = along
+            && list_rtl
+                .get_or_init(|| owner.run(|| picker.list.layout_rtl()))
+                .get()
+                .unwrap_or_else(layout_rtl);
         let bind = |keys: &str, when: When, repeat: bool, f: Rc<dyn Fn()>| {
             on_key_with(
                 &directed(keys, rtl),

@@ -269,20 +269,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runs_the_platform_found_on_path() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("nsh-platforms-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("args.txt");
         let program = dir.join("nsh-platform-demo");
-        std::fs::write(
+        crate::test_program::write(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$NSH_TARGET $*\" > '{}'\nexit 3\n",
                 out.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let external = external(&args("nsh package . --target demo --out dist")).unwrap();
         let code = run(&external, dir.as_os_str()).unwrap();
         assert_eq!(code, ExitCode::from(3));

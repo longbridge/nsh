@@ -1195,6 +1195,7 @@ fn only_the_same_lines_at_the_left_keep_their_layout() {
         measure_text(&engine, &mut cache, &mut cx, Some(100.0));
         let laid = LaidText {
             content: rect(0.0, 0.0, 100.0, 32.0),
+            fitted_height: Points(f32::NAN),
             width: px(100.0),
             layout: TextLayout(Arc::new(())),
             text: cx.text.clone(),

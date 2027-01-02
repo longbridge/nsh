@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -22,20 +23,43 @@ use super::emulator::{
     TerminalModes, TerminalMouseTracking, TerminalRun, TerminalSize, TerminalStyle,
 };
 
-/// How much of a character a cell holds.
+/// How much of a character a cell holds, and in a row's last column whether
+/// the row goes on in the next. Both are bits: each printed character asks
+/// for the first twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 enum Width {
     /// A character one column wide, or a blank.
     #[default]
-    Narrow,
+    Narrow = 0,
     /// The left half of a wide character: the next cell is its
     /// [`Width::SpacerTail`].
-    Wide,
+    Wide = 1,
     /// The right half of a wide character, drawn by the cell before it.
-    SpacerTail,
+    SpacerTail = Self::TAIL,
     /// The last column, left blank because the wide character printed
     /// there did not fit and wrapped to the next row.
-    SpacerHead,
+    SpacerHead = Self::WRAPS | 1,
+    /// [`Width::Narrow`] in the last column of a row that goes on in the
+    /// next: the character printed after it wrapped.
+    NarrowWrap = Self::WRAPS,
+    /// [`Width::SpacerTail`] there.
+    TailWrap = Self::TAIL | Self::WRAPS,
+}
+
+impl Width {
+    const WRAPS: u8 = 2;
+    const TAIL: u8 = 4;
+
+    /// The right half of a wide character.
+    fn is_tail(self) -> bool {
+        self as u8 & Self::TAIL != 0
+    }
+
+    /// Whether the row it ends goes on in the next.
+    fn wraps(self) -> bool {
+        self as u8 & Self::WRAPS != 0
+    }
 }
 
 /// What a cell shows: a character, or one with the marks printed on it
@@ -141,6 +165,18 @@ fn blank(cols: usize, style: TerminalStyle) -> Row {
     vec![blank_cell(style); cols]
 }
 
+/// Makes each of `cells` a `cell`, eight at a time, which takes fewer
+/// instructions than one by one.
+#[inline]
+fn fill(cells: &mut [Cell], cell: Cell) {
+    let eight = [cell; 8];
+    let (chunks, rest) = cells.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = eight;
+    }
+    rest.fill(cell);
+}
+
 /// Repairs the wide character that the edge before column `x` splits:
 /// when cell `x` is the right half of one, both halves become blanks
 /// (keeping their style), as xterm's do. Every write, erase and shift
@@ -149,7 +185,7 @@ fn blank(cols: usize, style: TerminalStyle) -> Row {
 /// orphaned right half hides the cell's text). An edge at either end of
 /// the row splits nothing.
 fn clear_wide_at(row: &mut [Cell], x: usize) {
-    if x == 0 || row.get(x).is_none_or(|c| c.width != Width::SpacerTail) {
+    if x == 0 || row.get(x).is_none_or(|c| !c.width.is_tail()) {
         return;
     }
     for cell in &mut row[x - 1..=x] {
@@ -158,13 +194,18 @@ fn clear_wide_at(row: &mut [Cell], x: usize) {
     }
 }
 
-/// A wrap's spacer that is no longer in the last column (cells deleted
-/// before it, or the row widened) is a plain blank.
-fn unmark_wrap_spacer(row: &mut [Cell]) {
+/// The cell a row wrapped after is as any other once it is no longer in the
+/// last column (cells deleted before it, or the row widened) or another row
+/// follows, a wrap's spacer a plain blank.
+#[inline]
+fn unmark_wrap(row: &mut [Cell]) {
     if let Some(last) = row.last_mut()
-        && last.width == Width::SpacerHead
+        && last.width.wraps()
     {
-        last.width = Width::Narrow;
+        last.width = match last.width.is_tail() {
+            true => Width::SpacerTail,
+            false => Width::Narrow,
+        };
     }
 }
 
@@ -173,19 +214,21 @@ fn unmark_wrap_spacer(row: &mut [Cell]) {
 fn resize_row(row: &mut Row, cols: usize) {
     clear_wide_at(row, cols);
     if cols > row.len() {
-        unmark_wrap_spacer(row);
+        unmark_wrap(row);
     }
     row.resize(cols, Cell::default());
 }
 
-/// Whether every wide character in `row` has both halves, and a wrap's
-/// spacer is in the last column.
+/// Whether every wide character in `row` has both halves, and only its last
+/// column says that it wrapped.
 fn wide_cells_intact(row: &[Cell]) -> bool {
-    row.iter().enumerate().all(|(x, c)| match c.width {
-        Width::Narrow => true,
-        Width::Wide => row.get(x + 1).is_some_and(|t| t.width == Width::SpacerTail),
-        Width::SpacerTail => x > 0 && row[x - 1].width == Width::Wide,
-        Width::SpacerHead => x + 1 == row.len(),
+    row.iter().enumerate().all(|(x, c)| {
+        let whole = match c.width {
+            Width::Wide => row.get(x + 1).is_some_and(|t| t.width.is_tail()),
+            width if width.is_tail() => x > 0 && row[x - 1].width == Width::Wide,
+            _ => true,
+        };
+        whole && (!c.width.wraps() || x + 1 == row.len())
     })
 }
 
@@ -388,11 +431,16 @@ impl TerminalEmulator for VtEmulator {
 
     fn line(&self, index: usize) -> TerminalLine {
         let s = &self.state;
-        let row = match index.checked_sub(s.scrollback.len()) {
-            None => s.scrollback.get(index),
-            Some(i) => s.screen.get(i),
+        let Some(row) = s.row(index) else {
+            return TerminalLine::default();
         };
-        row.map(|row| runs(row, &s.clusters)).unwrap_or_default()
+        // The alternate screen is not what the scrollback goes on with.
+        let first = s.primary.is_some() && index == s.scrollback.len();
+        let before = index.checked_sub(1).filter(|_| !first);
+        TerminalLine {
+            continues: before.and_then(|i| s.row(i)).is_some_and(wraps),
+            ..runs(row, &s.clusters)
+        }
     }
 
     fn cursor(&self) -> Option<TerminalCursor> {
@@ -420,15 +468,23 @@ impl TerminalEmulator for VtEmulator {
     }
 }
 
-/// A row as runs, its trailing default blanks left out.
+/// Whether `row` goes on in the next, its last column full.
+fn wraps(row: &Row) -> bool {
+    row.last().is_some_and(|c| c.width.wraps())
+}
+
+/// A row as runs. Its trailing default blanks are left out, unless it goes
+/// on in the next, where they are between two words; of a wrap's spacer,
+/// which nothing printed, only a background is kept.
 fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
-    let end = row
-        .iter()
-        .rposition(|c| c.ch != ' '.into() || c.style != TerminalStyle::default())
-        .map_or(0, |i| i + 1);
+    let shows = |c: &Cell| c.ch != ' '.into() || c.style != TerminalStyle::default();
+    let end = match wraps(row) {
+        true => row.len(),
+        false => row.iter().rposition(shows).map_or(0, |i| i + 1),
+    };
     let mut out: Vec<TerminalRun> = Vec::new();
     for cell in &row[..end] {
-        if cell.width == Width::SpacerTail {
+        if cell.width.is_tail() || (cell.width == Width::SpacerHead && !shows(cell)) {
             continue;
         }
         if out.last().is_none_or(|run| run.style != cell.style) {
@@ -487,6 +543,10 @@ fn resize_grid(
             *y = y.saturating_sub(1);
         }
     }
+    // The row the last one went on in may be gone.
+    if let Some(last) = grid.last_mut() {
+        unmark_wrap(last);
+    }
     while grid.len() < rows {
         grid.push(blank(cols, TerminalStyle::default()));
     }
@@ -528,6 +588,29 @@ impl State {
         self.wrap_pending = false;
     }
 
+    /// Line `index`, of the scrollback or the screen.
+    fn row(&self, index: usize) -> Option<&Row> {
+        match index.checked_sub(self.scrollback.len()) {
+            None => self.scrollback.get(index),
+            Some(y) => self.screen.get(y),
+        }
+    }
+
+    /// Ends the line that goes on in row `y` of the screen in the row before
+    /// it: what row `y` shows from now on is no part of it.
+    #[inline]
+    fn end_line_before(&mut self, y: usize) {
+        let before = match y.checked_sub(1) {
+            Some(before) => self.screen.get_mut(before),
+            // The alternate screen does not go on from the scrollback.
+            None if self.primary.is_some() => None,
+            None => self.scrollback.back_mut(),
+        };
+        if let Some(row) = before {
+            unmark_wrap(row);
+        }
+    }
+
     /// Checks, in debug builds, that row `y` holds no orphaned half of a
     /// wide character.
     fn check_row(&self, y: usize) {
@@ -549,7 +632,7 @@ impl State {
         };
         let row = &mut self.screen[self.y];
         let x = match x {
-            Some(x) if row[x].width == Width::SpacerTail => x - 1,
+            Some(x) if row[x].width.is_tail() => x - 1,
             Some(x) => x,
             None => return,
         };
@@ -581,15 +664,25 @@ impl State {
     /// A line feed at the lower margin. Only a region starting at the
     /// top of the primary screen can add a line to history.
     #[inline(always)]
-    fn scroll_up(&mut self) {
-        self.screen[self.top..=self.bottom].rotate_left(1);
-        if self.top == 0 {
+    fn scroll_up(&mut self, wraps: bool) {
+        let region = &mut self.screen[self.top..=self.bottom];
+        // The row below the region stays where it is.
+        if !wraps
+            && self.bottom + 1 < self.rows
+            && let Some(last) = region.last_mut()
+        {
+            unmark_wrap(last);
+        }
+        region.rotate_left(1);
+        if self.top > 0 {
+            self.end_line_before(self.top);
+        } else {
             let row = std::mem::take(&mut self.screen[self.bottom]);
             self.screen[self.bottom] = self.push_scrollback(row);
         }
         let row = &mut self.screen[self.bottom];
         if row.len() == self.cols {
-            row.fill(blank_cell(self.style));
+            fill(row, blank_cell(self.style));
         } else {
             // A row from before a resize may be much wider than the screen.
             *row = blank(self.cols, self.style);
@@ -598,20 +691,53 @@ impl State {
 
     /// Scrolls the region down `n` rows.
     fn scroll_down(&mut self, n: usize) {
-        let region = &mut self.screen[self.top..=self.bottom];
+        let cell = blank_cell(self.style);
+        let region = self.region_apart();
         let n = n.min(region.len());
         region.rotate_right(n);
         for row in &mut region[..n] {
-            row.fill(blank_cell(self.style));
+            fill(row, cell);
+        }
+        // Below it is not the row that this one went on in.
+        if let Some(last) = region.last_mut() {
+            unmark_wrap(last);
         }
     }
 
+    /// The region's rows, to put others in their place: no line goes on from
+    /// above it in it, nor from it below it.
+    #[inline(always)]
+    fn region_apart(&mut self) -> &mut [Row] {
+        self.end_line_before(self.top);
+        let region = &mut self.screen[self.top..=self.bottom];
+        if let Some(last) = region.last_mut() {
+            unmark_wrap(last);
+        }
+        region
+    }
+
     fn linefeed(&mut self) {
+        self.next_row(false);
+    }
+
+    /// To the next row, in which the line goes on. Not inlined: each printed
+    /// character would pay for it in registers.
+    #[inline(never)]
+    fn wrap(&mut self) {
+        self.next_row(true);
+    }
+
+    /// To the next row, in which the line goes on when it `wraps`.
+    #[inline(always)]
+    fn next_row(&mut self, wraps: bool) {
         self.wrap_pending = false;
         if self.y == self.bottom {
-            self.scroll_up();
+            self.scroll_up(wraps);
         } else if self.y + 1 < self.rows {
             self.y += 1;
+        } else {
+            // Below the region, in the screen's last row: there is no next.
+            self.end_line_before(self.rows);
         }
     }
 
@@ -649,6 +775,27 @@ impl State {
         clear_wide_at(row, from);
         clear_wide_at(row, to);
         row[from..to].fill(cell);
+        self.check_row(y);
+    }
+
+    /// Blanks `rows` whole: the line before the first of them ends there.
+    fn erase_rows(&mut self, rows: Range<usize>) {
+        self.end_line_before(rows.start);
+        let cell = blank_cell(self.style);
+        for row in &mut self.screen[rows] {
+            fill(row, cell);
+        }
+    }
+
+    /// Blanks row `y` from column `x` on.
+    fn erase_from(&mut self, y: usize, x: usize) {
+        if x == 0 {
+            return self.erase_rows(y..y + 1);
+        }
+        let cell = blank_cell(self.style);
+        let row = &mut self.screen[y];
+        clear_wide_at(row, x);
+        row[x..].fill(cell);
         self.check_row(y);
     }
 
@@ -803,8 +950,13 @@ impl Perform for State {
             return;
         }
         if self.wrap_pending && self.auto_wrap {
+            let last = &mut self.screen[self.y][self.x];
+            last.width = match last.width.is_tail() {
+                true => Width::TailWrap,
+                false => Width::NarrowWrap,
+            };
             self.x = 0;
-            self.linefeed();
+            self.wrap();
         }
         if width == 2 && self.x + 1 >= self.cols && self.cols > 1 {
             // A wide character that does not fit wraps whole, the last
@@ -823,7 +975,7 @@ impl Perform for State {
             row[x] = spacer;
             self.check_row(y);
             self.x = 0;
-            self.linefeed();
+            self.wrap();
         }
         let (x, y, style) = (self.x, self.y, self.style);
         let wide = width == 2 && x + 1 < self.cols;
@@ -917,22 +1069,14 @@ impl Perform for State {
                 let mode = arg(params, 0, 0);
                 match mode {
                     0 => {
-                        self.erase(y, x, self.cols);
-                        for r in y + 1..self.rows {
-                            self.erase(r, 0, self.cols);
-                        }
+                        self.erase_from(y, x);
+                        self.erase_rows(y + 1..self.rows);
                     }
                     1 => {
-                        for r in 0..y {
-                            self.erase(r, 0, self.cols);
-                        }
+                        self.erase_rows(0..y);
                         self.erase(y, 0, x + 1);
                     }
-                    2 => {
-                        for r in 0..self.rows {
-                            self.erase(r, 0, self.cols);
-                        }
-                    }
+                    2 => self.erase_rows(0..self.rows),
                     3 => {
                         self.dropped.add(self.scrollback.len());
                         self.scrollback.clear();
@@ -959,9 +1103,9 @@ impl Perform for State {
             ([], 'K') => {
                 let (x, y) = (self.x, self.y);
                 match arg(params, 0, 0) {
-                    0 => self.erase(y, x, self.cols),
+                    0 => self.erase_from(y, x),
                     1 => self.erase(y, 0, x + 1),
-                    2 => self.erase(y, 0, self.cols),
+                    2 => self.erase_rows(y..y + 1),
                     _ => {}
                 }
             }
@@ -999,7 +1143,7 @@ impl Perform for State {
                 let row = &mut self.screen[y];
                 clear_wide_at(row, x);
                 clear_wide_at(row, x + n);
-                unmark_wrap_spacer(row);
+                unmark_wrap(row);
                 row[x..].rotate_left(n);
                 row[cols - n..].fill(cell);
                 self.check_row(y);
@@ -1110,6 +1254,7 @@ impl State {
             self.dropped.add(n);
             return self.scroll_up_no_scrollback(n);
         }
+        self.end_line_before(self.bottom + 1);
         self.screen[..=self.bottom].rotate_left(n);
         for row in &mut self.screen[self.bottom + 1 - n..=self.bottom] {
             let departing = std::mem::take(row);
@@ -1120,7 +1265,7 @@ impl State {
                 departing,
             );
             if row.len() == self.cols {
-                row.fill(blank_cell(self.style));
+                fill(row, blank_cell(self.style));
             } else {
                 // A row from before a resize may be much wider than the screen.
                 *row = blank(self.cols, self.style);
@@ -1130,12 +1275,13 @@ impl State {
 
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
-        let region = &mut self.screen[self.top..=self.bottom];
+        let cell = blank_cell(self.style);
+        let region = self.region_apart();
         let n = n.min(region.len());
         region.rotate_left(n);
         let kept = region.len() - n;
         for row in &mut region[kept..] {
-            row.fill(blank_cell(self.style));
+            fill(row, cell);
         }
     }
 
@@ -1907,6 +2053,141 @@ mod tests {
         // it is a plain blank.
         assert_eq!(after(&mut t, "\x1b[1;1H\x1b[P"), ["b", "中"]);
         assert_eq!(widths(&t, 0), [Width::Narrow; 3]);
+    }
+
+    /// Which of the screen's lines go on from the one before.
+    fn continues(t: &VtEmulator) -> Vec<bool> {
+        let first = t.line_count() - t.state.rows;
+        (first..t.line_count())
+            .map(|i| t.line(i).continues)
+            .collect()
+    }
+
+    #[test]
+    fn a_line_that_wraps_goes_on_in_the_next_row_until_its_end_changes() {
+        for (bytes, goes_on) in [
+            ("", true),
+            // Its start written over, the cursor back on the next row.
+            ("\x1b[1;1Hx\x1b[2;3Hg", true),
+            // Its last cell written over, erased and moved to the left.
+            ("\x1b[1;4Hx", false),
+            ("\x1b[1;3H\x1b[K", false),
+            ("\x1b[1;1H\x1b[@", false),
+            ("\x1b[1;1H\x1b[P", false),
+        ] {
+            let mut t = term(4, 3);
+            t.feed(b"abcdef");
+            after(&mut t, bytes);
+            assert_eq!(continues(&t), [false, goes_on, false], "{bytes:?}");
+        }
+        // A line as wide as the screen ends where the program ends it.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\r\nef");
+        assert_eq!(continues(&t), [false; 3]);
+        // In the scrollback too, which the alternate screen does not go on
+        // from.
+        let mut t = term(4, 1);
+        t.feed(b"abcdef");
+        assert_eq!(continues(&t), [true]);
+        t.feed(b"\x1b[?1049h");
+        assert_eq!(continues(&t), [false]);
+    }
+
+    #[test]
+    fn a_line_does_not_go_on_in_a_row_that_takes_the_place_of_its_rest() {
+        // What a copy of the screen gives, and of the scrollback before it.
+        fn copied(t: &VtEmulator) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for line in (0..t.line_count()).map(|i| t.line(i)) {
+                match out.last_mut().filter(|_| line.continues) {
+                    Some(last) => last.push_str(&line.text()),
+                    None => out.push(line.text()),
+                }
+            }
+            out.truncate(out.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1));
+            out
+        }
+        let wrapped = "abcdefghijkl";
+        for (bytes, lines) in [
+            // The next row erased: output without a line end before zsh's
+            // prompt, and a program that writes its line anew.
+            (
+                "foo%         \r \r\x1b[Jhost%",
+                &["foo%", "host%"] as &[&str],
+            ),
+            ("downloading 50%\r\x1b[Kdone", &["downloadin", "done"]),
+            ("abcdefghijkl\x1b[2K\rnew", &["abcdefghij", "new"]),
+            ("abcdefghijkl\x1b[3;1H\x1b[1Jnew", &["", "", "new"]),
+            // Only a part of it is erased.
+            ("abcdefghijkl\r\x1b[1Knew", &["abcdefghijnew"]),
+            // Lines inserted, deleted and scrolled.
+            ("abcdefghijkl\x1b[Lnew", &["abcdefghij", "new", "kl"]),
+            ("abcdefghijkl\r\nzz\x1b[2;1H\x1b[M", &["abcdefghij", "zz"]),
+            ("abcdefghijkl\x1b[2;4r\x1b[S", &["abcdefghij"]),
+            ("abcdefghijkl\x1b[2;4r\x1b[Tnew", &["newdefghij", "", "kl"]),
+            (
+                "abcdefghijkl\x1b[2;3r\x1b[2;1H\x1bMx",
+                &["abcdefghij", "x", "kl"],
+            ),
+            // A region that ends between the two rows.
+            (
+                "\n\nabcdefghijkl\x1b[1;3r\x1b[3;1H\nx",
+                &["", "", "abcdefghij", "x", "kl"],
+            ),
+            (
+                "\n\nabcdefghijkl\x1b[1;3r\x1b[S",
+                &["", "", "abcdefghij", "", "kl"],
+            ),
+            (
+                "\n\nabcdefghijkl\x1b[1;3r\x1b[1;1H\x1b[M",
+                &["", "abcdefghij", "", "kl"],
+            ),
+            // One that goes on past the region's last row, scrolling it.
+            ("\x1b[1;2r\x1b[2;1Habcdefghijkl", &["", "abcdefghijkl"]),
+            // Its rest scrolled off the last row, then a new one there.
+            (
+                "\n\nabcdefghijkl\x1b[1;1H\x1b[L\x1b[4;1H\nx",
+                &["", "", "", "abcdefghij", "x"],
+            ),
+        ] {
+            let mut t = term(10, 4);
+            t.feed(bytes.as_bytes());
+            assert_eq!(copied(&t), lines, "{bytes:?}");
+        }
+        // The row before is in the scrollback.
+        let mut t = term(10, 1);
+        t.feed(format!("{wrapped}\x1b[2K\rnew").as_bytes());
+        assert_eq!(copied(&t), ["abcdefghij", "new"]);
+        // The alternate screen leaves it alone.
+        let mut t = term(10, 1);
+        t.feed(format!("{wrapped}\x1b[?1049h\x1b[2J\x1b[Lx\x1b[?1049l").as_bytes());
+        assert_eq!(copied(&t), [wrapped]);
+        // A resize takes the row it went on in, now blank.
+        let mut t = term(10, 2);
+        t.feed(format!("{wrapped}\r  \x1b[1;1H").as_bytes());
+        t.resize(TerminalSize::new(10, 1));
+        t.feed(b"\nx");
+        assert_eq!(copied(&t), ["abcdefghij", "x"]);
+    }
+
+    #[test]
+    fn a_line_that_wraps_keeps_its_last_blanks_and_shows_no_spacer() {
+        for (text, rows, last) in [
+            ("ab  cd", ["ab  ", "cd"], Width::NarrowWrap),
+            ("ab中cd", ["ab中", "cd"], Width::TailWrap),
+            ("a  中", ["a  ", "中"], Width::SpacerHead),
+            // The spacer has a background to draw.
+            ("\x1b[44mabc中", ["abc ", "中"], Width::SpacerHead),
+        ] {
+            let mut t = term(4, 2);
+            assert_eq!(after(&mut t, text), rows);
+            assert_eq!(widths(&t, 0)[3], last, "{text:?}");
+            assert_eq!(continues(&t), [false, true], "{text:?}");
+            // Not the last column any more once the rows widen.
+            t.resize(TerminalSize::new(6, 2));
+            after(&mut t, "");
+            assert_eq!(continues(&t), [false; 2], "{text:?}");
+        }
     }
 
     #[test]

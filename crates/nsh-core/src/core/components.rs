@@ -198,12 +198,17 @@ pub(super) enum Placement {
     /// node (`<Inset>{children}</Inset>`), before the content after them
     /// (their anchor, as [`Self::At`]'s): its view places them.
     Nested(NodeId, Anchor),
+    /// What fills a slot, never the JS children: in a region that fills a
+    /// slot of the nested component hosted by this node
+    /// (`.fill(name, when(.., || props.slot.place(|s| s)))`), whose view
+    /// places it there ([`Fill::forwarded`]).
+    InFill(NodeId, Anchor),
 }
 
 impl Placement {
     /// What they go before changed.
     pub(super) fn go_before(&mut self, after: Anchor) {
-        if let Self::At(_, anchor) | Self::Nested(_, anchor) = self {
+        if let Self::At(_, anchor) | Self::Nested(_, anchor) | Self::InFill(_, anchor) = self {
             *anchor = after;
         }
     }
@@ -906,7 +911,7 @@ impl Instance {
     /// one opens, before what the last run made is released.
     fn may_place_children(&self) -> bool {
         match self.children_at {
-            Placement::None => true,
+            Placement::None | Placement::InFill(..) => true,
             Placement::Each { .. } => self.js_kids.is_none_or(|kids| !kids.is_live()),
             Placement::At(..) | Placement::Nested(..) => {
                 self.children_owner.is_some_and(|owner| !owner.is_live())
@@ -1774,6 +1779,10 @@ pub(super) struct Components {
     /// While a view's slot content is matched: the nested component's host
     /// and the slot (its regions are the slot's).
     pub(super) filling: Option<(NodeId, &'static str)>,
+    /// A fill (a nested component's host and its slot) of which regions ran
+    /// and that is still to be placed: once for all of those that run in a
+    /// row ([`Core::refill_due`]).
+    pub(super) refill: Option<(NodeId, &'static str)>,
     /// While the elements of the branch a `when` or a `catch_error`
     /// flipped to are matched with the other's, down through the nodes
     /// they take over: a view with a shared element key, old or new, takes
@@ -2099,6 +2108,7 @@ impl Default for Components {
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
+            refill: None,
             flipping: false,
             in_item: InItem::No,
             new_items: Vec::new(),
@@ -3387,7 +3397,7 @@ impl<M: TextEngine> Core<M> {
                     // its wrapper, which the region moves.
                     Placement::Each { .. } if moved => {}
                     Placement::Each { .. } => self.detach_id(child),
-                    Placement::None => self.detach_id(child),
+                    Placement::None | Placement::InFill(..) => self.detach_id(child),
                 }
                 if self.components.slot_left_anchor.get() {
                     self.keep_children_anchor(parent);
@@ -7083,7 +7093,7 @@ impl<M: TextEngine> Core<M> {
                     // (Not if passed on one by one again: it stays among the
                     // deeper one's.)
                     rows @ Placement::Each { .. } => self.rows_key(rows) == was_in,
-                    Placement::None => false,
+                    Placement::None | Placement::InFill(..) => false,
                 }
         })
     }
@@ -7435,7 +7445,17 @@ impl<M: TextEngine> Core<M> {
                 if fill.placement_version != e.filled_placement {
                     return;
                 }
-                let at = std::mem::replace(&mut fill.at, Placement::None);
+                let mut at = std::mem::replace(&mut fill.at, Placement::None);
+                if let Placement::InFill(nested, _) = at
+                    && let Some((deeper, slot)) = fill.forwarded
+                {
+                    // (Passed on to another one since, it is there.)
+                    at = if deeper == nested {
+                        self.fill_place(deeper, slot)
+                    } else {
+                        Placement::None
+                    };
+                }
                 if at == Placement::None {
                     return;
                 }
@@ -7610,7 +7630,10 @@ impl<M: TextEngine> Core<M> {
             return Placement::None;
         };
         match (fill.at, fill.forwarded) {
-            (Placement::None, Some((deeper, slot))) => self.fill_place(deeper, slot),
+            (Placement::None | Placement::InFill(..), Some((deeper, slot))) => {
+                self.fill_place(deeper, slot)
+            }
+            (Placement::InFill(..), None) => Placement::None,
             (at, _) => at,
         }
     }
@@ -7653,8 +7676,19 @@ impl<M: TextEngine> Core<M> {
                     self.key(a)
                         .is_ok_and(|k| Some(self.nodes[k as usize].parent) == parent_key)
                 });
+                // Views of the fill that went may still be listed in a long
+                // parent ([`Self::flush_detached_node`]).
+                if let Some(key) = parent_key
+                    && !nodes.is_empty()
+                {
+                    self.flush_detached_node(key);
+                }
+                // (Each is looked for right before the node after it.)
+                let mut near = None;
                 for &child in nodes.iter().rev() {
-                    if !self.precedes(parent, child, before) {
+                    if let Some(at) = self.preceding(parent, child, before, near) {
+                        near = at.checked_sub(1);
+                    } else {
                         let _ = self.apply_op(Op::Insert {
                             parent,
                             child,

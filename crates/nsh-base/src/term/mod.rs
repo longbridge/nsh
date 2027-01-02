@@ -1018,19 +1018,25 @@ fn row(
         // character's is rarely two cells, and the text engine spaces CJK
         // from Latin), so the line is drawn as segments, each at its
         // column. One selection runs across them, and a copy gives the
-        // line whole.
+        // line whole, over the rows it wrapped to as well.
         .child(dynamic(move || {
             let cw = cell_width.get().0;
             let font = font.get();
             let line = line.get();
             props.palette.with(|palette| {
                 let palette = palette.as_ref().unwrap_or(&DEFAULT_PALETTE);
+                let continues = line.continues;
                 let mut cells = backgrounds(&line, cw, palette);
                 let parts = segments(&line, cw, |g| advance(&font, g));
                 if parts.is_empty() {
                     // An empty line keeps its empty text: a blank line stays in
                     // a copy.
-                    cells.push(text("").select_text().into_element());
+                    cells.push(
+                        text("")
+                            .select_text()
+                            .when(continues, |t| t.continues_text(true))
+                            .into_element(),
+                    );
                     return cells;
                 }
                 cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
@@ -1038,7 +1044,7 @@ fn row(
                     segment_view(part.runs, palette)
                         .select_text()
                         .whitespace_nowrap()
-                        .when(i > 0, |t| t.continues_text(true))
+                        .when(continues || i > 0, |t| t.continues_text(true))
                         .absolute()
                         .left(px(x))
                         .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))

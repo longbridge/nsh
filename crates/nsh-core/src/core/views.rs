@@ -1058,7 +1058,7 @@ impl<M: TextEngine> Core<M> {
                             || self.waits_for_region(id) && self.ends_in_each(nested))
                 })
             }
-            Placement::None | Placement::Each { .. } => None,
+            Placement::None | Placement::Each { .. } | Placement::InFill(..) => None,
         }
     }
 
@@ -1180,7 +1180,9 @@ impl<M: TextEngine> Core<M> {
                     }
                     anchor = match inst.children_at {
                         Placement::At(_, after) | Placement::Nested(_, after) => after,
-                        Placement::None | Placement::Each { .. } => return None,
+                        Placement::None | Placement::Each { .. } | Placement::InFill(..) => {
+                            return None;
+                        }
                     };
                 }
                 // (Apart, so that the others cost what they did.)
@@ -1223,7 +1225,10 @@ impl<M: TextEngine> Core<M> {
                     if let Some(first) = self.first_filled(fill) {
                         return Ok(first);
                     }
-                    if let Placement::At(_, after) | Placement::Nested(_, after) = fill.at {
+                    if let Placement::At(_, after)
+                    | Placement::Nested(_, after)
+                    | Placement::InFill(_, after) = fill.at
+                    {
                         return Err(after);
                     }
                 }
@@ -1247,18 +1252,23 @@ impl<M: TextEngine> Core<M> {
     fn after_left(&self, mut anchor: Anchor, host: NodeId) -> Option<Anchor> {
         let inst = self.components.instances.get(&host)?;
         let mut after = None;
-        while match anchor {
+        while self.is_left_slot(anchor, inst) {
+            anchor = self.after_left_slot(anchor, host, inst);
+            after = Some(anchor);
+        }
+        after
+    }
+
+    /// Whether `anchor`, in the view of `inst`, is a slot that left its element.
+    fn is_left_slot(&self, anchor: Anchor, inst: &Instance) -> bool {
+        match anchor {
             Anchor::Slot(version) => self.slot_placed(version, inst).is_none(),
             Anchor::Filled(version) => {
                 let mut fills = inst.fills.iter();
                 !fills.any(|f| f.placement_version == version && f.at != Placement::None)
             }
             _ => false,
-        } {
-            anchor = self.after_left_slot(anchor, host, inst);
-            after = Some(anchor);
         }
-        after
     }
 
     /// Region `region` keeps what its anchor is now ([`Self::after_left`]).
@@ -1360,6 +1370,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.apply_patch(patch);
             }
+            self.refill_due(None);
             // The binding's patches found the text as they gave it before
             // and sent nothing; the core compares it with what was typed.
             for (id, text) in rewritten {
@@ -1573,6 +1584,7 @@ impl<M: TextEngine> Core<M> {
     /// they take the item's look at once ([`Self::show_new_items`]).
     #[inline(never)]
     fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
+        self.refill_due(Some(region));
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -1617,6 +1629,10 @@ impl<M: TextEngine> Core<M> {
         };
         let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let outer_slot_rows = std::mem::replace(&mut self.components.slot_rows, state.slot_rows);
+        // The regions made in part of a fill are part of it too.
+        if let Some(name) = state.fill {
+            self.components.filling = Some((parent, name));
+        }
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -1685,7 +1701,12 @@ impl<M: TextEngine> Core<M> {
         };
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
-        self.place_filled(&mut out, host, &mut inst, state.anchor, place);
+        if state.fill.is_some() {
+            self.components.filling = None;
+            self.place_in_fill(&mut out, (host, parent), &mut inst, state.anchor);
+        } else {
+            self.place_filled(&mut out, host, &mut inst, state.anchor, place);
+        }
         self.set_region_anchors(&out, host, &mut inst, state.anchor, stay);
         // (Or a row that stays is the children.)
         let placeholder = match placeholder {
@@ -1742,7 +1763,14 @@ impl<M: TextEngine> Core<M> {
                 self.note_passed(parent, name, host, &mut inst);
                 self.components.instances.insert(host, inst);
             }
-            self.refill(parent, name);
+            self.components.refill = Some((parent, name));
+            return;
+        }
+        // It shows nothing: none has a place to look for.
+        if nodes.is_empty() {
+            if !nested && let Ok(key) = self.key(parent) {
+                self.flush_detached_node(key);
+            }
             return;
         }
         // (Resolved with the host's instance back: a region after this one
@@ -1905,6 +1933,7 @@ impl<M: TextEngine> Core<M> {
     /// and special nodes (modals, overlays, ranked nodes) fall back to general
     /// insertion before the placeholder followed by releasing it.
     fn replace_row_placeholders(&mut self, region: u32, replacements: Vec<PlaceholderReplacement>) {
+        self.refill_due(Some(region));
         let Some(mut state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -1917,6 +1946,8 @@ impl<M: TextEngine> Core<M> {
         let fill = state.fill;
         let old_place = inst.children_at;
         let mut refilled = false;
+        // (As in `reconcile_region`.)
+        self.components.filling = fill.map(|name| (parent, name));
 
         for rep in replacements {
             // Skip rows whose owner was already disposed (e.g. a subsequent
@@ -1994,7 +2025,11 @@ impl<M: TextEngine> Core<M> {
                     Placement::At(parent, after)
                 }
             };
-            self.place_filled(&mut out, host, &mut inst, tail_anchor, place);
+            if fill.is_some() {
+                self.place_in_fill(&mut out, (host, parent), &mut inst, tail_anchor);
+            } else {
+                self.place_filled(&mut out, host, &mut inst, tail_anchor, place);
+            }
             self.set_region_anchors(&out, host, &mut inst, tail_anchor, 0);
             if let Some(at) = placeholder_at {
                 let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
@@ -2067,6 +2102,7 @@ impl<M: TextEngine> Core<M> {
                 self.release_expanded(old_exp);
             }
         }
+        self.components.filling = None;
 
         if inst.children_at != old_place {
             self.children_placed(host, &mut inst, old_place);
@@ -2078,14 +2114,14 @@ impl<M: TextEngine> Core<M> {
                 self.note_passed(parent, name, host, &mut inst);
                 self.components.instances.insert(host, inst);
             }
-            self.refill(parent, name);
+            self.components.refill = Some((parent, name));
         }
     }
 
     /// Updates any preceding sibling region, `Children` placement, or `Filled`
     /// slot in `children[..slot]` whose anchor pointed to `Anchor::Node(old_id)`
-    /// to `new_anchor`. Stops at the first concrete node or region (O(1) when
-    /// `children[slot - 1]` is a normal row node).
+    /// or to a slot that left to `new_anchor`. Stops at the first concrete node
+    /// or region (O(1) when `children[slot - 1]` is a normal row node).
     fn update_preceding_anchors(
         &mut self,
         children: &[Expanded],
@@ -2095,13 +2131,22 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) {
-        for e in children[..slot].iter().rev() {
+        for (i, e) in children[..slot].iter().enumerate().rev() {
             match e.part {
                 Part::Region(prev_region) => {
-                    let prev = self.components.regions.get(&prev_region);
-                    if prev.is_some_and(|prev| prev.anchor == Anchor::Node(old_id))
-                        && let Some(region) = self.set_region_anchor(prev_region, new_anchor, inst)
-                    {
+                    let Some(prev) = self.components.regions.get(&prev_region) else {
+                        break;
+                    };
+                    let after = if prev.anchor == Anchor::Node(old_id) {
+                        new_anchor
+                    } else if self.is_left_slot(prev.anchor, inst) {
+                        // (What is last in it may go before the node by now:
+                        // [`Self::keep_region_anchor`].)
+                        self.anchor_after(&children[i + 1..slot], host, inst, new_anchor)
+                    } else {
+                        break;
+                    };
+                    if let Some(region) = self.set_region_anchor(prev_region, after, inst) {
                         self.follow_anchor(region, host, inst);
                     }
                     break;
@@ -2123,7 +2168,9 @@ impl<M: TextEngine> Core<M> {
                     for fill in &mut inst.fills {
                         if fill.name == name {
                             match &mut fill.at {
-                                Placement::At(_, a) | Placement::Nested(_, a)
+                                Placement::At(_, a)
+                                | Placement::Nested(_, a)
+                                | Placement::InFill(_, a)
                                     if *a == Anchor::Node(old_id) =>
                                 {
                                     *a = new_anchor;
@@ -2134,6 +2181,7 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 Part::Fill(_) | Part::Tooltip => {}
+                Part::Slot if self.slot_left(e) => {}
                 _ if e.id != 0 => break,
                 _ => {}
             }
@@ -2147,6 +2195,42 @@ impl<M: TextEngine> Core<M> {
         self.components.mark(nested);
         self.join_fill(nested, name, None);
         self.place_fill(nested, name);
+    }
+
+    /// [`Self::place_filled`] in a region that is part of what fills a slot of
+    /// the nested component hosted by `nested`.
+    #[inline(never)] // Few regions are.
+    fn place_in_fill(
+        &self,
+        out: &mut [Expanded],
+        (host, nested): (NodeId, NodeId),
+        inst: &mut Instance,
+        end: Anchor,
+    ) {
+        self.place_filled(out, host, inst, end, |after| {
+            Placement::InFill(nested, after)
+        });
+    }
+
+    /// Places the fill whose regions ran ([`Components::refill`]), unless the
+    /// region `next` is part of it too: a fill of many regions is placed once
+    /// for all of them, not once for each.
+    #[inline]
+    fn refill_due(&mut self, next: Option<u32>) {
+        if self.components.refill.is_some() {
+            self.refill_before(next);
+        }
+    }
+
+    #[cold]
+    fn refill_before(&mut self, next: Option<u32>) {
+        let next = next.and_then(|region| self.components.regions.get(&region));
+        let next = next.and_then(|state| state.fill.map(|name| (state.parent, name)));
+        if next != self.components.refill
+            && let Some((nested, name)) = self.components.refill.take()
+        {
+            self.refill(nested, name);
+        }
     }
 
     /// Puts the JS children that left a host placing them one by one
@@ -2208,7 +2292,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         match inst.children_at {
-            Placement::None => {}
+            Placement::None | Placement::InFill(..) => {}
             Placement::Nested(nested, _) => self.put_back_in(nested, children),
             Placement::At(parent, anchor) => {
                 let kids = inst.js_children.to_vec();
