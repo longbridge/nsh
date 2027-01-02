@@ -1213,11 +1213,9 @@ const SLOT_IN_ANOTHER: &str = r#"import { mount, signal, Text, View } from "nsh"
 import { TitledCard } from "test/ui";
 
 const shown = signal(true);
-setTimeout(() => shown.set(false), 50);
-setTimeout(() => shown.set(true), 100);
 
 mount(() => (
-  <View>
+  <View onPress={() => shown.set(!shown())}>
     <TitledCard title={<Text>Plain</Text>} />
     <TitledCard title={<If when={shown()}><Text>Dynamic</Text></If>} />
   </View>
@@ -1229,11 +1227,12 @@ mount(() => (
 /// after the app empties the slot.
 #[test]
 fn a_slot_is_shown_among_the_children_of_another_component() {
-    let (_engine, rx) = start(SLOT_IN_ANOTHER);
+    let (engine, rx) = start(SLOT_IN_ANOTHER);
     let mut parents = std::collections::HashMap::new();
     let mut ids = std::collections::HashMap::new();
-    let mut dynamic = Vec::new();
-    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(1000)) {
+    let mut button = None;
+    for dynamic in [true, false, true] {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a batch");
         for item in &batch.items {
             match item {
                 MountItem::Insert { parent, child, .. } => {
@@ -1244,6 +1243,9 @@ fn a_slot_is_shown_among_the_children_of_another_component() {
                 }
                 MountItem::Text { id, text, .. } => {
                     ids.insert(text.text.to_string(), *id);
+                }
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                    button = Some(*id);
                 }
                 _ => {}
             }
@@ -1256,10 +1258,12 @@ fn a_slot_is_shown_among_the_children_of_another_component() {
             at == Some(ROOT_ID)
         };
         assert!(shown("Line") && shown("Plain"), "{ids:?} {parents:?}");
-        dynamic.push(shown("Dynamic"));
+        assert_eq!(shown("Dynamic"), dynamic);
+        let button = button.expect("a pressable view");
+        engine
+            .control()
+            .dispatch_event(button, EventKind::Press, EventPayload::None);
     }
-    dynamic.dedup();
-    assert_eq!(dynamic, [true, false, true]);
 }
 
 const SLOT_LAYOUT: &str = r#"import { mount, Text, View } from "nsh";
