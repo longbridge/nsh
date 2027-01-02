@@ -8620,6 +8620,15 @@ fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
             for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
                 last.remove(&key);
             }
+        } else if let MountItem::Command {
+            id,
+            command: Command::ScrollTo { .. },
+        } = *item
+        {
+            // A platform clamps it to the frame the view has by then.
+            let around = interrupted.unwrap_or(run);
+            last.remove(&(0, id, run.0));
+            last.remove(&(0, id, around.0));
         }
     }
     if replaced.is_empty() {
@@ -9327,6 +9336,60 @@ mod tests {
         frame.extend(set(4, 2.0));
         let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
         assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
+    }
+
+    #[test]
+    fn a_scrolled_view_keeps_its_frame_from_before_the_scroll() {
+        use nsh_core::{Bounds, Command, Point};
+        let at = |id, y: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(0.0), Points(y)),
+                Size::new(Points(10.0), Points(10.0)),
+            ),
+        };
+        let scroll = |id| MountItem::Command {
+            id,
+            command: Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(100.0),
+                animated: false,
+            },
+        };
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
+                    MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // The frame before the scroll is kept, and only it: a platform
+        // clamps the scroll to the viewport it has then. View 6, not
+        // scrolled, keeps only its last frame.
+        assert_eq!(
+            kept(vec![
+                at(4, 1.0),
+                at(6, 1.0),
+                scroll(4),
+                at(4, 2.0),
+                at(6, 2.0),
+            ]),
+            [('f', 4, 1.0), ('c', 4, 0.0), ('f', 4, 2.0), ('f', 6, 2.0),]
+        );
+        // With two frames before it, the last one before the scroll.
+        assert_eq!(
+            kept(vec![at(4, 1.0), at(4, 2.0), scroll(4), at(4, 3.0)]),
+            [('f', 4, 2.0), ('c', 4, 0.0), ('f', 4, 3.0)]
+        );
+        // Without a frame after the scroll, what was before stays.
+        assert_eq!(
+            kept(vec![at(4, 1.0), at(6, 1.0), scroll(4)]),
+            [('f', 4, 1.0), ('f', 6, 1.0), ('c', 4, 0.0)]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
