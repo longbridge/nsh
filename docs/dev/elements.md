@@ -693,6 +693,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
   to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
+  For a splitter with no explicit maximum, the Windows provider reserves at least one more
+  `SmallChange` above the current size. Each of the 20 intervals spans at least 10 points,
+  the step of a dock or panel handle. The component enforces the space available at the time of the action.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
