@@ -9,7 +9,8 @@ use std::sync::{
 
 use nsh_base::{input, shortcut_input};
 use nsh_core::{
-    Command, EventKind, EventPayload, Size,
+    Command, EventKind, EventPayload, KeyEvent, Size,
+    keymap::Modifiers,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -250,4 +251,163 @@ fn tab_alone_moves_the_focus_out() {
         }
         assert!(app.shows("Changes ctrl+j, ctrl+tab"), "{os:?}");
     }
+}
+
+fn key_event(
+    key: &'static str,
+    code: &'static str,
+    modifiers: Modifiers,
+    is_composing: bool,
+) -> KeyEvent {
+    let mut event = KeyEvent::default();
+    event.key = key.into();
+    event.code = code.into();
+    event.modifiers = modifiers;
+    event.is_composing = is_composing;
+    event
+}
+
+#[component]
+fn ComposingRecorder() -> impl IntoElement {
+    let changes = signal(Vec::<String>::new());
+    view()
+        .child(
+            shortcut_input()
+                .test_id("recorder")
+                .h(px(40.0))
+                .placeholder("Record")
+                .accessibility_label("Shortcut")
+                .on_change(move |v: &SharedString| changes.update(|c| c.push(v.to_string()))),
+        )
+        .child(text(move || format!("Changes {:?}", changes.get())))
+}
+
+#[test]
+fn ignores_composing_dead_and_bare_alt_graph_keys() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ComposingRecorder>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let recorder = app.screen().id("id:recorder").unwrap();
+
+    let send = |app: &mut Headless, event: KeyEvent| {
+        app.engine().control().dispatch_event(
+            recorder,
+            EventKind::KeyDown,
+            EventPayload::Key(event),
+        );
+        app.settle();
+    };
+
+    app.press_key("tab").unwrap();
+    app.press_key("ctrl+k").unwrap();
+    app.wait_for(r#"text:Changes ["ctrl+k"]"#).unwrap();
+    assert!(app.shows("Ctrl+K"), "{:?}", app.screen().texts());
+
+    let none = Modifiers::default();
+    app.clear_commands();
+    // Composing keys (letter, Escape, Backspace) neither record, cancel, nor clear.
+    send(&mut app, key_event("a", "KeyA", none, true));
+    send(&mut app, key_event("Escape", "Escape", none, true));
+    send(&mut app, key_event("Backspace", "Backspace", none, true));
+    // Process and Dead keys are ignored even when is_composing is false.
+    send(&mut app, key_event("Process", "KeyA", none, false));
+    send(&mut app, key_event("Dead", "BracketLeft", none, false));
+    // Linux bare AltGr (alt_graph without ctrl/alt/cmd) is ignored.
+    send(
+        &mut app,
+        key_event(
+            "@",
+            "KeyQ",
+            Modifiers {
+                alt_graph: true,
+                ..Default::default()
+            },
+            false,
+        ),
+    );
+    assert!(
+        app.shows(r#"Changes ["ctrl+k"]"#),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("Ctrl+K"), "{:?}", app.screen().texts());
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == recorder && *cmd == Command::Blur),
+        "composing Escape must not blur ShortcutInput"
+    );
+
+    // Windows Ctrl+Alt with alt_graph keeps recording ctrl+alt+<key>.
+    send(
+        &mut app,
+        key_event(
+            "@",
+            "KeyQ",
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                alt_graph: true,
+                ..Default::default()
+            },
+            false,
+        ),
+    );
+    assert!(
+        app.shows(r#"Changes ["ctrl+k", "ctrl+alt+q"]"#),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("Ctrl+Alt+Q"), "{:?}", app.screen().texts());
+
+    // Normal digits/punctuation, Backspace/Delete clear, and Escape cancel remain unaffected.
+    send(
+        &mut app,
+        key_event(
+            "!",
+            "Digit1",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            false,
+        ),
+    );
+    assert!(
+        app.shows(r#"Changes ["ctrl+k", "ctrl+alt+q", "shift+1"]"#),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("Shift+1"), "{:?}", app.screen().texts());
+
+    send(&mut app, key_event("Backspace", "Backspace", none, false));
+    assert!(
+        app.shows(r#"Changes ["ctrl+k", "ctrl+alt+q", "shift+1", ""]"#),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("Record"), "{:?}", app.screen().texts());
+
+    send(&mut app, key_event("Delete", "Delete", none, false));
+    assert!(
+        app.shows(r#"Changes ["ctrl+k", "ctrl+alt+q", "shift+1", "", ""]"#),
+        "{:?}",
+        app.screen().texts()
+    );
+
+    app.clear_commands();
+    send(&mut app, key_event("Escape", "Escape", none, false));
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == recorder && *cmd == Command::Blur),
+        "non-composing Escape must blur ShortcutInput"
+    );
 }
