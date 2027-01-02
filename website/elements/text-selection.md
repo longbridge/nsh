@@ -278,13 +278,13 @@ the selection, beside the app's own items for what is selected. Without a listen
 (Copy and Select All).
 
 `contextMenu` replaces the selection menu with the app's `MenuItem`s when set, on the phones and the desktops: the
-system's own items are not merged in, and an empty list shows no menu, for an app that draws its own bar of actions
-over `onSelectionChange`'s `pageBounds` while the highlight, the handles, copying, `clearSelection()`, `selectAll()`
-and `onSelectionChange` stay. Unset leaves the platform's own menu. The `copy` and `selectAll` roles keep the platform's
-labels and act on that selection; other roles, submenus, shortcuts and check marks are left out. Unlike `TextView`'s
-`contextMenu={[]}`, which leaves right clicks to the platform, this empty list opens no menu. In Rust it is
-`.context_menu(vec![..])` (empty: `.context_menu(Vec::new())`; unset: `.context_menu(None)` or not set). On the web the
-browser keeps its own menu.
+system's own items are not merged in, and an empty list shows no menu, for an app that draws its own bar of actions over
+`onSelectionChange`'s `pageBounds` while the highlight, the handles, copying, `clearSelection()`, `selectAll()` and
+`onSelectionChange` stay. Unset leaves the platform's own menu. The `copy` and `selectAll` roles act on that selection
+and take the platform's labels, or the item's own `label` (`{ role: "selectAll", label: "Mark everything" }`); other
+roles, submenus, shortcuts and check marks are left out. Unlike `TextView`'s `contextMenu={[]}`, which leaves right
+clicks to the platform, this empty list opens no menu. In Rust it is `.context_menu(vec![..])` (empty:
+`.context_menu(Vec::new())`; unset: `.context_menu(None)` or not set). On the web the browser keeps its own menu.
 
 An [`Input`](./input.md)'s `onSelectionChange` is its own: the caret and selection in its text (`{ start, end }`).
 
