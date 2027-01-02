@@ -706,6 +706,14 @@ struct AppliedDynamic {
     shader_args: Vec<(u16, AnimationValue)>,
 }
 
+/// The field with the focus of an input the batch replaces.
+struct ReplacedFocus {
+    editor: Retained<UIView>,
+    /// It was moved out of its input, to stay in the window
+    /// ([`Mounter::hold_replaced_focus`]).
+    held: bool,
+}
+
 /// A removed view that animates out (a layout animation's `delete`, a modal
 /// UIKit dismisses) before it leaves its superview. JS releases what it
 /// removes at once, so the batch that starts the animation usually deletes
@@ -997,6 +1005,9 @@ pub(crate) struct Mounter {
     /// The inputs made in the current batch with `autoFocus`, which take the
     /// focus once it is applied ([`Mounter::take_auto_focus`]).
     auto_focus: Vec<NodeId>,
+    /// The field with the focus, while a batch replaces its input
+    /// ([`Mounter::note_replaced_focus`]).
+    replaced_focus: Option<ReplacedFocus>,
     /// Where the keyboard is, for the pages of web views.
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
@@ -1261,6 +1272,7 @@ impl Mounter {
             panned: None,
             keyboard_pending: false,
             auto_focus: Vec::new(),
+            replaced_focus: None,
             web_keyboard: Rc::default(),
             layout_animation: None,
             pinned: RefCell::default(),
@@ -1404,6 +1416,9 @@ impl Mounter {
         if !self.modal_attached.is_empty() {
             self.keep_leaving_modals(&batch.items);
         }
+        if !initial_inputs.is_empty() && self.focused.is_some() {
+            self.note_replaced_focus(&batch.items);
+        }
         let mut animation_changed = false;
         let mut backdrop_changed = false;
         self.keep_leaving_pages(&batch.items);
@@ -1416,6 +1431,11 @@ impl Mounter {
         }
         if !self.auto_focus.is_empty() {
             self.take_auto_focus();
+        }
+        if let Some(replaced) = self.replaced_focus.take()
+            && replaced.held
+        {
+            replaced.editor.removeFromSuperview();
         }
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
@@ -2120,7 +2140,11 @@ impl Mounter {
                     crate::native_view::cancel_ime_in(s.native.view());
                     match self.layout_animation.and_then(|a| a.delete) {
                         Some(t) => self.disappear(id, &t, previews),
-                        None => s.native.view().removeFromSuperview(),
+                        None => {
+                            let view = s.native.view().retain();
+                            self.hold_replaced_focus(&view);
+                            view.removeFromSuperview();
+                        }
                     }
                 }
             }
@@ -2226,7 +2250,10 @@ impl Mounter {
                             retire(&mut s, self.leaving[i].id == id, self.mtm);
                             self.leaving[i].deleted.push((id, s));
                         }
-                        None => s.native.view().removeFromSuperview(),
+                        None => {
+                            self.hold_replaced_focus(s.native.view());
+                            s.native.view().removeFromSuperview();
+                        }
                     }
                 }
                 let was_screen = self.shaders.draws_screen(id);
@@ -3075,6 +3102,70 @@ impl Mounter {
             }) = self.slot(id)
             {
                 crate::input::auto_focus_now(input.editor_view());
+            }
+        }
+    }
+
+    /// Notes the field with the focus when the batch `items` deletes its input
+    /// and gives a new one the focus.
+    #[cold]
+    #[inline(never)]
+    fn note_replaced_focus(&mut self, items: &[MountItem]) {
+        let Some(focused) = self.focused else { return };
+        let (mut deleted, mut asked) = (false, false);
+        for item in items {
+            match item {
+                MountItem::Delete { id } => deleted |= *id == focused,
+                MountItem::Input { config, .. } => asked |= config.auto_focus,
+                MountItem::Command {
+                    command: Command::Focus | Command::FocusInPlace,
+                    ..
+                } => asked = true,
+                _ => {}
+            }
+        }
+        if deleted
+            && asked
+            && let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(focused)
+        {
+            self.replaced_focus = Some(ReplacedFocus {
+                editor: input.editor_view().retain(),
+                held: false,
+            });
+        }
+    }
+
+    /// `leaving` is about to leave the window. UIKit ends the keyboard's
+    /// session with the field it is in: the keyboard goes down, comes back
+    /// with the new input's focus at the end of the batch, and drops the keys
+    /// typed meanwhile. So the field of a replaced input stays in the window,
+    /// outside its input and unseen, until then.
+    #[inline]
+    fn hold_replaced_focus(&mut self, leaving: &UIView) {
+        if self.replaced_focus.is_some() {
+            self.hold_focus_in(leaving);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hold_focus_in(&mut self, leaving: &UIView) {
+        let Some(editor) = self.replaced_focus.as_ref().map(|r| r.editor.clone()) else {
+            return;
+        };
+        if editor.isFirstResponder()
+            && editor.isDescendantOfView(leaving)
+            && let Some(root) = self.root_view_of(&editor)
+            && !root.isDescendantOfView(leaving)
+        {
+            // A picture of the window taken in the batch leaves it out.
+            editor.setAlpha(0.0);
+            root.addSubview(&editor);
+            if let Some(replaced) = &mut self.replaced_focus {
+                replaced.held = true;
             }
         }
     }

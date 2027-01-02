@@ -396,14 +396,18 @@ define_class!(
         fn text_field_did_change_selection(&self, field: &UITextField) {
             self.selection_changed(field);
             // Unmarking keeps the text and only moves the selection.
-            let text = field.text().map(|t| t.to_string()).unwrap_or_default();
-            self.composition(field, text);
+            if !self.report_under_value(field) {
+                let text = field.text().map(|t| t.to_string()).unwrap_or_default();
+                self.composition(field, text);
+            }
         }
 
         #[unsafe(method(textFieldShouldReturn:))]
         fn text_field_should_return(&self, field: &UITextField) -> bool {
             self.key_press(field.tag() as NodeId, "Enter".to_owned());
-            let text = field.text().map(|t| t.to_string()).unwrap_or_default();
+            let text = input::submitted_under_value(field)
+                .or_else(|| field.text().map(|t| t.to_string()))
+                .unwrap_or_default();
             let id = field.tag() as NodeId;
             self.with_mounter(move |m| m.input_submitted(id, text));
             false
@@ -418,6 +422,11 @@ define_class!(
         ) -> bool {
             let current = field.text().unwrap_or_default();
             let fits = input::fits(&current, range, replacement, input::max_length(field));
+            let range = if fits {
+                input::will_edit(field, range, replacement)
+            } else {
+                range
+            };
             if fits && let Some(key) = input::key_of(range, replacement) {
                 self.key_press_in(field.tag() as NodeId, key, range);
             }
@@ -431,6 +440,10 @@ define_class!(
     unsafe impl UITextViewDelegate for EventTarget {
         #[unsafe(method(textViewDidChange:))]
         fn text_view_did_change(&self, view: &UITextView) {
+            if input::sets_value(view) {
+                self.report_under_value(view);
+                return;
+            }
             let text = view.text().to_string();
             let marked = input::marked_text(view);
             let id = view.tag() as NodeId;
@@ -440,7 +453,9 @@ define_class!(
         #[unsafe(method(textViewDidChangeSelection:))]
         fn text_view_did_change_selection(&self, view: &UITextView) {
             self.selection_changed(view);
-            self.composition(view, view.text().to_string());
+            if !self.report_under_value(view) {
+                self.composition(view, view.text().to_string());
+            }
         }
 
         #[unsafe(method(textViewDidBeginEditing:))]
@@ -465,6 +480,11 @@ define_class!(
                 false
             } else {
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
+                let range = if fits {
+                    input::will_edit(view, range, replacement)
+                } else {
+                    range
+                };
                 if fits && let Some(key) = input::key_of(range, replacement) {
                     self.key_press_in(view.tag() as NodeId, key, range);
                 }
@@ -1044,6 +1064,22 @@ impl EventTarget {
         }
     }
 
+    /// Reports the edit a key made in input `view` as a value was being set
+    /// there ([`input::edited_under_value`]), in its place among what the
+    /// keyboard did then: after its `onKeyPress` and before a later Return.
+    /// Whether there was one.
+    fn report_under_value(&self, view: &UIView) -> bool {
+        let Some((text, count)) = input::edited_under_value(view) else {
+            return false;
+        };
+        self.dispatch(
+            view.tag() as NodeId,
+            EventKind::ChangeText,
+            EventPayload::Text { text, count },
+        );
+        true
+    }
+
     /// Reports `event` of node `id`, after what waits for the mounter.
     pub(crate) fn dispatch(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         let ivars = self.ivars();
@@ -1140,7 +1176,7 @@ impl EventTarget {
         }
         let id = view.tag() as NodeId;
         self.key_press(id, "Enter".to_owned());
-        let text = view.text().to_string();
+        let text = input::submitted_under_value(view).unwrap_or_else(|| view.text().to_string());
         self.with_mounter(move |m| m.input_submitted(id, text));
         crate::keymap::text_arrived(self);
         true

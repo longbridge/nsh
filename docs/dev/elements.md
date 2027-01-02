@@ -865,6 +865,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   for the focus more than once in the batch, nothing changes. `nsh-platform-android/tests/replaced-input/run.py` checks it
   on a device or emulator. The software keyboard connects to the new input after that layout: any earlier, and the text
   that follows ends the connection (`setText`), with more keys lost than in the wait.
+  On iOS the field that had the focus stays in the window until the new one has it (`Mounter::hold_replaced_focus`), so
+  the keyboard stays up and keeps its keys. `setText:` has the keyboard finish its queued keys, in the text about to be
+  replaced or, in a text view, at the old caret in the new one: `UnderValue` makes such an edit in the old text, before
+  the value. `tests/keyboard/ReplacedInput.test.tsx` checks that the keyboard stays.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

@@ -49,6 +49,61 @@ use crate::{target::EventTarget, text};
 /// took last (`EventPayload::Text`).
 const EDITS: u32 = 0xff_ffff;
 
+/// The text a value of the app's takes the place of ([`Input::apply_value`]),
+/// with what is typed meanwhile. The keyboard keeps the keys that come faster
+/// than it handles them, and UIKit has it finish them as a text is set: a
+/// field puts them in the old text, a text view in the new one, where the old
+/// caret was. Neither shows what the user meant, so the edits are made here.
+struct UnderValue {
+    text: String,
+    /// Its selection (UTF-16); `None`: the view's own.
+    selected: Option<(usize, usize)>,
+    /// Of the input's last edit.
+    count: u32,
+    /// The view has still to make the edit, which is reported then.
+    pending: bool,
+    /// The input has to show the text again.
+    typed: bool,
+}
+
+impl UnderValue {
+    /// Makes the edit the keyboard makes in a view that has `view` selected:
+    /// `units` in place of `range`. Returns the range in this text, as far
+    /// from its selection, and of whole characters.
+    fn edit(&mut self, range: NSRange, units: Vec<u16>, view: (usize, usize)) -> NSRange {
+        let mut text: Vec<u16> = self.text.encode_utf16().collect();
+        let selected = self.selected.unwrap_or(view);
+        let at = |unit: usize| (unit + selected.1).saturating_sub(view.1).min(text.len());
+        let (mut start, mut end) = (at(range.location), at(range.location + range.length));
+        if range.length == 0 && range.location == view.1 {
+            // Typed over the selection, which the view has no more.
+            start = selected.0.min(end);
+        }
+        let low = |unit: usize| matches!(text.get(unit), Some(0xdc00..=0xdfff));
+        start -= usize::from(start > 0 && low(start));
+        if range.length > 0 {
+            end += usize::from(low(end));
+        }
+        let caret = start + units.len();
+        self.selected = Some((caret, caret));
+        text.splice(start..end, units);
+        self.text = String::from_utf16_lossy(&text);
+        self.pending = true;
+        NSRange::new(start, end - start)
+    }
+
+    /// The text and its caret, when the input has to show it again.
+    fn to_show(&mut self) -> Option<(String, u32)> {
+        let typed = std::mem::take(&mut self.typed);
+        typed.then(|| {
+            (
+                self.text.clone(),
+                self.selected.map_or(0, |(_, end)| end as u32),
+            )
+        })
+    }
+}
+
 /// Limits shared by both input classes, read synchronously by delegate
 /// callbacks (which cannot wait for the mounter).
 pub(crate) struct InputIvars {
@@ -111,6 +166,8 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// A value of the app's is being set.
+    under_value: RefCell<Option<UnderValue>>,
     /// The input is `disabled` ([`refuses_focus`]).
     disabled: Cell<bool>,
     /// The core is giving the input the focus ([`take_asked_focus`]).
@@ -194,6 +251,7 @@ impl Default for InputIvars {
             select_on_focus: Cell::new(false),
             focus_selected: Cell::new(None),
             focus_when_shown: Cell::new(false),
+            under_value: RefCell::new(None),
             disabled: Cell::new(false),
             focus_asked: Cell::new(false),
             focus_reported: Cell::new(false),
@@ -1641,6 +1699,50 @@ pub(crate) fn auto_focus_now(view: &UIView) {
     }
 }
 
+/// The keyboard is about to put `replacement` in place of `range` in input
+/// `view`. Returns the range of the text the app knows: another one when a
+/// value is being set ([`UnderValue`]).
+pub(crate) fn will_edit(view: &UIView, range: NSRange, replacement: &NSString) -> NSRange {
+    if !sets_value(view) {
+        return range;
+    }
+    let end = range.location + range.length;
+    let selected = selection(view).map_or((end, end), |(a, b)| (a as usize, b as usize));
+    let units = utf16(replacement, NSRange::new(0, replacement.length()));
+    ivars_of(view)
+        .and_then(|ivars| {
+            let mut under = ivars.under_value.borrow_mut();
+            Some(under.as_mut()?.edit(range, units, selected))
+        })
+        .unwrap_or(range)
+}
+
+/// The edit input `view` has made as a value was being set ([`UnderValue`]),
+/// to report: the text, and the count of its edits.
+pub(crate) fn edited_under_value(view: &UIView) -> Option<(String, u32)> {
+    let mut under = ivars_of(view)?.under_value.borrow_mut();
+    let under = under.as_mut()?;
+    if !std::mem::take(&mut under.pending) {
+        return None;
+    }
+    under.typed = true;
+    under.count += 1;
+    Some((under.text.clone(), under.count))
+}
+
+/// The text of input `view` that Return submits as a value is being set, when
+/// keys came before it ([`UnderValue`]).
+pub(crate) fn submitted_under_value(view: &UIView) -> Option<String> {
+    let under = ivars_of(view)?.under_value.borrow();
+    under.as_ref().filter(|u| u.typed).map(|u| u.text.clone())
+}
+
+/// Whether a value of the app's is being set in input `view`: what is typed
+/// then is reported by [`edited_under_value`].
+pub(crate) fn sets_value(view: &UIView) -> bool {
+    ivars_of(view).is_some_and(|ivars| ivars.under_value.borrow().is_some())
+}
+
 /// Takes a focus UIKit refused while the input had no window, now that it has
 /// one (`didMoveToWindow`).
 fn take_owed_focus(view: &UIView) {
@@ -3071,20 +3173,57 @@ impl Input {
             return false;
         }
         self.pending = None;
-        let stale = count & EDITS != self.count & EDITS;
-        self.apply_value(text, count);
-        stale
+        count & EDITS != self.count & EDITS || self.apply_value(text, count)
     }
 
-    fn apply_value(&mut self, text: &str, count: u32) {
+    /// Takes the app's `text`, unless the user typed since JS saw `count`.
+    /// Whether keys came as it was set: those edits were first, so the value
+    /// is stale, as one that comes after an edit.
+    fn apply_value(&mut self, text: &str, count: u32) -> bool {
         if count & EDITS != self.count & EDITS {
-            return;
+            return false;
         }
-        self.count = count;
-        if self.text() == text {
-            return;
+        let edits = std::mem::replace(&mut self.count, count);
+        let old = self.text();
+        if old == text {
+            return false;
+        }
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.under_value.replace(Some(UnderValue {
+                text: old,
+                selected: match &self.editor {
+                    Editor::Line(_) => None,
+                    Editor::Area { view, .. } => {
+                        let NSRange { location, length } = view.selectedRange();
+                        Some((location, location.saturating_add(length)))
+                    }
+                },
+                count: edits,
+                pending: false,
+                typed: false,
+            }));
         }
         self.set_text(text);
+        self.show_typed_under()
+    }
+
+    /// A value is set: shows the text with the keys that came meanwhile, if
+    /// any did ([`UnderValue`]). They are reported already.
+    fn show_typed_under(&mut self) -> bool {
+        let mut typed = false;
+        // Another key may come as the text is set again.
+        while let Some((text, caret)) = ivars_of(self.editor_view())
+            .and_then(|ivars| ivars.under_value.borrow_mut().as_mut()?.to_show())
+        {
+            typed = true;
+            self.set_text(&text);
+            self.select(caret, caret);
+        }
+        let under = ivars_of(self.editor_view()).and_then(|ivars| ivars.under_value.take());
+        if typed && let Some(under) = under {
+            self.count = under.count;
+        }
+        typed
     }
 
     /// Records the composition `marked` (the marked text, `None` once it
@@ -4224,6 +4363,54 @@ fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_typed_as_a_value_is_set_edit_the_text_before_it() {
+        let under = |text: &str, selected| UnderValue {
+            text: text.to_owned(),
+            selected,
+            count: 0,
+            pending: false,
+            typed: false,
+        };
+        // "a", "b" and Backspace, in a view with its caret at `shown`.
+        let typed = |text: &str, selected, mut shown: usize| {
+            let mut under = under(text, selected);
+            for key in ["a", "b"] {
+                let units = key.encode_utf16().collect();
+                under.edit(NSRange::new(shown, 0), units, (shown, shown));
+                shown += 1;
+            }
+            let range = under.edit(NSRange::new(shown - 1, 1), Vec::new(), (shown, shown));
+            (under.text, range.location, under.selected)
+        };
+        // A field shows the old text meanwhile.
+        let onea = ("onea".to_owned(), 4, Some((4, 4)));
+        assert_eq!(typed("one", None, 3), onea);
+        // A text view has the new one, with the old caret.
+        assert_eq!(typed("one", Some((3, 3)), 3), onea);
+        // Emptied: the caret went to its end.
+        assert_eq!(typed("one", Some((3, 3)), 0), onea);
+        // Shown again over a longer value.
+        assert_eq!(
+            typed("o😀e", Some((3, 3)), 9),
+            ("o😀ae".to_owned(), 4, Some((4, 4)))
+        );
+        // Over a selection an emptied view has no more.
+        assert_eq!(
+            typed("hello", Some((1, 5)), 0),
+            ("ha".to_owned(), 2, Some((2, 2)))
+        );
+
+        // Backspace by the new text takes a whole character of the old one.
+        let mut emoji = under("hi😀", Some((4, 4)));
+        emoji.edit(NSRange::new(3, 1), Vec::new(), (4, 4));
+        assert_eq!(emoji.text, "hi");
+        // A word before the caret, longer than what the old text has there.
+        let mut word = under("hello", Some((4, 4)));
+        word.edit(NSRange::new(3, 6), Vec::new(), (9, 9));
+        assert_eq!(word.text, "o");
+    }
 
     /// On iOS 17 and later, the kinds looked up at run time are UIKit's own
     /// constants, as if named directly.
