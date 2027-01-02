@@ -737,9 +737,12 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
             state.layouts.insert(id, Arc::downgrade(&layout.0));
             // Only its colors changed: the main thread draws those lines again,
-            // unless they have a blurred shadow.
+            // unless they have a blurred shadow. Not even those did if it is
+            // still in its atlas, or only now leaves that for another.
             let recolored = same_layout && !resized.contains(&id);
-            if recolored && text.shadow.is_none() {
+            let unchanged =
+                || state.homes.contains_key(&id) || moves.iter().any(|moved| moved.id == id);
+            if recolored && (text.shadow.is_none() || unchanged()) {
                 return None;
             }
             // Skip texts strictly outside a clipping ancestor's viewport (e.g.
@@ -1401,7 +1404,7 @@ thread_local! {
 /// The fewest lines of a text of which a part is worth drawing alone.
 const PART_LINES: usize = 6;
 
-/// A text of a batch to paint.
+/// A text to paint: of a batch, or for its view ([`repaint`]).
 struct Job {
     id: NodeId,
     /// Its view is new in this batch.
@@ -1471,8 +1474,12 @@ impl Job {
     /// Its picture's size in pixels at `scale`, if it is painted off the
     /// main thread at all.
     fn pixels(&self, scale: CGFloat) -> Option<(usize, usize)> {
-        let paint = self.paint_size()?;
-        let (w, h) = ((paint.width * scale).ceil(), (paint.height * scale).ceil());
+        Self::in_pixels(self.paint_size()?, scale)
+    }
+
+    /// A picture of `size` points in pixels, unless it is too large.
+    fn in_pixels(size: CGSize, scale: CGFloat) -> Option<(usize, usize)> {
+        let (w, h) = ((size.width * scale).ceil(), (size.height * scale).ceil());
         if !(w >= 1.0 && h >= 1.0) || w > MAX_SIDE as CGFloat || h > MAX_SIDE as CGFloat {
             return None;
         }
@@ -1638,7 +1645,8 @@ impl Job {
 
     /// Draws it in `cx`, in points from its picture's top left, y down.
     /// `pixels` are the picture's in the context's memory. Returns where its
-    /// blurred shadow was cast from ([`blur::cast`]).
+    /// blurred shadow was cast from ([`blur::cast`]), for a part of it to go
+    /// on from.
     ///
     /// Of a `part`, `pixels` are its rows from the top to the end, and none
     /// of it is cast where ink that passes the picture may cast into them.
@@ -1703,10 +1711,10 @@ impl Job {
             } else if part.is_some() {
                 return None;
             } else {
-                match self.cast_from_past(laid, scale, pixels, shadow, past, color) {
-                    Some(grid) => grid,
-                    None => whole(),
-                }
+                let grid = self.cast_from_past(laid, scale, pixels, shadow, past, color);
+                // No part of it could be drawn alone, if ink passes its sides.
+                let parts = past[0] == 0 && past[2] == 0;
+                grid.unwrap_or_else(whole).filter(|_| parts)
             }
         };
         if text.has_backgrounds() || selected.is_some() {
@@ -1815,7 +1823,11 @@ impl Job {
         grid: &mut Option<(isize, isize)>,
     ) -> Option<Raster> {
         let laid = self.layout.downcast::<CoreTextLayout>()?;
-        let (w, h) = self.pixels(scale)?;
+        let (w, h) = match look.selected {
+            // A highlight reaches past the glyphs.
+            Some(_) => Self::in_pixels(self.layer().size, scale)?,
+            None => self.pixels(scale)?,
+        };
         // A stepped size (plus `[min_h, 1.25·min_h]` height reuse in the pool),
         // so that a text whose size changes every frame (a window resize or a
         // streaming text growing line by line) paints into a pooled surface
@@ -2424,8 +2436,14 @@ pub(super) fn repaint(
     let bounds = layer.bounds();
     // SAFETY: reading the layer's contents.
     let shown = unsafe { layer.contents() };
+    // A highlight changes where hidden characters show, which the lines that
+    // are drawn otherwise do not tell.
     let was = drawn.painted.take().filter(|was| {
-        was.look == look && was.layer == bounds && was.scale == scale && was.view == view
+        look.selected.is_none()
+            && was.look == look
+            && was.layer == bounds
+            && was.scale == scale
+            && was.view == view
     });
     let old = was
         .as_deref()
@@ -2762,7 +2780,7 @@ mod tests {
                 ..AttributedText::default()
             };
             text.push(
-                "Shadow",
+                "Shadow    ",
                 ResolvedTextStyle {
                     font_size: Points(15.0),
                     line_height: Points(20.0),
@@ -2804,7 +2822,7 @@ mod tests {
             let raster = rasters.take(2, &text, &layout).expect("a raster");
             let place = raster.place.expect("a tight raster place");
             // What its view shows it with when it draws it again.
-            let (color, selected) = (Some(Color(0x00a0_00ff)), Some((1, 4)));
+            let (color, selected) = (Some(Color(0x00a0_00ff)), Some((1, 10)));
             let (jobs, _) = super::jobs(&batch, scale, &mut State::default());
             let again = jobs[0].paint_over(scale, Look { color, selected }, None, &mut None);
             let again = again.expect("a raster");

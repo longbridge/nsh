@@ -9,8 +9,8 @@
 //! loses nothing a blur of that size would show.
 //!
 //! The blur is Core Graphics' own: a Gaussian of half the radius (in whole
-//! pixels), cut at the radius, so a text that Core Animation draws again
-//! keeps its shadow.
+//! pixels), cut at the radius, so a text that Core Animation draws
+//! after all keeps its shadow.
 //!
 //! [`raster`]: super::raster
 

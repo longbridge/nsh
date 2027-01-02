@@ -2895,6 +2895,18 @@ impl DrawnText {
         self.selected_range().is_some()
     }
 
+    /// Whether the main thread paints it as the engine thread does when it is
+    /// drawn next ([`repaint`]): its shadow is blurred, and no picture waits.
+    pub(crate) fn repaints(&self) -> bool {
+        if self.text.shadow.is_none_or(|s| s.radius.0 <= 0.0) {
+            return false;
+        }
+        let raster = self.raster.take();
+        let waits = raster.is_some();
+        self.raster.set(raster);
+        !waits
+    }
+
     /// Whether this text holds an active dedicated selection `CAShapeLayer`.
     pub(crate) fn has_selection_layer(&self) -> bool {
         self.selection_layer.borrow().is_some()
@@ -3339,6 +3351,7 @@ pub(crate) fn draw(
         return;
     };
     drawn.cut.set(cuts(drawn, layer, view, state.clips()));
+    drawn.painted.set(None);
     let raster::Look { color, selected } = look(state, drawn);
     if let Some((background, gradients)) = state.text_background() {
         let size = CGSize::new(

@@ -1299,9 +1299,10 @@ define_class!(
 define_class!(
     // SAFETY: CALayer asks nothing of its subclasses here, and there is
     // nothing to drop.
-    /// A text view's content layer: Core Animation's picture of what its
-    /// [`Drawer`] draws, or for a text with a blurred shadow one painted as
-    /// the engine thread does ([`crate::text::repaint`]).
+    /// The content layer of a text with a blurred shadow that the main thread
+    /// draws: with a picture painted as the engine thread does
+    /// ([`crate::text::repaint`]) instead of Core Animation's of what its
+    /// [`Drawer`] draws.
     #[unsafe(super(CALayer, NSObject))]
     #[name = "NshTextLayer"]
     struct TextLayer;
@@ -1318,10 +1319,15 @@ define_class!(
 );
 
 impl TextLayer {
-    fn create() -> Retained<CALayer> {
-        // SAFETY: CALayer's designated initializer.
-        let layer: Retained<Self> = unsafe { msg_send![Self::alloc(), init] };
-        Retained::into_super(layer)
+    /// Makes `layer`, a text's content layer, one. Only now: a class has a
+    /// method cache of its own, and a layer that only shows the engine
+    /// thread's picture finds its methods faster as a plain `CALayer`.
+    fn of(layer: &CALayer) {
+        let object: &AnyObject = layer;
+        if object.class() == <CALayer as objc2::ClassType>::class() {
+            // SAFETY: a subclass of its class that adds no instance variables.
+            unsafe { AnyObject::set_class(object, <Self as objc2::ClassType>::class()) };
+        }
     }
 
     /// Shows its text without Core Animation's drawing it; whether it did.
@@ -4827,7 +4833,7 @@ impl NshView {
         }
         self.update_canvas_overlay();
         self.clear_canvas_painted();
-        layer.setNeedsDisplay();
+        self.draw_later(&layer);
         if has_selection {
             crate::surface::quiet(|| crate::text::sync_selection(self));
         }
@@ -4875,6 +4881,17 @@ impl NshView {
         {
             canvas.clear_painted();
         }
+    }
+
+    /// Has all of its content `layer` drawn when Core Animation next commits.
+    fn draw_later(&self, layer: &CALayer) {
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.repaints()))
+        {
+            TextLayer::of(layer);
+        }
+        layer.setNeedsDisplay();
     }
 
     /// Whether `drawLayer:inContext:` returned while `state` was borrowed,
@@ -4996,14 +5013,7 @@ impl NshView {
             .set_ivars(objc2::rc::Weak::from_retained(&self.0));
         // SAFETY: NSObject's initializer.
         let drawer: Retained<Drawer> = unsafe { msg_send![super(drawer), init] };
-        // Told by its kind: a leaf's layer is made when it is inserted, before
-        // its text comes.
-        let text = self.kind() == ViewKind::Text || self.state().text.is_some();
-        let layer = if text {
-            TextLayer::create()
-        } else {
-            CALayer::new()
-        };
+        let layer = CALayer::new();
         layer.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*drawer)));
         layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         // Drawn at once: text is cheap to draw, which measured faster than
@@ -5016,8 +5026,9 @@ impl NshView {
         // it: never stretched, pinned to the visual top left (under the
         // flipped host layer Core Animation's vertical gravities are
         // inverted, so `kCAGravityBottomLeft` is the top left). The rest
-        // draw again at their new size.
-        if text {
+        // draw again at their new size. Told by its kind: a leaf's layer is
+        // made when it is inserted, before its text comes.
+        if self.kind() == ViewKind::Text || self.state().text.is_some() {
             layer.setContentsGravity(unsafe { kCAGravityBottomLeft });
         }
         // The same density a sharpening walk would give it, capped by its
@@ -5114,7 +5125,7 @@ impl NshView {
             layer.setZPosition(0.0);
             // One out of sight is drawn once it shows.
             if !leaf.is_stale() {
-                layer.setNeedsDisplay();
+                leaf.draw_later(&layer);
             }
             host.addSublayer(&layer);
             leaf.clip_content(&layer);
@@ -5217,7 +5228,7 @@ impl NshView {
         let layer = self.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
         // One out of sight is drawn once it shows.
         if !self.is_stale() {
-            layer.setNeedsDisplay();
+            self.draw_later(&layer);
         }
         layer
     }
@@ -5579,7 +5590,7 @@ impl NshView {
                 }
                 layer.setContentsScale(factor);
                 if !stale {
-                    layer.setNeedsDisplay();
+                    self.draw_later(layer);
                 }
             }
         };
@@ -5648,7 +5659,7 @@ impl NshView {
             // backing store: a part redrawn would start from an empty one.
             if frame_changed || changed || self.ivars().flag(Ivars::FLAG_RASTERED) {
                 self.clear_canvas_painted();
-                layer.setNeedsDisplay();
+                self.draw_later(&layer);
             }
             if frame_changed
                 || self.ivars().has_overlay()
