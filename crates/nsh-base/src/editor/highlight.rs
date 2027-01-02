@@ -391,9 +391,10 @@ impl Highlighter {
     /// text of `buffer` again, from the start.
     pub(crate) fn reset(&mut self, buffer: &Buffer) {
         let lines = buffer.line_count();
+        let old_lines = self.text_lines.max(self.tokens.len());
         let mut edit = EditorTextEdit {
             first_line: 0,
-            old_line_count: lines,
+            old_line_count: old_lines,
             new_line_count: lines,
             start_byte: 0,
             old_end_byte: self.text.len_bytes(),
@@ -409,6 +410,7 @@ impl Highlighter {
             edit.new_end = EditorTextPoint::new(lines - 1, buffer.line_len(lines - 1));
         }
         self.told(buffer);
+        self.tokens.clear();
         self.edited_keeping(edit, None);
     }
 
@@ -423,9 +425,9 @@ impl Highlighter {
     /// The text now is `buffer`'s: what the places of the next edit's old
     /// end are found in.
     fn told(&mut self, buffer: &Buffer) {
+        self.text_lines = buffer.line_count();
         if self.places() {
             self.text = buffer.rope().clone();
-            self.text_lines = buffer.line_count();
         }
     }
 
@@ -509,6 +511,9 @@ impl Highlighter {
     pub(crate) fn job(&mut self, rope: &Rope, last_line: usize, budget: Duration) -> Option<Job> {
         if self.parser.is_none() || self.current_to.is_some_and(|l| l >= last_line) {
             return None;
+        }
+        if !self.places() {
+            self.text_lines = self.text_lines.max(rope.len_lines());
         }
         Some(Job {
             id: self.id,
@@ -961,6 +966,11 @@ mod syntect_lines {
             syntect
         }
 
+        #[cfg(test)]
+        pub(super) fn line_count(&self) -> usize {
+            self.lines.len()
+        }
+
         /// Whether the lines up to `last_line` are current.
         fn current(&self, last_line: usize) -> bool {
             self.parsed > last_line || self.parsed >= self.lines.len()
@@ -1002,15 +1012,19 @@ mod syntect_lines {
                 self.state = None;
             }
             let start = self.lines[first].start.take();
-            let end = (first + old_count).min(self.lines.len());
-            self.undone -= self.lines[first..end].iter().filter(|l| !l.done).count();
-            splice(&mut self.lines, first, old_count, new_count, Line::default);
-            // The lines `splice` added, none done.
-            self.undone += self
-                .lines
-                .len()
-                .min(first + new_count)
-                .saturating_sub(first);
+            if first == 0 && old_count >= self.lines.len() {
+                self.truncate(0);
+            } else {
+                let end = (first + old_count).min(self.lines.len());
+                self.undone -= self.lines[first..end].iter().filter(|l| !l.done).count();
+                splice(&mut self.lines, first, old_count, new_count, Line::default);
+                // The lines `splice` added, none done.
+                self.undone += self
+                    .lines
+                    .len()
+                    .min(first + new_count)
+                    .saturating_sub(first);
+            }
             if self.lines.len() == first {
                 self.lines.push(Line::default());
                 self.undone += 1;
@@ -1368,6 +1382,38 @@ mod tests {
         // Lines with tokens are not guessed.
         let guess = h.guess(buffer.rope(), 0, 0, 2);
         assert!(guess.is_none());
+    }
+
+    #[test]
+    fn reset_reports_previous_line_count_for_app_highlighter() {
+        let (mut h, edits) = words();
+        let long = Buffer::new(
+            &(0..10)
+                .map(|i| format!("kw {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        h.reset(&long);
+        h.highlight(long.rope(), usize::MAX, Duration::MAX);
+        assert_eq!(h.frontier(), usize::MAX);
+
+        let short = Buffer::new("kw a\nb\nkw c");
+        h.reset(&short);
+        let shrink = *edits.lock().unwrap().last().unwrap();
+        assert_eq!((shrink.old_line_count, shrink.new_line_count), (10, 3));
+        assert_eq!((shrink.old_end.line, shrink.new_end.line), (9, 2));
+        assert!(h.tokens(3).is_none() && h.tokens(9).is_none());
+
+        // Reset to empty (1 line), then grow back to 5 lines.
+        h.reset(&Buffer::new(""));
+        let empty = *edits.lock().unwrap().last().unwrap();
+        assert_eq!((empty.old_line_count, empty.new_line_count), (3, 1));
+        assert_eq!((empty.old_end.line, empty.new_end.line), (2, 0));
+
+        h.reset(&Buffer::new("a\nb\nc\nd\ne"));
+        let grow = *edits.lock().unwrap().last().unwrap();
+        assert_eq!((grow.old_line_count, grow.new_line_count), (1, 5));
+        assert_eq!((grow.old_end.line, grow.new_end.line), (0, 4));
     }
 
     #[test]
@@ -1841,6 +1887,82 @@ mod tests {
             assert!(guess.is_some(), "the edited line is guessed again");
             highlighter.guessed(guess.unwrap().run());
             assert!(highlighter.guess(&rope, 900, offset, 950).is_none());
+        }
+
+        #[test]
+        fn reset_to_shorter_buffer_clears_stale_tokens_and_syntect_state() {
+            let long = rust_lines(38);
+            let mut h = highlighted("rust", &long);
+            let short = rust_lines(8);
+            h.reset(&Buffer::new(&short));
+            assert!(h.tokens(0).is_none() && h.tokens(10).is_none() && h.tokens(39).is_none());
+
+            // Highlight viewport lines, then grow past the old Syntect checkpoint.
+            h.highlight(&Rope::from_str(&short), 5, Duration::MAX);
+            let at = short.find("    let x4 ").unwrap();
+            let paste: String = (0..20).map(|i| format!("    let p{i} = {i};\n")).collect();
+            let grown = edit(&mut h, &short, at..at, &paste);
+            check_fresh(&mut h, "rust", &grown);
+
+            // Reset to empty, and back-to-back resets (grow then shrink) before parsing.
+            h.reset(&Buffer::new(""));
+            check_fresh(&mut h, "rust", "");
+            h.reset(&Buffer::new(&long));
+            h.reset(&Buffer::new(&short));
+            check_fresh(&mut h, "rust", &short);
+        }
+
+        #[test]
+        fn in_flight_job_after_shrink_reset_drops_old_lines() {
+            let long = rust_lines(38);
+            let short = rust_lines(3);
+            let mut h = Highlighter::new("rust").unwrap();
+            let job = h
+                .job(&Rope::from_str(&long), usize::MAX, Duration::MAX)
+                .unwrap();
+            h.reset(&Buffer::new(&short));
+            let (_, current) = h.finish(job.run());
+            assert!(!current);
+            assert!(h.tokens(0).is_none());
+            assert!(h.tokens(5).is_none() && h.tokens(20).is_none() && h.tokens(39).is_none());
+            check_fresh(&mut h, "rust", &short);
+        }
+
+        #[test]
+        fn reset_to_longer_buffer_does_not_allocate_empty_line_entries() {
+            let short = "fn main() {\n}";
+            let long = rust_lines(10_000);
+            let long_buf = Buffer::new(&long);
+
+            let mut h = highlighted("rust", short);
+            assert_eq!(h.tokens.len(), 2);
+            h.reset(&long_buf);
+
+            let mut syntect = syntect_lines::Syntect::new("rust").unwrap();
+            let short_text = EditorText::new(Rope::from_str(short));
+            let mut tokens = EditorTokens::default();
+            syntect.highlight(&short_text, usize::MAX, Duration::MAX, &mut tokens);
+            assert_eq!(syntect.line_count(), 2);
+            syntect.edited(&EditorTextEdit::lines(0, 2, 10_002));
+            assert_eq!((h.tokens.len(), syntect.line_count()), (0, 1));
+
+            let (_, current) = h.highlight(long_buf.rope(), 10, Duration::MAX);
+            assert!(current);
+            assert_eq!(h.tokens.len(), 11);
+            assert_eq!(token_of(&h, &long, 5, "let"), Some(Token::Keyword));
+            tokens.lines.clear();
+            assert!(syntect.highlight(
+                &EditorText::new(long_buf.rope().clone()),
+                10,
+                Duration::MAX,
+                &mut tokens,
+            ));
+            assert_eq!(syntect.line_count(), 12);
+            syntect.edited(&EditorTextEdit::lines(0, 12, 0));
+            assert_eq!(syntect.line_count(), 1);
+            tokens.lines.clear();
+            assert!(syntect.highlight(&short_text, usize::MAX, Duration::MAX, &mut tokens));
+            assert_eq!(syntect.line_count(), 2);
         }
     }
 }
