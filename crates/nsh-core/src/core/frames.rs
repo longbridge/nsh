@@ -1,6 +1,9 @@
 //! Frame geometry and emitting frames.
 
-use super::*;
+use super::{
+    measure::{has_place, reaches_out},
+    *,
+};
 
 impl<M: TextEngine> Core<M> {
     /// The frame geometry of laid-out `key` (`unrounded`, the view around
@@ -324,20 +327,25 @@ impl<M: TextEngine> Core<M> {
 
     /// Emits the frames of text block `key`'s inline attachments.
     pub(super) fn emit_attached_frames(&mut self, key: Key, hidden: bool) {
-        if self.nodes[key as usize].rare().attached.is_empty() {
+        let node = &mut self.nodes[key as usize];
+        let size = node.frame.size;
+        let Some(rare) = node.rare.as_deref_mut().filter(|r| !r.attached.is_empty()) else {
             return;
-        }
-        let attached = self.nodes[key as usize]
-            .rare
-            .as_deref_mut()
-            .map(|r| std::mem::take(&mut r.attached))
-            .unwrap_or_default();
+        };
+        let attached = std::mem::take(&mut rare.attached);
+        // Its box can change around lines that stay, which places none anew.
+        let mut out = rare.overflow.is_some();
         for &id in &attached {
             if let Ok(a) = self.key(id) {
                 self.emit_attachment_frames(a, hidden);
+                let view = &self.nodes[a as usize];
+                out |= has_place(view) && reaches_out(size, view);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        if out && !hidden {
+            self.queue_overflow(key);
+        }
     }
 
     /// Emits the frames inside inline attachment `key` (and its own content
@@ -405,14 +413,23 @@ impl<M: TextEngine> Core<M> {
         }
         let mut escapes = false;
         if kind.is_container() && kind != Kind::List {
+            // Its own frame, of this size, may come later in the commit: its
+            // area is worked out at the end.
+            let size = Size::new(Points(l.size.width), Points(l.size.height));
+            let mut out = self.nodes[key as usize].rare().overflow.is_some();
             let children = std::mem::take(&mut self.nodes[key as usize].children);
             for &child in &children {
                 if !self.nodes[child as usize].is_layout_root() {
                     self.emit_frames_in(child, false, inner);
-                    escapes |= self.nodes[child as usize].escapes;
+                    let child = &self.nodes[child as usize];
+                    escapes |= child.escapes;
+                    out |= reaches_out(size, child);
                 }
             }
             self.nodes[key as usize].children = children;
+            if out {
+                self.queue_overflow(key);
+            }
         }
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;

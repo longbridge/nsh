@@ -1,6 +1,13 @@
 //! Layout, origins and headers.
 
-use super::*;
+use super::{
+    measure::{has_place, reaches_out},
+    *,
+};
+
+/// Where an inline view that its text has no room for is put: far away, out
+/// of sight ([`Core::place_attachments`]).
+pub(super) const CUT_OFF_X: Points = Points(-100_000.0);
 
 /// The declared widths stay on the view. Use the same CSS border widths
 /// for Taffy and painting, including the Android and Windows painters'
@@ -1662,10 +1669,12 @@ impl<M: TextEngine> Core<M> {
                 points.retain(|_| indices.next().is_none_or(|i| !cx.spacers.contains(&i)));
             }
         }
-        let attached = self.nodes[key as usize]
+        let node = &mut self.nodes[key as usize];
+        let room = node.frame.size;
+        let (attached, mut out) = node
             .rare
             .as_deref_mut()
-            .map(|r| std::mem::take(&mut r.attached))
+            .map(|r| (std::mem::take(&mut r.attached), r.overflow.is_some()))
             .unwrap_or_default();
         for (i, &id) in attached.iter().enumerate() {
             let Ok(a) = self.key(id) else { continue };
@@ -1679,11 +1688,15 @@ impl<M: TextEngine> Core<M> {
                     content.origin.x.0 + p.x.0 + margin.left,
                     content.origin.y.0 + p.y.0 + margin.top,
                 ),
-                // Far away, like unbound list cells.
-                None => (-100_000.0, 0.0),
+                None => (CUT_OFF_X.0, 0.0),
             };
             self.set_frame(a, rect(x, y, size.width, size.height));
+            let view = &self.nodes[a as usize];
+            out |= has_place(view) && reaches_out(room, view);
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        if out {
+            self.queue_overflow(key);
+        }
     }
 }

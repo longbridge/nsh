@@ -3496,6 +3496,290 @@ fn a_view_opened_out_of_a_relayout_boundary_grows_the_areas_around() {
     assert_eq!(overflow(&batch, 5), Some(None));
 }
 
+/// A view `id` in `parent`, `width` by `height`, `left` and `top` of it.
+fn placed_view(id: NodeId, parent: NodeId, [left, top, width, height]: [f32; 4]) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(left)),
+                ("top", StyleValue::Number(top)),
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(height)),
+            ],
+        ),
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// A text (2) of two characters in a card (9) of its size. In a span (6) of
+/// the text is an inline view of no size (4) that holds a box (5) at `at`.
+fn text_with_a_box(at: [f32; 4]) -> Vec<Op> {
+    let create = |id, tag| Op::Create { id, tag };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let size = |id, width: f32, height: f32| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(height)),
+            ],
+        )
+    };
+    let mut ops = vec![
+        create(9, Tag::View),
+        create(2, Tag::Text),
+        size(2, 100.0, 16.0),
+        Op::CreateText {
+            id: 3,
+            text: "ab".into(),
+        },
+        create(6, Tag::Text),
+        create(4, Tag::View),
+        size(4, 0.0, 0.0),
+    ];
+    ops.extend(placed_view(5, 4, at));
+    ops.extend([
+        insert(6, 4),
+        insert(2, 3),
+        insert(2, 6),
+        insert(9, 2),
+        insert(ROOT_ID, 9),
+    ]);
+    ops
+}
+
+/// The engine puts the inline view at (16, 2) in the text: the box 20 to the
+/// left of it is 4 outside the text. A touch there finds the box only when
+/// every view around it says how far it reaches.
+#[test]
+fn a_view_outside_its_text_grows_the_areas_around() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        overflow(&batch, 4),
+        Some(Some(rect(-20.0, 0.0, 20.0, 10.0)))
+    );
+    let area = |left: f32, width| Some(Some(rect(left, 0.0, width, 16.0)));
+    assert_eq!(overflow(&batch, 2), area(-4.0, 104.0));
+    let card = frame_of(&batch, 9).unwrap().size.width.0;
+    assert_eq!(overflow(&batch, 9), area(-4.0, card + 4.0));
+
+    // Farther out, while the text stays as it is.
+    apply(
+        &mut c,
+        vec![style_op(
+            5,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(-30.0)),
+                ("top", StyleValue::Number(0.0)),
+                ("width", StyleValue::Number(10.0)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert!(text_item(&batch).is_none());
+    assert_eq!(overflow(&batch, 2), area(-14.0, 114.0));
+    assert_eq!(overflow(&batch, 9), area(-14.0, card + 14.0));
+
+    // Gone, it leaves no area behind.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 6,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 9), Some(None));
+}
+
+#[test]
+fn a_view_that_stays_in_its_text_mounts_no_area_of_it() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-10.0, 0.0, 10.0, 10.0]));
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), None);
+    assert_eq!(overflow(&batch, 9), None);
+}
+
+/// The text before an inline view moves it, and with it what stands outside.
+#[test]
+fn the_area_of_a_text_follows_its_inline_view() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
+    c.commit().unwrap();
+    let set = |text: &str| Op::SetText {
+        id: 3,
+        text: text.into(),
+    };
+    apply(&mut c, vec![set("a")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        overflow(&batch, 2),
+        Some(Some(rect(-12.0, 0.0, 112.0, 16.0)))
+    );
+    apply(&mut c, vec![set("abc")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 9), Some(None));
+}
+
+#[test]
+fn the_hit_slop_of_an_inline_view_reaches_out_of_its_text() {
+    let mut c = core();
+    let mut ops = text_with_a_box([0.0, 0.0, 10.0, 10.0]);
+    ops.push(Op::SetProp {
+        id: 4,
+        prop: Prop::HitSlop(EdgeInsets::all(Points(20.0))),
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        overflow(&batch, 2),
+        Some(Some(rect(-4.0, -18.0, 104.0, 40.0)))
+    );
+}
+
+/// What a text has no room for is put far away, out of sight.
+#[test]
+fn a_view_cut_off_its_text_takes_no_part_in_the_area() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(100.0))]));
+    // The engine cuts off the third.
+    for id in [4, 6, 8] {
+        ops.extend(styled_view(
+            id,
+            2,
+            &[
+                ("width", StyleValue::Number(8.0)),
+                ("height", StyleValue::Number(8.0)),
+            ],
+        ));
+    }
+    ops.extend(placed_view(9, 8, [-20.0, 0.0, 10.0, 10.0]));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(frame_of(&batch, 8).unwrap().origin.x < Points(-1000.0));
+    assert_eq!(overflow(&batch, 2), None);
+}
+
+/// What an inline view holds can go and come while the view and its text stay
+/// as they are.
+#[test]
+fn the_area_of_a_text_follows_what_its_inline_view_holds() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
+    let area = Some(Some(rect(-4.0, 0.0, 104.0, 16.0)));
+    assert_eq!(overflow(&c.commit().unwrap(), 2), area);
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 4,
+            child: 5,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(text_item(&batch).is_none());
+    assert_eq!([4, 2, 9].map(|id| overflow(&batch, id)), [Some(None); 3]);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 4,
+            child: 5,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(text_item(&batch).is_none());
+    assert_eq!(overflow(&batch, 2), area);
+}
+
+/// The box stays 4 inside the text until the text before it gets shorter.
+#[test]
+fn a_view_its_text_moves_out_grows_the_areas_around() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-12.0, 0.0, 10.0, 10.0]));
+    assert_eq!(overflow(&c.commit().unwrap(), 2), None);
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 3,
+            text: "a".into(),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 4), None);
+    let area = Some(Some(rect(-4.0, 0.0, 104.0, 16.0)));
+    assert_eq!(overflow(&batch, 2), area);
+}
+
+/// The padding around a text's lines goes: they and the inline view stay where
+/// they are, and the box after it, which was over the padding, is outside.
+#[test]
+fn the_area_of_a_text_follows_its_box() {
+    let mut c = core();
+    let boxed = |right: f32| {
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(30.0 + right)),
+                ("height", StyleValue::Number(16.0)),
+                ("paddingRight", StyleValue::Number(right)),
+            ],
+        )
+    };
+    let mut ops = text_with_a_box([10.0, 0.0, 10.0, 10.0]);
+    ops.push(boxed(20.0));
+    apply(&mut c, ops);
+    assert_eq!(overflow(&c.commit().unwrap(), 2), None);
+    apply(&mut c, vec![boxed(0.0)]);
+    let batch = c.commit().unwrap();
+    assert!(text_item(&batch).is_none());
+    assert_eq!(overflow(&batch, 2), Some(Some(rect(0.0, 0.0, 36.0, 16.0))));
+    apply(&mut c, vec![boxed(20.0)]);
+    assert_eq!(overflow(&c.commit().unwrap(), 2), Some(None));
+}
+
+/// A text that becomes a span loses its view, and with it the area: a block
+/// again, its new view is told the same one.
+#[test]
+fn a_text_that_was_a_span_mounts_its_area_again() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
+    let area = Some(Some(rect(-4.0, 0.0, 104.0, 16.0)));
+    assert_eq!(overflow(&c.commit().unwrap(), 2), area);
+    let put = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = text_block(7, "");
+    ops.push(put(7, 2));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(matches!(overflow(&batch, 7), Some(Some(_))));
+    apply(&mut c, vec![put(9, 2)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 7), Some(None));
+    assert_eq!(overflow(&batch, 2), area);
+}
+
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches
 /// out of the row, in a card (5) with padding 20: the row's area takes in
 /// the slop, so a touch above the row, in the slop, reaches the button;

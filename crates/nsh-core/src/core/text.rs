@@ -1162,6 +1162,10 @@ impl<M: TextEngine> Core<M> {
             if let Some(at) = blocks.iter().position(|&k| k == key) {
                 blocks.remove(at);
             }
+            // None is left whose place could change its area.
+            if self.nodes[key as usize].rare().overflow.is_some() {
+                self.queue_overflow(key);
+            }
         } else if !had && !blocks.contains(&key) {
             // One that had views is among them.
             blocks.push(key);
