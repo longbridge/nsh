@@ -1371,6 +1371,12 @@ impl Headless {
         &self.screen
     }
 
+    /// The values the app's animations leave on `views`.
+    #[cfg(feature = "js")]
+    pub(crate) fn animated_ends(&self, views: &[NodeId]) -> crate::bound::Ends {
+        self.animator.ends(views)
+    }
+
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),
     /// for a long test that checks only the commands of its later steps.
     pub fn clear_commands(&mut self) {

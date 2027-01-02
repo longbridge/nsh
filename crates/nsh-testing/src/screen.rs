@@ -23,7 +23,10 @@ use nsh_core::{
     platform::Os,
 };
 
-use crate::selector::{Matcher, Selector, TextMatch};
+use crate::{
+    bound::Ends,
+    selector::{Matcher, Selector, TextMatch},
+};
 
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
@@ -514,6 +517,8 @@ struct View {
     animated_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
     opacity: Option<f32>,
+    /// Whether animated values are bound to it.
+    bound: bool,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
     /// Its border widths (top, right, bottom, left).
@@ -1038,6 +1043,9 @@ impl Screen {
                 if view.scroll.is_some() {
                     self.resized.push(*id);
                 }
+            }
+            MountItem::AnimationBindings { id, bindings } => {
+                self.nodes.entry(*id).or_default().bound = !bindings.is_empty();
             }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
@@ -1593,15 +1601,18 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |_| Ends::new())?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    /// The values animated values end at win over the style's: `ends` gives
+    /// them for the view and those around it that are bound, if any is.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
+        ends: impl FnOnce(&[NodeId]) -> Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1610,21 +1621,41 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        let opacity = view.and_then(|v| v.opacity).unwrap_or(1.0);
+        let parent = |id: &NodeId| self.nodes.get(id).and_then(|v| v.parent);
+        let views: Vec<NodeId> = std::iter::successors(Some(id), parent)
+            .filter(|id| self.nodes.get(id).is_some_and(|v| v.bound))
+            .collect();
+        let bound = if views.is_empty() {
+            Ends::new()
+        } else {
+            ends(&views)
+        };
+        let opacity_of = |id: NodeId, v: &View| {
+            let animated = bound.get(&id).and_then(|b| b.opacity);
+            animated.or(v.opacity).unwrap_or(1.0)
+        };
+        let own = bound.get(&id).copied().unwrap_or_default();
+        let opacity = view.map_or(1.0, |v| opacity_of(id, v));
         let mut effective = opacity;
         let mut parent = view.and_then(|v| v.parent);
         while let Some(p) = parent {
             let Some(v) = self.nodes.get(&p) else { break };
-            effective *= v.opacity.unwrap_or(1.0);
+            effective *= opacity_of(p, v);
             parent = v.parent;
         }
         let style = ViewStyle {
-            background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
+            background_color: own
+                .background
+                .map(|c| c.0)
+                .or(view.map(|v| v.background))
+                .filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
-            border_colors: view.map_or([0; 4], |v| v.border_colors),
+            border_colors: own
+                .border_color
+                .map_or_else(|| view.map_or([0; 4], |v| v.border_colors), |c| [c.0; 4]),
         };
         let shadows = view
             .and_then(|v| v.effects.as_ref())
