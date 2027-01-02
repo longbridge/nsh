@@ -2806,7 +2806,8 @@ mod tests {
             let list: String = (0..depth / 10)
                 .map(|i| format!("{}- deep\n", "  ".repeat(i)))
                 .collect();
-            [format!("{}deep\n", "> ".repeat(depth)), list]
+            let line = format!("{}deep\n", "- ".repeat(depth));
+            [format!("{}deep\n", "> ".repeat(depth)), list, line]
         };
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
