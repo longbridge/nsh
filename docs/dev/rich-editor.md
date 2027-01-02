@@ -484,8 +484,10 @@ content box so it scrolls with the text, anchors an `overlay()` holding the app'
 `bubbleMenuOffset`); the overlay flips and stays on screen as the core's overlays do. Whether it shows is the app's:
 it passes the slot while it wants the menu. It goes by the part of the box that the editor and the scroll views
 around it show, and is hidden once that is scrolled out of view (`OverlayProp::AnchorInView`), also where the
-selection is in blocks too far away to be laid out, which have no box. Each selection counts anew (`Rv::sel_rev`): a
-command that moves it out of view has the menu at the edge, as with a list of blocks a button opens.
+selection is in blocks too far away to be laid out, which have no box. Each selection that a transaction sets counts
+anew (`EditorState::selections`): a command that sets one out of view has the menu at the edge, as with a list of blocks
+a button opens. So does content that takes the focus, as a link's address field. An edit that only moves the selection
+leaves it the same one: a hidden menu stays hidden as another user types.
 
 The content layer (`contentLayer`, a slot): a box over the whole content box, after everything the editor
 draws (`render.rs` `content_layer`), so what the app places in it scrolls with the text in the same frame: a

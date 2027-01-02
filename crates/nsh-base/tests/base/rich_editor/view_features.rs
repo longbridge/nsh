@@ -992,13 +992,19 @@ struct SelectedBlockProps {
 
 /// An editor with a bubble menu, a press that selects the block
 /// `picture` (a node selection) and scrolls it into view, one that puts
-/// the caret before it without scrolling, and a press that shows whether
-/// the session's selection box is the picture's box.
+/// the caret before it without scrolling, one that adds a letter at the
+/// end, and a press that shows whether the session's selection box is the
+/// picture's box.
 #[component]
 fn SelectedBlock(props: SelectedBlockProps) -> impl IntoElement {
     let session = props.session.clone().expect("a session");
     let shown = signal(String::new());
-    let (select, before, asked) = (session.clone(), session.clone(), session.clone());
+    let (select, before, append, asked) = (
+        session.clone(),
+        session.clone(),
+        session.clone(),
+        session.clone(),
+    );
     let at = props.at;
     view()
         .child(
@@ -1033,6 +1039,15 @@ fn SelectedBlock(props: SelectedBlockProps) -> impl IntoElement {
                     before.dispatch(tr).unwrap();
                 })
                 .child(text("Before")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    let mut tr = append.state().tr();
+                    tr.insert_text("b", Some(tr.doc().content().size() - 1), None);
+                    append.dispatch(tr).unwrap();
+                })
+                .child(text("Append")),
         )
         .child(
             view()
@@ -1220,6 +1235,11 @@ fn the_bubble_menu_goes_by_the_part_of_the_selection_in_view() {
     app.scroll("id:editor", px(-60.0)).unwrap();
     assert!(bubble(&app) > Some(editor.top()));
     app.scroll("id:editor", px(60.0)).unwrap();
+    assert_eq!(bubble(&app), None);
+
+    // An edit elsewhere leaves the selection the same one.
+    app.press("text:Append").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
     assert_eq!(bubble(&app), None);
 }
 

@@ -998,9 +998,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   overlay is placed by the part of its anchor that the scroll views and the clipping views around the anchor show
   (`Core::part_in_view`), as Android's floating toolbar is. Once the anchor goes out of view, or while it is hidden, the
   overlay is hidden (CSS's `position-visibility: anchor-visible`; `Core::set_kept_hidden`) and stays mounted, so it is
-  back with the anchor. It is not hidden while the user types into a field in it, nor where the anchor was out of view
-  from the start: it stands at the edge that is behind then, as what put it there (a button, a command) may not have
-  scrolled. The prop's number says what the anchor stands for, and another one is such a start.
+  back with the anchor. Where the anchor is out of view from the start, it stands at the edge that is behind, as what put
+  it there (a button, a command) may not have scrolled. `ElementRef::__anchor_moves_on` says that the anchor stands for
+  something else now, which is such a start. So it does once something in it is given the focus (a field that a button
+  outside opens in it), until the anchor was in view again: Android focuses a field only when it shows.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
   anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
   popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root

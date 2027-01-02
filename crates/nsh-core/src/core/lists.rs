@@ -302,11 +302,12 @@ impl<M: TextEngine> Core<M> {
     /// overlay with its anchor, or shows it again; sent at once, as
     /// [`Core::set_spare`].
     pub(super) fn set_kept_hidden(&mut self, key: Key, hidden: bool) {
-        let node = &mut self.nodes[key as usize];
-        if node.kept_hidden == hidden {
+        // Looked at without a mutable borrow, which forgets where the views
+        // are: an overlay comes here each time it is placed.
+        if self.nodes[key as usize].kept_hidden == hidden {
             return;
         }
-        node.kept_hidden = hidden;
+        self.nodes[key as usize].kept_hidden = hidden;
         self.selected_texts_changed(key);
         let node = &self.nodes[key as usize];
         if !node.created {

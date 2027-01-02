@@ -496,7 +496,7 @@ fn content_layer(rv: Rv) -> impl IntoElement {
 /// of the content box is drawn at that side ([`cursor_start`]), and the box is
 /// there too.
 fn bubble_menu(rv: Rv) -> impl IntoElement {
-    let (props, selection) = (rv.props, rv.sel_rev);
+    let (props, menu) = (rv.props, rv.bubble_menu);
     when(
         move || props.bubble_menu.get().is_some(),
         move || {
@@ -528,8 +528,9 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 .pointer_events(PointerEvents::None)
                 .inline_style(place);
             let menu = overlay()
+                .element_ref(&menu)
                 .anchor_content(&anchor)
-                .anchor_in_view(move || Some(selection.get()))
+                .anchor_in_view(true)
                 .placement(props.bubble_menu_placement)
                 .align(Align::Center)
                 .offset(props.bubble_menu_offset)

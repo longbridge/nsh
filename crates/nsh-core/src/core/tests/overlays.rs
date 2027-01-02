@@ -2393,9 +2393,10 @@ fn an_open_overlay_stays_beside_its_anchor_as_a_sticky_view_holds_it() {
     }
 }
 
-/// Has overlay 90 go by what shows of its anchor, which stands for `of`.
-fn anchored_for(c: &mut Core<FakeEngine>, of: u64) {
-    let in_view = crate::OverlayProp::AnchorInView(Some(of));
+/// Has overlay 90 go by what shows of its anchor, which stands for something
+/// else from here on.
+fn anchor_in_view(c: &mut Core<FakeEngine>) {
+    let in_view = crate::OverlayProp::AnchorInView(true);
     apply(c, vec![overlay_prop(90, in_view)]);
     c.commit();
 }
@@ -2424,7 +2425,7 @@ fn an_overlay_goes_by_what_shows_of_its_anchor_and_hides_with_it() {
         c.commit();
         c.set_scroll_offset(2, point(px(0.0), px(scrolled)), u32::MAX);
         popup_below(&mut c, anchor);
-        anchored_for(&mut c, 1);
+        anchor_in_view(&mut c);
         c
     };
     let hidden = |c: &Core<FakeEngine>| {
@@ -2470,26 +2471,83 @@ fn an_overlay_goes_by_what_shows_of_its_anchor_and_hides_with_it() {
     // behind, until the anchor has been in view; so does an open one whose
     // anchor is moved there for something else.
     let mut c = page(OverlayAnchor::Node(6), 400.0);
-    for of in [1, 2] {
-        anchored_for(&mut c, of);
+    for _ in 0..2 {
         for (y, to) in [(400.0, 100.0), (500.0, 100.0), (100.0, 160.0)] {
             assert_eq!(popup_after_scroll(&mut c, 2, 0.0, y), (20.0, to), "at {y}");
-            assert!(!hidden(&c), "for {of} at {y}");
+            assert!(!hidden(&c), "at {y}");
         }
         popup_after_scroll(&mut c, 2, 0.0, 400.0);
-        assert!(hidden(&c), "for {of}");
+        assert!(hidden(&c));
+        anchor_in_view(&mut c);
+        assert!(!hidden(&c));
     }
 
-    // Not while its field has the keyboard.
-    let mut c = page(OverlayAnchor::Node(6), 0.0);
-    add(&mut c, 94, Tag::Input, 92, &[("height", Number(10.0))]);
+    // Not once a field in it has the keyboard, or is to get it: by a command,
+    // or as it appears. Until the anchor was in view again.
+    type Use = fn(&mut Core<FakeEngine>);
+    let uses: [(&str, Use); 3] = [
+        ("focused", |c| {
+            c.set_states(94, crate::tailwind::state::FOCUSED);
+        }),
+        ("commanded", |c| {
+            let (id, command) = (94, Command::Focus);
+            apply(c, vec![Op::Command { id, command }]);
+        }),
+        ("automatic", |c| {
+            add(c, 95, Tag::Input, 92, &[]);
+            let (id, prop) = (95, Prop::AutoFocus(true));
+            apply(c, vec![Op::SetProp { id, prop }]);
+        }),
+    ];
+    for (name, use_field) in uses {
+        let mut c = page(OverlayAnchor::Node(6), 0.0);
+        add(&mut c, 94, Tag::Input, 92, &[("height", Number(10.0))]);
+        popup_after_scroll(&mut c, 2, 0.0, 400.0);
+        assert!(hidden(&c), "{name}");
+        use_field(&mut c);
+        c.commit();
+        assert!(!hidden(&c), "{name}");
+        // Before the platform reports the focus, and after the focus left.
+        c.set_states(94, 0);
+        popup_after_scroll(&mut c, 2, 0.0, 410.0);
+        assert!(!hidden(&c), "{name}");
+        popup_after_scroll(&mut c, 2, 0.0, 0.0);
+        popup_after_scroll(&mut c, 2, 0.0, 400.0);
+        assert!(hidden(&c), "{name}");
+    }
+}
+
+/// A view (4) that sticks to the top of the page (2) has the clipping view (5)
+/// of 100, 10 down in it, around the anchor (6): 30 down in that, whose last
+/// 10 are cut off. They are held in place together.
+#[test]
+fn an_overlay_goes_by_an_anchor_held_with_what_clips_it() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let around = at(0.0, 100.0, 300.0, 200.0);
+    add(&mut c, 2, Tag::Scroll, ROOT_ID, &around);
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(50.0))]);
+    let sticky = [
+        ("position", Str("sticky")),
+        ("top", Number(0.0)),
+        ("height", Number(120.0)),
+    ];
+    add(&mut c, 4, Tag::View, 2, &sticky);
+    let clip = [("overflow", Str("hidden"))];
+    let clipping = [&at(0.0, 10.0, 300.0, 100.0)[..], &clip].concat();
+    add(&mut c, 5, Tag::View, 4, &clipping);
+    add(&mut c, 6, Tag::View, 5, &at(20.0, 30.0, 60.0, 80.0));
+    add(&mut c, 7, Tag::View, 2, &[("height", Number(2000.0))]);
     c.commit();
-    c.set_states(94, crate::tailwind::state::FOCUSED);
-    popup_after_scroll(&mut c, 2, 0.0, 400.0);
-    assert!(!hidden(&c));
-    c.set_states(94, 0);
-    c.commit();
-    assert!(hidden(&c));
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(6));
+    anchor_in_view(&mut c);
+    for y in [0.0, 30.0, 50.0, 400.0, 1500.0, 0.0] {
+        let top = 100.0 + (50.0_f32 - y).max(0.0);
+        let at = popup_after_scroll(&mut c, 2, 0.0, y);
+        assert_eq!(at, (20.0, top + 110.0), "at {y}");
+        let hidden = c.nodes[c.key(90).unwrap() as usize].kept_hidden;
+        assert!(!hidden, "at {y}");
+    }
 }
 
 /// An anchor without a size, as a caret at the edge of its view.
@@ -2502,7 +2560,7 @@ fn an_overlay_shows_by_an_anchor_without_a_size_at_the_edge_of_its_view() {
     add(&mut c, 3, Tag::View, 2, &[("height", Number(2000.0))]);
     add(&mut c, 4, Tag::View, 2, &at(0.0, 0.0, 0.0, 20.0));
     popup_below(&mut c, crate::overlay::OverlayAnchor::Node(4));
-    anchored_for(&mut c, 1);
+    anchor_in_view(&mut c);
     for (y, hides) in [(0.0, false), (19.0, false), (20.0, true)] {
         popup_after_scroll(&mut c, 2, 0.0, y);
         let hidden = c.nodes[c.key(90).unwrap() as usize].kept_hidden;

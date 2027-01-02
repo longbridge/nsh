@@ -87,6 +87,7 @@ struct Inner {
     plugin_states: Vec<Option<PluginState>>,
     revision: u64,
     scroll_to_selection: u64,
+    selections: u64,
     table_map: TableMapCache,
     composed: Composed,
 }
@@ -164,6 +165,7 @@ impl EditorState {
             plugin_states: vec![None; config.plugins.len()],
             revision: 0,
             scroll_to_selection: 0,
+            selections: 0,
             table_map: Arc::default(),
             composed: Composed::Nothing,
         }));
@@ -278,6 +280,12 @@ impl EditorState {
     /// selection into view.
     pub fn scroll_to_selection(&self) -> u64 {
         self.0.scroll_to_selection
+    }
+
+    /// Grows each time an applied transaction set the selection. An edit
+    /// that only moves it, as typing does, leaves it the same one.
+    pub(crate) fn selections(&self) -> u64 {
+        self.0.selections
     }
 
     /// A cached [`TableMap`] for `table` scoped to this state's document,
@@ -436,6 +444,7 @@ impl EditorState {
             plugin_states: vec![None; self.0.plugins.len()],
             revision: self.0.revision + 1,
             scroll_to_selection: self.0.scroll_to_selection + u64::from(tr.scrolled_into_view()),
+            selections: self.0.selections + u64::from(tr.selection_set()),
             table_map: if tr.doc().ptr_eq(&self.0.doc) {
                 self.0.table_map.clone()
             } else {

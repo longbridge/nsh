@@ -2669,9 +2669,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
-            Prop::Overlay(crate::OverlayProp::AnchorInView(of)) => {
+            Prop::Overlay(crate::OverlayProp::AnchorInView(in_view)) => {
                 if let Some(state) = self.overlay_mut(key) {
-                    state.anchor_in_view = of;
+                    state.set_anchor_in_view(in_view);
                 }
                 return Ok(());
             }

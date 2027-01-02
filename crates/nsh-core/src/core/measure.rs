@@ -1513,23 +1513,30 @@ impl<M: TextEngine> Core<M> {
 
     /// What the scroll views and the clipping views around `key` show of
     /// `bounds`, its box in its root view, and whether that is any of it: of
-    /// one out of view, the edge it is behind.
+    /// one out of view, the edge it is behind. `pins` may hold `key` in place,
+    /// innermost first ([`Self::anchor_path`]).
     pub(super) fn part_in_view(
         &self,
         mut key: Key,
         bounds: Bounds<Points>,
+        mut pins: &[Pin],
     ) -> (Bounds<Points>, bool) {
         let mut shows = true;
         let mut x = (bounds.origin.x, bounds.right());
         let mut y = (bounds.origin.y, bounds.bottom());
         while !self.nodes[key as usize].is_overlay() && !self.own_root_view(key) {
+            // It holds what is in it, not what is around it.
+            if let Some((_, around)) = pins.split_first().filter(|(pin, _)| pin.key == key) {
+                pins = around;
+            }
             key = self.nodes[key as usize].parent;
             if key == NO_KEY {
                 break;
             }
             if self.nodes[key as usize].clips_hits()
-                && let Some((view, _)) = self.shown(key)
+                && let Some((mut view, _)) = self.shown(key)
             {
+                view.origin += self.pinned_shift(pins).unwrap_or_default();
                 shows &= keep_inside(&mut x, view.origin.x, view.right())
                     & keep_inside(&mut y, view.origin.y, view.bottom());
             }

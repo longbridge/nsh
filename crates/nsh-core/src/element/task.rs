@@ -75,7 +75,8 @@ pub(crate) enum Action {
     },
     Command(NodeId, Command),
     /// A prop a ref sets on its element's node
-    /// ([`super::ElementRef::__correct_on_press`]).
+    /// ([`super::ElementRef::__correct_on_press`],
+    /// [`super::ElementRef::__anchor_moves_on`]).
     SetProp(NodeId, Prop),
     /// The updater restarts the app into what it installed or downloaded:
     /// `Application.restart()`'s command, but NSH's own, so it needs no

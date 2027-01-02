@@ -1460,12 +1460,11 @@ impl Overlay {
         )
     }
 
-    /// Internal (components): with a number, it goes by the part of its anchor
-    /// in view, and hides as that goes out of view; another number as the
-    /// anchor moves to something else ([`OverlayProp::AnchorInView`]).
+    /// Internal (components): it goes by the part of its anchor in view, and
+    /// hides as that goes out of view ([`OverlayProp::AnchorInView`]).
     #[doc(hidden)]
-    pub fn anchor_in_view(self, of: impl IntoReactive<Option<u64>>) -> Self {
-        self.bind_prop(of, |v| Prop::Overlay(OverlayProp::AnchorInView(v)))
+    pub fn anchor_in_view(self, in_view: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(in_view, |v| Prop::Overlay(OverlayProp::AnchorInView(v)))
     }
 
     /// Places it beside the element carrying `anchor`, outside the edges
