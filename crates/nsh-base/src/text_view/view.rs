@@ -3091,21 +3091,9 @@ impl Cx {
         tail: bool,
     ) -> AnyElement {
         let key = Rc::<str>::from(key);
-        let mut name = [&*key, ".s"].concat();
-        let said = self.paragraph(summary, &name, false);
-        // What it is, in the same buffer.
-        name.clear();
-        super::document::inline_text(summary, &mut name);
-        let of = DisclosureOf {
-            summary: {
-                let mut hasher = rustc_hash::FxHasher::default();
-                std::hash::Hasher::write(&mut hasher, name.as_bytes());
-                std::hash::Hasher::finish(&hasher)
-            },
-            open,
-        };
-        let shown = signal(self.shown.is_open(&key, of));
-        let (row, pressed) = (self.shown.clone(), key.clone());
+        let of = DisclosureOf::new(summary, open);
+        let shown = signal(self.shown.made.is_open(&key, of));
+        let (row, pressed) = (self.shown.made.clone(), key.clone());
         let marker = self
             .chrome(text(move || {
                 SharedString::from(if shown.get() { "▾ " } else { "▸ " })
@@ -3125,7 +3113,10 @@ impl Cx {
                     shown.set(open);
                 })
                 .child(self.part(marker, Part::SummaryMarker))
-                .child(said.flex_1()),
+                .child(
+                    self.paragraph(summary, &[&*key, ".s"].concat(), false)
+                        .flex_1(),
+                ),
             Part::Summary,
         );
         // The content is made each time it opens, its tasks counted from
@@ -4437,6 +4428,29 @@ struct DisclosureOf {
     open: bool,
 }
 
+impl DisclosureOf {
+    fn new(summary: &[Inline], open: bool) -> Self {
+        /// The text, where it lies if it is one piece.
+        fn text(inlines: &[Inline]) -> std::borrow::Cow<'_, str> {
+            match inlines {
+                [Inline::Text { text }] => std::borrow::Cow::Borrowed(text),
+                [Inline::Strong { content } | Inline::Emphasis { content }] => text(content),
+                _ => {
+                    let mut out = String::new();
+                    super::document::inline_text(inlines, &mut out);
+                    std::borrow::Cow::Owned(out)
+                }
+            }
+        }
+        let mut hasher = rustc_hash::FxHasher::default();
+        std::hash::Hasher::write(&mut hasher, text(summary).as_bytes());
+        Self {
+            summary: std::hash::Hasher::finish(&hasher),
+            open,
+        }
+    }
+}
+
 impl Default for RowShown {
     fn default() -> Self {
         Self {
@@ -4465,11 +4479,13 @@ impl RowShown {
             request_animation_frame(move |_| run.set(true));
         });
     }
+}
 
+impl RowShownMade {
     /// Whether the disclosure `key` is open when it is made: as the reader
     /// left it, or else as the document has it.
     fn is_open(&self, key: &str, of: DisclosureOf) -> bool {
-        let mut left = self.made.disclosures.borrow_mut();
+        let mut left = self.disclosures.borrow_mut();
         let Some(at) = left.iter().position(|left| *left.key == *key) else {
             return of.open;
         };
@@ -4482,7 +4498,7 @@ impl RowShown {
 
     /// The reader opened or closed the disclosure `key`.
     fn leave(&self, key: &Rc<str>, of: DisclosureOf, shown: bool) {
-        let mut left = self.made.disclosures.borrow_mut();
+        let mut left = self.disclosures.borrow_mut();
         left.retain(|left| left.key != *key);
         left.push(Disclosure {
             key: key.clone(),
