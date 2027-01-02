@@ -240,6 +240,9 @@ pub(crate) struct DisplayMap {
     long_row: RefCell<LongRow>,
     /// The rows in view the platform has laid out ([`Self::place_row`]).
     placed: RefCell<Vec<PlacedRow>>,
+    /// Where in [`Self::placed`] the last row asked for was: mostly the caret's,
+    /// asked for again.
+    found: Cell<usize>,
     /// The last answer of [`Self::places`] and the rows it is of, until the
     /// rows change.
     places: RefCell<Option<Places>>,
@@ -289,6 +292,7 @@ impl DisplayMap {
             rope: Rope::new(),
             long_row: RefCell::default(),
             placed: RefCell::default(),
+            found: Cell::default(),
             places: RefCell::default(),
             drawn_end: Cell::default(),
             scratch: String::new(),
@@ -1691,7 +1695,13 @@ impl DisplayMap {
         read: impl FnOnce(&PlacedRow, &RowText) -> Option<T>,
     ) -> Option<T> {
         let placed = self.placed.borrow();
-        let placed = placed.iter().find(|p| p.row == index)?;
+        let is_it = |p: &PlacedRow| p.row == index;
+        let at = match self.found.get() {
+            at if placed.get(at).is_some_and(is_it) => at,
+            _ => placed.iter().position(is_it)?,
+        };
+        self.found.set(at);
+        let placed = &placed[at];
         let text = placed.text.get_or_init(|| {
             let text = self.row_text_of(rope, index);
             let padded;

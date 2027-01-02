@@ -368,7 +368,7 @@ impl<T> LongLine<T> {
         let whole = places(line, &near)?;
         // A character drawn as one with the character before it, as in a
         // ligature, has no glyph, and a piece does not always have its caret
-        // where the line has it.
+        // where the line has it. The line answers from then on.
         let drawn = |index| index == self.end || whole.iter().any(|glyph| glyph.index == index);
         if !drawn(*of.start()) || !drawn(*of.end()) {
             return None;
