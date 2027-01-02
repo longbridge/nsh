@@ -33,6 +33,7 @@ pub(crate) mod languages;
 pub(crate) mod layout;
 pub(crate) mod line_break;
 mod line_numbers;
+mod matches;
 mod movement;
 mod parts;
 mod search;

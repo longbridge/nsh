@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::{
     super::{
+        matches::each_match,
         movement::WholeRun,
         types::{Selection, Selections},
     },
@@ -73,32 +74,16 @@ impl Editing<'_> {
     /// The whole words of `text` that are as the one at `own`, which always
     /// counts.
     pub(super) fn whole_words(&self, text: &str, own: Range<usize>) -> Vec<Selection> {
-        #[inline(always)]
-        fn all(
-            starts: impl Iterator<Item = usize>,
-            text: &str,
-            own: Range<usize>,
-            word: &WholeRun<'_>,
-        ) -> Vec<Selection> {
-            let mut all = Vec::new();
-            for start in starts {
-                let range = start..start + own.len();
-                if start == own.start || word.is_at(text, range.clone()) {
-                    all.push(Selection::new(range.start, range.end));
-                }
-            }
-            all
-        }
         let needle = &text[own.clone()];
         let word = WholeRun::new(needle, self.language.word_chars);
-        // A single byte is found faster as a character.
-        match needle.as_bytes() {
-            &[b] => {
-                let starts = text.match_indices(char::from(b)).map(|(i, _)| i);
-                all(starts, text, own, &word)
+        let mut all = Vec::new();
+        each_match(text, needle, |start| {
+            let range = start..start + needle.len();
+            if start == own.start || word.is_at(text, range.clone()) {
+                all.push(Selection::new(range.start, range.end));
             }
-            _ => all(text.match_indices(needle).map(|(i, _)| i), text, own, &word),
-        }
+        });
+        all
     }
 
     /// Each selection over several lines becomes one selection per line,
