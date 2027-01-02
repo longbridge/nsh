@@ -897,6 +897,11 @@ Things that were found the hard way. Read the section of the area you change bef
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
   plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
+- **Android, a list's rows as the keyboard opens**: the core leads them by what it scrolls the list
+  (`core/list_motion.rs`), but the scroll view, at its old height until the animation shrinks it, cannot scroll that far
+  yet. The rows stood lower by the whole keyboard first. `Mounter.startShort` takes what was missed back from where they
+  start to slide, and they rise as `ScrollBox.payOwed` pays it. What was missed is net of what the view paid of an older
+  debt in the same batch, as longer content lets it. `tests/keyboard-list/run.py` checks each frame (#9772).
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views

@@ -855,6 +855,14 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
   echo, and one set while an input method composes is an answer to it (not an empty one: that clears the input); both are
   dropped as before.
+  An input the app replaces while it has the focus keeps taking keys until the batch is applied. Those edits reach
+  `Core::input_changed` with the old id as any other, and are made in the input of the same commit that takes its focus;
+  `Core::event_target` then gives `onChange` that input and its text. Never from a password in a plain field.
+  After the batch no view takes keys until the new input has the focus. On Android `autoFocus` waits for the next layout,
+  so a key event that comes before gives the new input the focus first (`Mounter.focusReplacing`); when the app asked
+  for the focus more than once in the batch, nothing changes. `nsh-platform-android/tests/replaced-input/run.py` checks it
+  on a device or emulator. The software keyboard connects to the new input after that layout: any earlier, and the text
+  that follows ends the connection (`setText`), with more keys lost than in the wait.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).
