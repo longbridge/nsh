@@ -105,6 +105,9 @@ pub(crate) struct Dom {
     /// The effects that give inputs their `value`, by input, in the order
     /// they were made: what an edit watches ([`edited`]).
     texts: RefCell<FxHashMap<NodeId, Vec<TextBinding>>>,
+    /// Layered host-element prop values for nodes that have attributes or
+    /// spreads before a later spread ([`FLAG_HAS_LAYERS`]).
+    layers: RefCell<FxHashMap<NodeId, PropLayers>>,
     /// The placeholders of rows not rendered yet and the each objects
     /// whose they are (not owned: a row taken out of its `each`, or the
     /// object's finalizer, takes its entry out).
@@ -123,6 +126,9 @@ pub(crate) struct Dom {
     element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
     /// The atoms of [`STATE_FIELDS`], only held (owned).
     state_atoms: [qjs::JSAtom; STATE_FIELDS.len()],
+    /// Pre-interned `"ref"` and `"value"` atoms for zero-conversion layer checks (owned).
+    ref_atom: qjs::JSAtom,
+    value_atom: qjs::JSAtom,
     /// Active render-slot pass mode (`SLOT_OFF`, `SLOT_ARMING`,
     /// `SLOT_RECYCLING`, `SLOT_DRAINING`).
     slot_mode: Cell<u8>,
@@ -275,6 +281,147 @@ const FLAG_SUPPRESS_RELEASE: u8 = 1 << 4;
 /// Interior child of an intact recyclable static template: plain for
 /// `check_slot_subtree` while excluded from standalone harvesting.
 const FLAG_TEMPLATE_CHILD: u8 = 1 << 5;
+/// Has an entry in `Dom::layers`.
+const FLAG_HAS_LAYERS: u8 = 1 << 6;
+/// A static, non-Proxy topmost spread mounted on this node with no dynamic
+/// lower spreads and pruned every non-colliding entry from `Dom::layers`.
+/// Any key absent from `Dom::layers` can take the unlayered fast path.
+const FLAG_LAYERS_SEALED: u8 = 1 << 7;
+
+struct LayerEntry {
+    atom: qjs::JSAtom,
+    slot: u16,
+    owner: u32,
+    value: JsValue,
+}
+
+/// Ordered prop values by JSX source layer for one host element that has
+/// dynamic attributes or multiple spreads before a later spread.
+///
+/// Stored as a single flat `Vec<LayerEntry>` (one heap allocation per layered
+/// node instead of one `Vec` per prop key). Entries with `value == UNDEFINED`
+/// act as explicit-layer placeholders so `Layer::TopOnly` knows a lower layer
+/// owns that key even while it currently evaluates to `undefined`.
+#[derive(Default)]
+struct PropLayers {
+    entries: Vec<LayerEntry>,
+    /// True when any lower spread is a function or Proxy whose key set may
+    /// grow after mount; `Layer::TopOnly` then records every written key so a
+    /// lower spread gaining that key later stays underneath.
+    dynamic_lower: bool,
+}
+
+impl PropLayers {
+    fn free_all(self, raw: *mut JsContext) {
+        for entry in self.entries {
+            // SAFETY: atoms and values owned by this table.
+            unsafe {
+                qjs::JS_FreeAtom(raw, entry.atom);
+                qjs::JS_FreeValue(raw, entry.value);
+            }
+        }
+    }
+
+    fn free_all_rt(self, rt: *mut qjs::JSRuntime) {
+        for entry in self.entries {
+            // SAFETY: atoms and values owned by this table.
+            unsafe {
+                qjs::JS_FreeAtomRT(rt, entry.atom);
+                qjs::JS_FreeValueRT(rt, entry.value);
+            }
+        }
+    }
+
+    fn mark(&self, rt: *mut qjs::JSRuntime, mark: qjs::JS_MarkFunc) {
+        for entry in &self.entries {
+            // SAFETY: live JS values owned by this table.
+            unsafe { qjs::JS_MarkValue(rt, entry.value, mark) };
+        }
+    }
+
+    #[inline]
+    fn has(&self, atom: qjs::JSAtom) -> bool {
+        self.entries.iter().any(|e| e.atom == atom)
+    }
+
+    /// Highest-slot defined entry for `atom`: `(slot, value, owner)`.
+    #[inline]
+    fn winning(&self, atom: qjs::JSAtom) -> Option<(u16, JsValue, u32)> {
+        let mut best: Option<(u16, JsValue, u32)> = None;
+        for e in &self.entries {
+            if e.atom == atom
+                && !unsafe { qjs::JS_IsUndefined(e.value) }
+                && best.is_none_or(|(slot, _, _)| e.slot > slot)
+            {
+                best = Some((e.slot, e.value, e.owner));
+            }
+        }
+        best
+    }
+}
+
+/// Precedence mode for [`spread_props`].
+#[derive(Clone, Copy)]
+enum SpreadMode {
+    /// Unlayered spread (no preceding attributes or spreads).
+    Plain,
+    /// Single spread after static attributes only: fallback values live in a
+    /// plain JS object with zero `Dom::layers` allocation.
+    Fallbacks(JsValue),
+    /// General layered spread (`Dom::layers`).
+    Layered(Layer),
+}
+
+/// Which precedence layer a host prop write belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Explicit layer index `0..` (records every written key).
+    Explicit(u16),
+    /// Topmost spread with no earlier spreads (`-1`): only interacts with
+    /// keys already recorded by earlier explicit attributes.
+    TopOnly,
+}
+
+const LAYER_NONE: c_int = 0;
+const LAYER_TOP_ONLY: c_int = 1;
+
+fn parse_layer(cx: *mut JsContext, value: JsValue) -> Option<Layer> {
+    let mut n: i32 = 0;
+    // SAFETY: inline check and conversion of an optional integer argument.
+    if unsafe { qjs::JS_IsNumber(value) && qjs::JS_ToInt32(cx, &mut n, value) == 0 } {
+        if n < 0 {
+            Some(Layer::TopOnly)
+        } else {
+            Some(Layer::Explicit(n as u16))
+        }
+    } else {
+        None
+    }
+}
+
+fn encode_layer(layer: Option<Layer>) -> c_int {
+    match layer {
+        None => LAYER_NONE,
+        Some(Layer::TopOnly) => LAYER_TOP_ONLY,
+        Some(Layer::Explicit(n)) => 2 + c_int::from(n),
+    }
+}
+
+fn decode_layer(code: c_int) -> Option<Layer> {
+    match code {
+        LAYER_NONE => None,
+        LAYER_TOP_ONLY => Some(Layer::TopOnly),
+        n if n >= 2 => Some(Layer::Explicit((n - 2) as u16)),
+        _ => None,
+    }
+}
+
+fn layer_slot(layer: Layer) -> u16 {
+    match layer {
+        Layer::Explicit(n) => n,
+        Layer::TopOnly => u16::MAX,
+    }
+}
 
 /// Maximum byte length of a primitive string kept in [`PropScalar::Str`] or
 /// [`RecycleMeta::Text`].
@@ -717,6 +864,7 @@ impl Dom {
             page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
             texts: RefCell::new(FxHashMap::default()),
+            layers: RefCell::new(FxHashMap::default()),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
@@ -729,6 +877,9 @@ impl Dom {
             state_atoms: STATE_FIELDS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            // SAFETY: interns static ASCII names; freed in `free_all`.
+            ref_atom: unsafe { qjs::JS_NewAtomLen(raw, c"ref".as_ptr(), 3) },
+            value_atom: unsafe { qjs::JS_NewAtomLen(raw, c"value".as_ptr(), 5) },
             slot_mode: Cell::new(SLOT_OFF),
             slot_disarmed: Cell::new(false),
             harvesting: Cell::new(false),
@@ -755,12 +906,21 @@ impl Dom {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeAtom(raw, atom) };
         }
+        unsafe {
+            qjs::JS_FreeAtom(raw, self.ref_atom);
+            qjs::JS_FreeAtom(raw, self.value_atom);
+        }
+        self.ref_atom = 0;
+        self.value_atom = 0;
         for page in self.departing.take() {
             page.free(raw);
         }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
             unsafe { qjs::JS_FreeValue(raw, v) };
+        }
+        for (_, layers) in self.layers.take() {
+            layers.free_all(raw);
         }
         self.slot_mode.set(SLOT_OFF);
         self.slot_disarmed.set(false);
@@ -2160,6 +2320,12 @@ fn disqualify_node(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsValue> 
             ((*p).recycle_flags & !(FLAG_ADOPTED | FLAG_TRACKS | FLAG_HAS_META)) | FLAG_NO_RECYCLE;
     }
     let new_id = next_id(cx)?;
+    if flags & FLAG_HAS_LAYERS != 0 {
+        let mut layers = d.layers.borrow_mut();
+        if let Some(entry) = layers.remove(&old_id) {
+            layers.insert(new_id, entry);
+        }
+    }
     {
         let mut nodes = d.nodes.borrow_mut();
         nodes.remove((old_id >> 1) as usize);
@@ -3121,6 +3287,11 @@ unsafe fn harvest_node(rt: *mut qjs::JSRuntime, d: &Dom, p: *mut NodeData) -> bo
         && matches!(tag, Some(Tag::View | Tag::Text))
     {
         let tag = tag.expect("checked above");
+        if flags & FLAG_HAS_LAYERS != 0
+            && let Some(layers) = d.layers.borrow_mut().remove(&id)
+        {
+            layers.free_all_rt(rt);
+        }
         let tracked = if flags & FLAG_HAS_META != 0 {
             match d.recycle_meta.borrow_mut().remove(&id) {
                 Some(RecycleMeta::Element(v)) => v,
@@ -3271,6 +3442,11 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         if data.recycle_flags & FLAG_HAS_META != 0 {
             forget_recycle_meta(d, data.id);
         }
+        if data.recycle_flags & FLAG_HAS_LAYERS != 0
+            && let Some(layers) = d.layers.borrow_mut().remove(&data.id)
+        {
+            layers.free_all_rt(rt);
+        }
         if data.id != ROOT
             && !d.suppress_releases.get()
             && data.recycle_flags & FLAG_SUPPRESS_RELEASE == 0
@@ -3340,6 +3516,15 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
     }
     if data.functions != 0 {
         crate::classes::mark_functions_rt(rt, data.functions, mark);
+    }
+    if data.recycle_flags & FLAG_HAS_LAYERS != 0
+        && let Some(state) = crate::state::of_runtime(rt)
+    {
+        // SAFETY: live state's renderer during GC marking.
+        let d = unsafe { &(*state).dom };
+        if let Some(layers) = d.layers.borrow().get(&data.id) {
+            layers.mark(rt, mark);
+        }
     }
     unsafe { qjs::JS_MarkValue(rt, data.popped, mark) };
 }
@@ -4988,12 +5173,157 @@ fn bind_element(
     name: &str,
     props: JsValue,
 ) -> Result<(), JsValue> {
+    bind_element_at(cx, node, name, props, None)
+}
+
+fn bind_element_at(
+    cx: *mut JsContext,
+    node: JsValue,
+    name: &str,
+    props: JsValue,
+    layer: Option<Layer>,
+) -> Result<(), JsValue> {
     let owner = node_id(cx, node).map_or(reactive::NONE_OWNER, |id| owner_of_node(cx, id));
+    if let Some(layer) = layer {
+        let k = new_string(cx, name);
+        let mut data = [node, k, props];
+        // SAFETY: the function keeps dups of `data`; ours (`k`) is freed.
+        let func = unsafe {
+            let f = qjs::JS_NewCFunctionData(
+                cx,
+                Some(bind_element_layered_run),
+                1,
+                encode_layer(Some(layer)),
+                3,
+                data.as_mut_ptr(),
+            );
+            qjs::JS_FreeValue(cx, k);
+            f
+        };
+        let r = reactive::with_owner(cx, owner, || {
+            let v = reactive::render_effect(cx, func);
+            unsafe { qjs::JS_FreeValue(cx, v) };
+            reactive::finish_value(cx, UNDEFINED)
+        });
+        return if unsafe { qjs::JS_IsException(r) } {
+            Err(r)
+        } else {
+            Ok(())
+        };
+    }
     let get = prop_reader(cx, props, name);
     let r = reactive::with_owner(cx, owner, || bind_prop_with(cx, node, name, get));
     // SAFETY: ours; the effect keeps a dup.
     unsafe { qjs::JS_FreeValue(cx, get) };
     r
+}
+
+/// A run of a layered element-prop binding (`tooltip`, `dragPreview`): sets
+/// `layer` while `props` has `name`, and unsets `layer` when `props` drops it
+/// so any lower layer's element is restored.
+unsafe extern "C" fn bind_element_layered_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: three data values (node, key string, props/source); every owned
+    // value and atom is freed.
+    unsafe {
+        let (node, key, source) = (*data, *data.add(1), *data.add(2));
+        let prev = arg(argc, argv, 0);
+        let Some(layer) = decode_layer(magic) else {
+            return UNDEFINED;
+        };
+        let called = qjs::JS_IsFunction(cx, source);
+        let obj = if called {
+            let o = qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(o) {
+                return o;
+            }
+            o
+        } else {
+            source
+        };
+        let atom = qjs::JS_ValueToAtom(cx, key);
+        if atom == 0 {
+            if called {
+                qjs::JS_FreeValue(cx, obj);
+            }
+            return qjs::JS_EXCEPTION;
+        }
+        let has = if qjs::JS_IsObject(obj) {
+            qjs::JS_HasProperty(cx, obj, atom)
+        } else {
+            0
+        };
+        if has < 0 {
+            qjs::JS_FreeAtom(cx, atom);
+            if called {
+                qjs::JS_FreeValue(cx, obj);
+            }
+            return qjs::JS_EXCEPTION;
+        }
+        let p = node_ptr(cx, node);
+        let res = if has > 0 {
+            let next = qjs::JS_GetProperty(cx, obj, atom);
+            if qjs::JS_IsException(next) {
+                Err(next)
+            } else {
+                let handled = if p.is_null() {
+                    Ok(false)
+                } else {
+                    layered_set_atom(cx, node, p, atom, next, layer)
+                };
+                let set = match handled {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        let same = qjs::JS_IsStrictEqual(cx, prev, next);
+                        if same && !is_followed_atom(cx, dom(cx), atom, next) {
+                            Ok(())
+                        } else {
+                            with_atom_str(cx, atom, |name| apply_prop(cx, node, name, next, prev))
+                                .unwrap_or(Err(qjs::JS_EXCEPTION))
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match set {
+                    Ok(()) => Ok(next),
+                    Err(e) => {
+                        qjs::JS_FreeValue(cx, next);
+                        Err(e)
+                    }
+                }
+            }
+        } else {
+            let handled = if p.is_null() {
+                Ok(false)
+            } else {
+                layered_unset_atom(cx, node, p, atom, layer)
+            };
+            let unset = match handled {
+                Ok(true) => Ok(()),
+                Ok(false) if qjs::JS_IsUndefined(prev) => Ok(()),
+                Ok(false) => {
+                    with_atom_str(cx, atom, |name| apply_prop(cx, node, name, UNDEFINED, prev))
+                        .unwrap_or(Err(qjs::JS_EXCEPTION))
+                }
+                Err(e) => Err(e),
+            };
+            unset.map(|()| UNDEFINED)
+        };
+        qjs::JS_FreeAtom(cx, atom);
+        if called {
+            qjs::JS_FreeValue(cx, obj);
+        }
+        match res {
+            Ok(v) => v,
+            Err(e) => e,
+        }
+    }
 }
 
 /// [`bind_element`] once for an effect that keeps the values it set in an
@@ -5333,20 +5663,316 @@ fn platform_props(
     Ok(())
 }
 
-/// `prop(node, name, value)`: a static prop.
+/// Whether `(atom, value)` is a followed element prop (`tooltip` / `dragPreview`
+/// holding a function) without converting `atom` to UTF-8.
+#[inline]
+unsafe fn is_followed_atom(cx: *mut JsContext, d: &Dom, atom: qjs::JSAtom, value: JsValue) -> bool {
+    (unsafe { qjs::JS_IsFunction(cx, value) }) && d.element_atoms.contains(&atom)
+}
+
+/// Applies a write to `atom` from `layer` without converting `atom` to a
+/// UTF-8 string unless an actual prop write or followed-element binding runs.
+/// Returns `Ok(true)` when the write was tracked by `Dom::layers`, or
+/// `Ok(false)` for `ref` or `Layer::TopOnly` on a key that no lower layer has
+/// registered (so the caller takes the unlayered fast path without allocating).
+///
+/// # Safety
+///
+/// `node` and `value` are live borrowed values; `p` is `node`'s live
+/// `NodeData`; `atom` is a live atom.
+unsafe fn layered_set_atom(
+    cx: *mut JsContext,
+    node: JsValue,
+    p: *mut NodeData,
+    atom: qjs::JSAtom,
+    value: JsValue,
+    layer: Layer,
+) -> Result<bool, JsValue> {
+    let d = dom(cx);
+    if atom == d.ref_atom {
+        return Ok(false);
+    }
+    // SAFETY: `p` is live on the JS thread.
+    let id = unsafe { (*p).id };
+    if unsafe { is_followed_atom(cx, d, atom, value) } {
+        if layer == Layer::TopOnly {
+            let tracked = d
+                .layers
+                .borrow()
+                .get(&id)
+                .is_some_and(|l| l.dynamic_lower || l.has(atom));
+            if !tracked {
+                return Ok(false);
+            }
+        }
+        let r = with_atom_str(cx, atom, |name| {
+            bind_prop_with_layer(cx, node, name, value, Some(layer))
+        })
+        .unwrap_or(Err(qjs::JS_EXCEPTION));
+        return r.map(|()| true);
+    }
+    let is_undef = unsafe { qjs::JS_IsUndefined(value) };
+    if is_undef && layer == Layer::TopOnly {
+        return unsafe { layered_unset_atom(cx, node, p, atom, layer) };
+    }
+    let slot = layer_slot(layer);
+    let owner = if unsafe { (*p).tag == Some(Tag::Input) } && atom == d.value_atom {
+        // SAFETY: short read of the current reactive owner on the JS thread.
+        unsafe { reactive::graph(cx) }.owner()
+    } else {
+        0
+    };
+    enum Action {
+        Done,
+        /// Apply borrowed `value` (from caller) over owned `old`.
+        ApplyCurrent {
+            old: JsValue,
+        },
+        /// Apply owned `next` (restored from lower layer) over owned `old`.
+        ApplyRestored {
+            next: JsValue,
+            old: JsValue,
+        },
+    }
+    let (action, replaced) = {
+        let mut map = d.layers.borrow_mut();
+        let layers = match layer {
+            Layer::TopOnly => {
+                let Some(layers) = map.get_mut(&id) else {
+                    return Ok(false);
+                };
+                if !layers.dynamic_lower && !layers.has(atom) {
+                    return Ok(false);
+                }
+                layers
+            }
+            Layer::Explicit(_) => {
+                // SAFETY: live node data on the JS thread; keep node recyclable.
+                let flags = unsafe { (*p).recycle_flags };
+                if flags & FLAG_LAYERS_SEALED != 0 {
+                    let Some(layers) = map.get_mut(&id) else {
+                        return Ok(false);
+                    };
+                    if !layers.has(atom) {
+                        return Ok(false);
+                    }
+                    layers
+                } else {
+                    unsafe { (*p).recycle_flags = flags | FLAG_HAS_LAYERS };
+                    map.entry(id).or_default()
+                }
+            }
+        };
+        let mut prev_win: Option<(u16, JsValue, u32)> = None;
+        let mut existing_idx: Option<usize> = None;
+        for (idx, e) in layers.entries.iter().enumerate() {
+            if e.atom == atom {
+                if e.slot == slot {
+                    existing_idx = Some(idx);
+                }
+                if !unsafe { qjs::JS_IsUndefined(e.value) }
+                    && prev_win.is_none_or(|(win_slot, _, _)| e.slot > win_slot)
+                {
+                    prev_win = Some((e.slot, e.value, e.owner));
+                }
+            }
+        }
+        if is_undef {
+            // `Explicit` layer writing `undefined`: keep a placeholder entry so
+            // `has(atom)` stays true for `TopOnly`, and restore a lower winner
+            // if this slot was previously winning.
+            if let Some(idx) = existing_idx {
+                let entry = &mut layers.entries[idx];
+                let old_val = std::mem::replace(&mut entry.value, UNDEFINED);
+                entry.owner = 0;
+                if prev_win.is_some_and(|(win_slot, _, _)| win_slot == slot) {
+                    let next_val = layers.winning(atom).map(|(_, v, _)| v).unwrap_or(UNDEFINED);
+                    let next_dup = unsafe { qjs::JS_DupValue(cx, next_val) };
+                    (
+                        Action::ApplyRestored {
+                            next: next_dup,
+                            old: old_val,
+                        },
+                        None,
+                    )
+                } else {
+                    (Action::Done, Some(old_val))
+                }
+            } else {
+                // SAFETY: duped atom is freed with `PropLayers`.
+                let owned_atom = unsafe { qjs::JS_DupAtom(cx, atom) };
+                layers.entries.push(LayerEntry {
+                    atom: owned_atom,
+                    slot,
+                    owner: 0,
+                    value: UNDEFINED,
+                });
+                (Action::Done, None)
+            }
+        } else {
+            let val_dup = unsafe { qjs::JS_DupValue(cx, value) };
+            let mut replaced = if let Some(idx) = existing_idx {
+                let entry = &mut layers.entries[idx];
+                entry.owner = owner;
+                Some(std::mem::replace(&mut entry.value, val_dup))
+            } else {
+                // SAFETY: duped atom is freed with `PropLayers`.
+                let owned_atom = unsafe { qjs::JS_DupAtom(cx, atom) };
+                layers.entries.push(LayerEntry {
+                    atom: owned_atom,
+                    slot,
+                    owner,
+                    value: val_dup,
+                });
+                None
+            };
+            let is_top = prev_win.is_none_or(|(win_slot, _, _)| slot >= win_slot);
+            if is_top {
+                let prev_val = prev_win.map(|(_, v, _)| v).unwrap_or(UNDEFINED);
+                let same = unsafe { qjs::JS_IsStrictEqual(cx, prev_val, value) };
+                if same {
+                    (Action::Done, replaced)
+                } else {
+                    let old_owned = if prev_win.is_some_and(|(win_slot, _, _)| win_slot == slot) {
+                        replaced.take().unwrap_or(UNDEFINED)
+                    } else {
+                        unsafe { qjs::JS_DupValue(cx, prev_val) }
+                    };
+                    (Action::ApplyCurrent { old: old_owned }, replaced)
+                }
+            } else {
+                (Action::Done, replaced)
+            }
+        }
+    };
+    if let Some(old) = replaced {
+        unsafe { qjs::JS_FreeValue(cx, old) };
+    }
+    let res = match action {
+        Action::Done => Ok(()),
+        Action::ApplyCurrent { old } => {
+            let r = with_atom_str(cx, atom, |name| apply_prop(cx, node, name, value, old))
+                .unwrap_or(Err(qjs::JS_EXCEPTION));
+            unsafe { qjs::JS_FreeValue(cx, old) };
+            r
+        }
+        Action::ApplyRestored { next, old } => {
+            let same = unsafe { qjs::JS_IsStrictEqual(cx, old, next) };
+            let r = if same && !unsafe { is_followed_atom(cx, d, atom, next) } {
+                Ok(())
+            } else {
+                with_atom_str(cx, atom, |name| apply_prop(cx, node, name, next, old))
+                    .unwrap_or(Err(qjs::JS_EXCEPTION))
+            };
+            unsafe {
+                qjs::JS_FreeValue(cx, next);
+                qjs::JS_FreeValue(cx, old);
+            }
+            r
+        }
+    };
+    res.map(|()| true)
+}
+
+/// Removes `layer`'s claim on `atom`, restoring the highest remaining lower
+/// layer's value (or `undefined`) when `layer` was the winner.
+///
+/// # Safety
+///
+/// `node` is a live borrowed value; `p` is `node`'s live `NodeData`; `atom` is
+/// a live atom.
+unsafe fn layered_unset_atom(
+    cx: *mut JsContext,
+    node: JsValue,
+    p: *mut NodeData,
+    atom: qjs::JSAtom,
+    layer: Layer,
+) -> Result<bool, JsValue> {
+    let d = dom(cx);
+    if atom == d.ref_atom {
+        return Ok(false);
+    }
+    // SAFETY: `p` is live on the JS thread.
+    let id = unsafe { (*p).id };
+    let slot = layer_slot(layer);
+    let outcome = {
+        let mut map = d.layers.borrow_mut();
+        let Some(layers) = map.get_mut(&id) else {
+            return Ok(false);
+        };
+        let Some(pos) = layers
+            .entries
+            .iter()
+            .position(|e| e.atom == atom && e.slot == slot)
+        else {
+            return Ok(layer != Layer::TopOnly || layers.dynamic_lower || layers.has(atom));
+        };
+        let prev_win_slot = layers.winning(atom).map(|(s, _, _)| s);
+        let removed_entry = layers.entries.swap_remove(pos);
+        // SAFETY: owned atom from `LayerEntry`.
+        unsafe { qjs::JS_FreeAtom(cx, removed_entry.atom) };
+        let removed = removed_entry.value;
+        let next = if prev_win_slot == Some(slot) {
+            let v = layers.winning(atom).map(|(_, v, _)| v).unwrap_or(UNDEFINED);
+            Some(unsafe { qjs::JS_DupValue(cx, v) })
+        } else {
+            None
+        };
+        (removed, next)
+    };
+    let (removed, next) = outcome;
+    let res = if let Some(next_val) = next {
+        let same = unsafe { qjs::JS_IsStrictEqual(cx, removed, next_val) };
+        let r = if same && !unsafe { is_followed_atom(cx, d, atom, next_val) } {
+            Ok(())
+        } else {
+            with_atom_str(cx, atom, |name| {
+                apply_prop(cx, node, name, next_val, removed)
+            })
+            .unwrap_or(Err(qjs::JS_EXCEPTION))
+        };
+        unsafe { qjs::JS_FreeValue(cx, next_val) };
+        r
+    } else {
+        Ok(())
+    };
+    unsafe { qjs::JS_FreeValue(cx, removed) };
+    res.map(|()| true)
+}
+
+/// `prop(node, name, value, layer?)`: a static prop.
 unsafe extern "C" fn prop(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let (node, value) = (arg(argc, argv, 0), arg(argc, argv, 2));
-    with_str(cx, arg(argc, argv, 1), |name| {
-        apply_prop(cx, node, name, value, UNDEFINED)
-    })
-    .unwrap_or(Err(qjs::JS_EXCEPTION))
-    .err()
-    .unwrap_or(UNDEFINED)
+    let (node, key, value) = (arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2));
+    if argc >= 4
+        && let Some(layer) = parse_layer(cx, arg(argc, argv, 3))
+    {
+        let p = node_ptr(cx, node);
+        if !p.is_null() {
+            let atom = unsafe { qjs::JS_ValueToAtom(cx, key) };
+            if atom == 0 {
+                return qjs::JS_EXCEPTION;
+            }
+            let r = match unsafe { layered_set_atom(cx, node, p, atom, value, layer) } {
+                Ok(true) => Ok(()),
+                Ok(false) => with_atom_str(cx, atom, |name| {
+                    apply_prop(cx, node, name, value, UNDEFINED)
+                })
+                .unwrap_or(Err(qjs::JS_EXCEPTION)),
+                Err(e) => Err(e),
+            };
+            unsafe { qjs::JS_FreeAtom(cx, atom) };
+            return r.err().unwrap_or(UNDEFINED);
+        }
+    }
+    with_str(cx, key, |name| apply_prop(cx, node, name, value, UNDEFINED))
+        .unwrap_or(Err(qjs::JS_EXCEPTION))
+        .err()
+        .unwrap_or(UNDEFINED)
 }
 
 /// A prop `name` of `node` following `get()` (all borrowed).
@@ -5356,10 +5982,35 @@ pub(crate) fn bind_prop_with(
     name: &str,
     get: JsValue,
 ) -> Result<(), JsValue> {
+    bind_prop_with_layer(cx, node, name, get, None)
+}
+
+/// A prop `name` of `node` following `get()` at an optional precedence `layer`
+/// (all borrowed).
+fn bind_prop_with_layer(
+    cx: *mut JsContext,
+    node: JsValue,
+    name: &str,
+    get: JsValue,
+    layer: Option<Layer>,
+) -> Result<(), JsValue> {
     let name = unsafe { qjs::JS_NewStringLen(cx, name.as_ptr().cast(), name.len() as _) };
-    let mut args = [node, name, get];
-    // SAFETY: borrowed arguments, as `bindProp` takes them.
-    let r = unsafe { bind_prop(cx, UNDEFINED, 3, args.as_mut_ptr()) };
+    let r = match layer {
+        Some(layer) => {
+            let layer_arg = match layer {
+                Layer::TopOnly => qjs::JS_NewFloat64(-1.0),
+                Layer::Explicit(n) => qjs::JS_NewFloat64(f64::from(n)),
+            };
+            let mut args = [node, name, get, layer_arg];
+            // SAFETY: borrowed arguments, as `bindProp` takes them.
+            unsafe { bind_prop(cx, UNDEFINED, 4, args.as_mut_ptr()) }
+        }
+        None => {
+            let mut args = [node, name, get];
+            // SAFETY: borrowed arguments, as `bindProp` takes them.
+            unsafe { bind_prop(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+        }
+    };
     unsafe { qjs::JS_FreeValue(cx, name) };
     if unsafe { qjs::JS_IsException(r) } {
         Err(r)
@@ -5368,7 +6019,7 @@ pub(crate) fn bind_prop_with(
     }
 }
 
-/// `bindProp(node, name, get)`: a prop following `get()`.
+/// `bindProp(node, name, get, layer?)`: a prop following `get()`.
 unsafe extern "C" fn bind_prop(
     cx: *mut JsContext,
     _this: JsValue,
@@ -5376,9 +6027,22 @@ unsafe extern "C" fn bind_prop(
     argv: *mut JsValue,
 ) -> JsValue {
     let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    let layer = if argc >= 4 {
+        parse_layer(cx, arg(argc, argv, 3))
+    } else {
+        None
+    };
     // SAFETY: the function keeps dups of `data`.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(bind_prop_run), 1, 0, 3, data.as_mut_ptr()) };
+    let func = unsafe {
+        qjs::JS_NewCFunctionData(
+            cx,
+            Some(bind_prop_run),
+            1,
+            encode_layer(layer),
+            3,
+            data.as_mut_ptr(),
+        )
+    };
     let effect = reactive::render_effect_node(cx, func);
     if let Some(input) = input_id(cx, data[0])
         && with_str(cx, data[1], |name| name == "value") == Some(true)
@@ -5458,6 +6122,25 @@ pub(crate) fn rewrite_texts(cx: *mut JsContext) -> Result<bool, JsValue> {
             let set = if (*p).tag != Some(Tag::Input) {
                 // The host of a Rust component, which has it as a prop.
                 crate::components::rewrite_prop(cx, id, node, binding.id, value)
+            } else if (*p).recycle_flags & FLAG_HAS_LAYERS != 0 {
+                let d = dom(cx);
+                let winning = d
+                    .layers
+                    .borrow()
+                    .get(&id)
+                    .and_then(|l| l.winning(d.value_atom))
+                    .map(|(_, v, owner)| (qjs::JS_DupValue(cx, v), owner));
+                if let Some((w, owner)) = winning {
+                    let r = if owner == binding.id {
+                        apply_prop(cx, node, "value", w, UNDEFINED)
+                    } else {
+                        Ok(())
+                    };
+                    qjs::JS_FreeValue(cx, w);
+                    r
+                } else {
+                    apply_prop(cx, node, "value", value, UNDEFINED)
+                }
             } else {
                 apply_prop(cx, node, "value", value, UNDEFINED)
             };
@@ -5477,7 +6160,7 @@ unsafe extern "C" fn bind_prop_run(
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
-    _magic: c_int,
+    magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
     // SAFETY: three data values (`bind_prop`).
@@ -5486,6 +6169,46 @@ unsafe extern "C" fn bind_prop_run(
     let next = unsafe { qjs::JS_Call(cx, get, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(next) } {
         return next;
+    }
+    if let Some(layer) = decode_layer(magic) {
+        let p = node_ptr(cx, node);
+        let sealed_unlayered = !p.is_null()
+            && unsafe { (*p).recycle_flags & (FLAG_LAYERS_SEALED | FLAG_HAS_LAYERS) }
+                == FLAG_LAYERS_SEALED;
+        if !sealed_unlayered && !p.is_null() {
+            let same = unsafe { qjs::JS_IsStrictEqual(cx, prev, next) };
+            if same
+                && !unsafe { qjs::JS_IsUndefined(prev) }
+                && !unsafe { qjs::JS_IsFunction(cx, next) }
+            {
+                return next;
+            }
+            let atom = unsafe { qjs::JS_ValueToAtom(cx, name) };
+            if atom == 0 {
+                unsafe { qjs::JS_FreeValue(cx, next) };
+                return qjs::JS_EXCEPTION;
+            }
+            let set = match unsafe { layered_set_atom(cx, node, p, atom, next, layer) } {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    if same && !unsafe { is_followed_atom(cx, dom(cx), atom, next) } {
+                        Ok(())
+                    } else {
+                        with_str(cx, name, |n| apply_prop(cx, node, n, next, prev))
+                            .unwrap_or(Err(qjs::JS_EXCEPTION))
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            unsafe { qjs::JS_FreeAtom(cx, atom) };
+            return match set {
+                Ok(()) => next,
+                Err(e) => {
+                    unsafe { qjs::JS_FreeValue(cx, next) };
+                    e
+                }
+            };
+        }
     }
     // An unchanged value is set again only when [`followed`], which only
     // a function can be: no other needs the name read.
@@ -5510,11 +6233,14 @@ unsafe extern "C" fn bind_prop_run(
     }
 }
 
-/// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
-/// with getters), followed; but `children`, which the element's own children
-/// render, and those `skip` (an object) has as keys, which attributes written
-/// after the spread set (the compiler passes them). One effect follows them
-/// all, but an element ([`ELEMENT_PROPS`]), which gets its own.
+/// `spread(node, props, skip?, layerOrFallbacks?)`: every prop of `props` (an
+/// object, possibly with getters), followed; but `children`, which the element's
+/// own children render, and those `skip` (an object) has as keys, which
+/// attributes written after the spread set (the compiler passes them). One
+/// effect follows them all, but an element ([`ELEMENT_PROPS`]), which gets its
+/// own. When the 4th argument is an object, it holds static fallback values for
+/// attributes before the spread; when it is an integer, it selects a precedence
+/// layer in `Dom::layers`.
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
@@ -5522,15 +6248,43 @@ unsafe extern "C" fn spread(
     argv: *mut JsValue,
 ) -> JsValue {
     let skip = arg(argc, argv, 2);
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
-    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
-    // third value only with magic 1.
-    let func = unsafe {
-        if qjs::JS_IsObject(skip) {
-            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
+    let extra = arg(argc, argv, 3);
+    let has_skip = unsafe { qjs::JS_IsObject(skip) };
+    let (layer, has_fallbacks) = if argc >= 4 {
+        if let Some(l) = parse_layer(cx, extra) {
+            (Some(l), false)
+        } else if unsafe { qjs::JS_IsObject(extra) } {
+            (None, true)
         } else {
-            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
+            (None, false)
         }
+    } else {
+        (None, false)
+    };
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), UNDEFINED, UNDEFINED];
+    let mut data_len = 2usize;
+    let mut magic = encode_layer(layer) << 2;
+    if has_skip {
+        data[data_len] = skip;
+        data_len += 1;
+        magic |= 1;
+    }
+    if has_fallbacks {
+        data[data_len] = extra;
+        data_len += 1;
+        magic |= 2;
+    }
+    // SAFETY: the function keeps dups of `data[..data_len]`; [`spread_run`]
+    // reads `skip` when magic bit 0 is set and `fallbacks` when bit 1 is set.
+    let func = unsafe {
+        qjs::JS_NewCFunctionData(
+            cx,
+            Some(spread_run),
+            1,
+            magic,
+            data_len as c_int,
+            data.as_mut_ptr(),
+        )
     };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
@@ -5547,8 +6301,8 @@ unsafe extern "C" fn spread_run(
     magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`spread`), three with magic 1
-    // (`spread_except`); every value got is freed.
+    // SAFETY: two data values (`spread`), plus optional `skip` (bit 0) and
+    // `fallbacks` (bit 1); every value got is freed.
     unsafe {
         let (node, source) = (*data, *data.add(1));
         // A spread that changes (`{...props()}`) is a function returning
@@ -5563,9 +6317,31 @@ unsafe extern "C" fn spread_run(
         } else {
             source
         };
-        // A third value: the keys to leave out ([`skip_set`]).
-        let skip = if magic == 1 { Some(*data.add(2)) } else { None };
-        let next = spread_props(cx, node, source, props, called, skip, arg(argc, argv, 0));
+        let mut idx = 2usize;
+        let skip = if magic & 1 != 0 {
+            let v = *data.add(idx);
+            idx += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let mode = if magic & 2 != 0 {
+            SpreadMode::Fallbacks(*data.add(idx))
+        } else if let Some(layer) = decode_layer(magic >> 2) {
+            SpreadMode::Layered(layer)
+        } else {
+            SpreadMode::Plain
+        };
+        let next = spread_props(
+            cx,
+            node,
+            source,
+            props,
+            called,
+            skip,
+            mode,
+            arg(argc, argv, 0),
+        );
         if called {
             qjs::JS_FreeValue(cx, props);
         }
@@ -5582,6 +6358,7 @@ unsafe extern "C" fn spread_run(
 /// # Safety
 ///
 /// Live values.
+#[allow(clippy::too_many_arguments)]
 unsafe fn spread_props(
     cx: *mut JsContext,
     node: JsValue,
@@ -5589,6 +6366,7 @@ unsafe fn spread_props(
     props: JsValue,
     called: bool,
     skip: Option<JsValue>,
+    mode: SpreadMode,
     prev: JsValue,
 ) -> JsValue {
     // SAFETY: per the contract; every value got is freed.
@@ -5597,10 +6375,30 @@ unsafe fn spread_props(
         if qjs::JS_IsException(next) {
             return next;
         }
+        let p_node = node_ptr(cx, node);
+        if matches!(mode, SpreadMode::Layered(Layer::Explicit(_)))
+            && (called || qjs::JS_IsProxy(props))
+            && !p_node.is_null()
+        {
+            (*p_node).recycle_flags |= FLAG_HAS_LAYERS;
+            dom(cx)
+                .layers
+                .borrow_mut()
+                .entry((*p_node).id)
+                .or_default()
+                .dynamic_lower = true;
+        }
         if !qjs::JS_IsObject(props) {
-            if called && let Err(e) = unset_gone(cx, node, prev, next) {
+            if called && let Err(e) = unset_gone(cx, node, p_node, prev, next, mode) {
                 qjs::JS_FreeValue(cx, next);
                 return e;
+            }
+            if matches!(mode, SpreadMode::Layered(Layer::TopOnly))
+                && !called
+                && !qjs::JS_IsObject(prev)
+                && !p_node.is_null()
+            {
+                seal_non_colliding_layers(cx, dom(cx), p_node, props);
             }
             return next;
         }
@@ -5620,13 +6418,47 @@ unsafe fn spread_props(
             qjs::JS_FreeValue(cx, next);
             return qjs::JS_EXCEPTION;
         }
+        let d = dom(cx);
+        let layer = match mode {
+            SpreadMode::Layered(l) => Some(l),
+            SpreadMode::Plain | SpreadMode::Fallbacks(_) => None,
+        };
+        let effective_mode = match mode {
+            SpreadMode::Layered(Layer::TopOnly) => {
+                if !p_node.is_null() && ((*p_node).recycle_flags & FLAG_HAS_LAYERS != 0) {
+                    SpreadMode::Layered(Layer::TopOnly)
+                } else {
+                    SpreadMode::Plain
+                }
+            }
+            SpreadMode::Layered(Layer::Explicit(n)) => {
+                if !p_node.is_null()
+                    && ((*p_node).recycle_flags & (FLAG_LAYERS_SEALED | FLAG_HAS_LAYERS))
+                        == FLAG_LAYERS_SEALED
+                {
+                    SpreadMode::Plain
+                } else {
+                    if len > 0 && !qjs::JS_IsObject(prev) && !p_node.is_null() {
+                        (*p_node).recycle_flags |= FLAG_HAS_LAYERS;
+                        d.layers
+                            .borrow_mut()
+                            .entry((*p_node).id)
+                            .or_default()
+                            .entries
+                            .reserve(len as usize);
+                    }
+                    SpreadMode::Layered(Layer::Explicit(n))
+                }
+            }
+            other => other,
+        };
         // `children` is never read: a getter that builds the content, which
         // the element's own children or the component render (a read here
         // would build it once more on every run, and make this effect track
         // it).
         let children = qjs::JS_NewAtom(cx, c"children".as_ptr());
-        let input = input_id(cx, node).map(|id| (id, qjs::JS_NewAtom(cx, c"value".as_ptr())));
-        let elements = dom(cx).element_atoms;
+        let input = input_id(cx, node).map(|id| (id, d.value_atom));
+        let elements = d.element_atoms;
         // The element props first left to a binding in this run. Bound at its
         // end, once nothing can fail any more (a failed run's values are
         // dropped, and the next one would bind them again) and what the
@@ -5649,7 +6481,7 @@ unsafe fn spread_props(
             if let Some((input, value)) = input
                 && atom == value
             {
-                if let Err(e) = spread_text(cx, node, input, props, prev, next) {
+                if let Err(e) = spread_text(cx, node, input, props, prev, next, layer) {
                     failed = Some(e);
                     break;
                 }
@@ -5698,20 +6530,42 @@ unsafe fn spread_props(
                 failed = Some(old);
                 break;
             }
-            // An unchanged value is set again only when [`followed`], which
-            // only a function can be: no other needs its name made.
-            let same = qjs::JS_IsStrictEqual(cx, old, v);
-            let r = if same && !qjs::JS_IsFunction(cx, v) {
-                Ok(())
-            } else {
-                with_atom_str(cx, atom, |name| {
-                    if same && !followed(cx, name, v) {
+            let r = match effective_mode {
+                SpreadMode::Layered(l) if !p_node.is_null() => {
+                    match layered_set_atom(cx, node, p_node, atom, v, l) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            let same = qjs::JS_IsStrictEqual(cx, old, v);
+                            if same && !is_followed_atom(cx, d, atom, v) {
+                                Ok(())
+                            } else {
+                                with_atom_str(cx, atom, |name| apply_prop(cx, node, name, v, old))
+                                    .unwrap_or(Err(qjs::JS_EXCEPTION))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                SpreadMode::Fallbacks(fb) if qjs::JS_IsUndefined(v) => {
+                    apply_fallback_undefined(cx, d, node, atom, fb, old)
+                }
+                _ => {
+                    // An unchanged value is set again only when [`followed`],
+                    // which only a function can be: no other needs its name made.
+                    let same = qjs::JS_IsStrictEqual(cx, old, v);
+                    if same && !qjs::JS_IsFunction(cx, v) {
                         Ok(())
                     } else {
-                        apply_prop(cx, node, name, v, old)
+                        with_atom_str(cx, atom, |name| {
+                            if same && !followed(cx, name, v) {
+                                Ok(())
+                            } else {
+                                apply_prop(cx, node, name, v, old)
+                            }
+                        })
+                        .unwrap_or(Err(qjs::JS_EXCEPTION))
                     }
-                })
-                .unwrap_or(Err(qjs::JS_EXCEPTION))
+                }
             };
             qjs::JS_FreeValue(cx, old);
             if let Err(e) = r {
@@ -5727,15 +6581,12 @@ unsafe fn spread_props(
             }
         }
         qjs::JS_FreeAtom(cx, children);
-        if let Some((_, value)) = input {
-            qjs::JS_FreeAtom(cx, value);
-        }
         qjs::JS_FreePropertyEnum(cx, tab, len);
         // What a function or a Proxy gives can lose keys between runs (an
         // object's keys stay): those it no longer has are unset.
         if failed.is_none()
             && (called || qjs::JS_IsProxy(props))
-            && let Err(e) = unset_gone(cx, node, prev, next)
+            && let Err(e) = unset_gone(cx, node, p_node, prev, next, mode)
         {
             failed = Some(e);
         }
@@ -5745,9 +6596,18 @@ unsafe fn spread_props(
             }
             if qjs::JS_SetProperty(cx, next, elements[i], qjs::JS_DupValue(cx, node)) < 0 {
                 failed = Some(qjs::JS_EXCEPTION);
-            } else if let Err(e) = bind_element(cx, node, name, source) {
+            } else if let Err(e) = bind_element_at(cx, node, name, source, layer) {
                 failed = Some(e);
             }
+        }
+        if failed.is_none()
+            && matches!(mode, SpreadMode::Layered(Layer::TopOnly))
+            && !called
+            && !qjs::JS_IsProxy(props)
+            && !qjs::JS_IsObject(prev)
+            && !p_node.is_null()
+        {
+            seal_non_colliding_layers(cx, d, p_node, props);
         }
         match failed {
             Some(e) => {
@@ -5755,6 +6615,95 @@ unsafe fn spread_props(
                 e
             }
             None => next,
+        }
+    }
+}
+
+/// Prunes non-colliding entries from `Dom::layers` once a static, non-Proxy
+/// topmost spread has mounted with no dynamic lower spreads, and marks the
+/// node with [`FLAG_LAYERS_SEALED`]. Any key owned by a single lower layer and
+/// absent from `props` can never be shadowed, so subsequent updates take the
+/// unlayered fast path with zero `Dom::layers` overhead.
+unsafe fn seal_non_colliding_layers(cx: *mut JsContext, d: &Dom, p: *mut NodeData, props: JsValue) {
+    // SAFETY: live `NodeData` on the JS thread.
+    let (id, flags) = unsafe { ((*p).id, (*p).recycle_flags) };
+    if flags & FLAG_LAYERS_SEALED != 0 {
+        return;
+    }
+    if flags & FLAG_HAS_LAYERS == 0 {
+        unsafe { (*p).recycle_flags = flags | FLAG_LAYERS_SEALED };
+        return;
+    }
+    let is_obj = unsafe { qjs::JS_IsObject(props) };
+    let mut map = d.layers.borrow_mut();
+    let Some(layers) = map.get_mut(&id) else {
+        unsafe { (*p).recycle_flags = (flags & !FLAG_HAS_LAYERS) | FLAG_LAYERS_SEALED };
+        return;
+    };
+    if layers.dynamic_lower {
+        return;
+    }
+    let mut i = 0;
+    while i < layers.entries.len() {
+        let atom = layers.entries[i].atom;
+        let count = layers.entries.iter().filter(|e| e.atom == atom).count();
+        let in_props =
+            is_obj && unsafe { qjs::JS_GetOwnProperty(cx, ptr::null_mut(), props, atom) } > 0;
+        if count == 1 && !in_props {
+            let removed = layers.entries.swap_remove(i);
+            // SAFETY: owned atom and value from `LayerEntry`.
+            unsafe {
+                qjs::JS_FreeAtom(cx, removed.atom);
+                qjs::JS_FreeValue(cx, removed.value);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if layers.entries.is_empty() {
+        map.remove(&id);
+        unsafe { (*p).recycle_flags = (flags & !FLAG_HAS_LAYERS) | FLAG_LAYERS_SEALED };
+    } else {
+        unsafe { (*p).recycle_flags = flags | FLAG_LAYERS_SEALED };
+    }
+}
+
+/// Cold helper for a static-fallback spread receiving `undefined` for `atom`:
+/// restores `fallbacks[atom]` when previously overridden, skips on initial
+/// mount, or unsets normally when `atom` is not in `fallbacks`.
+#[cold]
+unsafe fn apply_fallback_undefined(
+    cx: *mut JsContext,
+    d: &Dom,
+    node: JsValue,
+    atom: qjs::JSAtom,
+    fb: JsValue,
+    old: JsValue,
+) -> Result<(), JsValue> {
+    unsafe {
+        if qjs::JS_GetOwnProperty(cx, ptr::null_mut(), fb, atom) > 0 {
+            if qjs::JS_IsUndefined(old) {
+                return Ok(());
+            }
+            let fb_val = qjs::JS_GetProperty(cx, fb, atom);
+            if qjs::JS_IsException(fb_val) {
+                return Err(fb_val);
+            }
+            let r = if qjs::JS_IsStrictEqual(cx, old, fb_val)
+                && !is_followed_atom(cx, d, atom, fb_val)
+            {
+                Ok(())
+            } else {
+                with_atom_str(cx, atom, |name| apply_prop(cx, node, name, fb_val, old))
+                    .unwrap_or(Err(qjs::JS_EXCEPTION))
+            };
+            qjs::JS_FreeValue(cx, fb_val);
+            r
+        } else if qjs::JS_IsUndefined(old) {
+            Ok(())
+        } else {
+            with_atom_str(cx, atom, |name| apply_prop(cx, node, name, UNDEFINED, old))
+                .unwrap_or(Err(qjs::JS_EXCEPTION))
         }
     }
 }
@@ -5777,6 +6726,7 @@ unsafe fn spread_text(
     props: JsValue,
     prev: JsValue,
     next: JsValue,
+    layer: Option<Layer>,
 ) -> Result<(), JsValue> {
     // SAFETY: per the contract; `prev` and `next` hold plain values, so
     // reading them cannot throw; what is read is freed or taken, and the
@@ -5792,7 +6742,14 @@ unsafe fn spread_text(
             return Err(qjs::JS_EXCEPTION);
         }
         let mut data = [node, props, next];
-        let func = qjs::JS_NewCFunctionData(cx, Some(spread_text_run), 1, 0, 3, data.as_mut_ptr());
+        let func = qjs::JS_NewCFunctionData(
+            cx,
+            Some(spread_text_run),
+            1,
+            encode_layer(layer),
+            3,
+            data.as_mut_ptr(),
+        );
         let effect = reactive::render_effect_node(cx, func);
         let text = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
         let same = qjs::JS_IsStrictEqual(cx, last, text);
@@ -5809,7 +6766,7 @@ unsafe extern "C" fn spread_text_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
     // SAFETY: three data values (`spread_text`); every value got is freed or
@@ -5821,7 +6778,26 @@ unsafe extern "C" fn spread_text_run(
             return text;
         }
         let last = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
-        let set = if qjs::JS_IsStrictEqual(cx, last, text) {
+        let set = if let Some(layer) = decode_layer(magic) {
+            let p = node_ptr(cx, node);
+            let value_atom = dom(cx).value_atom;
+            let handled = if p.is_null() {
+                Ok(false)
+            } else {
+                layered_set_atom(cx, node, p, value_atom, text, layer)
+            };
+            match handled {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    if qjs::JS_IsStrictEqual(cx, last, text) {
+                        Ok(())
+                    } else {
+                        apply_prop(cx, node, "value", text, last)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else if qjs::JS_IsStrictEqual(cx, last, text) {
             Ok(())
         } else {
             apply_prop(cx, node, "value", text, last)
@@ -5908,8 +6884,10 @@ unsafe fn is_getter(
 unsafe fn unset_gone(
     cx: *mut JsContext,
     node: JsValue,
+    p_node: *mut NodeData,
     prev: JsValue,
     next: JsValue,
+    mode: SpreadMode,
 ) -> Result<(), JsValue> {
     // SAFETY: per the contract; `prev` and `next` hold plain values, so
     // listing and reading them cannot throw; what is read is freed.
@@ -5929,6 +6907,7 @@ unsafe fn unset_gone(
         {
             return Err(qjs::JS_EXCEPTION);
         }
+        let d = dom(cx);
         let mut r = Ok(());
         for i in 0..len as usize {
             let atom = (*tab.add(i)).atom;
@@ -5940,9 +6919,32 @@ unsafe fn unset_gone(
                 if qjs::JS_SetProperty(cx, next, atom, qjs::JS_DupValue(cx, old)) < 0 {
                     r = Err(qjs::JS_EXCEPTION);
                 }
-            } else if !qjs::JS_IsUndefined(old) {
-                r = with_atom_str(cx, atom, |name| apply_prop(cx, node, name, UNDEFINED, old))
-                    .unwrap_or(Err(qjs::JS_EXCEPTION));
+            } else {
+                match mode {
+                    SpreadMode::Layered(layer) if !p_node.is_null() => {
+                        match layered_unset_atom(cx, node, p_node, atom, layer) {
+                            Ok(true) => {}
+                            Ok(false) if qjs::JS_IsUndefined(old) => {}
+                            Ok(false) => {
+                                r = with_atom_str(cx, atom, |name| {
+                                    apply_prop(cx, node, name, UNDEFINED, old)
+                                })
+                                .unwrap_or(Err(qjs::JS_EXCEPTION));
+                            }
+                            Err(e) => r = Err(e),
+                        }
+                    }
+                    SpreadMode::Fallbacks(fb) if !qjs::JS_IsUndefined(old) => {
+                        r = apply_fallback_undefined(cx, d, node, atom, fb, old);
+                    }
+                    _ if !qjs::JS_IsUndefined(old) => {
+                        r = with_atom_str(cx, atom, |name| {
+                            apply_prop(cx, node, name, UNDEFINED, old)
+                        })
+                        .unwrap_or(Err(qjs::JS_EXCEPTION));
+                    }
+                    _ => {}
+                }
             }
             qjs::JS_FreeValue(cx, old);
             if r.is_err() {
@@ -11754,6 +12756,289 @@ mod tests {
         );
     }
 
+    /// Layered host props keep later spreads winning across earlier updates,
+    /// restore earlier static/dynamic values when a later spread drops a key,
+    /// call function spreads once per run, and keep `ref` and element props
+    /// independent.
+    #[test]
+    fn layered_host_spreads_preserve_order_restores_closures_refs_and_elements() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, prop, spread } from "nsh:rt";
+
+            // 1. Dynamic attr before spread: earlier update must not overwrite
+            //    the later spread and must not re-read unrelated getters.
+            const early = signal("e1");
+            let restReads = 0;
+            const rest = {
+              testID: "from-rest",
+              get accessibilityLabel() { restReads++; return "lbl"; },
+            };
+            const v1 = element("view");
+            bindProp(v1, "testID", () => early(), 0);
+            spread(v1, rest, undefined, -1);
+            const readsAfterMount = restReads;
+            early.set("e2");
+            if (restReads !== readsAfterMount) throw new Error("rest getter re-read");
+
+            // 2. Static fallback before dynamic spread: dropping a key restores it.
+            const dyn = signal({ testID: "override" });
+            const v2 = element("view");
+            prop(v2, "testID", "base", 0);
+            spread(v2, () => dyn(), undefined, -1);
+            dyn.set({});
+
+            // 3. Multiple spreads: earlier update must not overwrite later spread;
+            //    later spread dropping a key restores earlier spread's latest value.
+            const s1 = signal({ testID: "a1" });
+            const s2 = signal({ testID: "b1" });
+            const v3 = element("view");
+            spread(v3, () => s1(), undefined, 0);
+            spread(v3, () => s2(), undefined, 1);
+            s1.set({ testID: "a2" });
+            s2.set({});
+
+            // 4. Function spread with closure state: called once per run so
+            //    both handlers share closure state.
+            let gestureCalls = 0;
+            let seen;
+            const gesture = () => {
+              gestureCalls++;
+              let state;
+              return {
+                onFocus: () => { state = "begun"; },
+                onPress: () => { seen = state; },
+              };
+            };
+            const v4 = element("view");
+            prop(v4, "testID", "g", 0);
+            spread(v4, () => gesture(), undefined, -1);
+            if (gestureCalls !== 1) throw new Error("gesture calls: " + gestureCalls);
+            globalThis.__v4 = v4;
+            globalThis.__seen = () => seen;
+
+            // 5. Tooltip before dynamic spread is built once and restored if overridden & dropped.
+            let tipBuilt = 0;
+            const open = signal(false);
+            const tip = (() => { tipBuilt++; return element("view"); })();
+            const v5 = element("view");
+            prop(v5, "tooltip", tip, 0);
+            spread(v5, () => (open() ? { accessibilityLabel: "open" } : { accessibilityLabel: "closed" }), undefined, -1);
+            open.set(true);
+            open.set(false);
+            open.set(true);
+            if (tipBuilt !== 1) throw new Error("tip built: " + tipBuilt);
+            "#,
+        )
+        .unwrap();
+        let ops = host.take_ops().ops;
+        let ids_for = |target: nsh_core::NodeId| -> Vec<Option<String>> {
+            ops.iter()
+                .filter_map(|o| match o {
+                    Op::SetProp {
+                        id,
+                        prop: nsh_core::Prop::TestId(val),
+                    } if *id == target => Some(val.as_ref().map(|s| s.to_string())),
+                    _ => None,
+                })
+                .collect()
+        };
+        // v1=2, v2=4, v3=6
+        assert_eq!(
+            ids_for(2),
+            vec![Some("e1".into()), Some("from-rest".into())],
+            "v1: early update did not overwrite rest"
+        );
+        assert_eq!(
+            ids_for(4),
+            vec![
+                Some("base".into()),
+                Some("override".into()),
+                Some("base".into())
+            ],
+            "v2: dropping key restored static base"
+        );
+        assert_eq!(
+            ids_for(6),
+            vec![Some("a1".into()), Some("b1".into()), Some("a2".into())],
+            "v3: s1 update suppressed while s2 owned key, then restored a2 when s2 dropped it"
+        );
+    }
+
+    /// A later `undefined` counts as not given (both on mount and on update),
+    /// a `merge` wrapper dropping a key restores the inner fallback, a function
+    /// `tooltip` stays in its layer when its signals change, and an `<Input>`
+    /// bound before a spread rewrites its text after the spread drops `value`.
+    #[test]
+    fn layered_host_spreads_handle_undefined_wrappers_function_tooltips_and_controlled_input() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, merge, prop, spread } from "nsh:rt";
+
+            // 1. Mount with `{ testID: undefined }` keeps earlier static "base".
+            const a1 = signal({ testID: undefined });
+            const v1 = element("view");
+            prop(v1, "testID", "base", 0);
+            spread(v1, () => a1(), undefined, -1);
+
+            // 2. Update from `{ testID: "x" }` to `{ testID: undefined }` restores "base".
+            const a2 = signal({ testID: "x" });
+            const v2 = element("view");
+            prop(v2, "testID", "base", 0);
+            spread(v2, () => a2(), undefined, -1);
+            a2.set({ testID: undefined });
+
+            // 3. Earlier dynamic attr starts at `undefined`, later spread sets "x",
+            //    earlier updates to "late" (must not overwrite), later updates to
+            //    `{ testID: undefined }` (must restore "late").
+            const early3 = signal(undefined);
+            const a3 = signal({ testID: "x" });
+            const v3 = element("view");
+            bindProp(v3, "testID", () => early3(), 0);
+            spread(v3, () => a3(), undefined, -1);
+            early3.set("late");
+            a3.set({ testID: undefined });
+
+            // 4. `<Box {...over()} />` where `Box = (props) => <View testID="inner" {...props} />`:
+            //    dropping `testID` from `over()` restores "inner".
+            const over4 = signal({ testID: "outer" });
+            const boxProps = merge(() => over4());
+            const v4 = element("view");
+            prop(v4, "testID", "inner", 0);
+            spread(v4, boxProps, undefined, -1);
+            over4.set({});
+
+            // 5. `<View tooltip={tip} {...over()} />` with `tip` a function:
+            //    updating `tip` while `over()` sets a tooltip must not overwrite it;
+            //    dropping `over().tooltip` restores `tip`'s latest tooltip.
+            const tipLabel = signal("tip-1");
+            const tip = () => {
+              const t = element("view");
+              prop(t, "testID", tipLabel());
+              return t;
+            };
+            const spreadTip = element("view");
+            prop(spreadTip, "testID", "spread-tip");
+            const over5 = signal({ tooltip: spreadTip });
+            const v5 = element("view");
+            prop(v5, "tooltip", tip, 0);
+            spread(v5, () => over5(), undefined, -1);
+            tipLabel.set("tip-2");
+            globalThis.__dropTip = () => over5.set({});
+
+            // 6. `<Input value={a()} {...over()} />`: once the spread gives no `value`,
+            //    user types, and `a` is set to the value it already has -> text is put back.
+            const val6 = signal("keep");
+            const over6 = signal({ value: "from-spread" });
+            const v6 = element("input");
+            prop(v6, "onChange", () => val6.set("keep"));
+            bindProp(v6, "value", () => val6(), 0);
+            spread(v6, () => over6(), undefined, -1);
+            over6.set({});
+            "#,
+        )
+        .unwrap();
+
+        let ops = host.take_ops().ops;
+        let ids_for = |target: nsh_core::NodeId| -> Vec<Option<String>> {
+            ops.iter()
+                .filter_map(|o| match o {
+                    Op::SetProp {
+                        id,
+                        prop: nsh_core::Prop::TestId(val),
+                    } if *id == target => Some(val.as_ref().map(|s| s.to_string())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let tooltips_for =
+            |ops: &[Op], target: nsh_core::NodeId| -> Vec<nsh_core::overlay::TooltipContent> {
+                ops.iter()
+                    .filter_map(|o| match o {
+                        Op::SetProp {
+                            id,
+                            prop: nsh_core::Prop::Tooltip(val),
+                        } if *id == target => Some(val.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+        // v1=2, v2=4, v3=6, v4=8, spreadTip=10, v5=12, tip1=14, tip2=16, v6=18
+        assert_eq!(
+            ids_for(2),
+            vec![Some("base".into())],
+            "v1: mount with undefined in spread keeps base"
+        );
+        assert_eq!(
+            ids_for(4),
+            vec![Some("base".into()), Some("x".into()), Some("base".into())],
+            "v2: update from x to undefined restores base"
+        );
+        assert_eq!(
+            ids_for(6),
+            vec![Some("x".into()), Some("late".into())],
+            "v3: earlier dynamic starting at undefined tracks TopOnly and restores on undefined"
+        );
+        assert_eq!(
+            ids_for(8),
+            vec![
+                Some("inner".into()),
+                Some("outer".into()),
+                Some("inner".into()),
+            ],
+            "v4: Box wrapper dropping testID restores inner"
+        );
+        // v5 tooltip: tip-1 (14) on mount, then spreadTip (10) from over5;
+        // updating tipLabel created tip-2 (16) but MUST NOT set tooltip(16) while over5 owns it.
+        use nsh_core::overlay::TooltipContent;
+        assert_eq!(
+            tooltips_for(&ops, 12),
+            vec![TooltipContent::Node(14), TooltipContent::Node(10)],
+            "v5: reactive function tooltip update must not overwrite spread tooltip"
+        );
+
+        // Now drop over5's tooltip -> restores tip-2 (16).
+        host.eval_source("__dropTip();").unwrap();
+        let drop_ops = host.take_ops().ops;
+        assert_eq!(
+            tooltips_for(&drop_ops, 12),
+            vec![TooltipContent::Node(16)],
+            "v5: dropping spread tooltip restores latest tip-2"
+        );
+
+        // User types into input v6 (id=18); onChangeText writes `val6` to its
+        // unchanged value `"keep"` -> rewrite_texts puts `"keep"` back.
+        host.dispatch_event(
+            18,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "keep!".into(),
+                count: 1,
+            },
+        );
+        let rewrite_ops = host.take_ops().ops;
+        let rewritten_values: Vec<String> = rewrite_ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::SetProp {
+                    id,
+                    prop: nsh_core::Prop::Value(val),
+                } if *id == 18 => Some(val.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rewritten_values,
+            vec!["keep".to_string()],
+            "v6: writing unchanged signal value after spread drops value puts text back"
+        );
+    }
+
     /// Every prop the spec types as an element is one of [`ELEMENT_PROPS`].
     #[test]
     fn element_props_are_those_the_spec_types_as_elements() {
@@ -14945,6 +16230,335 @@ mod tests {
             "holder should mount cleanly after abort: {:?}",
             recovered.ops
         );
+    }
+
+    /// Adopting a recycled cell into either a static-fallback spread or a
+    /// layered spread preserves props just set (never resets `class` to `""`),
+    /// keeps the render slot in `SLOT_STATE_RECYCLING` across repeated renders,
+    /// clears `Dom::layers` when layered nodes are harvested, and re-keys
+    /// `Dom::layers` if an adopted layered node is later disqualified.
+    #[test]
+    fn render_slot_recycles_layered_and_static_fallback_spread_cells() {
+        use nsh_core::{AccessibilityProp, Prop};
+
+        use super::{JsContext, JsValue, qjs};
+
+        let global_holder = |cx: *mut JsContext| -> JsValue {
+            // SAFETY: reads `globalThis.holder` on a live context.
+            unsafe {
+                let global = qjs::JS_GetGlobalObject(cx);
+                let holder = qjs::JS_GetPropertyStr(cx, global, c"holder".as_ptr());
+                qjs::JS_FreeValue(cx, global);
+                holder
+            }
+        };
+
+        let host = Host::new().unwrap();
+        let mut slot_root: Option<u32> = None;
+        let run_in_slot = |host: &Host, slot_root: &mut Option<u32>, code: &str| {
+            let src = format!("{code}\0");
+            host.with_raw(|cx| {
+                let (root, val) = crate::reactive::with_root(cx, || unsafe {
+                    qjs::JS_Eval(
+                        cx,
+                        src.as_ptr().cast(),
+                        code.len() as _,
+                        c"slot.js".as_ptr(),
+                        qjs::JS_EVAL_TYPE_GLOBAL as _,
+                    )
+                });
+                let is_exc = unsafe { qjs::JS_IsException(val) };
+                unsafe { qjs::JS_FreeValue(cx, val) };
+                *slot_root = Some(root);
+                assert!(!is_exc, "slot render threw: {code}");
+            });
+        };
+        let dispose_slot = |host: &Host, slot_root: &mut Option<u32>| {
+            if let Some(root) = slot_root.take() {
+                host.with_raw(|cx| crate::reactive::dispose_owner(cx, root));
+            }
+        };
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { append, bindProp, element, prop, spread } from "nsh:rt";
+
+            const holder = element("view");
+            prop(holder, "componentRender", "renderCell\u001fcell:layered");
+            mount(() => holder);
+            globalThis.holder = holder;
+
+            const P = { accessibilityLabel: "b" };
+            const fbPlain = { class: "p-2" };
+            const fbCell = { class: "p-1" };
+            const dynCls = signal("p-2");
+
+            globalThis.renderPlain = () => {
+                const box = element("view");
+                prop(box, "class", "p-1");
+                prop(box, "testID", "plain");
+                append(holder, box);
+            };
+
+            globalThis.renderFallbackCell = (labelText) => {
+                const box = element("view");
+                prop(box, "class", "p-1");
+                spread(box, P, undefined, fbCell);
+                const t = element("text");
+                append(t, labelText);
+                append(box, t);
+                append(holder, box);
+            };
+
+            globalThis.renderFallbackOverPlain = () => {
+                const box = element("view");
+                prop(box, "class", "p-2");
+                spread(box, P, undefined, fbPlain);
+                append(holder, box);
+            };
+
+            globalThis.renderLayeredOverPlain = () => {
+                const box = element("view");
+                bindProp(box, "class", () => dynCls(), 0);
+                spread(box, P, undefined, -1);
+                append(holder, box);
+            };
+
+            globalThis.renderLayeredWithText = (labelText) => {
+                const box = element("view");
+                bindProp(box, "class", () => dynCls(), 0);
+                spread(box, P, undefined, -1);
+                const t = element("text");
+                append(t, labelText);
+                append(box, t);
+                append(holder, box);
+            };
+
+            globalThis.renderLayeredThenDisqualify = () => {
+                const box = element("view");
+                bindProp(box, "class", () => dynCls(), 0);
+                prop(box, "onPress", () => {});
+                spread(box, () => P, undefined, -1);
+                append(holder, box);
+            };
+            "#,
+        )
+        .unwrap();
+        let _ = host.take_ops();
+
+        // 1. Arm with a plain cell (`<View class="p-1" testID="plain" />`),
+        //    then recycle into a layered cell (`<View class={dynCls()} {...P} />`)
+        //    and a static-fallback cell (`<View class="p-2" {...P} />`).
+        //    Adopted node must emit `Class("p-2")`, `Label("b")`, `TestId(None)`,
+        //    and MUST NOT emit `Class("")`.
+        host.with_raw(super::begin_arming);
+        run_in_slot(&host, &mut slot_root, "renderPlain()");
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let st = super::end_arming(cx, h);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+            assert_eq!(st, super::SLOT_STATE_RECYCLING);
+        });
+        let _ = host.take_ops();
+
+        for pass in ["layered1.js", "fallback1.js"] {
+            let call = if pass == "layered1.js" {
+                "renderLayeredOverPlain()"
+            } else {
+                "renderFallbackOverPlain()"
+            };
+            // Re-seed plain cell first so every pass adopts a plain cell.
+            dispose_slot(&host, &mut slot_root);
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let ok = super::begin_recycle(cx, h).is_ok();
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert!(ok);
+            });
+            run_in_slot(&host, &mut slot_root, "renderPlain()");
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let (state, res) = super::end_recycle_slot(cx, h);
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert!(res.is_ok());
+                assert_eq!(state, super::SLOT_STATE_RECYCLING);
+            });
+            let _ = host.take_ops();
+
+            dispose_slot(&host, &mut slot_root);
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let ok = super::begin_recycle(cx, h).is_ok();
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert!(ok);
+            });
+            run_in_slot(&host, &mut slot_root, call);
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let (state, res) = super::end_recycle_slot(cx, h);
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert!(res.is_ok());
+                assert_eq!(
+                    state,
+                    super::SLOT_STATE_RECYCLING,
+                    "{pass} must stay recyclable"
+                );
+            });
+            host.collect_garbage();
+            let batch = host.take_ops();
+            assert!(
+                batch.ops.iter().any(|op| matches!(
+                    op,
+                    Op::SetProp {
+                        prop: Prop::Class(c),
+                        ..
+                    } if c.as_ref() == "p-2"
+                )),
+                "{pass}: expected Class(\"p-2\"), got {:?}",
+                batch.ops
+            );
+            assert!(
+                !batch.ops.iter().any(|op| matches!(
+                    op,
+                    Op::SetProp {
+                        prop: Prop::Class(c),
+                        ..
+                    } if c.is_empty()
+                )),
+                "{pass}: adopted cell must not reset class to empty: {:?}",
+                batch.ops
+            );
+            assert!(
+                batch.ops.iter().any(|op| matches!(
+                    op,
+                    Op::SetProp {
+                        prop: Prop::Accessibility(AccessibilityProp::Label(Some(l))),
+                        ..
+                    } if l.as_ref() == "b"
+                )),
+                "{pass}: expected Label(\"b\"), got {:?}",
+                batch.ops
+            );
+            assert!(
+                batch.ops.iter().any(|op| matches!(
+                    op,
+                    Op::SetProp {
+                        prop: Prop::TestId(None),
+                        ..
+                    }
+                )),
+                "{pass}: expected omitted testID reset, got {:?}",
+                batch.ops
+            );
+        }
+
+        // 2. Repeated renders of `<View class="p-1" {...P}><Text>{n}</Text></View>`
+        //    (both static-fallback and layered forms) keep reusing the slot with
+        //    zero create/remove/release churn and only `SetText` ops.
+        for (name, fn_name) in [
+            ("fallback", "renderFallbackCell"),
+            ("layered", "renderLayeredWithText"),
+        ] {
+            dispose_slot(&host, &mut slot_root);
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let ok = super::clear_children(cx, h).is_ok();
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert!(ok);
+            });
+            host.collect_garbage();
+            host.with_raw(super::begin_arming);
+            run_in_slot(&host, &mut slot_root, &format!("{fn_name}('Item 0')"));
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let st = super::end_arming(cx, h);
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                assert_eq!(
+                    st,
+                    super::SLOT_STATE_RECYCLING,
+                    "{name}: initial arm must enter recycling"
+                );
+            });
+            let _ = host.take_ops();
+
+            for i in 1..=20 {
+                dispose_slot(&host, &mut slot_root);
+                host.with_raw(|cx| {
+                    let h = global_holder(cx);
+                    let ok = super::begin_recycle(cx, h).is_ok();
+                    unsafe { qjs::JS_FreeValue(cx, h) };
+                    assert!(ok);
+                });
+                run_in_slot(&host, &mut slot_root, &format!("{fn_name}('Item {i}')"));
+                host.with_raw(|cx| {
+                    let h = global_holder(cx);
+                    let (state, res) = super::end_recycle_slot(cx, h);
+                    unsafe { qjs::JS_FreeValue(cx, h) };
+                    assert!(res.is_ok());
+                    assert_eq!(
+                        state,
+                        super::SLOT_STATE_RECYCLING,
+                        "{name} pass {i} must stay in recycling"
+                    );
+                });
+                host.collect_garbage();
+                let step = host.take_ops();
+                assert!(
+                    !step.ops.iter().any(|op| matches!(
+                        op,
+                        Op::Create { .. }
+                            | Op::CreateText { .. }
+                            | Op::Insert { .. }
+                            | Op::Remove { .. }
+                            | Op::Release { .. }
+                    )),
+                    "{name} pass {i}: unexpected tree churn {:?}",
+                    step.ops
+                );
+                assert!(
+                    step.ops.iter().any(
+                        |op| matches!(op, Op::SetText { text, .. } if text == &format!("Item {i}"))
+                    ),
+                    "{name} pass {i}: expected SetText('Item {i}'), got {:?}",
+                    step.ops
+                );
+            }
+        }
+
+        // 3. Disqualifying an adopted layered node (e.g. `onPress` after a
+        //    layered prop) re-keys `Dom::layers` to the fresh `NodeId` and
+        //    leaves no stale entry for the old id.
+        dispose_slot(&host, &mut slot_root);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let ok = super::begin_recycle(cx, h).is_ok();
+            unsafe { qjs::JS_FreeValue(cx, h) };
+            assert!(ok);
+        });
+        run_in_slot(&host, &mut slot_root, "renderLayeredThenDisqualify()");
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let (state, res) = super::end_recycle_slot(cx, h);
+            let layers_len = super::dom(cx).layers.borrow().len();
+            unsafe { qjs::JS_FreeValue(cx, h) };
+            assert!(res.is_ok());
+            assert_eq!(state, super::SLOT_STATE_DISABLED);
+            assert_eq!(layers_len, 1);
+        });
+        dispose_slot(&host, &mut slot_root);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let ok = super::clear_children(cx, h).is_ok();
+            unsafe { qjs::JS_FreeValue(cx, h) };
+            assert!(ok);
+        });
+        host.collect_garbage();
+        host.with_raw(|cx| {
+            assert!(
+                super::dom(cx).layers.borrow().is_empty(),
+                "clearing disqualified layered node must free its re-keyed Dom::layers entry"
+            );
+        });
     }
 
     #[test]
