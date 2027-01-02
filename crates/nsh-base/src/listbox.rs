@@ -502,6 +502,8 @@ pub(crate) struct Listbox {
     pub(crate) items: Prop<Vec<SelectItem>>,
     pub(crate) searchable: Prop<bool>,
     query_props: Query,
+    /// A controlled query can change and change back before a combobox opens.
+    query_seen: Stored<(Option<SharedString>, u64)>,
     /// What the search field holds, while the app sets no query.
     own_query: Signal<String>,
     /// What the items keep for every query.
@@ -594,6 +596,7 @@ impl Listbox {
             items,
             searchable,
             query_props: query,
+            query_seen: stored((None, 0)),
             own_query,
             index,
             shown,
@@ -663,19 +666,26 @@ impl Listbox {
         // The app's query changed while the list is open with its search
         // field (it followed the field, or set its own): as a typed one,
         // the first match.
-        let last = stored(None::<SharedString>);
         effect(move || {
             let now = query.controlled.get();
-            if last.replace(now.clone()) == now
-                || now.is_none()
-                || !lb.open.get()
-                || !lb.searchable.get_untracked()
-            {
+            let changed = lb.query_seen.with(|(seen, revision)| {
+                if *seen == now {
+                    return false;
+                }
+                *seen = now;
+                *revision += u64::from(seen.is_some());
+                seen.is_some()
+            });
+            if !changed || !lb.open.get() || !lb.searchable.get_untracked() {
                 return;
             }
             untracked(|| lb.highlight_first());
         });
         lb
+    }
+
+    pub(crate) fn query_revision(self) -> u64 {
+        self.query_seen.with(|(_, revision)| *revision)
     }
 
     /// The query now (tracked): what the search field shows and the rows

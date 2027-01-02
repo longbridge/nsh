@@ -1705,20 +1705,15 @@ impl Ed {
     pub(crate) fn find(&self, forward: bool) {
         {
             let mut st = self.st.borrow_mut();
-            if st.matches.is_empty() {
-                return;
-            }
-            let primary = st.selections.primary();
-            let index = if forward {
-                // Advance past the match the selection is already on (including
-                // a zero-length one, whose end equals its start); otherwise
-                // take the first match at or after the selection.
-                match st.current_match() {
-                    Some(current) => Some((current + 1) % st.matches.len()),
-                    None => search::next_match(&st.matches, primary.start()),
-                }
-            } else {
-                search::previous_match(&st.matches, primary.start())
+            // At the boundary of touching selections an empty match and a
+            // non-empty one can start together. Step by index in both directions.
+            let start = st.selections.primary().start();
+            let index = match (st.current_match(), forward) {
+                (Some(i), true) => Some((i + 1) % st.matches.len()),
+                (Some(0), false) => Some(st.matches.len() - 1),
+                (Some(i), false) => Some(i - 1),
+                (None, true) => search::next_match(&st.matches, start),
+                (None, false) => search::previous_match(&st.matches, start),
             };
             let Some(index) = index else { return };
             let range = st.matches[index].clone();

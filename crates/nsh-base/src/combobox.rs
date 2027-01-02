@@ -356,12 +356,13 @@ impl ComboboxApi {
     }
 }
 
-/// What asked for the list to open, which says what it highlights when
-/// no item is selected.
+/// What asked for the list to open and which item to highlight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
     /// A press (or the app): nothing.
     Press,
+    /// The controlled query's revision when typing started.
+    Input(u64),
     /// Down, Return or Space: the first enabled item.
     Down,
     /// Up: the last.
@@ -438,6 +439,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let typed = signal(false);
     // What was typed while the list was closed, for it once it opens.
     let pending = stored(None::<String>);
+    let opening = stored(Opening::Press);
     // The chosen title the first typed characters followed: while the
     // input still holds it (its value not written back yet), it is not
     // part of the query.
@@ -459,6 +461,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             untracked(|| {
                 open.reset_own();
                 pending.replace(None);
+                opening.replace(Opening::Press);
                 replaced.replace(None);
                 focus_opened.replace(false);
                 by_app.replace(false);
@@ -469,7 +472,6 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             });
         }
     });
-    let opening = stored(Opening::Press);
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
         if props.disabled.get_untracked() {
             return;
@@ -572,6 +574,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             let selected_values = value.get_untracked();
             let selected_index = selected_set.get_untracked();
             lb.opened(|shown: &Shown, items: &[SelectItem]| {
+                // The app may have answered the edit before opening the list,
+                // while the list was not yet following changes to its query.
+                if let Opening::Input(before) = how
+                    && props.query.get_untracked().is_some()
+                    && before != lb.query_revision()
+                {
+                    return shown.step(None, Move::First);
+                }
                 let first = items.iter().enumerate().position(|(at, i)| {
                     !i.disabled
                         && match &selected_index {
@@ -581,7 +591,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                         && shown.row_of(at).is_some()
                 });
                 first.or_else(|| match how {
-                    Opening::Press => None,
+                    Opening::Press | Opening::Input(_) => None,
                     Opening::Down => shown.step(None, Move::First),
                     Opening::Up => shown.step(None, Move::Last),
                 })
@@ -911,7 +921,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 lb.edited(text);
             } else {
                 pending.replace(Some(text.to_owned()));
-                opening.replace(Opening::Press);
+                if !matches!(opening.get(), Opening::Input(_)) {
+                    opening.replace(Opening::Input(lb.query_revision()));
+                }
                 input_change(true, OpenChangeReason::InputChange);
             }
             cx.emit(ComboboxEvent::QueryChange(text.to_owned().into()));

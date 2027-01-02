@@ -7026,18 +7026,26 @@ thread_local! {
     static LABEL_RUNS: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Provided by [`SelfRemoving`] to its rows.
+#[derive(Clone)]
+struct RowUnit(&'static str);
+
 /// A press on a row removes the last row, then reads a memo of its own row:
-/// one that reads the row's position, then another memo of the row.
+/// one that reads the row's position, then another memo of the row and a context.
 #[component]
 fn SelfRemoving() -> impl IntoElement {
+    crate::element::provide_context(RowUnit("/"));
     let rows = signal(vec!["one", "two", "three"]);
     list(
         move || rows.with(Vec::len),
         move |at| {
-            let suffix = computed(move || format!("/{}", rows.with(Vec::len)));
+            let suffix = computed(move || rows.with(Vec::len));
             let label = computed(move || {
                 let name = rows.with(|r| r.get(at.index()).copied().unwrap_or("gone"));
-                let label = format!("{name}{}", suffix.get());
+                let suffix = suffix.get();
+                // The row may be gone by now.
+                let unit = crate::element::use_context::<RowUnit>().expect("the unit");
+                let label = format!("{name}{}{suffix}", unit.0);
                 LABEL_RUNS.set(LABEL_RUNS.get() + 1);
                 label
             });

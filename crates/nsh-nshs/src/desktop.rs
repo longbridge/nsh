@@ -28,7 +28,7 @@ use nsh_core::{
     geometry::{Edges, Points, point},
     js::host::{HostCx as DecodeCx, HostValue as _},
     keymap::When,
-    platform::{Environment, Idiom, Os},
+    platform::{ColorScheme, Environment, Idiom, Os},
 };
 use nshs::{AnyValue, GcRef as _, HostCx, HostError, HostModule, Root, TsFunc, TsValue as _};
 
@@ -200,12 +200,13 @@ fn window_natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModul
     );
     let s = shared.clone();
     // Opens the window checked last around node `id`: its parent's id
-    // (`""`: none).
-    let module = module.func("openWindow", move |id: f64| -> String {
+    // (`""`: none), and its color scheme ([`scheme_name`]).
+    let module = module.func("openWindow", move |id: f64| -> Vec<String> {
         let mut s = s.borrow_mut();
         let Some(options) = s.desktop.checked.take() else {
-            return String::new();
+            return vec![String::new(), String::new()];
         };
+        let scheme = scheme_name(&options.attributes);
         let parent = options.parent.as_deref().unwrap_or_default().to_owned();
         let mut open = OpenWindow::default();
         open.options = options;
@@ -213,7 +214,7 @@ fn window_natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModul
             id as NodeId,
             DesktopCommand::OpenWindow(Box::new(open)),
         ));
-        parent
+        vec![parent, scheme]
     });
     let s = shared.clone();
     let module = module.func("beginMainWindow", move |id: f64| {
@@ -247,13 +248,20 @@ fn window_natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModul
         }
     });
     let s = shared.clone();
+    // Sets `value`'s attributes on window `id`: the color scheme they give it
+    // ([`scheme_name`]).
     let module = module.func(
         "setWindowAttributes",
-        move |cx: &mut HostCx, id: f64, value: AnyValue, what: String| -> Result<(), HostError> {
+        move |cx: &mut HostCx,
+              id: f64,
+              value: AnyValue,
+              what: String|
+              -> Result<String, HostError> {
             let attributes: WindowAttributes = decode(&s, cx, &what, value)?;
             if attributes.is_empty() {
-                return Ok(());
+                return Ok(String::new());
             }
+            let scheme = scheme_name(&attributes);
             let id = id as NodeId;
             let mut s = s.borrow_mut();
             match &mut s.desktop.pending {
@@ -263,7 +271,7 @@ fn window_natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModul
                     DesktopCommand::SetAttributes(Box::new(attributes)),
                 )),
             }
-            Ok(())
+            Ok(scheme)
         },
     );
     let s = shared.clone();
@@ -297,6 +305,18 @@ fn window_natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModul
             s.borrow_mut().desktop.windows = Some(Root::new(cx, &f));
         },
     )
+}
+
+/// The color scheme `attributes` give a window, for the runtime: `"light"`,
+/// `"dark"`, `"app"` (the app's) or `""` (they do not say).
+fn scheme_name(attributes: &WindowAttributes) -> String {
+    match attributes.color_scheme {
+        None => "",
+        Some(None) => "app",
+        Some(Some(ColorScheme::Light)) => "light",
+        Some(Some(ColorScheme::Dark)) => "dark",
+    }
+    .to_owned()
 }
 
 /// `WindowRef`'s request `name` with its argument `v`.

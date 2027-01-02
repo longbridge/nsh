@@ -243,6 +243,46 @@ pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickReque
     }
 }
 
+/// Creates an `NSOpenPanel`, logging when AppKit returns `nil` (for example
+/// when `com.apple.appkit.xpc.openAndSavePanelService` fails after an
+/// in-place bundle update).
+pub(crate) fn new_open_panel() -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"NSOpenPanel")?;
+    // SAFETY: AppKit's documented `+[NSOpenPanel openPanel]`, on the main
+    // thread. Despite its nonnull header annotation, AppKit returns `nil` when
+    // the XPC panel service cannot be created.
+    let panel: Option<Retained<AnyObject>> = unsafe { msg_send![class, openPanel] };
+    if panel.is_none() {
+        log::warn!("macos: +[NSOpenPanel openPanel] returned nil");
+    }
+    panel
+}
+
+/// Creates an `NSSavePanel`, logging when AppKit returns `nil`.
+fn new_save_panel() -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"NSSavePanel")?;
+    // SAFETY: AppKit's documented `+[NSSavePanel savePanel]`, on the main
+    // thread. Despite its nonnull header annotation, AppKit returns `nil` when
+    // the XPC panel service cannot be created.
+    let panel: Option<Retained<AnyObject>> = unsafe { msg_send![class, savePanel] };
+    if panel.is_none() {
+        log::warn!("macos: +[NSSavePanel savePanel] returned nil");
+    }
+    panel
+}
+
+/// Reads `-[NSOpenPanel URLs]` as nullable to avoid panicking across an ObjC
+/// completion block if AppKit returns `nil`.
+///
+/// # Safety
+///
+/// `panel` is an `NSOpenPanel` (or an object responding to `URLs` with an
+/// `NSArray<NSURL> *`), on the main thread.
+pub(crate) unsafe fn panel_urls(panel: &AnyObject) -> Option<Retained<NSArray<NSURL>>> {
+    // SAFETY: as the caller promises.
+    unsafe { msg_send![panel, URLs] }
+}
+
 /// Shows the open panel `request` says; `picked` gets the paths chosen (none
 /// when cancelled). `false` when AppKit has no panel to show.
 fn open_panel(
@@ -250,14 +290,13 @@ fn open_panel(
     request: &OpenDialog,
     picked: impl Fn(Vec<PathBuf>) + 'static,
 ) -> bool {
-    let Some(class) = AnyClass::get(c"NSOpenPanel") else {
+    let Some(panel) = new_open_panel() else {
         return false;
     };
     let folders = request.kind == nsh_core::file_dialog::OpenDialogKind::Folders;
     let filters: &[FileFilter] = if folders { &[] } else { &request.filters };
     // SAFETY: AppKit's documented NSOpenPanel API, on the main thread.
     unsafe {
-        let panel: Retained<AnyObject> = msg_send![class, openPanel];
         let _: () = msg_send![&panel, setCanChooseFiles: !folders];
         let _: () = msg_send![&panel, setCanChooseDirectories: folders];
         let _: () = msg_send![&panel, setCanCreateDirectories: folders];
@@ -273,8 +312,9 @@ fn open_panel(
         begin(surface, &panel, move |response| {
             // NSModalResponseOK = 1.
             let paths = if response == 1 {
-                let urls: Retained<NSArray<NSURL>> = msg_send![&chosen, URLs];
-                urls.iter().filter_map(|url| url_path(&url)).collect()
+                panel_urls(&chosen)
+                    .map(|urls| urls.iter().filter_map(|url| url_path(&url)).collect())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -288,7 +328,7 @@ fn save_file(surface: &Rc<Surface>, id: u32, request: &SaveDialog) {
     let Some(control) = control(surface) else {
         return;
     };
-    let Some(class) = AnyClass::get(c"NSSavePanel") else {
+    let Some(panel) = new_save_panel() else {
         control.dispatch_event(
             ROOT_ID,
             EventKind::FileRequest,
@@ -298,7 +338,6 @@ fn save_file(surface: &Rc<Surface>, id: u32, request: &SaveDialog) {
     };
     // SAFETY: AppKit's documented NSSavePanel API, on the main thread.
     unsafe {
-        let panel: Retained<AnyObject> = msg_send![class, savePanel];
         let _: () = msg_send![&panel, setCanCreateDirectories: true];
         if let Some(name) = &request.file_name {
             let _: () = msg_send![&panel, setNameFieldStringValue: &*NSString::from_str(name)];
@@ -334,23 +373,22 @@ fn save_file(surface: &Rc<Surface>, id: u32, request: &SaveDialog) {
 /// that asked, as a `FileList`: the page reads only those.
 ///
 /// WebKit wants `complete` called exactly once: a panel the app's stop
-/// closes ([`crate::panels::close`]) or that has no surface to show for
-/// answers nil.
+/// closes ([`crate::panels::close`]), one that has no surface to show for,
+/// or one AppKit fails to create answers nil.
 pub(crate) fn web_open_panel(
     surface: Option<Rc<Surface>>,
     multiple: bool,
     folders: bool,
     complete: RcBlock<dyn Fn(*mut NSArray<NSURL>)>,
 ) {
-    let class = AnyClass::get(c"NSOpenPanel");
-    let (Some(surface), Some(class)) = (surface, class) else {
+    let Some((surface, panel)) = surface.and_then(|surface| Some((surface, new_open_panel()?)))
+    else {
         complete.call((std::ptr::null_mut(),));
         return;
     };
     // SAFETY: AppKit's documented NSOpenPanel API, on the main thread (the
     // web view's UI delegate runs there).
     unsafe {
-        let panel: Retained<AnyObject> = msg_send![class, openPanel];
         let _: () = msg_send![&panel, setCanChooseFiles: true];
         let _: () = msg_send![&panel, setCanChooseDirectories: folders];
         let _: () = msg_send![&panel, setCanCreateDirectories: false];
@@ -360,8 +398,8 @@ pub(crate) fn web_open_panel(
             // Closed with the app (no longer tracked): nil, the page gets
             // nothing. NSModalResponseOK = 1.
             let ours = crate::panels::finished(&chosen);
-            let urls: Option<Retained<NSArray<NSURL>>> = if ours && response == 1 {
-                msg_send![&chosen, URLs]
+            let urls = if ours && response == 1 {
+                panel_urls(&chosen)
             } else {
                 None
             };
@@ -370,5 +408,119 @@ pub(crate) fn web_open_panel(
                 .map_or(std::ptr::null_mut(), |u| Retained::as_ptr(u).cast_mut());
             complete.call((urls,));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, path::Path};
+
+    use objc2::{
+        AnyThread, DeclaredClass, define_class,
+        runtime::{Imp, Method, Sel},
+        sel,
+    };
+    use objc2_foundation::NSObject;
+
+    use super::*;
+
+    extern "C-unwind" fn nil_panel(_: &AnyClass, _: Sel) -> *mut AnyObject {
+        std::ptr::null_mut()
+    }
+
+    struct NilPanels([(&'static Method, Imp); 2]);
+
+    impl NilPanels {
+        fn install() -> Self {
+            let open = AnyClass::get(c"NSOpenPanel")
+                .expect("NSOpenPanel")
+                .class_method(sel!(openPanel))
+                .expect("+[NSOpenPanel openPanel]");
+            let save = AnyClass::get(c"NSSavePanel")
+                .expect("NSSavePanel")
+                .class_method(sel!(savePanel))
+                .expect("+[NSSavePanel savePanel]");
+            // SAFETY: `nil_panel` matches the class factory signature and the
+            // test holds `test_appkit::lock()`, so no other test calls AppKit
+            // while the implementations are replaced.
+            unsafe {
+                let imp: Imp = std::mem::transmute(
+                    nil_panel as extern "C-unwind" fn(&AnyClass, Sel) -> *mut AnyObject,
+                );
+                Self([
+                    (open, open.set_implementation(imp)),
+                    (save, save.set_implementation(imp)),
+                ])
+            }
+        }
+    }
+
+    impl Drop for NilPanels {
+        fn drop(&mut self) {
+            for (method, imp) in self.0 {
+                // SAFETY: Restores the method's original implementation.
+                unsafe { method.set_implementation(imp) };
+            }
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "NshTestPanelUrls"]
+        #[ivars = Option<Retained<NSArray<NSURL>>>]
+        struct PanelUrlsProbe;
+
+        impl PanelUrlsProbe {
+            #[unsafe(method(URLs))]
+            fn urls(&self) -> *mut NSArray<NSURL> {
+                self.ivars()
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |urls| {
+                        Retained::as_ptr(urls).cast_mut()
+                    })
+            }
+        }
+    );
+
+    #[test]
+    fn nil_open_and_save_panels_return_none() {
+        let _appkit = crate::test_appkit::lock();
+        let _nil = NilPanels::install();
+        assert!(new_open_panel().is_none());
+        assert!(new_save_panel().is_none());
+    }
+
+    #[test]
+    fn panel_urls_handles_nil_and_non_nil() {
+        let _appkit = crate::test_appkit::lock();
+        let nil_probe = PanelUrlsProbe::alloc().set_ivars(None);
+        // SAFETY: NSObject's designated initializer.
+        let nil_probe: Retained<PanelUrlsProbe> = unsafe { msg_send![super(nil_probe), init] };
+        // SAFETY: `nil_probe` responds to `URLs` on the locked AppKit thread.
+        assert!(unsafe { panel_urls(nil_probe.as_ref()) }.is_none());
+
+        let expected = NSArray::from_retained_slice(&[file_url(Path::new("/tmp/a.txt"))]);
+        let some_probe = PanelUrlsProbe::alloc().set_ivars(Some(expected));
+        // SAFETY: NSObject's designated initializer.
+        let some_probe: Retained<PanelUrlsProbe> = unsafe { msg_send![super(some_probe), init] };
+        // SAFETY: `some_probe` responds to `URLs` on the locked AppKit thread.
+        let urls = unsafe { panel_urls(some_probe.as_ref()) }.expect("expected URLs array");
+        let paths: Vec<_> = urls.iter().filter_map(|url| url_path(&url)).collect();
+        assert_eq!(paths, vec![PathBuf::from("/tmp/a.txt")]);
+    }
+
+    #[test]
+    fn web_open_panel_without_surface_calls_complete_once_with_null() {
+        let calls = Rc::new(Cell::new(0usize));
+        let got_null = Rc::new(Cell::new(false));
+        let calls_in_block = calls.clone();
+        let got_null_in_block = got_null.clone();
+        let complete = RcBlock::new(move |urls: *mut NSArray<NSURL>| {
+            calls_in_block.set(calls_in_block.get() + 1);
+            got_null_in_block.set(urls.is_null());
+        });
+        web_open_panel(None, false, false, complete);
+        assert_eq!(calls.get(), 1);
+        assert!(got_null.get());
     }
 }

@@ -250,7 +250,8 @@ fn input_values_from_js_and_native_edits() {
     .unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i,
-        MountItem::InputValue { id: 2, text, count: 2 } if text == "AB")));
+        MountItem::InputValue { id: 2, text, count }
+            if text == "AB" && crate::input_count::same_edits(*count, 2))));
     // `defaultValue` no longer applies once a value was set.
     c.apply(Op::SetProp {
         id: 2,
