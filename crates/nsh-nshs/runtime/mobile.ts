@@ -1,7 +1,7 @@
 // `nsh/mobile`'s hand-written exports (nsh-js's `platform_modules.rs`):
 // `InputAccessoryView` (the `inputaccessory` host element on iOS, nothing
-// elsewhere) and `isAvailable`. The generated `nsh/mobile` re-exports them.
-import { tabBarShown } from "native:nsh";
+// elsewhere), `isAvailable` and `setSupportedOrientations`. The generated `nsh/mobile` re-exports them.
+import { setOrientations, tabBarShown } from "native:nsh";
 import { element, insert, spread } from "nsh:rt";
 import { platform } from "nsh:impl";
 import type { JSX, StyleProp, ViewStyle } from "nsh:types";
@@ -39,3 +39,14 @@ export function Icon(props: { symbol: string; svg?: string } | { svg: string; sy
 /** True on iOS (and Mac Catalyst) and Android, unless a platform built
  * outside NSH shows no system tab bar there. */
 export const isAvailable: boolean = tabBarShown();
+
+/** Sets the orientations the screen may take while no page shown sets its own
+ * `supportedOrientations`; `[]` gives back the ones the app declares. iOS and
+ * Android; the other platforms ignore it. */
+export function setSupportedOrientations(
+  orientations: ("portrait" | "portrait-upside-down" | "landscape" | "landscape-left" | "landscape-right")[],
+): void {
+  const names: any = orientations;
+  const named = Array.isArray(names) && names.every((n: any): boolean => typeof n === "string") && setOrientations(names);
+  if (!named) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+}

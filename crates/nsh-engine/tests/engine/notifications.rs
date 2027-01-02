@@ -169,6 +169,36 @@ fn config(bundle: Bundle) -> EngineConfig {
     }
 }
 
+const SUBTITLED: &str = r#"
+import { mount, Notifications, signal, Text } from "nsh";
+function App() {
+  const said = signal("");
+  (async () => {
+    await Notifications.show({ id: "a", title: "T", subtitle: "S", body: "B" });
+    await Notifications.show({ id: "b", title: "T", subtitle: null });
+    said.set(`shown:${await Notifications.show({ id: "c", title: "T" })}`);
+  })();
+  return <Text>{said()}</Text>;
+}
+mount(App);
+"#;
+
+/// The line between a notification's title and its text reaches the
+/// platform; `null` is none.
+#[test]
+fn a_notification_has_a_subtitle() {
+    let mut config = config(bundle(SUBTITLED, "subtitled"));
+    config.environment.notifications = true;
+    let (_, commands) = play(config, "shown:true");
+    let subtitles: Vec<(&str, &str)> = (commands.iter())
+        .filter_map(|command| match command {
+            N::Show { notification, .. } => Some((&*notification.id, &*notification.subtitle)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subtitles, [("a", "S"), ("b", ""), ("c", "")]);
+}
+
 #[test]
 fn the_platform_answers_the_app() {
     let mut config = config(bundle(APP, "app"));

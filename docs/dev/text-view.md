@@ -51,9 +51,10 @@ colored with the theme's tokens; the app restyles each part over it.
   Moving the current match updates the affected spans directly, without marking the notes again. Their
   texts remain available to `revealRange` even far outside the scroll's viewport.
 - **Built on `Text`** (`text.md`): every paragraph, heading, table cell and code block is one native text
-  block, so wrapping, font scale, selection, span backgrounds (inline code), pressable
+  block, so wrapping, font scale, selection, span backgrounds (inline code and keycaps), pressable
   spans (links) and inline attachments (images, inline custom nodes, the caret) are the text element's, with nothing of
   `TextView`'s own; the website page links to the Text page for them rather than describing them again.
+  Search matches in inline code or a keycap split the text inside its span, keeping the `code` or `keyboard` style.
 - **Each block is made with primitives** (`Cx::block`): a paragraph or heading is one `text` whose children are spans
   (`Inline` → nested texts, inline images, slots), lists are rows of a marker text and a column, code blocks a column
   with floating actions and a horizontal `scroll`, tables one grid in a horizontal `scroll` (below), disclosures a
@@ -68,7 +69,9 @@ colored with the theme's tokens; the app restyles each part over it.
 - **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
   view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
   the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
-  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
+  viewport's overscan asks for the original rows at the next frame (not in the render). Each deferred list
+  registers once. For a match without a text target, `revealRange` finds its run on demand, shows it and reveals the text
+  in the same commit, so wrapped items need no height estimate. Which runs a row has shown
   is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
   First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
   made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
@@ -100,7 +103,8 @@ colored with the theme's tokens; the app restyles each part over it.
 - **Render functions** (`Option<Renderer<T>>` props, `docs/dev/components.md`) put the app's content in place of a part
   (`renderCodeBlock`, `renderMath`, `renderImage`, `renderCustom`) or beside it (`renderCodeBlockAction`, the icon of an
   app's action in `codeBlockActions`, `renderTableActions` above a table). Code block actions are `TextView`'s ghost
-  buttons (24 pt, a background while hovered or pressed); `copy` is built in (the clipboard, then a check that springs
+  buttons (24 pt, a background while hovered or pressed, a ring in the theme's `ring` while the keyboard is on one, which
+  shows the row as a pointer over the block does); `copy` is built in (the clipboard, then a check that springs
   in and fades back after 1.6 s); a press reports `onCodeBlockAction`. Each render has a key of the block's position (`code:3`,
   `math:2.0.1`, ...); content rendered for a key stays while the value is equal, so a streamed reply renders the app's
   code blocks again only while they are being written.
@@ -283,7 +287,8 @@ nothing after it yet is removed (so is half a formula closer, `\[1\` reads as `\
 reference number keep as text), and a closer typed in part (`**bold*`, `~~del~`, `` ``a`b` ``) is completed rather than
 followed by a whole one; `[text`, `[text]` at the end and `[text](partial` show as their text, `![alt`, `![alt]` and
 `![alt](partial` are removed (a footnote reference and an alert marker stay); an HTML tag being typed
-(`<di`, `<a href="x`) is removed; a table's header followed by the start of its delimiter row is completed to a table
+(`<di`, `<a href="x`) is removed, while the text after a less-than sign (`a<b, else`) shows as soon as it cannot be a
+tag's; a table's header followed by the start of its delimiter row is completed to a table
 (and a lone `-` under it is no heading). A last line not yet ended whose meaning the next characters decide is held
 back: a list marker alone, digits that may become one, an item's task box alone (`- [x]`), a heading's `#` markers alone
 (an empty heading now), a line of `-` or `=` (an underline now, a rule, an item or text later), a fence's opening line
@@ -398,13 +403,16 @@ whole.
 
 `html/` reads fragments and whole pages (their body) through html5ever, so unclosed and misplaced tags build the tree a
 browser builds. It walks the tree in block or inline context (runs of inline content between blocks become
-paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
-metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
+paragraphs), puts a link or formatting element that is around blocks (a card's `<a href>`) around the content of each
+(`Reader::around`), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show
+(`DROPPED`: metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
 checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
 cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`). Copied as
 Markdown, a short header is filled up: a header with fewer cells than the line under it is no table.
+A cell with a `rowspan` leaves an empty cell in each row it goes on into, so the row's own cells stay in their columns
+(64 such columns of a row at most).
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a
 `<span>` whose style has a `color`, or a `<font>` with a `color` style or attribute (the style first, as a browser

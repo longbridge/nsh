@@ -23,15 +23,84 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::{MARKED_CODE, TextViewRange},
+    search::{MARKED_CODE, MARKED_KEYBOARD, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
     menu_button::{MenuButtonItem, desktop_items},
     terminal::is_terminal,
-    theme::theme,
+    theme::{Theme, theme},
 };
+
+nsh_core::pooled_thread_local! {
+    /// The style of a code block's action, and the theme it was made with.
+    /// One for all the text views: a chat has one for each message.
+    static ACTION: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+    /// The style of the row the actions are in, and whether it is one that
+    /// waits for a pointer.
+    static ACTIONS: std::cell::RefCell<Option<(bool, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The style of the button around a code block's action.
+fn code_action_style() -> StyleRefinement {
+    let theme = theme();
+    ACTION.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && std::sync::Arc::ptr_eq(of, &theme)
+        {
+            return style.clone();
+        }
+        let hovered = theme.foreground.opacity(0.08);
+        let pressed = theme.foreground.opacity(0.14);
+        let ring = theme.ring;
+        let style = view()
+            .min_w(px(24.0))
+            .h(px(24.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(hovered))
+            .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
+            .style()
+            .clone();
+        made.insert((theme, style)).1.clone()
+    })
+}
+
+/// The style of the row of a code block's actions, hidden where a pointer
+/// hovers (`hover`) until one does.
+fn code_actions_style(hover: bool) -> StyleRefinement {
+    ACTIONS.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && *of == hover
+        {
+            return style.clone();
+        }
+        let style = view()
+            .select_none()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(hover, |h| {
+                h.opacity(0.0)
+                    .group_hover(|s| s.opacity(1.0))
+                    .focus_within(|s| s.opacity(1.0))
+                    .transition_opacity()
+                    .duration(150.0)
+            })
+            .style()
+            .clone();
+        made.insert((hover, style)).1.clone()
+    })
+}
 
 /// The props of [`TextView`].
 #[derive(Debug, Clone, Copy, PartialEq, Props)]
@@ -390,20 +459,35 @@ impl TextViewApi {
                     && m.start < range.end.max(range.start.saturating_add(1))
                     && m.end > range.start
             };
-            let held = matches.with_untracked(|matches| {
-                let found = blocks.found.borrow();
+            let met: Vec<u32> = matches.with_untracked(|matches| {
                 matches
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| meets(m))
-                    .find_map(|(i, _)| found.get(&(i as u32)).copied())
+                    .map(|(i, _)| i as u32)
+                    .collect()
             });
-            let target = held.or_else(|| {
-                let block = document.with_untracked(|d| super::search::block_at(d, range.start))?;
-                blocks.roots.borrow().get(&block).copied()
-            });
-            if let Some(target) = target {
-                target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
+            let held = blocks.first_of(&met);
+            let options = RevealOptions::default().vertical(ScrollAlignment::Center);
+            match held {
+                Some((_, RevealTarget::Text(text))) => text.reveal(options),
+                Some((index, RevealTarget::Run(show))) => {
+                    // Show the run now. Its texts take over its matches in
+                    // this commit, so reveal the exact row in the same batch.
+                    show.set(true);
+                    nsh_core::element::after_render(move || {
+                        if let Some(text) = blocks.text_of(index) {
+                            text.reveal(options);
+                        }
+                    });
+                }
+                None => {
+                    let block =
+                        document.with_untracked(|d| super::search::block_at(d, range.start));
+                    if let Some(root) = block.and_then(|i| blocks.roots.borrow().get(&i).copied()) {
+                        root.reveal(options);
+                    }
+                }
             }
         });
     }
@@ -413,19 +497,74 @@ impl TextViewApi {
 /// brings into view for a range outside the search matches.
 pub(super) type Rows = Rc<RowsShown>;
 
+/// The text holding a match, or the run that will make it when shown.
+enum RevealTarget {
+    Text(ElementRef),
+    Run(Signal<bool>),
+}
+
 /// See [`Rows`]. What every block's render needs of its view is here: each
 /// block keeps this one pointer.
 pub(super) struct RowsShown {
     props: TextViewProps,
     document: Memo<Parsed>,
     os: Os,
-    /// The texts holding each search match the view draws, by the match's
-    /// place: what `revealRange` brings into view.
-    found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
+    /// What `revealRange` brings into view, by the search match's place.
+    found: std::cell::RefCell<Vec<Option<ElementRef>>>,
+    /// The long lists that wait in runs, by their block's place: looked
+    /// through only when a match has no text yet.
+    lists: std::cell::RefCell<std::collections::HashMap<usize, (SharedBlock, ShownRuns)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
+}
+
+impl RowsShown {
+    fn text_of(&self, index: usize) -> Option<ElementRef> {
+        self.found.borrow().get(index).copied().flatten()
+    }
+
+    /// The first of the matches `met` (their places, in order) that a text
+    /// or a waiting run holds. The lists are walked once, however many
+    /// matches there are, and only for those before the first with a text.
+    fn first_of(&self, met: &[u32]) -> Option<(usize, RevealTarget)> {
+        let text = met
+            .iter()
+            .enumerate()
+            .find_map(|(n, &i)| Some((n, self.text_of(i as usize)?)));
+        // The place in `met` of the first match found so far.
+        let mut first = text.map_or(met.len(), |(n, _)| n);
+        let mut run = None;
+        let mut held = Vec::new();
+        'lists: for (block, shown) in self.lists.borrow().values() {
+            let Block::List { items, .. } = &**block else {
+                continue;
+            };
+            for (at, item) in items.iter().enumerate().skip(1) {
+                if first == 0 {
+                    break 'lists;
+                }
+                let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                    continue;
+                };
+                held.clear();
+                Cx::match_indices(content, &mut held);
+                for i in &held {
+                    if let Ok(n) = met[..first].binary_search(i)
+                        && let Some(show) = shown.runs.borrow().get(&((at - 1) / RUN * RUN + 1))
+                    {
+                        (first, run) = (n, Some(*show));
+                    }
+                }
+            }
+        }
+        let target = match run {
+            Some(show) => RevealTarget::Run(show),
+            None => RevealTarget::Text(text?.1),
+        };
+        Some((met[first] as usize, target))
+    }
 }
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
@@ -656,6 +795,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         document,
         os,
         found: Default::default(),
+        lists: Default::default(),
         roots: Default::default(),
         links: Default::default(),
     });
@@ -1347,54 +1487,69 @@ impl Cx {
 
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
-        let el = text("")
+        let mut el = text("")
             .when(self.selectable, |t| t.select_text())
             .children(self.inlines(content, key));
-        let el = self.holding_matches(el, content);
+        let mut held = Vec::new();
+        Self::match_indices(content, &mut held);
+        if !held.is_empty() {
+            let target = element_ref();
+            self.hold_matches(held, target);
+            el = el.element_ref(&target);
+        }
         self.caret_after(el, tail)
     }
 
-    /// `el`, the text of `content`, kept for `revealRange` when it
-    /// holds search matches.
-    fn holding_matches<E: Element>(&self, el: E, content: &[Inline]) -> E {
-        fn indices(inlines: &[Inline], out: &mut Vec<u32>) {
-            for inline in inlines {
-                match inline {
-                    Inline::SearchMatch { index, .. } => out.push(*index),
-                    Inline::Strong { content }
-                    | Inline::Emphasis { content }
-                    | Inline::Strikethrough { content }
-                    | Inline::Underline { content }
-                    | Inline::Highlight { content, .. }
-                    | Inline::TextStyle { content, .. }
-                    | Inline::Superscript { content }
-                    | Inline::Subscript { content }
-                    | Inline::Small { content }
-                    | Inline::Link { content, .. }
-                    | Inline::Custom(CustomNode { content, .. }) => indices(content, out),
-                    _ => {}
-                }
+    fn match_indices(inlines: &[Inline], out: &mut Vec<u32>) {
+        for inline in inlines {
+            match inline {
+                Inline::SearchMatch { index, .. } => out.push(*index),
+                Inline::Strong { content }
+                | Inline::Emphasis { content }
+                | Inline::Strikethrough { content }
+                | Inline::Underline { content }
+                | Inline::Highlight { content, .. }
+                | Inline::TextStyle { content, .. }
+                | Inline::Superscript { content }
+                | Inline::Subscript { content }
+                | Inline::Small { content }
+                | Inline::Link { content, .. }
+                | Inline::Custom(CustomNode { content, .. }) => Self::match_indices(content, out),
+                _ => {}
             }
         }
-        let mut held = Vec::new();
-        indices(content, &mut held);
-        if held.is_empty() {
-            return el;
-        }
-        let target = element_ref();
+    }
+
+    /// Keep a target for just the matches it holds. A new target may
+    /// have taken its place by the time it goes.
+    fn hold_matches(&self, held: Vec<u32>, target: ElementRef) {
         let rows = self.rows.clone();
-        rows.found
-            .borrow_mut()
-            .extend(held.iter().map(|&i| (i, target)));
+        {
+            let mut found = rows.found.borrow_mut();
+            for &i in &held {
+                let i = i as usize;
+                // Indices are places in the app's ranges. Grow once on
+                // the first hit, keeping the targets of unchanged rows.
+                if i >= found.len() {
+                    let count = rows.props.search_matches.with_untracked(Vec::len);
+                    if i >= count {
+                        continue;
+                    }
+                    found.resize(count, None);
+                }
+                found[i] = Some(target);
+            }
+        }
         cleanup(move || {
             let mut found = rows.found.borrow_mut();
             for i in held {
-                if found.get(&i) == Some(&target) {
-                    found.remove(&i);
+                if let Some(slot) = found.get_mut(i as usize)
+                    && *slot == Some(target)
+                {
+                    *slot = None;
                 }
             }
         });
-        el.element_ref(&target)
     }
 
     /// The caret at the end of `el` when it is the last text.
@@ -1945,7 +2100,6 @@ impl Cx {
     }
 
     fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
-        const RUN: usize = 16;
         let Block::List {
             ordered,
             start,
@@ -1972,6 +2126,19 @@ impl Cx {
         let count = items.len();
         let key = Rc::<str>::from(row.index.to_string());
         let context = Rc::new(self.clone());
+        let (rows, index, runs) = (self.rows.clone(), row.index, shown.runs.clone());
+        rows.lists
+            .borrow_mut()
+            .insert(index, (row.block.clone(), shown.clone()));
+        cleanup(move || {
+            let mut lists = rows.lists.borrow_mut();
+            if lists
+                .get(&index)
+                .is_some_and(|(_, s)| Rc::ptr_eq(&s.runs, &runs))
+            {
+                lists.remove(&index);
+            }
+        });
         let mut column = self.list_column(*ordered);
         // Permanent endpoints let Select All keep its anchor and focus while
         // intervening runs gain their styled rows.
@@ -2010,16 +2177,17 @@ impl Cx {
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
+                // A probe above the match must not shrink from its estimate
+                // to zero and pull the scroll back when it is measured.
+                let height = px(lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP);
                 let probe = list(1, move |_| {
                     if !asked.replace(true) {
                         shown.show(from);
                     }
-                    view()
+                    view().h(height)
                 })
                 .viewport(ListViewport::Parent)
-                .estimated_item_size(px(
-                    lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP
-                ))
+                .estimated_item_size(height)
                 .absolute()
                 .inset_0()
                 .pointer_events(PointerEvents::None);
@@ -2229,24 +2397,13 @@ impl Cx {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
-        // block; touch screens have no hover, so there they always show.
+        // block, or the keyboard is on one of them (Tab stops at them all
+        // the same); touch screens have no hover, so there they always show.
         let hover = is_desktop();
         let actions = self.code_block_actions.get();
         let header = (!actions.is_empty()).then(|| {
-            let header = self
-                .chrome(view())
-                .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .when(hover, |h| {
-                    h.opacity(0.0)
-                        .group_hover(|s| s.opacity(1.0))
-                        .transition_opacity()
-                        .duration(150.0)
-                });
+            let mut header = view();
+            *header.style() = code_actions_style(hover);
             self.part(header, Part::CodeBlockHeader).children(
                 actions.iter().enumerate().map(|(i, action)| {
                     self.code_action(action, code.clone(), &format!("{key}.{i}"))
@@ -2496,22 +2653,14 @@ impl Cx {
                 .into_element()
         };
         let id = action.id.clone();
-        let hovered = theme().foreground.opacity(0.08);
-        let pressed = theme().foreground.opacity(0.14);
         // The button looks 24 x 24; its press area reaches the
         // accessibility floor around it: 44 points on touch, 28 for a
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
-        view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
+        let mut button = view();
+        *button.style() = code_action_style();
+        button
             .hit_slop(Edges::all(slop))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hovered))
-            .active(|s| s.bg(pressed))
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {
@@ -3135,9 +3284,6 @@ impl Cx {
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
                 .into_element(),
-            Inline::Custom(node) if is_marked_code(node) => self
-                .part(code_span(self.span(&node.content, key)), Part::Code)
-                .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
                 .into_element(),
@@ -3250,6 +3396,11 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if let Some(part) = marked_span_part(node) {
+                    return self
+                        .part(code_span(self.span(&node.content, key)), part)
+                        .into_element();
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return el;
                 }
@@ -4187,12 +4338,16 @@ impl BlockKey {
 }
 
 /// A name alone could intercept an app's own node before its renderer.
-fn is_marked_code(node: &CustomNode) -> bool {
-    node.name == MARKED_CODE
-        && node
-            .content
-            .iter()
-            .any(|part| matches!(part, Inline::SearchMatch { .. }))
+fn marked_span_part(node: &CustomNode) -> Option<Part> {
+    let part = match node.name.as_str() {
+        MARKED_CODE => Part::Code,
+        MARKED_KEYBOARD => Part::Keyboard,
+        _ => return None,
+    };
+    node.content
+        .iter()
+        .any(|part| matches!(part, Inline::SearchMatch { .. }))
+        .then_some(part)
 }
 
 /// Inlines whose rendered copy is exactly their document text.
@@ -4209,10 +4364,13 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
-        Inline::Custom(node) if is_marked_code(node) => copyable_inlines(&node.content),
+        Inline::Custom(node) if marked_span_part(node).is_some() => copyable_inlines(&node.content),
         _ => false,
     })
 }
+
+/// How many items of a long list wait in one run.
+const RUN: usize = 16;
 
 /// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
 /// first item: made with the row, outside its renders, so a render again
@@ -4564,21 +4722,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marked_code_stays_copyable_but_a_custom_node_of_the_same_name_does_not() {
+    fn marked_spans_stay_copyable_but_custom_nodes_of_the_same_names_do_not() {
         use crate::text_view::search::mark;
 
         let doc = Document::new(vec![Block::paragraph(vec![
             Inline::Code { code: "abc".into() },
+            Inline::Keyboard { text: "def".into() },
             Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+            Inline::Custom(CustomNode::new(MARKED_KEYBOARD).with_text("def")),
         ])])
         .into();
         for custom in [false, true] {
-            let shown = mark(&doc, &[TextViewRange::new(1, 5)], None, custom);
+            let shown = mark(&doc, &[TextViewRange::new(1, 11)], None, custom);
             let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
                 panic!()
             };
-            assert!(copyable_inlines(&content[..1]));
-            assert!(!copyable_inlines(&content[1..]));
+            assert!(copyable_inlines(&content[..2]));
+            assert!(!copyable_inlines(&content[2..3]));
+            assert!(!copyable_inlines(&content[3..]));
         }
     }
 

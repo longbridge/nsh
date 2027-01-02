@@ -656,7 +656,8 @@ struct Extra {
     /// Number of parameters for each function type.
     arity: Vec<usize>,
     /// Direct calls to these JS imports and generic shims can use a
-    /// forwarding function. Descriptors and externref intrinsics may not.
+    /// forwarding function. Descriptors and the other externref intrinsics
+    /// may not.
     js: Vec<bool>,
     /// Each global's value type (its byte) and whether it is mutable.
     globals: Vec<(u8, bool)>,
@@ -685,7 +686,10 @@ impl Extra {
                                                 import.name,
                                                 "__wbindgen_object_clone_ref"
                                                     | "__wbindgen_object_drop_ref"
-                                            )),
+                                            ))
+                                        // A number, which dropping any JS value
+                                        // reads (wasm-bindgen 0.2.130).
+                                        || import.name == "__wbindgen_externref_statics_end",
                                 );
                             }
                         }
