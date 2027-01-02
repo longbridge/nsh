@@ -2439,7 +2439,9 @@ fn wrap<const ASCII: bool>(
                     .filter(|&(offset, _)| offset > row_start)
                     .map(|(offset, x)| Break::new(offset, x))
             } else {
-                overflow_break(fonts, start, text, row_start, lead, at, at_start_x)
+                overflow_break(
+                    fonts, start, text, row_start, lead, at, at_start_x, spacing, spaces,
+                )
             };
             let found = found.unwrap_or(Break::new(at, at_start_x));
             let end = found.at;
@@ -2451,7 +2453,7 @@ fn wrap<const ASCII: bool>(
             // along, and a tab among it advances from the new start.
             let moved = &text[end..at];
             let moved_x = if spacing == Spacing::RowStart || moved.contains('\t') {
-                let (width, among, sides) = moved_width(fonts, start + end, moved);
+                let (width, among, sides) = moved_width(fonts, start + end, moved, spacing);
                 spaces = among;
                 // What starts the row decides its spaces, the next one's too.
                 if spacing == Spacing::RowStart && label.is_none() {
@@ -2515,8 +2517,11 @@ impl Break {
 /// a new row: once per row at most, so kept out of [`wrap_line`]'s loop.
 #[cold]
 #[inline(never)]
-fn moved_width(fonts: &Fonts, start: usize, text: &str) -> (f32, f32, RowSides) {
-    fonts.spaced_width(start, text)
+fn moved_width(fonts: &Fonts, start: usize, text: &str, spacing: Spacing) -> (f32, f32, RowSides) {
+    match spacing {
+        Spacing::None => (fonts.run_width(start, text), 0.0, RowSides::default()),
+        _ => fonts.spaced_width(start, text),
+    }
 }
 
 /// Where the overflowing row from `row_start` of a non-ASCII line breaks
@@ -2524,6 +2529,7 @@ fn moved_width(fonts: &Fonts, start: usize, text: &str) -> (f32, f32, RowSides) 
 /// [`wrap_line`]'s loop: it runs once per row, the loop once per grapheme.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn overflow_break(
     fonts: &Fonts,
     start: usize,
@@ -2532,9 +2538,14 @@ fn overflow_break(
     lead: usize,
     at: usize,
     x: f32,
+    spacing: Spacing,
+    spaces: f32,
 ) -> Option<Break> {
-    last_break(text, start, &fonts.replaced, row_start, lead, at)
-        .map(|offset| x_before(fonts, start, text, row_start, offset, at, x))
+    last_break(text, start, &fonts.replaced, row_start, lead, at).map(|offset| {
+        x_before(
+            fonts, start, text, row_start, offset, at, x, spacing, spaces,
+        )
+    })
 }
 
 /// The last break opportunity of the row from `row_start` of a line's
@@ -2745,7 +2756,8 @@ fn breaks_after_label(text: &str, label: Range<usize>) -> bool {
 /// byte `start` of the text), the row's end at `at` (after `offset`) being
 /// `x`: back from `x` by the units between, each in its font (a label as
 /// wide as it is), or, as a tab's advance depends on where it starts, along
-/// the row.
+/// the row. `spaces` of `x` are spaces between Chinese and other text.
+#[allow(clippy::too_many_arguments)]
 fn x_before(
     fonts: &Fonts,
     start: usize,
@@ -2754,15 +2766,22 @@ fn x_before(
     offset: usize,
     at: usize,
     x: f32,
+    spacing: Spacing,
+    spaces: f32,
 ) -> Break {
     let between = &text[offset..at];
     if offset == at {
         return Break::new(at, x);
     }
     // Nor can spaces that depend on how the row starts be taken back.
-    if fonts.base.spaces.get() == Some(&Spacing::RowStart) || between.contains('\t') {
-        let (x, ..) = fonts.spaced_width(start + row_start, &text[row_start..offset]);
+    let tab = between.contains('\t');
+    if tab || spacing == Spacing::RowStart && spaces > 0.0 {
+        let (x, ..) = moved_width(fonts, start + row_start, &text[row_start..offset], spacing);
         return Break::new(offset, x);
+    }
+    // A row without any is taken back by its characters alone.
+    if spacing != Spacing::All {
+        return Break::new(offset, x - fonts.run_width(start + offset, between));
     }
     let (width, spaces, _) = fonts.spaced_width(start + offset, between);
     let next = x - width;
@@ -2857,6 +2876,26 @@ struct RowSides {
     /// The first and the last of the punctuation since a word: it counts
     /// once Chinese follows.
     run: Option<(Side, Side)>,
+}
+
+/// Whether a character of `text` may be drawn apart from a letter beside it:
+/// an ideograph, a kana or one of their kind (`①`, `⼈`, `３`), not the
+/// letters, quotes, dashes, arrows and emoji that text in any language has.
+fn may_be_spaced(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(at, &byte)| match byte {
+        0..0xe2 => false,
+        // From U+2440, without U+2500 to U+2DFF.
+        0xe2 => matches!(bytes[at + 1], 0x91..=0x93 | 0xb8..),
+        // Variation selectors (U+FE00 to U+FE3F) follow emoji.
+        0xef => bytes[at + 1] != 0xb8,
+        // From U+1B000, without U+1F000 to U+1FFFF but for `🈁`.
+        0xf0 => match bytes[at + 1] {
+            0x9f => bytes[at + 2] == 0x88,
+            next => next >= 0x9a,
+        },
+        _ => true,
+    })
 }
 
 /// Whether `c` is a Chinese, Japanese or Korean character or one of their
@@ -3185,17 +3224,17 @@ impl Fonts {
     }
 
     /// Where the fonts have the space in a line's `text`
-    /// ([`Metrics::space_beside`]). The platform is asked at the first line
-    /// with a character that may have it: U+2000 and up (`①`, `⼈`, `中`).
+    /// ([`Metrics::space_beside`]). A line without a character that may have
+    /// it ([`may_be_spaced`]) pays for none, and the platform is asked at the
+    /// first line with one.
     fn spacing(&self, text: &str) -> Spacing {
-        let base = match self.base.spaces.get() {
-            Some(&spacing) => spacing,
-            None if text.bytes().any(|byte| byte >= 0xe2) => self.base.spaces(),
-            None => return Spacing::None,
-        };
         let drawn = |metrics: &Metrics| metrics.spaces.get() != Some(&Spacing::None);
-        match base {
-            Spacing::None if self.faces.iter().any(|face| drawn(&face.metrics)) => Spacing::All,
+        let faces = || self.faces.iter().any(|face| drawn(&face.metrics));
+        if !drawn(&self.base) && !faces() || !may_be_spaced(text) {
+            return Spacing::None;
+        }
+        match self.base.spaces() {
+            Spacing::None if faces() => Spacing::All,
             base => base,
         }
     }
@@ -3865,6 +3904,28 @@ mod tests {
                 let fits = drawn <= width || shown.graphemes(true).count() == 1;
                 assert!(fits, "{shown:?} of {text:?} is {drawn} in {width}");
             }
+        }
+    }
+
+    #[test]
+    fn text_without_chinese_asks_nothing_about_the_space() {
+        for text in [
+            "Größe ändern, café crème brûlée, naïve Übergröße für alle Schüler",
+            "// It’s “done” — see the notes… then go on → the next ─── step",
+            "Done ✅ and shipped 🚀, then go on ➡️ the next step 👩‍💻 of it",
+            "Привет, мир.\tЭто строка, которая переносится (да).",
+        ] {
+            let chinese = Rc::new(Cell::new(0));
+            let (widths, asked) = (measure(), chinese.clone());
+            let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+                asked.set(asked.get() + usize::from(text.contains('中')));
+                widths(text)
+            });
+            let mut map = DisplayMap::new(measure, 4);
+            map.set_wrap_width(Some(px(100.0)));
+            map.rebuild(&Buffer::new(text));
+            assert!(map.rows.len() > 3, "{text:?}");
+            assert_eq!(chinese.get(), 0, "{text:?}");
         }
     }
 
