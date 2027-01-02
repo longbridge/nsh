@@ -351,7 +351,8 @@
   the link is held, has the items. Something in the link, closer to the finger, can have the hold instead (an app's
   view of `renderImage`): a view that listens to long presses, or a `ContextMenu`. UIKit asks at once, so the press
   recognizer of the view knows of the finger it waits for (a pointer's secondary click is none), and a menu the app
-  draws marks its trigger there (`ViewProps::context_menu_trigger`).
+  draws marks its trigger there (`ViewProps::context_menu_trigger`). Either way a finger held in such a link selects no
+  text (`in_link_menu`).
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.

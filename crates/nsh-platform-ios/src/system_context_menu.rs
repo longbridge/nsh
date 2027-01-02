@@ -1416,10 +1416,17 @@ fn origin(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("{scheme}//{host}"))
 }
 
-/// The link with a menu at `at` (in `scope`'s coordinates): none where a
-/// `ContextMenu` is closer to the finger, or a view that the finger's hold is
-/// a long press of. A pointer's secondary click is no hold.
+/// The link whose menu opens at `at` (in `scope`'s coordinates).
 fn link_at(scope: &UIView, at: CGPoint) -> Option<Link> {
+    link_around(scope, at).and_then(|(link, opens)| opens.then_some(link))
+}
+
+/// The link with a menu around `at` (in `scope`'s coordinates), and whether
+/// that menu opens there: not where a `ContextMenu` is closer to the finger,
+/// or a view that the finger's hold is a long press of. A pointer's secondary
+/// click is no hold.
+fn link_around(scope: &UIView, at: CGPoint) -> Option<(Link, bool)> {
+    let mut opens = true;
     let mut next = scope.hitTest_withEvent(at, None);
     while let Some(view) = next {
         let link = if let Some(text) = view.downcast_ref::<TextView>() {
@@ -1442,15 +1449,13 @@ fn link_at(scope: &UIView, at: CGPoint) -> Option<Link> {
                 lifted: Lifted::View(Weak::from_retained(&drawn(view.clone()))),
             })
         };
-        if link.is_some() {
-            return link;
+        if let Some(link) = link {
+            return Some((link, opens));
         }
         let drawn_menu = view
             .downcast_ref::<NshView>()
             .is_some_and(NshView::is_menu_trigger);
-        if drawn_menu || opens_a_menu(&view) || crate::press::holds(&view) {
-            return None;
-        }
+        opens &= !(drawn_menu || opens_a_menu(&view) || crate::press::holds(&view));
         next = view.superview();
     }
     None
@@ -1474,10 +1479,11 @@ fn opens_a_menu(view: &UIView) -> bool {
     })
 }
 
-/// Whether a finger held at `at` (in `area`'s coordinates) opens a link's
-/// menu, not a selection.
-pub(crate) fn over_link_menu(area: &UIView, at: CGPoint) -> bool {
-    link_at(area, at).is_some()
+/// Whether `at` (in `area`'s coordinates) is in a link with a menu. A finger
+/// held there opens it, or is for something closer in the link: it selects
+/// nothing.
+pub(crate) fn in_link_menu(area: &UIView, at: CGPoint) -> bool {
+    link_around(area, at).is_some()
 }
 
 /// Draws `view` at its current bounds into a `UIImage`, returning the image

@@ -1,6 +1,6 @@
 // Run with --target ios. A hold on a linked image opens the menu of its
 // link, except where the app's view in it has the hold: one that listens to
-// long presses, or a `ContextMenu`.
+// long presses, or a `ContextMenu`. It selects no text in any of them.
 import { expect, open, test } from "nsh/test";
 
 test("a hold on a linked image opens the menu of its link", async () => {
@@ -24,4 +24,5 @@ test("a hold on a context menu's trigger opens that menu alone", async () => {
   await app.waitFor("text:Save image");
   await app.wait(500);
   await expect(() => app.closeMenu()).rejects.toThrow("no context menu is open");
+  await app.waitFor("text:Heard:");
 });
