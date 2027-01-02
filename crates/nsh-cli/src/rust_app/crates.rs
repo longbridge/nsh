@@ -475,6 +475,16 @@ pub(super) fn rust_app_platform(platform: &str, app: &AppFeatures) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
+/// Every part of `nsh-base`, as the CLI's own headless runner has them
+/// (`crates/nsh-cli/Cargo.toml`, which runs a TSX app's tests): the
+/// headless runner of an app with crates of its own
+/// ([`RustApp::write_test`]) and its nshs compiler
+/// ([`RustApp::write_nshs_compiler`]) name them too, so `nsh test` shows
+/// the same with or without the app's crates. Neither follows `nsh.json`'s
+/// `"features"`: they have every part already, and only `nsh package`
+/// leaves out what it sets to `false`.
+pub(super) const ALL_BASE_FEATURES: &str = ", features = [\"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\"]";
+
 /// The keys of a Rust app's runner's dependency on `nsh-base` when the app's
 /// crates do not name it: its defaults and highlighting, or its other
 /// defaults when `nsh.json` leaves that out (`app`).
@@ -718,6 +728,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let app = RustApp {
         dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
+        lock_root: None,
         nsh,
         crates: Vec::new(),
         watched,
@@ -753,6 +764,7 @@ pub(crate) fn for_crate(
     let app = RustApp {
         dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust-describe"),
+        lock_root: None,
         nsh,
         crates,
         watched,
@@ -889,9 +901,10 @@ pub(crate) fn of(
     } else {
         None
     };
-    let app = RustApp {
+    let mut app = RustApp {
         dir: dir.to_owned(),
         workspace,
+        lock_root: None,
         nsh,
         crates,
         watched,
@@ -910,14 +923,18 @@ pub(crate) fn of(
     // Seed before write_workspace invokes Cargo for patches and feature
     // unification. If staging or publishing fails, Cargo can still resolve
     // the workspace from scratch.
-    if !retargeted && !app.workspace.join("Cargo.lock").exists() {
+    let locked = app.workspace.join("Cargo.lock").exists();
+    if !retargeted && (!locked || app.lock_is_another_nshs(&app.workspace)) {
         let root = match rust {
             Some(_) => Ok(app_root),
             None => path_nshm_root(&app.crates, installed.as_deref()),
         };
-        let seeded = root.and_then(|root| match root {
-            Some(root) => Ok(seed_lock(&app.workspace, &root)?),
-            None => Ok(()),
+        let seeded = root.and_then(|root| {
+            app.lock_root = root;
+            match &app.lock_root {
+                Some(root) => Ok(seed_lock(&app.workspace, root)?),
+                None => Ok(()),
+            }
         });
         if let Err(error) = seeded {
             ui::debug(format!(
@@ -2657,43 +2674,60 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     result
 }
 
-/// Resolve `workspace` without its lock when Cargo cannot with it, for a
-/// lock [`seed_lock`] copied from the app's: one of nsh's crates asks for
-/// another version of a crate than the app pins. The build then takes the
-/// versions it would without the app's lock, and says so. `true` when it
-/// dropped the lock.
+/// Why Cargo cannot resolve `workspace` with its lock when it can without it:
+/// one of nsh's crates asks for another version of a crate than is locked. For
+/// a lock this nsh has not resolved yet. One that goes with nsh's crates gets
+/// what they need, and nothing else in it moves; any other stays as it is.
 ///
-/// The lock stays when Cargo cannot resolve the workspace without it either
-/// (no network, a wrong manifest): the build reports the reason.
-pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<bool> {
-    let resolve = || {
-        cargo_command()
-            .args(["update", "--workspace", "--dry-run", "--manifest-path"])
-            .arg(workspace.join("Cargo.toml"))
-            .current_dir(workspace)
-            .env("CARGO_TERM_COLOR", "never")
-            .output()
-            .context("run cargo update --dry-run")
-    };
-    let output = resolve()?;
+/// `None` too when Cargo cannot resolve the workspace without the lock either
+/// (no network, a wrong manifest), or only cannot fetch a crate: the build
+/// reports the reason. `cargo` makes the commands ([`cargo_command`]).
+pub(super) fn lock_conflict(
+    workspace: &Path,
+    cargo: impl Fn() -> Command,
+) -> anyhow::Result<Option<String>> {
+    let run = |args: &[&str]| cargo_output(cargo(), workspace, args);
+    // Resolves as the build does, which then need not. `cargo update` would
+    // ask the index for every locked crate, to tell which are not the latest.
+    if run(&["tree", "--depth", "0"])?.status.success() {
+        return Ok(None);
+    }
+    // That fetches the crates as well, so the network may have failed it. These
+    // two only resolve: without the lock, then with it.
+    if !run(&["update", "--dry-run"])?.status.success() {
+        return Ok(None);
+    }
+    let output = run(&["update", "--workspace", "--dry-run"])?;
     if output.status.success() {
-        return Ok(false);
+        return Ok(None);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     ui::debug(stderr.trim());
-    let lock = workspace.join("Cargo.lock");
-    let copy = fs::read(&lock)?;
-    fs::remove_file(&lock)?;
-    if !resolve()?.status.success() {
-        fs::write(&lock, copy)?;
-        return Ok(false);
-    }
     let reason = stderr
         .lines()
         .find_map(|line| line.strip_prefix("error: "))
         .unwrap_or("Cargo cannot resolve them.");
-    ui::warn(format_args!(
-        "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
-    ));
-    Ok(true)
+    Ok(Some(reason.to_owned()))
+}
+
+/// Resolves `workspace` as if it had no lock, which stays in place until the
+/// new versions are in it.
+pub(super) fn resolve_anew(workspace: &Path) -> anyhow::Result<()> {
+    cargo_output(cargo_command(), workspace, &["update"]).map(drop)
+}
+
+/// Runs `cargo` with `args` on the manifest of `workspace`.
+pub(super) fn cargo_output(
+    mut cargo: Command,
+    workspace: &Path,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    cargo
+        .args(args)
+        .arg("--manifest-path")
+        .arg(workspace.join("Cargo.toml"))
+        .current_dir(workspace)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .with_context(|| format!("run cargo {}", args[0]))
 }

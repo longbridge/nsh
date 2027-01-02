@@ -409,6 +409,9 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Input {
             self.measure_input(key);
         }
+        if matches!(kind, Kind::Input | Kind::WebView) {
+            self.note_tab_stop(key);
+        }
         if kind == Kind::Overlay
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -511,6 +514,10 @@ impl<M: TextEngine> Core<M> {
         {
             self.positional_parents.remove(&parent);
         }
+        if !in_place && self.nodes[key as usize].fixed_view {
+            self.nodes[key as usize].created = false;
+            self.unfix_view(key);
+        }
         self.invalidate_parent_column(key);
         self.anchor_path_changed(key);
         // The kind's own state and layout.
@@ -558,6 +565,9 @@ impl<M: TextEngine> Core<M> {
         // What a terminal's layout takes from its kind (a scroll view's
         // unbounded content), as if it had been made one.
         self.sync_grid_role(key);
+        if !in_place {
+            self.fix_or_unfix(key);
+        }
         if in_place {
             if let Some(parent_layout) = self.nodes[parent as usize].layout
                 && self.layout.is_boundary(layout)
@@ -780,23 +790,53 @@ impl<M: TextEngine> Core<M> {
         let shown = input.composing.as_deref().unwrap_or(&input.value);
         let placeholder = shown.is_empty() && !input.config.placeholder.is_empty();
         let multiline = input.config.multiline;
-        let text = self.input_text(
-            key,
-            if placeholder {
-                &input.config.placeholder
-            } else {
-                shown
-            },
-            placeholder,
-        );
-        let field = self.input_text(key, FIELD_SAMPLE, false);
+        let content = if placeholder {
+            &input.config.placeholder
+        } else {
+            shown
+        };
+        // Every key comes here: the style is resolved once for both texts, and
+        // the sample is built again only in another style.
+        let style = self.input_style(key, placeholder);
+        let text = self.input_text_in(&style, multiline, content);
+        // A placeholder's style is another one only without these.
+        let features = self.text_engine.supports_input_font_features();
+        let other = (placeholder && !features).then(|| self.input_style(key, false));
+        let field_style = other.as_ref().unwrap_or(&style);
+        let locale = Some(self.components.shaping_locale);
+        let max_lines = text.max_lines;
+        // A new input has no sample yet.
+        let created = self.nodes[key as usize].created;
+        let held = created.then(|| self.text_cx(layout).field.as_ref());
+        let held = held.flatten();
+        let first = held.is_none();
+        let field_stands = held.is_some_and(|field| {
+            let field = &field.text;
+            field.paragraph_strut.as_ref() == Some(field_style)
+                && field.max_lines == max_lines
+                && field.locale == locale
+        });
+        let field = (!field_stands).then(|| {
+            if first {
+                let (sample, hash) = self.field_sample(field_style, multiline);
+                return (sample, Some(hash));
+            }
+            let sample = self.input_text_in(field_style, multiline, FIELD_SAMPLE);
+            (Arc::new(sample), None)
+        });
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
-        let same_field = cx
-            .field
-            .as_ref()
-            .is_some_and(|f| f.text.layout_eq_for(&field, merge_paint_spans));
+        let field = match (field, cx.field.as_mut()) {
+            (Some((new, _)), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
+                // Another color, say: measured the same, and kept to compare
+                // the next key's style with.
+                f.text = new;
+                None
+            }
+            (field, _) => field,
+        };
+        let same_field = field.is_none();
         let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
@@ -814,11 +854,9 @@ impl<M: TextEngine> Core<M> {
             *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
-        if !same_field {
-            cx.field = Some(Box::new(TextContext::new_for(
-                Arc::new(field),
-                merge_paint_spans,
-            )));
+        if let Some((field, hash)) = field {
+            let hash = hash.unwrap_or_else(|| field.layout_hash_for(merge_paint_spans));
+            cx.field = Some(Box::new(TextContext::with_hash(field, hash)));
         }
         let node = &self.nodes[key as usize];
         let can_skip = same_field
@@ -857,15 +895,39 @@ impl<M: TextEngine> Core<M> {
         self.needs_layout = true;
     }
 
+    /// [`FIELD_SAMPLE`] in a new input's text `style`, with its layout hash.
+    /// Most inputs of an app look alike: the last one built here is shared.
+    #[cold]
+    #[inline(never)]
+    fn field_sample(
+        &mut self,
+        style: &ResolvedTextStyle,
+        multiline: bool,
+    ) -> (Arc<AttributedText>, u64) {
+        if let Some((sample, hash)) = &self.field_sample
+            && sample.paragraph_strut.as_ref() == Some(style)
+            && sample.max_lines == u32::from(!multiline)
+            && sample.locale == Some(self.components.shaping_locale)
+        {
+            return (Arc::clone(sample), *hash);
+        }
+        let sample = Arc::new(self.input_text_in(style, multiline, FIELD_SAMPLE));
+        let hash = sample.layout_hash_for(self.merge_paint_spans());
+        self.field_sample = Some((Arc::clone(&sample), hash));
+        (sample, hash)
+    }
+
     /// `content` in the text style of input `key`, as it is measured.
     pub(super) fn input_text(&self, key: Key, content: &str, placeholder: bool) -> AttributedText {
+        let input = self.nodes[key as usize].input.as_ref();
+        let multiline = input.is_some_and(|i| i.config.multiline);
+        self.input_text_in(&self.input_style(key, placeholder), multiline, content)
+    }
+
+    /// The text style of input `key`, or of its placeholder.
+    fn input_style(&self, key: Key, placeholder: bool) -> ResolvedTextStyle {
         let node = &self.nodes[key as usize];
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
-        let mut text = AttributedText {
-            max_lines: if multiline { 0 } else { 1 },
-            locale: Some(self.components.shaping_locale),
-            ..AttributedText::default()
-        };
         let style = self.inherited_text_style(key).inherit(&node.text_style);
         let multiplier = node
             .rare()
@@ -879,16 +941,31 @@ impl<M: TextEngine> Core<M> {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();
         }
-        text.paragraph_strut = Some(style);
+        style
+    }
+
+    /// `content` in an input's text `style` ([`Self::input_style`]).
+    fn input_text_in(
+        &self,
+        style: &ResolvedTextStyle,
+        multiline: bool,
+        content: &str,
+    ) -> AttributedText {
+        let mut text = AttributedText {
+            max_lines: if multiline { 0 } else { 1 },
+            locale: Some(self.components.shaping_locale),
+            ..AttributedText::default()
+        };
+        text.paragraph_strut = Some(*style);
         if multiline {
-            text.push(&broken_runs(content), style);
+            text.push(&broken_runs(content), *style);
         } else {
-            text.push(content, style);
+            text.push(content, *style);
         }
         // An empty last line still takes space (a trailing line break, or no
         // text at all).
         if content.is_empty() || (multiline && content.ends_with('\n')) {
-            text.push("\u{200b}", style);
+            text.push("\u{200b}", *style);
         }
         text
     }

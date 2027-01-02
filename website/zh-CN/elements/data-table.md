@@ -199,7 +199,7 @@ const page = signal({ start: 0, rows: load(0) });
 | Home、End | 移动到第一个或最后一个。 |
 | Shift 加上述按键 | 开启 `cellRangeSelectable` 时，移动单元格区域的终点并保留起点，同时把终点滚动到可见处；终点停在表格边缘。 |
 | Enter、Return | 激活获得焦点的行（`onRowActivate({ row })`），除非表格内的输入框或控件先接住了按键。 |
-| Escape | 先清除选择，再交出键盘和焦点。 |
+| Escape | 先清除选择，再交出键盘和焦点；在非终端环境中，未被使用的 Escape 还会继续传递，以便外层对话框关闭。 |
 | 复制快捷键 | 把选中内容的文字放到剪贴板（`copy()`）。 |
 
 `loopSelection`（默认 `true`）让方向键在两端循环。

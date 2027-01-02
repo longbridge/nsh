@@ -4,14 +4,17 @@
 //! blocks' `first:` and `last:` read their place among the blocks; a
 //! right click on a link opens its menu, with the app's items beside it.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use nsh_base::{
     TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMenuItem,
     TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
-    Color, Command, MountItem, PayloadValue, StyleKey,
+    Color, Command, MountItem, NodeId, PayloadValue, StyleKey, ViewStyle,
     element::Style,
     platform::{Idiom, Os},
     prelude::*,
@@ -143,6 +146,97 @@ fn a_code_block_action_presses_past_its_24_point_frame() {
     // 24 x 24 drawn: 28 x 28 for a pointer, 44 x 44 on touch.
     assert_eq!(code_action_slop(Os::MacOs), EdgeInsets::all(px(2.0)));
     assert_eq!(code_action_slop(Os::Ios), EdgeInsets::all(px(10.0)));
+}
+
+/// The keyboard reaches the actions of a code block no pointer is over:
+/// their row shows while one of them has the focus, and that one its ring.
+#[test]
+fn code_block_actions_show_while_the_keyboard_is_on_them() {
+    let styles: Arc<Mutex<HashMap<NodeId, ViewStyle>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<AnnotatedCode>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let log = styles.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        let mut log = log.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                log.insert(*id, (**style).clone());
+            }
+        }
+    });
+    app.wait_for("prefix 日本語 suffix").unwrap();
+    let action = |app: &Headless, n: usize| {
+        app.screen()
+            .press_target(&format!("label:Export >> nth={n}"))
+            .unwrap()
+            .expect("the action is pressable")
+    };
+    let (first, second) = (action(&app, 0), action(&app, 1));
+    // How many of the two rows are hidden, and which actions have a ring.
+    let shown = || {
+        let styles = styles.lock().unwrap();
+        let ring = |id| styles.get(&id).is_some_and(|s| s.outline.width > px(0.0));
+        (
+            styles.values().filter(|s| s.opacity == 0.0).count(),
+            ring(first),
+            ring(second),
+        )
+    };
+    assert_eq!(shown(), (2, false, false));
+    app.press_key("tab").unwrap();
+    assert_eq!(shown(), (1, true, false));
+    app.press_key("tab").unwrap();
+    assert_eq!(shown(), (1, false, true));
+    app.press_key("shift+tab").unwrap();
+    assert_eq!(shown(), (1, true, false));
+}
+
+/// Two code blocks with an action, and a theme with a ring of its own once
+/// pressed.
+#[component]
+fn ThemedActions() -> impl IntoElement {
+    view()
+        .child(
+            text_view()
+                .markdown("```\none\n```\n\n```\ntwo\n```")
+                .code_block_actions(vec![nsh_base::TextViewCodeAction::new("run").with_label("Run")]),
+        )
+        .child(view().child(text("Theme")).on_press(|| {
+            let json = r##"{ "cssVars": { "light": { "ring": "#ff0000" }, "dark": { "ring": "#ff0000" } } }"##;
+            nsh_core::element::set_tokens(nsh_base::tokens_of(Some(json)).unwrap());
+        }))
+}
+
+#[test]
+fn code_block_actions_take_a_new_theme() {
+    let rings: Arc<Mutex<Vec<Color>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<ThemedActions>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let log = rings.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.outline.width > px(0.0)
+            {
+                log.lock().unwrap().push(style.outline.color);
+            }
+        }
+    });
+    app.wait_for("two").unwrap();
+    let red = Color(0xff00_00ff);
+    app.press_key("tab").unwrap();
+    assert!(!rings.lock().unwrap().is_empty());
+    assert!(!rings.lock().unwrap().contains(&red));
+    app.press("Theme").unwrap();
+    rings.lock().unwrap().clear();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    assert!(!rings.lock().unwrap().is_empty());
+    assert!(rings.lock().unwrap().iter().all(|&c| c == red));
 }
 
 #[test]
@@ -5475,6 +5569,8 @@ struct LinkMenuSeen {
     props: std::collections::HashMap<(nsh_core::NodeId, String), Option<nsh_core::JsonValue>>,
     hrefs: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<str>>,
     texts: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<nsh_core::AttributedText>>,
+    /// The views marked as the trigger of a context menu.
+    triggers: std::collections::HashSet<nsh_core::NodeId>,
 }
 
 struct PhoneApp {
@@ -5509,14 +5605,16 @@ where
                         seen.props.insert((*id, name.to_string()), value.clone());
                     }
                 }
-                MountItem::ViewProps { id, props } => match &props.href {
-                    Some(href) => {
-                        seen.hrefs.insert(*id, href.clone());
-                    }
-                    None => {
-                        seen.hrefs.remove(id);
-                    }
-                },
+                MountItem::ViewProps { id, props } => {
+                    match &props.href {
+                        Some(href) => seen.hrefs.insert(*id, href.clone()),
+                        None => seen.hrefs.remove(id),
+                    };
+                    match props.context_menu_trigger {
+                        true => seen.triggers.insert(*id),
+                        false => seen.triggers.remove(id),
+                    };
+                }
                 MountItem::Text { id, text, .. } => {
                     seen.texts.insert(*id, text.clone());
                 }
@@ -5940,6 +6038,44 @@ fn link_menus_open_on_linked_images() {
         app.tell(menu, "select", serde_json::json!("copyLink"));
         app.tell(menu, "close", nsh_core::JsonValue::Null);
         assert_eq!(app.app.screen().clipboard(), Some(&*url));
+    }
+}
+
+/// A context menu in a linked image that the app draws, and one beside the
+/// text.
+#[component]
+fn MenuInImage() -> impl IntoElement {
+    use nsh_base::{context_menu, menu_item};
+    let disabled = signal(false);
+    let menu = move || {
+        context_menu()
+            .disabled(disabled)
+            .trigger(view().size(px(64.0)))
+            .child(menu_item().child(text("Save image")))
+    };
+    let image = "[![linked](https://example.com/a.png)](https://example.com/a)";
+    view()
+        .child(text_view().markdown(image).render_image(move |_| menu()))
+        .child(menu())
+        .child(
+            view()
+                .test_id("disable")
+                .on_press(move || disabled.set(true))
+                .child(text("Disable")),
+        )
+}
+
+#[test]
+fn ios_hears_beforehand_of_a_context_menu_in_a_text_view() {
+    // UIKit asks for a link's menu at once, so the view that has the hold
+    // instead is marked. On Android the press tells.
+    for (os, marked) in [(Os::Ios, 1), (Os::Android, 0)] {
+        let mut app = phone::<MenuInImage>(os);
+        app.app.wait_for("Disable").unwrap();
+        assert_eq!(app.seen.lock().unwrap().triggers.len(), marked, "{os:?}");
+        app.app.press("id:disable").unwrap();
+        app.app.settle();
+        assert!(app.seen.lock().unwrap().triggers.is_empty(), "{os:?}");
     }
 }
 

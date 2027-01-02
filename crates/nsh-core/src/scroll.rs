@@ -2128,6 +2128,14 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     }) else {
         return;
     };
+    let was_scrolling = matches!(
+        phase(host),
+        Phase::Drag { .. }
+            | Phase::Thumb { .. }
+            | Phase::Wheel { .. }
+            | Phase::Glide { .. }
+            | Phase::Animate { end: true, .. }
+    );
     // Before the scroll counts as applied: the end of a glide tells where
     // that one was.
     interrupt(host);
@@ -2139,10 +2147,10 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         animate_to(host, target, ANIMATION, false, true);
     } else {
         // A programmatic scroll ends with `onScrollEnd` whether it animates
-        // or not, when the offset changed.
+        // or not, when the offset changed or when it stopped an active scroll.
         let from = host.scroll(|s, _| s.pos());
         moved_to(host, target);
-        if from.is_some_and(|from| from != target) {
+        if from.is_some_and(|from| from != target) || was_scrolling {
             emit(host, EventKind::ScrollEnd);
         }
     }
@@ -4260,6 +4268,233 @@ mod tests {
         command(&host, &to(100.0));
         assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
         assert_eq!(host.settles.get(), 1);
+    }
+
+    #[test]
+    fn an_instant_scroll_to_at_current_offset_ends_an_active_scroll() {
+        use EventKind::{MomentumEnd, ScrollDragEnd, ScrollDragStart, ScrollEnd};
+
+        let instant_y = |y: f32| Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(y),
+            animated: false,
+        };
+
+        // Phase::Glide stopped in place emits MomentumEnd, reports, and ends.
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        assert!(host.tick(50.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Glide { .. }
+        ));
+        let y = host.state.borrow().y.0;
+        assert!(y > 50.0, "{y}");
+        host.events.borrow_mut().clear();
+        host.log.borrow_mut().clear();
+        host.settles.set(0);
+        command(&host, &instant_y(y));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, y);
+        let scroll_line = format!("scroll 0 {y}");
+        assert_eq!(
+            *host.log.borrow(),
+            ["MomentumEnd", scroll_line.as_str(), "ScrollEnd"]
+        );
+        assert_eq!(*host.events.borrow(), [MomentumEnd, ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(100.0));
+        assert_eq!(host.state.borrow().y.0, y);
+
+        // Phase::Wheel { gesture: false } from smoothWheel stopped before its first step.
+        let mut smooth = scroll_state((300.0, 5000.0), false);
+        smooth.behavior.smooth_wheel = true;
+        let host = TestHost::new(smooth);
+        wheel_smooth(&host, pt(0.0, 40.0), notch(0.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Wheel { gesture: false, .. }
+        ));
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        command(&host, &instant_y(0.0));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(*host.events.borrow(), [ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(500.0));
+        assert_eq!(host.state.borrow().y.0, 0.0);
+
+        // Phase::Wheel { gesture: false } from wheelMomentum stopped mid-glide.
+        let mut momentum = scroll_state((300.0, 5000.0), false);
+        momentum.behavior.wheel_momentum = true;
+        let host = TestHost::new(momentum);
+        wheel_smooth(&host, pt(0.0, 20.0), notch(0.0));
+        assert!(host.tick(0.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Wheel { gesture: false, .. }
+        ));
+        let y = host.state.borrow().y.0;
+        assert!(y > 0.0 && y < 20.0, "{y}");
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        command(&host, &instant_y(y));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, y);
+        assert_eq!(*host.events.borrow(), [ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(500.0));
+        assert_eq!(host.state.borrow().y.0, y);
+
+        // Phase::Animate { end: true, momentum: false } stopped mid-animation.
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(400.0),
+                animated: true,
+            },
+        );
+        assert!(host.tick(100.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                end: true,
+                ..
+            }
+        ));
+        let y = host.state.borrow().y.0;
+        assert!(y > 0.0 && y < 400.0, "{y}");
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        command(&host, &instant_y(y));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, y);
+        assert_eq!(*host.events.borrow(), [ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(500.0));
+        assert_eq!(host.state.borrow().y.0, y);
+
+        // Phase::Animate { end: true, momentum: true } (snap after fling) stopped in place.
+        let mut paging = scroll_state((300.0, 2000.0), false);
+        paging.behavior.paging = true;
+        let host = TestHost::new(paging);
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -100.0));
+        drag_end(&host, 0.0, -1000.0);
+        assert!(host.tick(150.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: true,
+                end: true,
+                ..
+            }
+        ));
+        let y = host.state.borrow().y.0;
+        assert!(y > 100.0 && y < 500.0, "{y}");
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        command(&host, &instant_y(y));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, y);
+        assert_eq!(*host.events.borrow(), [MomentumEnd, ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(600.0));
+        assert_eq!(host.state.borrow().y.0, y);
+
+        // Phase::Drag, Phase::Thumb, and Phase::Wheel { gesture: true } stopped in place.
+        type Act = fn(&TestHost);
+        let gestures: [(Act, Act); 3] = [
+            (
+                |h| {
+                    drag_begin(h);
+                    drag_move(h, pt(0.0, -50.0));
+                },
+                |h| drag_end(h, 0.0, 0.0),
+            ),
+            (
+                |h| {
+                    thumb_begin(h);
+                    thumb_move(h, pt(0.0, 50.0));
+                },
+                |h| thumb_end(h),
+            ),
+            (
+                |h| {
+                    wheel_begin(h);
+                    wheel(h, pt(0.0, 50.0));
+                },
+                |h| wheel_end(h, 0.0, 0.0),
+            ),
+        ];
+        for (start, finish) in gestures {
+            let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+            start(&host);
+            let y = host.state.borrow().y.0;
+            assert!(y > 0.0, "{y}");
+            command(&host, &instant_y(y));
+            finish(&host);
+            assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+            assert_eq!(host.state.borrow().y.0, y);
+            assert_eq!(
+                *host.events.borrow(),
+                [ScrollDragStart, ScrollDragEnd, ScrollEnd]
+            );
+            assert_eq!(host.settles.get(), 1);
+        }
+
+        // Phase::Animate { end: false } (refresh spinner reveal) does not emit ScrollEnd.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        refreshing(&host, true);
+        assert!(host.tick(150.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { end: false, .. }
+        ));
+        let y = host.state.borrow().y.0;
+        assert!(y < 0.0 && y > -56.0, "{y}");
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        command(&host, &instant_y(y));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, y);
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+
+        // Phase::Zoom stopped in place does not emit ScrollEnd or settle.
+        let host = zooming((300.0, 500.0));
+        command(&host, &zoom_to(2.0, Some(pt(100.0, 200.0)), true));
+        assert!(host.tick(150.0));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Zoom { .. }));
+        let (x, y) = {
+            let s = host.state.borrow();
+            (s.x.0, s.y.0)
+        };
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(x),
+                y: Points(y),
+                animated: false,
+            },
+        );
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+
+        // Phase::Idle with unchanged offset emits nothing and does not settle.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        command(&host, &instant_y(0.0));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
     }
 
     #[test]

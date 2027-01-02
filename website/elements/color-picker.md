@@ -283,7 +283,8 @@ focus, a swatch's `selected:`, and every part's `disabled:`.
 
 ## Keyboard
 
-On macOS and the web each thumb is a stop of the keyboard focus (Tab):
+On macOS and the web each thumb is a stop of the keyboard focus (Tab). On Windows and Linux a press anywhere on a slider or
+the area focuses its thumb too, unless it is in a `focusable={false}` view:
 
 | Key | On a slider | On the area |
 |---|---|---|
