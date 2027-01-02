@@ -199,7 +199,7 @@ input()
 An input is **uncontrolled** without a value: it keeps its own text, starting at its default value (`.default_value(..)`, TSX `defaultValue`), and you read it from the change or submit event when you need it. Use this for fields you only read on submit, such as a password.
 
 > [!NOTE]
-> A controlled input never loses keystrokes. Every native edit carries an edit count, and a `value` coming back from JS is applied only if it answers the latest edit. If JS is slow and the user has typed more in the meantime, the stale value is dropped instead of overwriting the newer text.
+> A controlled input never loses keystrokes. Every native edit carries an edit count, and a `value` coming back from JS is applied only if it answers the latest edit. If the user has typed more in the meantime, the value does not overwrite it: what was typed is kept on top of a text your app replaced, and `onChange` reports both together. So setting `value` to `""` is how a message box empties itself after a send: a key that lands first goes into the next message, and what was sent is not sent again.
 
 ### Hardware keys and the input
 

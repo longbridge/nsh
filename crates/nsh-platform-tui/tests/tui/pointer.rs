@@ -155,6 +155,67 @@ fn a_responder_keeps_its_drag_outside_the_surface_and_receives_release() {
     draw_until(&mut view, &mut terminal, &rx, "cancelled");
 }
 
+/// The shared fixtures of nsh-testing's drag tests: the source leaves the
+/// tree as the drag comes over a destination.
+#[test]
+fn a_drag_goes_on_when_its_source_leaves_the_tree() {
+    use nsh_platform_tui::MouseButton::Left;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../nsh-testing/tests/testing/drag-and-drop");
+    // The rows of the source and the destination, and the value dropped.
+    for (file, from, to, settled, dropped) in [
+        ("Unmounted.tsx", 1, 7, "Churned", "Heard: enter drop 1"),
+        ("Unmounted.tsx", 3, 7, "Churned", "Heard: enter drop 2"),
+        ("Switched.tsx", 1, 7, "Heard: enter", "Heard: enter drop 1"),
+    ] {
+        let source = std::fs::read_to_string(fixtures.join(file)).unwrap();
+        let code = nsh_bundler::compile_module("App.tsx", &source, &[]).unwrap();
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        view.load(Bundle::source(code)).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "Heard:");
+        view.handle(mouse(MouseKind::Down(Left), 2, from));
+        view.handle(mouse(MouseKind::Move, 4, from));
+        view.handle(mouse(MouseKind::Move, 4, to));
+        draw_until(&mut view, &mut terminal, &rx, settled);
+        view.handle(mouse(MouseKind::Move, 6, to));
+        view.handle(mouse(MouseKind::Up(Left), 6, to));
+        draw_until(&mut view, &mut terminal, &rx, dropped);
+    }
+}
+
+#[test]
+fn a_press_ends_when_its_view_leaves_and_its_touches_go_on() {
+    use nsh_platform_tui::MouseButton::Left;
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        const shown = signal(true), log = signal("");
+        const say = (what: string) => log.set(`${log()}${what} `);
+        mount(() => <View>
+            <View style={{ height: 32 }} onTouchEnd={() => say("end")} onTouchCancel={() => say("cancel")}>
+                {shown() && <View style={{ height: 32 }} onPress={() => say("press")}
+                    onPressDown={() => { say("down"); shown.set(false); }}
+                    onPressUp={() => say("up")} />}
+            </View>
+            <Text>{shown() ? "there" : "gone"}</Text>
+            <Text>{`Heard: ${log()}.`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "there");
+    view.handle(mouse(MouseKind::Down(Left), 1, 0));
+    draw_until(&mut view, &mut terminal, &rx, "gone");
+    view.handle(mouse(MouseKind::Up(Left), 1, 0));
+    draw_until(&mut view, &mut terminal, &rx, "Heard: down end .");
+}
+
 #[test]
 fn a_native_pan_reports_values_and_a_drag_does_not_press() {
     use nsh_platform_tui::MouseButton::Left;

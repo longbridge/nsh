@@ -426,8 +426,9 @@ pub(crate) fn syntaxes_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Writes [`SYNTAXES`] into `dir`: two-face's dump as the workspace of
-/// `manifest` resolves it, so it matches the syntect the runtime built
-/// there reads it with. A copy written after the workspace's lock file last
+/// `manifest` resolves it for `nsh-base`, so it matches the syntect the
+/// runtime built there reads it with, whatever version the app's crates use
+/// for themselves. A copy written after the workspace's lock file last
 /// changed is kept: the resolution is the same, and `cargo metadata` takes
 /// longer than an incremental build of a development runtime.
 ///
@@ -445,7 +446,13 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
         return Ok(to);
     }
     let host = rustc_host(manifest.parent());
-    let package = package_dir(manifest, "two-face", None, host.as_deref())?;
+    let package = package_dir(
+        manifest,
+        "two-face",
+        None,
+        Some("nsh-base"),
+        host.as_deref(),
+    )?;
     let dump = package.join("generated/syntaxes-fancy-newlines.bin");
     // Written, not copied: a copy may keep the source's time, which is
     // what tells this copy's age.
@@ -454,16 +461,18 @@ pub(crate) fn write_syntaxes(manifest: &Path, dir: &Path) -> anyhow::Result<Path
     Ok(to)
 }
 
-/// The directory of package `name` (at `version`, when given) in the
-/// workspace of `manifest`, as `cargo metadata` resolves it for `triple`
-/// (`None`: every platform). Cargo downloads the packages of the platforms
-/// it resolves, and of this machine's for build scripts: every platform's
-/// are those of all the workspace's hosts and runners, hundreds of crates
-/// the build at hand never needs.
+/// The directory of package `name` (at `version`, and a dependency of
+/// package `of`, when given) in the workspace of `manifest`, as
+/// `cargo metadata` resolves it for `triple` (`None`: every platform).
+/// Cargo downloads the packages of the platforms it resolves, and of this
+/// machine's for build scripts: every platform's are those of all the
+/// workspace's hosts and runners, hundreds of crates the build at hand
+/// never needs.
 pub(crate) fn package_dir(
     manifest: &Path,
     name: &str,
     version: Option<&str>,
+    of: Option<&str>,
     triple: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -486,12 +495,27 @@ pub(crate) fn package_dir(
     }
     let metadata: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
-    let mut found = metadata["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p["name"].as_str() == Some(name))
-        .filter(|p| version.is_none_or(|v| p["version"].as_str() == Some(v)));
+    let named = |name| {
+        metadata["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(move |p| p["name"].as_str() == Some(name))
+    };
+    let depends = |of, p: &serde_json::Value| {
+        named(of).any(|of| {
+            metadata["resolve"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|node| node["id"] == of["id"])
+                .filter_map(|node| node["dependencies"].as_array())
+                .any(|dependencies| dependencies.contains(&p["id"]))
+        })
+    };
+    let mut found = named(name)
+        .filter(|p| version.is_none_or(|v| p["version"].as_str() == Some(v)))
+        .filter(|p| of.is_none_or(|of| depends(of, p)));
     let package = found.next();
     if found.next().is_some() {
         bail!("{} resolves several versions of {name}", manifest.display());
@@ -504,8 +528,12 @@ pub(crate) fn package_dir(
         })
         .with_context(|| {
             let version = version.map(|v| format!(" {v}")).unwrap_or_default();
+            let of = of.map(|o| format!(" of {o}")).unwrap_or_default();
             let triple = triple.map(|t| format!(" for {t}")).unwrap_or_default();
-            format!("{} resolves no {name}{version}{triple}", manifest.display())
+            format!(
+                "{} resolves no {name}{version}{of}{triple}",
+                manifest.display()
+            )
         })
 }
 
@@ -1735,18 +1763,61 @@ mod tests {
     fn package_dir_looks_in_the_platform_asked_about() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
         let host = super::rustc_host(None).unwrap();
-        let native = super::package_dir(&manifest, "two-face", None, Some(&host)).unwrap();
+        let native = super::package_dir(&manifest, "two-face", None, None, Some(&host)).unwrap();
         assert_eq!(
-            super::package_dir(&manifest, "two-face", None, None).unwrap(),
+            super::package_dir(&manifest, "two-face", None, None, None).unwrap(),
             native
         );
-        let web = super::package_dir(&manifest, "two-face", None, Some("wasm32-unknown-unknown"))
-            .unwrap_err()
-            .to_string();
+        let web = super::package_dir(
+            &manifest,
+            "two-face",
+            None,
+            None,
+            Some("wasm32-unknown-unknown"),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             web.ends_with("resolves no two-face for wasm32-unknown-unknown"),
             "{web}"
         );
+    }
+
+    /// Of several versions, the one that the asked-about package uses: an
+    /// app's crate may have a two-face of its own next to `nsh-base`'s.
+    #[test]
+    fn package_dir_tells_the_versions_apart_by_what_depends_on_them() {
+        use std::fs;
+        let dir = ScratchDir::new("package-dir");
+        let package = |path: &str, name: &str, version: &str, rest: &str| {
+            let at = dir.0.join(path);
+            fs::create_dir_all(at.join("src")).unwrap();
+            fs::write(at.join("src/lib.rs"), "").unwrap();
+            let head = format!("[package]\nname = {name:?}\nversion = {version:?}\n");
+            fs::write(at.join("Cargo.toml"), head + rest).unwrap();
+        };
+        package("old", "syntaxes", "0.4.0", "");
+        package("new", "syntaxes", "0.5.0", "");
+        package(
+            "base",
+            "base",
+            "1.0.0",
+            "[dependencies]\nsyntaxes = { path = \"../old\" }\n",
+        );
+        package(
+            "app",
+            "app",
+            "1.0.0",
+            "[workspace]\n[dependencies]\nbase = { path = \"../base\" }\nsyntaxes = { path = \"../new\" }\n",
+        );
+        let manifest = dir.0.join("app/Cargo.toml");
+        let found = |of| super::package_dir(&manifest, "syntaxes", None, of, None);
+        let is = |found: std::path::PathBuf, path: &str| {
+            fs::canonicalize(found).unwrap() == fs::canonicalize(dir.0.join(path)).unwrap()
+        };
+        assert!(is(found(Some("base")).unwrap(), "old"));
+        assert!(is(found(Some("app")).unwrap(), "new"));
+        assert!(found(None).is_err());
     }
 
     struct ScratchDir(std::path::PathBuf);

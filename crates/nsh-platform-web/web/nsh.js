@@ -12109,7 +12109,9 @@ class Player {
     const el = this.view(id);
     const field = el?._field;
     if (!field) return;
-    if (count < field._count) {
+    // The low bits count edits, the rest number the value (nsh-core's
+    // `EventPayload::Text`), also when it is the text shown.
+    if ((count & 0xffffff) < (field._count & 0xffffff)) {
       (this.staleValues ??= new Set()).add(id);
       return;
     }
@@ -12117,6 +12119,7 @@ class Player {
       field._pending = [text, count];
       return;
     }
+    field._count = count;
     field._known = text;
     if (field.value !== text) {
       const end = field.selectionEnd;
