@@ -141,10 +141,14 @@ pub(crate) struct Ed {
     /// out.
     placing: Rc<Cell<bool>>,
     /// The primary caret [`Self::show_offset`] scrolled to before the
-    /// platform laid out its row (and the buffer's version then): shown again
-    /// once it has, which may draw it further on, unless something else
-    /// scrolls first.
+    /// platform laid out its row (and the buffer's version then): the editor
+    /// scrolls sideways to it once it has, which may draw it further on,
+    /// unless the user or the app scrolls first.
     unplaced: Rc<Cell<Option<(usize, u64)>>>,
+    /// How wide the rows' box has to be for the primary caret's row as the
+    /// platform draws it ([`State::drawn_width`]), and the buffer's version
+    /// then.
+    pub(crate) drawn_width: Signal<(u64, Points)>,
     /// The selections changed.
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
@@ -280,6 +284,7 @@ impl Ed {
             placed_rev: signal(0),
             placing: Rc::default(),
             unplaced: Rc::default(),
+            drawn_width: signal((0, px(0.0))),
             sel_rev: signal(0),
             marks_rev: signal(0),
             current_match_rev: signal(0),
@@ -1962,35 +1967,54 @@ impl Ed {
 
     /// Scrolls the caret box at `offset` into view, and returns it.
     fn show_offset(&self, offset: usize) -> (Point<Points>, Points) {
-        let (point, height, again) = {
-            let st = self.st.borrow();
-            let (point, height, placed) = st.caret_place(offset);
-            let again = !placed && offset == st.primary_head();
-            (point, height, again.then(|| (offset, st.buffer.version())))
-        };
         // Where lines wrap, nothing scrolls sideways, and before the first
         // layout nothing scrolls at all.
-        let again = again.filter(|_| !self.props.soft_wrap.get_untracked() && self.laid_out());
+        let scrolls = !self.props.soft_wrap.get_untracked() && self.laid_out();
+        let (point, height, again) = {
+            let st = self.st.borrow();
+            let (point, height, row) = st.caret_place(offset);
+            let again = scrolls && offset == st.primary_head() && !st.is_placed(row);
+            (point, height, again.then(|| (offset, st.buffer.version())))
+        };
         self.unplaced.set(again);
         self.scroll_into_view(point, height);
         (point, height)
     }
 
-    /// Shows the caret of [`Self::unplaced`] again, if its row is laid out.
+    /// Makes the rows' box as wide as the primary caret's row is drawn.
+    fn widen_to_placed(&self) {
+        if self.props.soft_wrap.get_untracked() {
+            return;
+        }
+        let drawn = {
+            let st = self.st.borrow();
+            st.drawn_width(self.text_width.get_untracked())
+                .map(|width| (st.buffer.version(), width))
+        };
+        if let Some(drawn) = drawn
+            && self.drawn_width.get_untracked() != drawn
+        {
+            self.drawn_width.set(drawn);
+        }
+    }
+
+    /// Scrolls sideways to the caret of [`Self::unplaced`], if its row is laid
+    /// out: that moves no row up or down.
     fn show_placed(&self) {
         let Some((offset, version)) = self.unplaced.get() else {
             return;
         };
-        let (point, height, placed) = {
+        let (point, placed) = {
             let st = self.st.borrow();
             if offset != st.primary_head() || version != st.buffer.version() {
                 return;
             }
-            st.caret_place(offset)
+            let (point, _, row) = st.caret_place(offset);
+            (point, st.is_placed(row))
         };
         if placed {
             self.unplaced.set(None);
-            self.scroll_into_view(point, height);
+            self.scroll_sideways_to(point.x);
         }
     }
 
@@ -2082,7 +2106,8 @@ impl Ed {
         let st = self.st.borrow();
         let current_version = st.buffer.version();
         if version != current_version {
-            self.drop_owed();
+            // The edit's caret is still to be shown.
+            self.owed.set(None);
             return;
         }
         let count = st.buffer.line_count();
@@ -2102,7 +2127,6 @@ impl Ed {
             y: Some(target),
         }));
         if target != scrolled {
-            self.unplaced.set(None);
             self.scroll_y.set(target);
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
@@ -2137,7 +2161,7 @@ impl Ed {
         }
     }
 
-    /// Forgets the scroll owed: a request of the app (the last one wins).
+    /// Forgets the scrolls owed: something else scrolls (the last one wins).
     pub(crate) fn drop_owed(&self) {
         self.owed.set(None);
         self.unplaced.set(None);
@@ -2191,6 +2215,12 @@ impl Ed {
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
         }
+        self.scroll_sideways_to(point.x);
+    }
+
+    /// Scrolls so that a caret at `at` in its row shows, where lines do not
+    /// wrap.
+    fn scroll_sideways_to(&self, at: Points) {
         if self.props.soft_wrap.get_untracked() {
             return;
         }
@@ -2199,11 +2229,11 @@ impl Ed {
             return;
         }
         let x = self.scroll_x.get_untracked();
-        let space = lh / 2.0;
-        let target_x = if point.x - space < x {
-            Some((point.x - space * 4.0).max(px(0.0)))
-        } else if point.x + space > x + width {
-            Some(point.x + space * 4.0 - width)
+        let space = self.st.borrow().line_height() / 2.0;
+        let target_x = if at - space < x {
+            Some((at - space * 4.0).max(px(0.0)))
+        } else if at + space > x + width {
+            Some(at + space * 4.0 - width)
         } else {
             None
         }
@@ -2257,6 +2287,7 @@ impl Ed {
             after_answer(move || {
                 ed.placing.set(false);
                 ed.placed_rev.update(|r| *r += 1);
+                ed.widen_to_placed();
                 ed.show_placed();
             });
         });

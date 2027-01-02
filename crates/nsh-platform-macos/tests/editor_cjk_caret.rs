@@ -341,7 +341,8 @@ fn typing_past_the_edge_keeps_the_caret_in_view() {
     for (i, c) in phrase.repeat(5).chars().enumerate() {
         app.type_text("id:editor", &c.to_string()).unwrap();
         let x = caret_x(&app);
-        if x < left - 1.0 || x > width {
+        // It keeps some points from the edge: the rows' box reaches past it.
+        if x < left - 1.0 || x > width - 5.0 {
             out.push((i, x));
         }
     }
@@ -381,6 +382,10 @@ fn ScrolledAway() -> impl IntoElement {
             ),
         )
         .child(text(move || at.get()))
+        .child(button(
+            "select",
+            Box::new(move |api| api.set_selections(caret(200))),
+        ))
         .child(button(
             "select-then-scroll",
             Box::new(move |api| {
@@ -453,7 +458,13 @@ fn a_caret_row_laid_out_later_does_not_take_a_scroll_back() {
 
     let mut app = open_scrolled_away();
     app.press("id:reveal-then-select").unwrap();
-    assert_eq!(scrolled_to(&mut app).1, 190.0 * 20.0);
+    let (x, y) = scrolled_to(&mut app);
+    assert_eq!(y, 190.0 * 20.0);
+    // Sideways, the caret is shown where the platform draws it all the same.
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    assert_eq!(x, scrolled_to(&mut app).0);
+    assert!(x > 0.0);
 }
 
 #[test]

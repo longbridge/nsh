@@ -1609,8 +1609,9 @@ impl DisplayMap {
     /// Which of the display rows `rows` ask the platform where their text
     /// is ([`Self::place_row`]), from the first on; empty when none does. A
     /// row of ASCII and ideographs alone does not: its characters are where
-    /// their widths put them, unless the two are side by side. Kept until the
-    /// rows change: a scroll asks with every step.
+    /// their widths put them, unless the two are side by side. Nor does one
+    /// that holds a line break, of which a part is drawn. Kept until the rows
+    /// change: a scroll asks with every step.
     pub(crate) fn places(&self, rows: Range<usize>) -> Rc<[bool]> {
         let mut kept = self.places.borrow_mut();
         match &*kept {
@@ -1639,7 +1640,7 @@ impl DisplayMap {
         let all = first.range.start..last.range.end;
         if all.len() > MAX_SCAN {
             let places =
-                |row: &Row| has_spaced(&std::borrow::Cow::from(self.rope.byte_slice(drawn(row))));
+                |row: &Row| asks_place(&std::borrow::Cow::from(self.rope.byte_slice(drawn(row))));
             return shown.iter().map(places).collect();
         }
         let text = slice_text(&self.rope, all.clone());
@@ -1648,7 +1649,7 @@ impl DisplayMap {
         }
         let places = |row: &Row| {
             let row = drawn(row);
-            has_spaced(&text[row.start - all.start..row.end - all.start])
+            asks_place(&text[row.start - all.start..row.end - all.start])
         };
         shown.iter().map(places).collect()
     }
@@ -1690,6 +1691,13 @@ impl DisplayMap {
     /// ([`Self::place_row`]).
     pub(crate) fn is_placed(&self, buffer: &Buffer, index: usize) -> bool {
         self.placed(buffer.rope(), index, |_, _| Some(())).is_some()
+    }
+
+    /// The measured width of row `index` with its indent; `None` when it is
+    /// not measured.
+    pub(crate) fn measured_width(&self, index: usize) -> Option<f32> {
+        let width = self.widths.borrow().get(index).copied()?;
+        (!width.is_nan()).then_some(width)
     }
 
     /// How wide the text of a wrapped row can be: what it draws past that is
@@ -1911,6 +1919,11 @@ fn has_spaced(text: &str) -> bool {
 /// has it in the same one.
 fn breaks_line(c: char) -> bool {
     matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a row of `text` asks the platform where its characters are.
+fn asks_place(text: &str) -> bool {
+    has_spaced(text) && !breaks_row(text)
 }
 
 /// Whether the platform would draw a part of the row `text` under the rest:

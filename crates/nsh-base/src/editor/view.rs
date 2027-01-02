@@ -886,7 +886,13 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
             let rows = ed.visible_rows();
             let st = ed.st.borrow();
             st.display.measure_rows(rows);
-            Some(st.content_size().width)
+            let (version, drawn) = ed.drawn_width.get();
+            let width = st.content_size().width;
+            Some(if version == st.buffer.version() && drawn > width {
+                drawn
+            } else {
+                width
+            })
         }
     };
     let height = {
@@ -1443,23 +1449,38 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             // than measured goes on past the content's end. Wrapped and cut
             // to one line, it would lose its last word.
             .whitespace_nowrap()
-            // Only a line break the buffer keeps inside a line (U+2028) would
-            // put a part of it over the next row: that part is not drawn.
-            .number_of_lines(move || {
-                u32::from(
-                    content.with(|c| c.spans.iter().any(|s| super::display::breaks_row(&s.text))),
-                )
-            })
-            .text_overflow(nsh_core::EllipsizeMode::Clip)
-            // Only a folded row's text takes presses (its placeholder
-            // unfolds): over the hit tree, any other row's glyphs would keep
-            // presses and drags on them from the rows' box below.
-            .pointer_events(move || {
-                if content.with(|c| c.folded) {
-                    PointerEvents::Auto
-                } else {
-                    PointerEvents::None
-                }
+            .pointer_events(PointerEvents::None)
+            // One binding for what few rows have: each row in view pays for
+            // every binding it has.
+            .inline_style(move || {
+                content.with(|c| {
+                    let mut style = Style::default();
+                    // Only a folded row's text takes presses (its placeholder
+                    // unfolds): over the hit tree, any other row's glyphs would
+                    // keep presses and drags on them from the rows' box below.
+                    if c.folded {
+                        style = style.with(
+                            nsh_core::StyleKey::PointerEvents,
+                            nsh_core::PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
+                        );
+                    }
+                    // What follows a line break the buffer keeps inside a line
+                    // (U+2028) would be drawn over the next row: it is cut off.
+                    if c.spans.iter().any(|s| super::display::breaks_row(&s.text)) {
+                        style = style
+                            .with(
+                                nsh_core::StyleKey::NumberOfLines,
+                                nsh_core::PropertyValue::NumberOfLines(Some(1)),
+                            )
+                            .with(
+                                nsh_core::StyleKey::TextOverflow,
+                                nsh_core::PropertyValue::TextOverflow(Some(
+                                    nsh_core::EllipsizeMode::Clip,
+                                )),
+                            );
+                    }
+                    style
+                })
             })
             .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
     )
