@@ -116,6 +116,16 @@ pub(crate) struct LineChange {
 }
 
 impl LineChange {
+    /// A change of the text of `line`, which leaves its line breaks alone.
+    pub(crate) fn in_line(line: usize) -> Self {
+        Self {
+            old: (line, line),
+            new: (line, line),
+            spares_last: false,
+            spares_first: false,
+        }
+    }
+
     /// Where `line`, one of its old lines, is among its new ones: as far
     /// from the first, within them.
     fn within(&self, line: usize) -> usize {
@@ -167,6 +177,9 @@ pub(crate) fn line_changes(old: &Rope, buffer: &Buffer, changes: &[Change]) -> V
 /// while the edit left their text alone, unfolded (None) once it cut into
 /// it.
 pub(crate) fn edited(fold: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
+    if let Some(fold) = apart(fold, changes) {
+        return Some(fold);
+    }
     let from = changes.partition_point(|c| c.old.1 < fold.start);
     let to = changes.partition_point(|c| c.old.0 <= fold.end);
     let spared = changes[from..to].iter().all(|c| {
@@ -187,8 +200,30 @@ pub(crate) fn edited(fold: FoldRange, changes: &[LineChange]) -> Option<FoldRang
 /// an end (or start) inside it stays, within the new lines. None when
 /// nothing is left to hide.
 pub(crate) fn carry(range: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
+    if let Some(range) = apart(range, changes) {
+        return Some(range);
+    }
     let (start, end) = (start_of(range.start, changes), end_of(range.end, changes));
     (end > start).then_some(FoldRange { start, end })
+}
+
+/// Whether any line is another one, by its number, after `changes`.
+pub(crate) fn moves_lines(changes: &[LineChange]) -> bool {
+    changes.iter().any(|c| c.old != c.new)
+}
+
+/// Where `range` is after `changes` when it is before or after all of them,
+/// as most are at a keystroke: none is searched for it.
+#[inline]
+fn apart(range: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
+    let (first, last) = (changes.first()?, changes.last()?);
+    if range.end < first.old.0 {
+        return Some(range);
+    }
+    (range.start > last.old.1).then(|| FoldRange {
+        start: range.start - last.old.1 + last.new.1,
+        end: range.end - last.old.1 + last.new.1,
+    })
 }
 
 /// The line a range starting on `line` starts on after `changes`.

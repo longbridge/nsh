@@ -640,8 +640,17 @@ impl DisplayMap {
 
     /// What `changes` (the edit `buffer` just took) replaced, by lines:
     /// asked before [`Self::edited`], while the rows are still of the text
-    /// before it.
-    pub(crate) fn line_changes(&self, buffer: &Buffer, changes: &[Change]) -> Vec<LineChange> {
+    /// before it. `span` is the lines of them all.
+    pub(crate) fn line_changes(
+        &self,
+        buffer: &Buffer,
+        span: LineSpan,
+        changes: &[Change],
+    ) -> Vec<LineChange> {
+        // Typing in a line: nothing to look up.
+        if changes.len() == 1 && span.old_count == 1 && span.new_count == 1 {
+            return vec![LineChange::in_line(span.first)];
+        }
         fold_set::line_changes(&self.rope, buffer, changes)
     }
 
@@ -686,7 +695,7 @@ impl DisplayMap {
             } else {
                 a = a.min(fold.start);
                 b = b.max(fold.end + 1);
-                let lines = lines.get_or_insert_with(|| self.line_changes(buffer, changes));
+                let lines = lines.get_or_insert_with(|| self.line_changes(buffer, span, changes));
                 folds.extend(fold_set::edited(*fold, lines));
             }
         }

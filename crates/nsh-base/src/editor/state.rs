@@ -639,8 +639,10 @@ impl State {
             Some(span) => {
                 // The folds follow each change, not the one span around
                 // them all.
-                let has_folds = !self.folded.is_empty() || self.app_folds.is_some();
-                let lines = has_folds.then(|| self.display.line_changes(&self.buffer, changes));
+                let has_folds = !self.folded.is_empty()
+                    || self.app_folds.as_ref().is_some_and(|r| !r.is_empty());
+                let lines =
+                    has_folds.then(|| self.display.line_changes(&self.buffer, span, changes));
                 self.display.edited(&self.buffer, span, changes);
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
@@ -1096,22 +1098,24 @@ impl State {
     /// The folds and the app's ranges after an edit that replaced `lines`,
     /// the display map's folds already carried ([`DisplayMap::edited`]).
     fn folds_edited(&mut self, lines: &[LineChange]) {
-        if let Some(ranges) = &mut self.app_folds {
-            *ranges = ranges
-                .iter()
-                .filter_map(|r| fold_set::carry(*r, lines))
-                .collect();
+        // Whether there is a range still.
+        let replace = |range: &mut FoldRange, now: Option<FoldRange>| {
+            *range = now.unwrap_or(*range);
+            now.is_some()
+        };
+        // Typing leaves every line where it was: the ranges stay.
+        if let Some(ranges) = &mut self.app_folds
+            && fold_set::moves_lines(lines)
+        {
+            ranges.retain_mut(|r| replace(r, fold_set::carry(*r, lines)));
             let count = self.buffer.line_count();
             *ranges = fold_set::normalize(std::mem::take(ranges), count);
         }
         if self.folded.is_empty() {
             return;
         }
-        self.folded = self
-            .folded
-            .iter()
-            .filter_map(|f| fold_set::edited(*f, lines))
-            .collect();
+        self.folded
+            .retain_mut(|f| replace(f, fold_set::edited(*f, lines)));
         // A fold the edit unfolded may have held folds the edit kept: they
         // hide now.
         if fold_set::outermost(&self.folded) != self.display.folds() {
