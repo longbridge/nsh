@@ -344,11 +344,18 @@ pub(crate) fn number_text(v: f64) -> String {
     }
 }
 
-/// `step` times `n`, with the step's decimals and no float noise (`0.3`
-/// times 10 is `3`, not `3.0000000000000004`): a page of steps.
+/// One step or a page of ten, with the step's decimals and no float noise.
 pub(crate) fn steps(step: f64, n: f64) -> f64 {
-    let scale = 10f64.powi(decimals(step));
-    (step * scale * n).round() / scale
+    if let Some(digits) = decimal_places(step) {
+        let scale = 10f64.powi(digits);
+        return (step * scale * n).round() / scale;
+    }
+    // The slider's decimal limit would lose part or all of the step.
+    // Shift the decimal point for a page so ten steps of 1.25e-12 give 1.25e-11.
+    if n == 10.0 {
+        return format!("{step}e1").parse().expect("a finite decimal step");
+    }
+    step * n
 }
 
 /// `v` held to `min` and `max`, either of which may be absent.
@@ -420,11 +427,16 @@ pub(crate) fn can_step_text(
     if up { next > current } else { next < current }
 }
 
-/// How many decimals `x` has (at most 10): 0 for `5`, 1 for `0.5`, 2 for
-/// `0.25`.
+const MAX_DECIMALS: i32 = 10;
+
 fn decimals(x: f64) -> i32 {
+    decimal_places(x).unwrap_or(MAX_DECIMALS)
+}
+
+/// How many decimals `x` has, or `None` if the slider's limit would round it.
+fn decimal_places(x: f64) -> Option<i32> {
     if !x.is_finite() {
-        return 0;
+        return Some(0);
     }
     let mut v = x.abs();
     let mut d = 0;
@@ -435,11 +447,14 @@ fn decimals(x: f64) -> i32 {
     let tolerance = |v: f64| (1e-9 * v).clamp(1e-9, 1e-6).max(4.0 * f64::EPSILON * v);
     // Tolerance can hide rounding noise near an integer, but a nonzero
     // step still needs its first significant digit before we round it.
-    while d < 10 && v != 0.0 && (v < 0.5 || (v - v.round()).abs() > tolerance(v)) {
+    while v != 0.0 && (v < 0.5 || (v - v.round()).abs() > tolerance(v)) {
+        if d == MAX_DECIMALS {
+            return None;
+        }
         v *= 10.0;
         d += 1;
     }
-    d
+    Some(d)
 }
 
 #[cfg(test)]

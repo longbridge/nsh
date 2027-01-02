@@ -494,8 +494,10 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
-    if exports.iter().any(|e| e == GPU_GATE) {
-        lazy.push(GPU_GATE);
+    for gate in [GPU_GATE, GPU_WEBGL_GATE] {
+        if exports.iter().any(|e| e == gate) {
+            lazy.push(gate);
+        }
     }
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
@@ -778,6 +780,8 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
 /// The WebGPU device, requested by the page for its first GPU view.
 const GPU_GATE: &str = "nsh_feature_gpu";
+/// wgpu's WebGL 2 side, which the page loads when WebGPU gives no adapter.
+const GPU_WEBGL_GATE: &str = "nsh_feature_gpu_webgl";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";

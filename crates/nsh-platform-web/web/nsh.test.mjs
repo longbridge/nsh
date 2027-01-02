@@ -5276,7 +5276,7 @@ test("one failed GPU load notifies the runtime once and a replacement renderer c
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
   player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
   let failures = 0;
-  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  player.wasm = { memory: {}, nsh_gpu_load_failed() { failures++; } };
   const canvas = {};
   player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
   player.op_gpu(["gpu", 2, true]);
@@ -5817,6 +5817,58 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
     assert.deepEqual(names(), ["onShow"]);
     timers();
     assert.deepEqual(names(), ["onShow", "onDismiss"]);
+  });
+});
+
+test("re-presenting a leaving dialog cancels its pending dismiss timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // Dismiss, then present again before the 350ms dismiss timer fires.
+    player.dismiss(dialog);
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.equal(removed, 0, "stale dismiss timer does not remove the re-presented dialog");
+    assert.deepEqual(names(), ["onShow", "onShow"], "stale dismiss timer does not emit onDismiss");
+  });
+});
+
+test("a second dismissal after re-presenting does not finish early on the first timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // First dismissal (e.g. hideHosted with reported = true) schedules a timer.
+    player.dismiss(dialog, true);
+    const firstDismissTimer = dialog._dismissTimer;
+    assert.ok(firstDismissTimer, "first dismiss scheduled a timer");
+
+    // Host returns and re-presents the modal, cancelling the first dismiss timer.
+    player.present(dialog);
+    assert.equal(dialog._dismissTimer, 0, "re-presenting cleared the first dismiss timer");
+    frame();
+    frame();
+
+    // Dismiss again: only the new timer runs, removing once and emitting one onDismiss.
+    player.dismiss(dialog);
+    assert.ok(dialog._dismissTimer && dialog._dismissTimer !== firstDismissTimer);
+    assert.equal(removed, 0);
+    timers();
+    assert.equal(removed, 1);
+    assert.deepEqual(names(), ["onShow", "onShow", "onDismiss"]);
   });
 });
 
