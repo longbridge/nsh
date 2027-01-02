@@ -228,6 +228,9 @@ pub(crate) struct DisplayMap {
     /// The last answer of [`Self::places`] and the rows it is of, until the
     /// rows change.
     places: RefCell<Option<Places>>,
+    /// The row [`Self::drawn_end`] answered for last and what it said, until
+    /// the rows change.
+    drawn_end: Cell<Option<(usize, Points)>>,
     /// A line's text while it is wrapped, reused.
     scratch: String,
     /// A setting changed since the last rebuild: an edit lays everything
@@ -273,6 +276,7 @@ impl DisplayMap {
             long_row: RefCell::default(),
             placed: RefCell::default(),
             places: RefCell::default(),
+            drawn_end: Cell::default(),
             scratch: String::new(),
             dirty: false,
             cells: false,
@@ -284,6 +288,7 @@ impl DisplayMap {
     pub(crate) fn set_cells(&mut self, cells: bool) {
         self.cells = cells;
         *self.places.get_mut() = None;
+        self.drawn_end.set(None);
     }
 
     /// Whether presses land on whole Cells (a terminal's text).
@@ -1589,6 +1594,9 @@ impl DisplayMap {
     /// The platform laid out the text of display row `row`, in the view's
     /// slot `slot`.
     pub(crate) fn place_row(&self, slot: usize, row: usize, geometry: TextGeometry) {
+        if self.drawn_end.get().is_some_and(|(of, _)| of == row) {
+            self.drawn_end.set(None);
+        }
         let mut placed = self.placed.borrow_mut();
         placed.retain(|p| p.slot != slot);
         placed.push(PlacedRow {
@@ -1603,6 +1611,7 @@ impl DisplayMap {
     /// its row's text again.
     fn recheck_placed(&mut self) {
         *self.places.get_mut() = None;
+        self.drawn_end.set(None);
         for placed in self.placed.get_mut() {
             placed.text.take();
         }
@@ -1611,8 +1620,9 @@ impl DisplayMap {
     /// Which of the display rows `rows` ask the platform where their text
     /// is ([`Self::place_row`]), from the first on; empty when none does. A
     /// row of ASCII and ideographs alone does not: its characters are where
-    /// their widths put them, unless the two are side by side. Kept until the
-    /// rows change: a scroll asks with every step.
+    /// their widths put them, unless the two are side by side. Nor does one
+    /// that holds a line break, of which a part is drawn. Kept until the rows
+    /// change: a scroll asks with every step.
     pub(crate) fn places(&self, rows: Range<usize>) -> Rc<[bool]> {
         let mut kept = self.places.borrow_mut();
         match &*kept {
@@ -1641,7 +1651,7 @@ impl DisplayMap {
         let all = first.range.start..last.range.end;
         if all.len() > MAX_SCAN {
             let places =
-                |row: &Row| has_spaced(&std::borrow::Cow::from(self.rope.byte_slice(drawn(row))));
+                |row: &Row| asks_place(&std::borrow::Cow::from(self.rope.byte_slice(drawn(row))));
             return shown.iter().map(places).collect();
         }
         let text = slice_text(&self.rope, all.clone());
@@ -1650,7 +1660,7 @@ impl DisplayMap {
         }
         let places = |row: &Row| {
             let row = drawn(row);
-            has_spaced(&text[row.start - all.start..row.end - all.start])
+            asks_place(&text[row.start - all.start..row.end - all.start])
         };
         shown.iter().map(places).collect()
     }
@@ -1686,6 +1696,35 @@ impl DisplayMap {
             same.then_some(text)
         });
         read(placed, text.as_ref()?)
+    }
+
+    /// Whether carets on row `index` are where the platform draws its text
+    /// ([`Self::place_row`]).
+    pub(crate) fn is_placed(&self, buffer: &Buffer, index: usize) -> bool {
+        self.placed(buffer.rope(), index, |_, _| Some(())).is_some()
+    }
+
+    /// Where the platform draws the end of row `index`. Kept for the last row
+    /// that has one, also when it goes out of view, until the rows change.
+    pub(crate) fn drawn_end(&self, buffer: &Buffer, index: usize) -> Option<Points> {
+        if let Some((of, end)) = self.drawn_end.get()
+            && of == index
+        {
+            return Some(end);
+        }
+        if !self.is_placed(buffer, index) {
+            return None;
+        }
+        let end = self.x_in(buffer, index, self.drawn(buffer, index).end);
+        self.drawn_end.set(Some((index, end)));
+        Some(end)
+    }
+
+    /// The measured width of row `index` with its indent; `None` when it is
+    /// not measured.
+    pub(crate) fn measured_width(&self, index: usize) -> Option<f32> {
+        let width = self.widths.borrow().get(index).copied()?;
+        (!width.is_nan()).then_some(width)
     }
 
     /// How wide the text of a wrapped row can be: what it draws past that is
@@ -1907,6 +1946,19 @@ fn has_spaced(text: &str) -> bool {
 /// has it in the same one.
 fn breaks_line(c: char) -> bool {
     matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a row of `text` asks the platform where its characters are.
+fn asks_place(text: &str) -> bool {
+    has_spaced(text) && !breaks_row(text)
+}
+
+/// Whether the platform would draw a part of the row `text` under the rest:
+/// a character in it [`breaks_line`].
+pub(crate) fn breaks_row(text: &str) -> bool {
+    text.bytes()
+        .any(|byte| matches!(byte, 0x0b | 0x0c | 0xc2 | 0xe2))
+        && text.contains(breaks_line)
 }
 
 /// Whether any character of `text` is of a right-to-left script or breaks a

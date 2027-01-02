@@ -11,6 +11,7 @@
 //! that is a tenth of what typesetting those characters anew takes.
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     ops::{Range, RangeInclusive},
     ptr::NonNull,
@@ -40,6 +41,9 @@ const ANSWERS: usize = 4;
 /// does.
 const PIECE: CFIndex = 8;
 
+/// How many of the lines asked last keep what typesets their pieces.
+const ASKED: usize = 4;
+
 /// Held while a typesetter works whose text was let go, by lines alone.
 static LET_GO: Mutex<()> = Mutex::new(());
 
@@ -47,7 +51,7 @@ static LET_GO: Mutex<()> = Mutex::new(());
 /// what the lock the text is typeset under holds.
 pub struct LongLine<T> {
     string: CFRetained<CFAttributedString>,
-    typesetter: CFRetained<CTTypesetter>,
+    typesetter: Arc<Typesetter>,
     /// Held while the typesetter works, which is for one thread at a time. Who
     /// else uses it holds this; once the text is let go, [`LET_GO`] is held.
     typesetting: Weak<Mutex<T>>,
@@ -66,6 +70,52 @@ pub struct LongLine<T> {
 unsafe impl<T: Send> Send for LongLine<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for LongLine<T> {}
+
+/// What typesets the pieces of a line, until it lets go: it is larger than the
+/// line, and every text typed into one is a line that outlives its place on the
+/// screen, for when the text is what it was again.
+struct Typesetter(Mutex<Option<CFRetained<CTTypesetter>>>);
+
+// SAFETY: it works under the locks a `LongLine` holds for it, and is otherwise
+// only retained and released.
+unsafe impl Send for Typesetter {}
+// SAFETY: as above.
+unsafe impl Sync for Typesetter {}
+
+impl Typesetter {
+    fn get(&self) -> Option<CFRetained<CTTypesetter>> {
+        let typesetter = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        typesetter.clone()
+    }
+
+    fn let_go(&self) {
+        let mut typesetter = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *typesetter = None;
+    }
+
+    /// The line is asked: one asked before the last few lets go. It keeps its
+    /// last answers, and is asked itself for others.
+    fn asked(self: &Arc<Self>) {
+        ASKED_LAST.with_borrow_mut(|asked| {
+            let this = Arc::as_ptr(self);
+            if asked.back().is_some_and(|last| last.as_ptr() == this) || self.get().is_none() {
+                return;
+            }
+            asked.retain(|one| one.as_ptr() != this);
+            if asked.len() == ASKED
+                && let Some(first) = asked.pop_front().and_then(|first| first.upgrade())
+            {
+                first.let_go();
+            }
+            asked.push_back(Arc::downgrade(self));
+        });
+    }
+}
+
+thread_local! {
+    /// The lines this thread asked last, the oldest first.
+    static ASKED_LAST: RefCell<VecDeque<Weak<Typesetter>>> = const { RefCell::new(VecDeque::new()) };
+}
 
 #[derive(Default)]
 struct State {
@@ -120,7 +170,7 @@ impl<T> LongLine<T> {
         }
         Some(Self {
             string: string.retain(),
-            typesetter: typesetter(),
+            typesetter: Arc::new(Typesetter(Mutex::new(Some(typesetter())))),
             typesetting: Arc::downgrade(typesetting),
             end,
             forward: OnceLock::new(),
@@ -138,6 +188,7 @@ impl<T> LongLine<T> {
                 return Some(*carets);
             }
         }
+        self.typesetter.asked();
         let runs = self.runs(line)?;
         let carets = match self.between(&runs, index) {
             Some(x) => (x, x),
@@ -157,6 +208,7 @@ impl<T> LongLine<T> {
     /// `line` (the one this is for) says; `None` when the line has to be
     /// asked.
     pub fn index_at(&self, line: &CTLine, x: CGFloat) -> Option<CFIndex> {
+        self.typesetter.asked();
         let runs = self.runs(line)?;
         let glyph = runs.glyph_at(x)?;
         let near = glyph.index();
@@ -243,6 +295,7 @@ impl<T> LongLine<T> {
         // Asked so often, the line itself is cheaper: it answers quickly from
         // its second time on.
         if state.pieces * PIECE >= self.end {
+            self.typesetter.let_go();
             return None;
         }
         let found = self.find(&mut state.last, line, of, index).and_then(|new| {
@@ -253,6 +306,7 @@ impl<T> LongLine<T> {
             // The line is asked now, and has every later answer.
             state.pieces = self.end;
             state.last = None;
+            self.typesetter.let_go();
         }
         found
     }
@@ -308,6 +362,7 @@ impl<T> LongLine<T> {
     /// A piece for the characters `of`. A caret is where it is by the glyphs on
     /// both sides of it, and by what the one before those does to them.
     fn typeset(&self, line: &CTLine, of: RangeInclusive<CFIndex>) -> Option<Piece> {
+        let typesetter = self.typesetter.get()?;
         let start = self.around(*of.start()..*of.start(), 2)?.start;
         let near = start..self.character(*of.end())?.end;
         let whole = places(line, &near)?;
@@ -327,7 +382,7 @@ impl<T> LongLine<T> {
                     .is_none()
                     .then(|| LET_GO.lock().unwrap_or_else(PoisonError::into_inner));
                 // SAFETY: a range within the typesetter's string.
-                unsafe { self.typesetter.line(part) }
+                unsafe { typesetter.line(part) }
             };
             let part = places(&piece, &near)?;
             let moved = whole.first()?.x - part.first()?.x;
@@ -662,6 +717,12 @@ mod tests {
     /// What `long` says, however often it was asked.
     fn ask<T>(long: &LongLine<()>, of: impl FnOnce(&LongLine<()>) -> T) -> T {
         *long.state.lock().expect("the state") = State::default();
+        long.typesetter
+            .0
+            .lock()
+            .expect("the typesetter")
+            // SAFETY: a valid string.
+            .get_or_insert_with(|| unsafe { CTTypesetter::with_attributed_string(&long.string) });
         of(long)
     }
 
@@ -786,6 +847,41 @@ mod tests {
         let (long, line) = line_of(CTFontUIFontType::System, "用户写NSH」，配置");
         long.carets(&line, 97).expect("an answer");
         assert_eq!(pieces(&long), 1);
+    }
+
+    #[test]
+    fn a_line_asked_long_ago_lets_its_typesetter_go() {
+        // SAFETY: a system font without a language.
+        let font =
+            unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 13.0, None) };
+        let font = font.expect("a system font");
+        // As one line is with every key typed into it.
+        let versions: Vec<_> = (0..ASKED + 2)
+            .map(|typed| {
+                let text = "用户写NSH」，配置".repeat(40) + &"字".repeat(typed);
+                let string = string(&text, &font, "zh-Hans", 0.0);
+                let line = line(&string);
+                // SAFETY: a valid line.
+                let range = unsafe { line.string_range() };
+                (long_line(&string, range, None).expect("a long line"), line)
+            })
+            .collect();
+        let kept = || {
+            let kept = versions.iter().map(|(long, _)| long.typesetter.get());
+            kept.map(|one| one.is_some()).collect::<Vec<_>>()
+        };
+        // One nobody asked keeps it, for its first caret.
+        assert!(kept().iter().all(|&kept| kept));
+        let answers: Vec<_> = versions
+            .iter()
+            .map(|(long, line)| long.carets(line, 97).expect("an answer"))
+            .collect();
+        assert_eq!(kept(), [false, false, true, true, true, true]);
+        // What it said it still says; for the rest the line is asked.
+        let (long, line) = &versions[0];
+        assert_eq!(long.carets(line, 97), Some(answers[0]));
+        assert!(long.carets(line, 107).is_none());
+        assert!(versions[5].0.carets(&versions[5].1, 107).is_some());
     }
 
     #[test]

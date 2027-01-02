@@ -1161,13 +1161,46 @@ impl State {
     /// Where `offset` is drawn ([`Self::caret_point`]) and its row's
     /// height: the caret's box.
     pub(crate) fn caret_box(&self, offset: usize) -> (Pt<Points>, Points) {
+        let (point, height, _) = self.caret_place(offset);
+        (point, height)
+    }
+
+    /// [`Self::caret_box`], and its display row.
+    pub(crate) fn caret_place(&self, offset: usize) -> (Pt<Points>, Points, usize) {
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         let (row, x) = layout.locate(offset);
         (
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
+            row,
         )
+    }
+
+    /// The width of the rows' box for the primary caret's row as the platform
+    /// draws it, where that is not within `room`: its text can end past its
+    /// measured width.
+    pub(crate) fn drawn_width(&self, room: Points) -> Option<Points> {
+        let row = self.display.row_of(&self.buffer, self.primary_head());
+        if self.is_short(row, room) {
+            return None;
+        }
+        let end = self.display.drawn_end(&self.buffer, row)?;
+        Some(end + self.display.space_width() * 2.0)
+    }
+
+    /// Whether display row `row` is within `room` however the platform draws
+    /// it, which is at most a quarter wider than measured; also when it is not
+    /// measured.
+    pub(crate) fn is_short(&self, row: usize, room: Points) -> bool {
+        let width = self.display.measured_width(row);
+        width.is_none_or(|width| width * 1.25 < room.0)
+    }
+
+    /// Whether carets on display row `row` are where the platform draws its
+    /// text.
+    pub(crate) fn is_placed(&self, row: usize) -> bool {
+        self.display.is_placed(&self.buffer, row)
     }
 
     /// Where `line` is at the top of the viewport: the top of its first

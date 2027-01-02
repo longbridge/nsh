@@ -140,6 +140,19 @@ pub(crate) struct Ed {
     /// [`Self::placed_rev`] changes once every row of this update is laid
     /// out.
     placing: Rc<Cell<bool>>,
+    /// The primary caret [`Self::show_offset`] scrolled to before the
+    /// platform laid out its row (and the buffer's version then): the editor
+    /// scrolls sideways to it once it has, which may draw it further on,
+    /// unless the user or the app scrolls first.
+    unplaced: Rc<Cell<Option<(usize, u64)>>>,
+    /// [`State::drawn_width`] is not what the rows' box was made for: the
+    /// platform laid out the primary caret's row, or the caret went to
+    /// another one.
+    drawn_rev: Signal<u64>,
+    /// The [`State::drawn_width`] the box was made for.
+    drawn_width: Rc<Cell<Option<Points>>>,
+    /// How wide the box was made.
+    made_width: Rc<Cell<Points>>,
     /// The selections changed.
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
@@ -274,6 +287,10 @@ impl Ed {
             hl_rev: signal(0),
             placed_rev: signal(0),
             placing: Rc::default(),
+            unplaced: Rc::default(),
+            drawn_rev: signal(0),
+            drawn_width: Rc::default(),
+            made_width: Rc::default(),
             sel_rev: signal(0),
             marks_rev: signal(0),
             current_match_rev: signal(0),
@@ -1543,6 +1560,7 @@ impl Ed {
         }
         self.bump_selection();
         self.report_selections();
+        self.widen_to_placed();
         // Past the viewport's edge the view scrolls on its own, rather than
         // jumping to the caret.
         self.follow_drag_edge(page);
@@ -1699,20 +1717,15 @@ impl Ed {
     pub(crate) fn find(&self, forward: bool) {
         {
             let mut st = self.st.borrow_mut();
-            if st.matches.is_empty() {
-                return;
-            }
-            let primary = st.selections.primary();
-            let index = if forward {
-                // Advance past the match the selection is already on (including
-                // a zero-length one, whose end equals its start); otherwise
-                // take the first match at or after the selection.
-                match st.current_match() {
-                    Some(current) => Some((current + 1) % st.matches.len()),
-                    None => search::next_match(&st.matches, primary.start()),
-                }
-            } else {
-                search::previous_match(&st.matches, primary.start())
+            // At the boundary of touching selections an empty match and a
+            // non-empty one can start together. Step by index in both directions.
+            let start = st.selections.primary().start();
+            let index = match (st.current_match(), forward) {
+                (Some(i), true) => Some((i + 1) % st.matches.len()),
+                (Some(0), false) => Some(st.matches.len() - 1),
+                (Some(i), false) => Some(i - 1),
+                (None, true) => search::next_match(&st.matches, start),
+                (None, false) => search::previous_match(&st.matches, start),
             };
             let Some(index) = index else { return };
             let range = st.matches[index].clone();
@@ -1955,11 +1968,86 @@ impl Ed {
         if self.held_press.is_held() {
             return;
         }
-        let (point, height) = {
+        let head = self.st.borrow().primary_head();
+        self.show_offset(head);
+    }
+
+    /// Scrolls the caret box at `offset` into view, and returns it.
+    fn show_offset(&self, offset: usize) -> (Point<Points>, Points) {
+        // Where lines wrap, nothing scrolls sideways, and before the first
+        // layout nothing scrolls at all.
+        let scrolls = !self.props.soft_wrap.get_untracked() && self.laid_out();
+        let (point, height, again, short) = {
             let st = self.st.borrow();
-            st.caret_box(st.primary_head())
+            let (point, height, row) = st.caret_place(offset);
+            let again = scrolls && offset == st.primary_head() && !st.is_placed(row);
+            let short = st.is_short(row, self.text_width.get_untracked());
+            (
+                point,
+                height,
+                again.then(|| (offset, st.buffer.version())),
+                short,
+            )
         };
+        self.unplaced.set(again);
+        // Finding where the platform draws the end of a long row costs as much
+        // as moving the caret there: only one near the box's edge needs it.
+        let edge = self.made_width.get() - self.st.borrow().line_height() * 2.0;
+        if scrolls && (short || point.x > edge) {
+            self.widen_to_placed();
+        }
         self.scroll_into_view(point, height);
+        (point, height)
+    }
+
+    /// How wide the rows' box is where lines do not wrap: as the widths of the
+    /// rows add up, or as the primary caret's row is drawn if that is wider;
+    /// and the [`State::drawn_width`] that is for.
+    fn rows_width(&self) -> (Points, Option<Points>) {
+        let st = self.st.borrow();
+        let width = st.content_size().width;
+        let drawn = st.drawn_width(self.text_width.get_untracked());
+        (drawn.map_or(width, |drawn| drawn.max(width)), drawn)
+    }
+
+    /// [`Self::rows_width`], for the box.
+    pub(crate) fn make_rows_width(&self) -> Points {
+        self.drawn_rev.get();
+        let (width, drawn) = self.rows_width();
+        self.drawn_width.set(drawn);
+        self.made_width.set(width);
+        width
+    }
+
+    /// Makes the rows' box as wide as the primary caret's row is drawn.
+    fn widen_to_placed(&self) {
+        if self.props.soft_wrap.get_untracked() {
+            return;
+        }
+        let room = self.text_width.get_untracked();
+        if self.st.borrow().drawn_width(room) != self.drawn_width.get() {
+            self.drawn_rev.update(|r| *r += 1);
+        }
+    }
+
+    /// Scrolls sideways to the caret of [`Self::unplaced`], if its row is laid
+    /// out: that moves no row up or down.
+    fn show_placed(&self) {
+        let Some((offset, version)) = self.unplaced.get() else {
+            return;
+        };
+        let (point, placed) = {
+            let st = self.st.borrow();
+            if offset != st.primary_head() || version != st.buffer.version() {
+                return;
+            }
+            let (point, _, row) = st.caret_place(offset);
+            (point, st.is_placed(row))
+        };
+        if placed {
+            self.unplaced.set(None);
+            self.scroll_sideways_to(point.x);
+        }
     }
 
     /// Scrolls the caret box at `offset` into view (`center`: to the
@@ -1975,8 +2063,7 @@ impl Ed {
             return;
         }
         self.owed.set(None);
-        let (point, height) = self.st.borrow().caret_box(offset);
-        self.scroll_into_view(point, height);
+        let (point, height) = self.show_offset(offset);
         if center {
             self.center_vertically(point, height);
         }
@@ -2029,6 +2116,7 @@ impl Ed {
     /// Places the line once the viewport and rows have been laid out.
     pub(crate) fn reveal_line_at_top(&self, line: usize) {
         let version = self.st.borrow().buffer.version();
+        self.unplaced.set(None);
         self.owed.set(Some(Owed::Top {
             line,
             version,
@@ -2050,7 +2138,8 @@ impl Ed {
         let st = self.st.borrow();
         let current_version = st.buffer.version();
         if version != current_version {
-            self.drop_owed();
+            // The edit's caret is still to be shown.
+            self.owed.set(None);
             return;
         }
         let count = st.buffer.line_count();
@@ -2083,6 +2172,7 @@ impl Ed {
         }
         // Not one the editor made, which it follows at once.
         if self.scroll_y.get_untracked() != y {
+            self.unplaced.set(None);
             self.scrolling.moved();
         }
         self.scroll_y.set(y);
@@ -2091,6 +2181,7 @@ impl Ed {
     /// The horizontal scroll view is at `x`.
     pub(crate) fn on_scroll_x(&self, x: Points) {
         if self.scroll_x.get_untracked() != x {
+            self.unplaced.set(None);
             self.scrolling.moved();
         }
         self.scroll_x.set(x);
@@ -2102,9 +2193,10 @@ impl Ed {
         }
     }
 
-    /// Forgets the scroll owed: a request of the app (the last one wins).
+    /// Forgets the scrolls owed: something else scrolls (the last one wins).
     pub(crate) fn drop_owed(&self) {
         self.owed.set(None);
+        self.unplaced.set(None);
     }
 
     /// The rows' box is laid out.
@@ -2155,6 +2247,12 @@ impl Ed {
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
         }
+        self.scroll_sideways_to(point.x);
+    }
+
+    /// Scrolls so that a caret at `at` in its row shows, where lines do not
+    /// wrap.
+    fn scroll_sideways_to(&self, at: Points) {
         if self.props.soft_wrap.get_untracked() {
             return;
         }
@@ -2163,11 +2261,11 @@ impl Ed {
             return;
         }
         let x = self.scroll_x.get_untracked();
-        let space = lh / 2.0;
-        let target_x = if point.x - space < x {
-            Some((point.x - space * 4.0).max(px(0.0)))
-        } else if point.x + space > x + width {
-            Some(point.x + space * 4.0 - width)
+        let space = self.st.borrow().line_height() / 2.0;
+        let target_x = if at - space < x {
+            Some((at - space * 4.0).max(px(0.0)))
+        } else if at + space > x + width {
+            Some(at + space * 4.0 - width)
         } else {
             None
         }
@@ -2221,6 +2319,8 @@ impl Ed {
             after_answer(move || {
                 ed.placing.set(false);
                 ed.placed_rev.update(|r| *r += 1);
+                ed.widen_to_placed();
+                ed.show_placed();
             });
         });
     }
@@ -2452,11 +2552,13 @@ impl Ed {
             }
         }
         if speed.x.0 != 0.0 {
-            let width = self.st.borrow().content_size().width;
+            let (width, _) = self.rows_width();
             let max = (self.rows_left.get_untracked() + width - self.text_width.get_untracked())
                 .max(px(0.0));
             let from = self.scroll_x.get_untracked();
-            let to = (from + speed.x).min(max).max(px(0.0));
+            // The view can be further right, at a row drawn past its measured
+            // width.
+            let to = (from + speed.x).min(max.max(from)).max(px(0.0));
             if to != from {
                 self.scroll_x.set(to);
                 self.hscroll.scroll_to(Point::new(to, px(0.0)), false);

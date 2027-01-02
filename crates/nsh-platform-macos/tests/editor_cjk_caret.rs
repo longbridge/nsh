@@ -8,7 +8,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use nsh_base::editor::editor;
+use nsh_base::{
+    EditorPosition,
+    editor::{Editor, EditorApi, EditorEvent, EditorSelection, editor},
+};
 use nsh_core::{
     Affinity, AttributedText, FontFamily, MountItem, Points, ResolvedTextStyle, Size, TextEngine,
     TextPosition,
@@ -305,6 +308,234 @@ fn a_line_separator_inside_a_row_does_not_send_the_caret_back() {
         assert!(x >= last, "{at}: {x} after {last}");
         last = x;
     }
+}
+
+#[test]
+fn what_follows_a_line_break_inside_a_row_is_not_drawn_over_the_next() {
+    for mark in ['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}'] {
+        for (row, soft_wrap) in [("写入，配置。", false), ("let a", false), ("let a", true)] {
+            let app = open_in_chinese(&format!("{row}{mark}保存\n下一行"), soft_wrap);
+            let heights: Vec<f32> = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .filter_map(|n| n.text.map(|t| (t.text.text.to_string(), n.bounds)))
+                .filter(|(text, _)| text.contains(row) || text == "下一行")
+                .map(|(_, bounds)| bounds.size.height.0)
+                .collect();
+            assert_eq!(heights.len(), 2, "{mark:?} {row:?}");
+            assert_eq!(heights[0], heights[1], "{mark:?} {row:?}");
+        }
+    }
+}
+
+#[test]
+fn typing_past_the_edge_keeps_the_caret_in_view() {
+    // CoreText draws the row wider than its widths add up to: each change
+    // of script adds a little.
+    let width = 400.0;
+    let mut app = open_in_chinese_at("", false, width);
+    let phrase = "我们使用NSH写App调用API返回JSON并解析";
+    let left = caret_x(&app);
+    let mut out = Vec::new();
+    for (i, c) in phrase.repeat(5).chars().enumerate() {
+        app.type_text("id:editor", &c.to_string()).unwrap();
+        let x = caret_x(&app);
+        // It keeps some points from the edge: the rows' box reaches past it.
+        if x < left - 1.0 || x > width - 5.0 {
+            out.push((i, x));
+        }
+    }
+    assert!(out.is_empty(), "the caret is out of view: {out:?}");
+}
+
+/// An editor with long rows of Chinese and Latin out of view, whose app
+/// puts the caret there and scrolls in one handler.
+#[component]
+fn ScrolledAway() -> impl IntoElement {
+    let ed = component_ref::<Editor>();
+    let row = "我们使用NSH写App调用API返回JSON并解析".repeat(5);
+    let lines: Vec<String> = (0..1260)
+        .map(|i| match i {
+            15 | 200 => row.clone(),
+            _ => format!("第{i}行"),
+        })
+        .collect();
+    let at = signal(String::new());
+    let size = signal(13.0f32);
+    let content = signal(0.0f32);
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || f(&ed.api::<EditorApi>().unwrap()))
+    };
+    let caret = |line| vec![EditorSelection::caret(EditorPosition::new(line, 120))];
+    view()
+        .child(
+            view().test_id("editor").w(px(400.0)).h(px(120.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value(lines.join("\n"))
+                    .soft_wrap(false)
+                    .font_size(move || px(size.get()))
+                    .on_scroll(move |e: &EditorEvent| {
+                        if let EditorEvent::Scroll(_, of, _) = e {
+                            content.set(of.width.0);
+                        }
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || at.get()))
+        .child(text(move || format!("wide {}", content.get())))
+        .child(button("smaller", Box::new(move |_| size.set(3.0))))
+        .child(button(
+            "select",
+            Box::new(move |api| api.set_selections(caret(200))),
+        ))
+        .child(button(
+            "select-then-scroll",
+            Box::new(move |api| {
+                api.set_selections(caret(200));
+                api.set_scroll_offset(point(px(0.0), px(0.0)));
+            }),
+        ))
+        .child(button(
+            "insert-then-scroll",
+            Box::new(move |api| {
+                api.set_selections(caret(15));
+                api.insert("写N".into());
+                api.set_scroll_offset(point(px(0.0), px(0.0)));
+            }),
+        ))
+        .child(button(
+            "reveal-then-select",
+            Box::new(move |api| {
+                api.reveal_line_at_top(190);
+                api.set_selections(caret(200));
+            }),
+        ))
+        .child(button(
+            "read",
+            Box::new(move |api| {
+                let offset = api.scroll_offset();
+                at.set(format!("at {} {}", offset.x.0, offset.y.0));
+            }),
+        ))
+}
+
+fn open_scrolled_away() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrolledAway>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.locale = Locale::parse("zh-Hans").unwrap();
+    let mut app = Headless::start_with_text_engine(config, CoreTextEngine::default).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+/// How wide what the editor of [`ScrolledAway`] scrolls over is.
+fn wide(app: &Headless) -> f32 {
+    let screen = app.screen();
+    let wide = screen
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("wide "));
+    wide.unwrap().parse().unwrap()
+}
+
+/// Where the editor of [`ScrolledAway`] is scrolled to.
+fn scrolled_to(app: &mut Headless) -> (f32, f32) {
+    app.press("id:read").unwrap();
+    let screen = app.screen();
+    let at = screen
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("at "));
+    let (x, y) = at.unwrap().split_once(' ').unwrap();
+    (x.parse().unwrap(), y.parse().unwrap())
+}
+
+#[test]
+fn a_caret_row_laid_out_later_does_not_take_a_scroll_back() {
+    let mut app = open_scrolled_away();
+    app.press("id:select-then-scroll").unwrap();
+    // The row of the caret is made some way before it comes into view.
+    for step in 0..10 {
+        assert_eq!(scrolled_to(&mut app), (0.0, step as f32 * 400.0));
+        app.wheel("id:editor", point(px(0.0), px(400.0))).unwrap();
+    }
+
+    let mut app = open_scrolled_away();
+    app.press("id:insert-then-scroll").unwrap();
+    assert_eq!(scrolled_to(&mut app), (0.0, 0.0));
+
+    let mut app = open_scrolled_away();
+    app.press("id:reveal-then-select").unwrap();
+    let (x, y) = scrolled_to(&mut app);
+    assert_eq!(y, 190.0 * 20.0);
+    // Sideways, the caret is shown where the platform draws it all the same.
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    assert_eq!(x, scrolled_to(&mut app).0);
+    assert!(x > 0.0);
+}
+
+#[test]
+fn a_drag_to_the_right_never_scrolls_left() {
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let (end, _) = scrolled_to(&mut app);
+    app.drag_and_hold("id:editor", point(px(500.0), px(0.0)), Default::default())
+        .unwrap();
+    for _ in 0..5 {
+        app.wait(std::time::Duration::from_millis(100)).unwrap();
+        // The widths of the row add up to less than where it is now.
+        assert!(scrolled_to(&mut app).0 >= end);
+    }
+}
+
+#[test]
+fn a_caret_row_scrolled_out_of_view_moves_nothing_sideways() {
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let (x, y) = scrolled_to(&mut app);
+    let at_row = wide(&app);
+    // So far that other rows are laid out in its views.
+    for _ in 0..3 {
+        app.wheel("id:editor", point(px(0.0), px(5000.0))).unwrap();
+    }
+    assert_eq!(scrolled_to(&mut app), (x, y + 15000.0));
+    assert_eq!(wide(&app), at_row);
+}
+
+#[test]
+fn the_box_of_the_rows_is_as_wide_as_the_caret_s_row() {
+    let mut app = open_scrolled_away();
+    let at_first = wide(&app);
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let at_row = wide(&app);
+    assert!(at_row > at_first);
+    // The caret on a row that is laid out already.
+    app.press_key("up").unwrap();
+    assert!(wide(&app) < at_row);
+    app.press_key("down").unwrap();
+    app.press_key("cmd+right").unwrap();
+    assert_eq!(wide(&app), at_row);
+    // No edit: the row fits now.
+    app.press("id:smaller").unwrap();
+    assert_eq!(wide(&app), 400.0);
 }
 
 #[test]
