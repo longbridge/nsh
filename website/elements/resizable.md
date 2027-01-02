@@ -84,6 +84,7 @@ While the user drags a handle, the group moves the room between the panels in th
   passing over `fixed` ones.
 - Shrinking it below its `minSize` takes room from the panels before it.
 - No panel grows beyond its `maxSize`, and the panels never add up to more than the group.
+- Every other panel stays at the size it shows at, in a group that stretches or shrinks its panels too.
 
 When a drag ends having changed the sizes, the group reports every visible panel's size, in the order they are laid
 out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). Double-click

@@ -164,6 +164,11 @@ fn OptionsHarness() -> impl IntoElement {
             output.push_str("\r\n\x1b[38;5;196mcube\r\n\x1b[38;2;1;2;3mrgb\r\n\x1b[0;7minverse");
             api().write(output);
         }))
+        .child(button("faint").on_press(move || {
+            api().write(
+                "\x1b[2mfaint \x1b[31mred \x1b[22mfull\r\n\x1b[0;2malone\r\n\x1b[7mswapped\r\n\x1b[0;8msecret".into(),
+            );
+        }))
         .child(text(move || {
             if focused.get() {
                 "focused"
@@ -416,6 +421,31 @@ fn palette_overrides_defaults_and_the_sixteen_ansi_colors_only() {
     }
     assert_eq!(color("cube"), Color(0xff00_00ff));
     assert_eq!(color("rgb"), Color(0x0102_03ff));
+}
+
+/// Faint text (SGR 2) is its color at 0.6, hidden text (SGR 8) at 0, each
+/// run for itself; a copy still has both.
+#[test]
+fn faint_and_hidden_text_fades_in_its_color() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:faint").unwrap();
+    app.wait_for("text:secret").unwrap();
+    let screen = app.screen();
+    let color = |label: &str| screen.span_style(&format!("text:{label}")).unwrap().color;
+    assert_eq!(color("faint"), Color(0x1234_5699));
+    assert_eq!(color("red"), Color(0x0160_8099));
+    assert_eq!(color("full"), Color(0x0160_80ff));
+    assert_eq!(color("alone"), Color(0x1234_5699));
+    assert_eq!(color("swapped"), Color(0x1020_3099));
+    assert_eq!(color("secret"), Color(0x1234_5600));
+    let row = screen
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|node| node.text)
+        .find(|t| t.text.text.as_str() == "secret")
+        .unwrap();
+    assert_eq!(row.text.copied_text(0..6), "secret");
 }
 
 /// A terminal whose box widens a column every 10ms from 80 to 90, as a

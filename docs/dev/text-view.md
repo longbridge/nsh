@@ -284,7 +284,8 @@ nothing after it yet is removed (so is half a formula closer, `\[1\` reads as `\
 reference number keep as text), and a closer typed in part (`**bold*`, `~~del~`, `` ``a`b` ``) is completed rather than
 followed by a whole one; `[text`, `[text]` at the end and `[text](partial` show as their text, `![alt`, `![alt]` and
 `![alt](partial` are removed (a footnote reference and an alert marker stay); an HTML tag being typed
-(`<di`, `<a href="x`) is removed; a table's header followed by the start of its delimiter row is completed to a table
+(`<di`, `<a href="x`) is removed, while the text after a less-than sign (`a<b, else`) shows as soon as it cannot be a
+tag's; a table's header followed by the start of its delimiter row is completed to a table
 (and a lone `-` under it is no heading). A last line not yet ended whose meaning the next characters decide is held
 back: a list marker alone, digits that may become one, an item's task box alone (`- [x]`), a heading's `#` markers alone
 (an empty heading now), a line of `-` or `=` (an underline now, a rule, an item or text later), a fence's opening line
@@ -399,8 +400,9 @@ whole.
 
 `html/` reads fragments and whole pages (their body) through html5ever, so unclosed and misplaced tags build the tree a
 browser builds. It walks the tree in block or inline context (runs of inline content between blocks become
-paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
-metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
+paragraphs), puts a link or formatting element that is around blocks (a card's `<a href>`) around the content of each
+(`Reader::around`), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show
+(`DROPPED`: metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
 checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
