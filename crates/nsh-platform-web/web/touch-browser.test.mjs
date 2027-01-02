@@ -71,6 +71,81 @@ test('animated commands move through intermediate offsets on a snapping scroll v
   }
 });
 
+test('snap markers and releaseSnap honor oneStep and clamp fast flings in Chromium', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-snap-stop-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><div id="app" style="width:320px;height:160px"></div>
+      <script type="module">
+        import { Player } from '${module}';
+        const check = (ok, message) => { if (!ok) throw Error(message); };
+        try {
+          const player = new Player(document.querySelector('#app'), { history: false });
+          player.call = () => {};
+          player.op_c(['c', 2, 'scroll']);
+          const track = player.view(2);
+          player.root.append(track);
+          player.op_f(['f', 2, 0, 0, 320, 160]);
+          player.op_sc(['sc', 2, true, false, null, false]);
+          player.op_scs(['scs', 2, 1280, 160]);
+          const base = { paging: false, snapInterval: 0, snapOffsets: [], snapAlignment: 'start',
+            enabled: true, bounces: false, inset: [0, 0, 0, 0], minZoom: 1, maxZoom: 1 };
+
+          // snapInterval without oneStep omits nsh-snap-stop and allows multi-stop flings with overshoot clamping.
+          player.op_sbh(['sbh', 2, { ...base, snapInterval: 320 }]);
+          check(track._markers.length === 4, 'expected 4 interval markers');
+          check(track._markers.every((m) => !m.classList.contains('nsh-snap-stop') && getComputedStyle(m).scrollSnapStop === 'normal'),
+            'snapInterval without oneStep should use scroll-snap-stop: normal');
+          track.scrollLeft = 0;
+          check(player.releaseSnap(track, 5) === 640, 'interval multi-stop fling expected 640');
+          check(player.releaseSnap(track, 20) === 960, 'interval forward overshoot expected 960');
+          track.scrollLeft = 960;
+          check(player.releaseSnap(track, -20) === 0, 'interval backward overshoot expected 0');
+
+          // snapInterval with oneStep enforces scroll-snap-stop: always and single-stop stepping.
+          player.op_sbh(['sbh', 2, { ...base, oneStep: true, snapInterval: 320 }]);
+          check(track._markers.every((m) => m.classList.contains('nsh-snap-stop') && getComputedStyle(m).scrollSnapStop === 'always'),
+            'snapInterval with oneStep should use scroll-snap-stop: always');
+          track.scrollLeft = 0;
+          check(player.releaseSnap(track, 20) === 320, 'oneStep interval forward expected 320');
+          track.scrollLeft = 960;
+          check(player.releaseSnap(track, -20) === 640, 'oneStep interval backward expected 640');
+
+          // snapOffsets without oneStep clamps fast flings; with oneStep steps one stop and sets scroll-snap-stop: always.
+          player.op_sbh(['sbh', 2, { ...base, snapOffsets: [100, 400, 800] }]);
+          check(track._markers.every((m) => !m.classList.contains('nsh-snap-stop') && getComputedStyle(m).scrollSnapStop === 'normal'),
+            'snapOffsets without oneStep should use scroll-snap-stop: normal');
+          track.scrollLeft = 100;
+          check(player.releaseSnap(track, 20) === 800, 'snapOffsets forward overshoot expected 800');
+          track.scrollLeft = 800;
+          check(player.releaseSnap(track, -20) === 100, 'snapOffsets backward overshoot expected 100');
+
+          player.op_sbh(['sbh', 2, { ...base, oneStep: true, snapOffsets: [100, 400, 800] }]);
+          check(track._markers.every((m) => m.classList.contains('nsh-snap-stop') && getComputedStyle(m).scrollSnapStop === 'always'),
+            'snapOffsets with oneStep should use scroll-snap-stop: always');
+          track.scrollLeft = 100;
+          check(player.releaseSnap(track, 20) === 400, 'oneStep snapOffsets forward expected 400');
+
+          // paging without explicit snaps enforces scroll-snap-stop: always even when oneStep is omitted.
+          player.op_sbh(['sbh', 2, { ...base, paging: true }]);
+          check(track._markers.every((m) => m.classList.contains('nsh-snap-stop') && getComputedStyle(m).scrollSnapStop === 'always'),
+            'paging without explicit snaps should use scroll-snap-stop: always');
+
+          document.body.dataset.result = 'passed';
+        } catch (error) {
+          document.body.dataset.result = 'failed: ' + error.message;
+        }
+      </script>`);
+    const html = execFileSync(chromium, ['--headless', '--disable-gpu', '--disable-dev-shm-usage', '--no-sandbox',
+      '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+    { encoding: 'utf8', timeout: 45000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024 });
+    assert.equal(html.match(/<body data-result="([^"]+)"/)?.[1], 'passed');
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a zoomable view hands the touch drag it cannot take to the pager around it', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
   try {
