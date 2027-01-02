@@ -293,9 +293,10 @@ On macOS and the web each thumb is a stop of the keyboard focus (Tab):
 | Page Up, Page Down | Ten steps | Ten steps of brightness |
 | Home, End | The channel's ends | |
 
-In a right-to-left layout a horizontal slider and the area run from the right, the smallest value (the least
-saturation) at the right end: Left is a step up and Right a step down, and a press or a drag picks the value under the
-pointer as it is drawn. A vertical slider keeps Right and Up as a step up; Up and Down on the area keep the brightness.
+A horizontal slider follows its track's layout direction, including a `direction` inherited from an ancestor.
+The area follows the window's direction. In a right-to-left layout the smallest value (the least saturation on the
+area) is at the right end. Left raises the value and Right lowers it. A press or drag picks the value under the pointer.
+On a vertical slider Right and Up still raise the value. Up and Down on the area still adjust brightness.
 
 A swatch takes Space and Return. Each key reports `onChange` and then `onChangeEnd`; arrows repeat while held.
 
