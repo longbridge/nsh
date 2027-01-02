@@ -1003,8 +1003,11 @@ impl Ctx {
             // The scroll views around show the field, as on phones (an
             // offset still showing as a layer transform goes to the bounds
             // first: the caret and the input method's window follow
-            // AppKit's geometry from here on).
-            crate::scroll::reveal(&surface, &view);
+            // AppKit's geometry from here on), but for a focus that leaves
+            // them where they are (`Command::FocusInPlace`).
+            if !crate::input::focusing_in_place() {
+                crate::scroll::reveal(&surface, &view);
+            }
         }
         if focused {
             // `selectTextOnFocus`: a click selects once its `mouseDown:`
@@ -3249,11 +3252,16 @@ pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
-#[cfg(feature = "dev")]
-pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
-    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view.id()))
+pub(crate) fn focused_in(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
+    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view))
         .ok()
         .flatten()
+}
+
+/// [`focused_in`]'s node.
+#[cfg(feature = "dev")]
+pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
+    focused_in(window).map(|view| view.id())
 }
 
 /// A test's input method (`nsh test --target macos`): composes `text` in
@@ -3539,6 +3547,9 @@ fn allows(cx: Option<&Ctx>, selector: Sel) -> Option<bool> {
     } else if selector == sel!(setAccessibilityFocused:) {
         let (surface, view, _) = cx?.get()?;
         crate::navigation::is_behind_modal(&surface, view.ns()).then_some(false)
+    } else if selector == sel!(isAccessibilityExpanded) {
+        let (_, view, _) = cx?.get()?;
+        Some(crate::access::combobox_field(&view).is_some())
     } else {
         None
     }

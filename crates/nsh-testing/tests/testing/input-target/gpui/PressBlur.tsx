@@ -1,6 +1,6 @@
-// A press outside a focused Input ends its editing on GPUI as on the other
-// desktops (#6513): the keymap's `notEditing` keys reach the app again.
-import { keymap, mount, signal, Text, View } from "nsh";
+// A press on a button leaves a focused Input editing on GPUI as on macOS; one
+// that dismisses the keyboard gives the app its `notEditing` keys again.
+import { Keyboard, keymap, mount, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
 const text = signal("");
@@ -14,6 +14,9 @@ function App() {
       <Input testID="field" value={text()} onChange={(e) => text.set(e.value)} class="h-8 w-40" />
       <Button testID="button" onPress={() => presses.set(presses() + 1)}>
         Button
+      </Button>
+      <Button testID="done" onPress={() => Keyboard.dismiss()}>
+        Done
       </Button>
       <Text>{`presses: ${presses()} shortcut: ${shortcut()}`}</Text>
     </View>

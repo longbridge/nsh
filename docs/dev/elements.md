@@ -401,8 +401,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
   ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
-  `Command::FocusInPlace`: a menu item the pointer moves onto) leaves the scroll views where they are, as a click's
-  does: the view is where the pointer is, and scrolling it would put another one under a still pointer.
+  `Command::FocusInPlace`: a menu item the pointer moves onto, a field a component passes a press on to) leaves the
+  scroll views where they are, as a click's does: the view is where the pointer is, and scrolling it would put another
+  one under a still pointer.
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -692,6 +693,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
   to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
+  For a splitter with no explicit maximum, the Windows provider reserves at least one more
+  `SmallChange` above the current size. Each of the 20 intervals spans at least 10 points,
+  the step of a dock or panel handle. The component enforces the space available at the time of the action.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay

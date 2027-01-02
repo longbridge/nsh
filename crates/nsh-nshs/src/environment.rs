@@ -129,6 +129,31 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         let env = &s.borrow().env;
         matches!(env.os, Os::Ios | Os::Android) && env.tab_bar
     });
+    // The app's orientations (`nsh/mobile`'s `setSupportedOrientations`),
+    // unless one of `names` is none.
+    let s = shared.clone();
+    let module = module.func("setOrientations", move |names: Vec<String>| {
+        use nsh_core::ModalConfig as M;
+        let bits = names.iter().try_fold(0, |bits, name| {
+            Some(
+                bits | match name.as_str() {
+                    "portrait" => M::PORTRAIT,
+                    "portrait-upside-down" => M::PORTRAIT_UPSIDE_DOWN,
+                    "landscape" => M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
+                    "landscape-left" => M::LANDSCAPE_LEFT,
+                    "landscape-right" => M::LANDSCAPE_RIGHT,
+                    _ => return None,
+                },
+            )
+        });
+        if let Some(bits) = bits {
+            s.borrow_mut().ops.push(nsh_core::Op::SetProp {
+                id: nsh_core::ROOT_ID,
+                prop: nsh_core::Prop::Screen(nsh_core::ScreenProp::Orientations(bits)),
+            });
+        }
+        bits.is_some()
+    });
     let s = shared.clone();
     let module = module.func("platformJson", move || platform_json(&s.borrow().env));
     let s = shared.clone();
