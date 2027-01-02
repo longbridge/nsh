@@ -2848,10 +2848,11 @@ function frameViewport(frame, colorScheme) {
     return { rect: state.rect, release: () => state.release() };
   }
   const doc = frame.ownerDocument, win = doc.defaultView;
-  const bounds = clientRect(frame);
+  // Where a frame's box leaves out its zoom (`clientRect`), its page does too.
+  const bounds = frame.getBoundingClientRect(), shown = clientRect(frame);
   const sx = bounds.width / (frame.offsetWidth || bounds.width);
   const sy = bounds.height / (frame.offsetHeight || bounds.height);
-  let rect = { left: bounds.left + frame.clientLeft * sx, top: bounds.top + frame.clientTop * sy, sx, sy };
+  let rect = { left: shown.left + frame.clientLeft * sx, top: shown.top + frame.clientTop * sy, sx, sy };
   let outer;
   if (win.parent !== win) {
     // A same-origin ancestor chain is lifted all the way to its outer page.
@@ -14259,10 +14260,10 @@ class Player {
       // The page's coordinates are the frame's own, which a transform
       // around it scales.
       const frame = el._frameEl;
-      const rect = clientRect(frame);
+      const rect = frame.getBoundingClientRect(), shown = clientRect(frame);
       const sx = frame.offsetWidth ? rect.width / frame.offsetWidth : 1;
       const sy = frame.offsetHeight ? rect.height / frame.offsetHeight : 1;
-      this.pressOnPage(el, rect.left + x * sx, rect.top + y * sy);
+      this.pressOnPage(el, shown.left + x * sx, shown.top + y * sy);
     } else if (data.escape === true && document.activeElement === el._frameEl) {
       const id = this.wasm.nsh_overlay_escape?.() ?? -1;
       if (id >= 0) this.call((w) => w.nsh_key_command(id));
