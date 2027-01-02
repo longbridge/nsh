@@ -25,13 +25,16 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Filter,
+    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Corners, Filter,
     GlassEffect, Gradient, GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, ViewStyle,
     canvas::FillRule,
     geometry::{Points, px},
 };
-use nsh_platform_apple::gradient_layer::set_colors;
+use nsh_platform_apple::{
+    gradient_layer::set_colors,
+    outline::{add_shaped, shaped},
+};
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -54,7 +57,7 @@ use objc2_quartz_core::{
 };
 
 use crate::{
-    decor::{cg_color, inset, shaped},
+    decor::{cg_color, inset},
     view::{Container, NshView, ViewState},
 };
 
@@ -112,7 +115,7 @@ pub(crate) fn set_blend(layer: &CALayer, mode: BlendMode) {
 /// The effect layers of one view.
 #[derive(Default)]
 pub(crate) struct Visual {
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
     /// The holder masked to all but the box, and one caster per shadow.
     shadows: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     /// The holder clipped to the padding box, and one caster per shadow.
@@ -161,7 +164,7 @@ impl AsRef<CALayer> for InsetCaster {
 struct InsetShape {
     shadow: BoxShadow,
     radii: CornerRadii,
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
 }
 
 /// What draws a view's backdrop.
@@ -202,7 +205,7 @@ struct Backdrop {
     /// The frame, corners and bounds clipping last applied to the host:
     /// writing the same frame or corner radius again is not free, since
     /// `NSGlassEffectView` lays its SwiftUI content out again for each.
-    shape: Option<(CGRect, CornerRadii, CornerShape, bool)>,
+    shape: Option<(CGRect, CornerRadii, Corners<CornerShape>, bool)>,
 }
 
 define_class!(
@@ -1559,11 +1562,14 @@ impl Visual {
                 // rounded() places the top corners at minY. For the unflipped
                 // glass host, minY is the visual bottom.
                 let mut mask_radii = radii;
+                let mut mask_shape = self.corner_shape;
                 if kind == BackdropKind::Glass {
                     std::mem::swap(&mut mask_radii.top_left, &mut mask_radii.bottom_left);
                     std::mem::swap(&mut mask_radii.top_right, &mut mask_radii.bottom_right);
+                    std::mem::swap(&mut mask_shape.top_left, &mut mask_shape.bottom_left);
+                    std::mem::swap(&mut mask_shape.top_right, &mut mask_shape.bottom_right);
                 }
-                mask.setPath(Some(&shaped(local, mask_radii, self.corner_shape)));
+                mask.setPath(Some(&shaped(local, mask_radii, mask_shape)));
             }
         }
     }
@@ -1913,9 +1919,9 @@ fn add_reversed(
     path: &CFRetained<CGMutablePath>,
     rect: CGRect,
     radii: CornerRadii,
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
 ) {
-    crate::decor::add_shaped(path, rect, radii, corner_shape, true);
+    add_shaped(path, rect, radii, corner_shape, true);
 }
 
 /// Whether `layer`'s mask is `want` (or both are none).
@@ -2081,7 +2087,7 @@ mod tests {
                     ..BoxShadow::default()
                 },
                 radii: CornerRadii::all(px(12.0)),
-                corner_shape: CornerShape::ROUND,
+                corner_shape: Corners::all(CornerShape::ROUND),
             };
             let image = shape.picture().unwrap();
             let side = CGImage::width(Some(&image));
@@ -2543,6 +2549,84 @@ mod tests {
             glass_size(size(640.0, 40.0), start, None),
             size(640.0, 40.0)
         );
+    }
+
+    #[test]
+    fn glass_corner_cache_keeps_shapes_and_restores_unclipped_rounding() {
+        use objc2_core_graphics::CGPath;
+
+        let _appkit = crate::test_appkit::lock();
+        if glass_class().is_none() {
+            return;
+        }
+        let view = NshView::new(crate::test_appkit::marker(), 10, nsh_core::ViewKind::View);
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        let radii = CornerRadii::all(px(20.0));
+        let style = ViewStyle {
+            glass_effect: GlassEffect::Regular,
+            border_radius: px(20.0),
+            ..ViewStyle::default()
+        };
+        let mut visual = Visual::default();
+        let draw = |visual: &mut Visual| {
+            crate::surface::quiet(|| {
+                visual.set_backdrop(
+                    &view,
+                    &style,
+                    0.0,
+                    Some(BackdropKind::Glass),
+                    local,
+                    radii,
+                    None,
+                );
+            });
+        };
+        draw(&mut visual);
+        let host = visual.backdrop.as_ref().unwrap().view.clone();
+        let layer = host.layer().unwrap();
+        assert!(
+            !layer.masksToBounds(),
+            "native glass at rest draws beyond its bounds"
+        );
+        assert!(layer.mask().is_none());
+
+        visual.corner_shape = Corners {
+            top_left: CornerShape::SCOOP,
+            top_right: CornerShape::SQUIRCLE,
+            bottom_right: CornerShape::BEVEL,
+            bottom_left: CornerShape::NOTCH,
+        };
+        draw(&mut visual);
+        let mixed = visual.backdrop.as_ref().unwrap().shape.unwrap();
+        assert_eq!(mixed.2, visual.corner_shape);
+        let mask = layer.mask().unwrap().downcast::<CAShapeLayer>().unwrap();
+        let path = mask.path().unwrap();
+        let contains = |x, y| {
+            // SAFETY: a live path and no extra transform, using non-zero winding.
+            unsafe {
+                CGPath::contains_point(Some(&path), std::ptr::null(), CGPoint::new(x, y), false)
+            }
+        };
+        // The glass host is unflipped: minY is the visual bottom. Both the
+        // shape and radius must follow that mapping, not only the radius.
+        assert!(!contains(7.0, 7.0), "bottom-left notch at minY");
+        assert!(!contains(93.0, 7.0), "bottom-right bevel at minY");
+        assert!(contains(93.0, 73.0), "top-right squircle at maxY");
+        visual.corner_shape.bottom_left = CornerShape::ROUND;
+        draw(&mut visual);
+        let changed = visual.backdrop.as_ref().unwrap().shape.unwrap();
+        assert_ne!(changed, mixed, "one corner invalidates the shape cache");
+        assert_eq!(changed.2, visual.corner_shape);
+        assert_eq!(visual.backdrop.as_ref().unwrap().view, host);
+
+        visual.corner_shape = Corners::all(CornerShape::ROUND);
+        draw(&mut visual);
+        assert!(layer.mask().is_none());
+        assert!(
+            !layer.masksToBounds(),
+            "reset preserves the unclipped native glass"
+        );
+        assert_eq!(layer.cornerRadius(), 20.0);
     }
 
     /// The view style that asks for `radius`'s backdrop blur.

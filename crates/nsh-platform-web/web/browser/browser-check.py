@@ -427,6 +427,95 @@ async def check_idle_writes(page):
     await page.evaluate("player.stop()")
 
 
+async def check_corner_shapes(page):
+    """Native CSSOM corners keep CSS order, bounded sheets and browser hit-testing."""
+    seen = await page.evaluate("""() => {
+      // The runtime's constructed sheets and property assignments work with
+      // strict style-src; never set a style attribute from CSS text.
+      const policy=document.createElement('meta');
+      policy.httpEquiv='Content-Security-Policy';
+      policy.content="style-src 'self'";
+      document.head.append(policy);
+      const id=999991;
+      player.op_c(['c',id,'view']);
+      const el=player.view(id);
+      const under=document.createElement('div');
+      for(const box of [under,el]) {
+        box.style.position='fixed'; box.style.left='40px'; box.style.top='40px';
+        box.style.width='100px'; box.style.height='100px';
+      }
+      under.id='corner-under'; el.id='corner-view';
+      document.body.append(under,el);
+      el._frame=[40,40,100,100];
+      player.op_css(['css','corner-test','overflow:clip;border-radius:30px;background:red;']);
+      const apply=shapes=>player.op_s(['s',id,'corner-test',null,null,null,30,30,30,30,shapes]);
+      const sheetCount=()=>[...document.styleSheets,...document.adoptedStyleSheets]
+        .reduce((n,s)=>n+s.cssRules.length,0);
+      const count=sheetCount();
+      for(let i=0;i<512;i++) apply([-1-i/1000,2+i/1000,0,'notch']);
+      const bounded=sheetCount()===count;
+      apply([-1,2,0,'notch']);
+      const supported=CSS.supports('corner-shape','superellipse(2)') &&
+        CSS.supports('corner-shape','superellipse(-1) superellipse(2) superellipse(0) notch');
+      const corners=['top-left','top-right','bottom-right','bottom-left'];
+      const expected=['superellipse(-1)','superellipse(2)','superellipse(0)','notch'];
+      const reference=document.createElement('div');
+      document.body.append(reference);
+      const order=corners.every((corner,i)=>{
+        reference.style.setProperty('corner-shape',expected[i]);
+        return getComputedStyle(el).getPropertyValue(`corner-${corner}-shape`)===
+          getComputedStyle(reference).getPropertyValue(`corner-${corner}-shape`);
+      });
+      const layers=[document.createElement('div'),document.createElement('div')];
+      el._border=layers[0]; el._inset=layers[1];
+      layers[0].className='nsh-border'; layers[1].className='nsh-inset';
+      const shader=document.createElement('canvas');
+      shader.className='nsh-fill nsh-shader'; el.classList.add('nsh-screen-fill');
+      el.append(...layers,shader); player.placeCorners(el);
+      const layered=layers.every(layer=>corners.every(corner=>
+        getComputedStyle(layer).getPropertyValue(`corner-${corner}-shape`)===
+          getComputedStyle(el).getPropertyValue(`corner-${corner}-shape`)));
+      const inherited=corners.every(corner=>
+        getComputedStyle(shader).getPropertyValue(`corner-${corner}-shape`)===
+          getComputedStyle(el).getPropertyValue(`corner-${corner}-shape`) &&
+        getComputedStyle(el,'::after').getPropertyValue(`corner-${corner}-shape`)===
+          getComputedStyle(el).getPropertyValue(`corner-${corner}-shape`));
+      const cutout=document.elementFromPoint(50,50)?.id;
+      const center=document.elementFromPoint(90,90)?.id;
+      // Continuous retains native reach, then one explicit corner resets
+      // the other three to round at the unmodified CSS radius.
+      el._border=null; el._inset=null; layers.forEach(layer=>layer.remove());
+      player.op_s(['s',id,'corner-test',null,null,null,12,12,12,12]);
+      const continuous=el.style.getPropertyValue('corner-shape');
+      apply([0,1,1,1]);
+      const single=el.style.getPropertyValue('corner-shape');
+      const radii=getComputedStyle(el).borderTopLeftRadius;
+      player.op_s(['s',id,'corner-test',null,null,null]);
+      const reset=el.style.borderRadius==='' && el.style.getPropertyValue('corner-shape')==='' &&
+        el.style.getPropertyValue('--nsh-round')==='' && !el.classList.contains('nsh-curve-clip');
+      const baseRadius=getComputedStyle(el).borderTopLeftRadius;
+      const basicSupported=CSS.supports('corner-shape','superellipse(2)');
+      reference.remove(); apply([-1,2,0,'notch']);
+      window.cornerClicks=[];
+      for(const target of [under,el]) target.addEventListener('click',()=>cornerClicks.push(target.id));
+      window.cornerCleanup=()=>{under.remove();el.remove();player.views.delete(id);policy.remove();};
+      return {supported,basicSupported,bounded,order,layered,inherited,cutout,center,continuous,single,radii,reset,baseRadius};
+    }""")
+    assert seen["bounded"] and seen["layered"] and seen["inherited"] and seen["reset"], seen
+    assert seen["baseRadius"] == "30px", seen
+    if seen["supported"]:
+        assert seen["order"] and seen["cutout"] == "corner-under", seen
+        assert seen["center"] == "corner-view" and seen["radii"] == "30px", seen
+        assert seen["continuous"] and seen["single"], seen
+    if not seen["basicSupported"]:
+        assert not seen["continuous"] and not seen["single"], seen
+    await page.mouse.click(50, 50)
+    await page.mouse.click(90, 90)
+    clicks = await page.evaluate("cornerClicks")
+    assert clicks == ["corner-under" if seen["supported"] else "corner-view", "corner-view"], clicks
+    await page.evaluate("cornerCleanup()")
+
+
 async def check_state_styles(page):
     """A view's state styles apply as the pointer moves over it and presses it."""
     warnings = []
@@ -1394,6 +1483,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("platform-props", check_platform_props),
                             ("idle-writes", check_idle_writes),
                             ("pointer-styles", check_state_styles),
+                            ("corner-shapes", check_corner_shapes),
                             ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
                             ("context-menu-coordinates", check_context_menu_coordinates),

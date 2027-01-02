@@ -6385,7 +6385,7 @@ struct Lifted {
 struct PadClip {
     size: Size<Points>,
     radii: nsh_core::CornerRadii,
-    corner_shape: nsh_core::CornerShape,
+    corner_shape: nsh_core::geometry::Corners<nsh_core::CornerShape>,
     transform: CGAffineTransform,
 }
 
@@ -6504,7 +6504,7 @@ fn clip_pad(input: &InputState, clips: Vec<PadClip>) {
     let layer = input.pad.layer().expect("a layer-backed input pad");
     let mut mask: Option<Retained<CALayer>> = None;
     for clip in &clips {
-        let path = crate::decor::shaped(
+        let path = nsh_platform_apple::outline::shaped(
             CGRect::new(
                 CGPoint::ZERO,
                 CGSize::new(clip.size.width.0 as f64, clip.size.height.0 as f64),

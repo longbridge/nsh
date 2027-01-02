@@ -48,6 +48,16 @@ style id:continuous borderCurve continuous
 style id:superellipse borderCurve circular
 style id:superellipse cornerShape squircle
 style id:superellipse borderRadius 4
+style id:opposites cornerShape squircle round
+style id:three cornerShape notch scoop bevel
+style id:four cornerShape round square bevel superellipse(-1.75)
+style id:each-shape borderCurve circular
+style id:each-shape cornerTopLeftShape scoop
+style id:each-shape cornerTopRightShape bevel
+style id:each-shape cornerBottomRightShape notch
+style id:each-shape cornerBottomLeftShape square
+style id:each-shape cornerShape scoop bevel notch square
+style id:shape-classes cornerShape bevel notch squircle squircle
 style id:continuous borderTopLeftRadius 4
 style id:ltr borderLeftWidth 3
 style id:ltr borderRightWidth 5
@@ -87,6 +97,10 @@ covers [styles] borderBottomRightRadius
 covers [styles] borderBottomLeftRadius
 covers [styles] borderCurve
 covers [styles] cornerShape
+covers [styles] cornerTopLeftShape
+covers [styles] cornerTopRightShape
+covers [styles] cornerBottomRightShape
+covers [styles] cornerBottomLeftShape
 covers [styles] borderStartWidth
 covers [styles] borderEndWidth
 covers [styles] borderStartColor

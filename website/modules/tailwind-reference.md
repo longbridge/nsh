@@ -323,9 +323,11 @@ view()
 | `border-solid`, `border-dashed`, `border-dotted` | `borderStyle` |
 | `border-none`, `border-hidden` | `borderStyle: "none"` / `"hidden"`: no border whatever the width classes, in any order (`md:border-solid` shows it again) |
 | `rounded`, `rounded-<size>`, `rounded-none`, `rounded-full`, `rounded-[<length>]` | `borderRadius` (bare: `sm`) |
-| `corner-squircle`, `corner-round` | `borderCurve`: `"continuous"`, `"circular"` |
-| `corner-square`, `corner-bevel`, `corner-scoop`, `corner-notch` | `cornerShape`: square, straight cut, inward arc, rectangular cutout |
-| `corner-[<shape>]` | `cornerShape`: `corner-[squircle]` means `corner-[superellipse(2)]`, not `corner-squircle` |
+| `corner-round`, `corner-squircle`, `corner-square`, `corner-bevel`, `corner-scoop`, `corner-notch` | `cornerShape`: round, CSS squircle (K=2), square, bevel, inward arc, rectangular cutout |
+| `corner-[<shape>]`, `corner-[A_B]`, `corner-[A_B_C]`, `corner-[A_B_C_D]` | A keyword or `superellipse(K)`; 1–4 shapes expand as CSS shorthand |
+| `corner-{tl,tr,br,bl}-<shape>`, `corner-{tl,tr,br,bl}-[<shape>]` | One corner; one keyword or `superellipse(K)` |
+| `corner-{t,r,b,l}-<shape>`, `corner-{t,r,b,l}-[<shape>]` | Two corners on one edge; one keyword or `superellipse(K)` |
+| `border-continuous`, `border-circular` | `borderCurve`: `"continuous"`, `"circular"`; use `border-continuous` for the old `corner-squircle` look |
 | `rounded-t-`, `-r-`, `-b-`, `-l-`, `-tl-`, `-tr-`, `-br-`, `-bl-` | the matching corners |
 | `rounded-s-`, `-e-`, `-ss-`, `-se-`, `-es-`, `-ee-` | start / end corners (direction-aware): `borderTopStartRadius`, `borderTopEndRadius`, `borderBottomStartRadius`, `borderBottomEndRadius` |
 | `outline`, `outline-<n>`, `outline-[<length>]` | `outlineWidth` (bare: 1), solid unless a style class is anywhere in the string (`outline-dashed outline-2` is dashed, `outline-none outline-2` draws nothing) |

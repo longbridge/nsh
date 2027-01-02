@@ -1851,11 +1851,23 @@ mod tests {
     }
 
     #[test]
-    fn superellipse_and_radius_reach_the_view() {
+    fn corner_shapes_reach_the_view_in_physical_order() {
+        use nsh_core::CornerShape as C;
         let mut s = nsh_core::Style::default();
-        style("{ cornerShape: 'superellipse(2)', borderRadius: 'calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))' }").apply(&mut s);
-        assert_eq!(s.view.corner_shape(), nsh_core::CornerShape::SQUIRCLE);
-        assert!((s.view.border_radius.0 - 110.453_78).abs() < 0.001);
+        style("{ cornerShape: 'superellipse(2) round', borderRadius: 60, cornerBottomLeftShape: 'notch' }").apply(&mut s);
+        assert_eq!(
+            s.view.corner_shape().to_array(),
+            [C::SQUIRCLE, C::ROUND, C::SQUIRCLE, C::NOTCH]
+        );
+        assert_eq!(s.view.border_radius.0, 60.0);
+        style("{ cornerTopRightShape: 'bevel', borderCurve: 'continuous' }").apply(&mut s);
+        assert!(s.view.continuous_corners && s.view.corner_shape().is_round());
+        style("{ cornerTopLeftShape: 'scoop', cornerBottomRightShape: 'square' }").apply(&mut s);
+        assert!(!s.view.continuous_corners);
+        assert_eq!(
+            s.view.corner_shape().to_array(),
+            [C::SCOOP, C::ROUND, C::SQUARE, C::ROUND]
+        );
         style("{ cornerShape: null }").apply(&mut s);
         assert!(s.view.corner_shape().is_round());
     }

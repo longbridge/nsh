@@ -1028,9 +1028,162 @@ fn class_length_literal(theme: &Theme, value: &str) -> Option<f32> {
     theme_length(theme, value)
 }
 
-/// Evaluates absolute length arithmetic after arbitrary variables are resolved.
+/// A typed operand in a length `calc()` expression.
+#[derive(Clone, Copy)]
+enum CalcValue {
+    Length(f32),
+    Number(f32),
+}
+
+/// Evaluates a restricted length `calc(...)` expression using the length units
+/// [`class_length_literal`] accepts: either `length + length` / `length - length`
+/// or a length scaled by unitless factors (`length * n`, `length / n`,
+/// `n * length`, optionally followed by further `* n` / `/ n`).
 fn calc_length(theme: &Theme, value: &str) -> Option<f32> {
-    crate::calc::length(value, theme.rem)
+    let inner = value.strip_prefix("calc(")?.strip_suffix(')')?;
+    let mut parser = CalcParser {
+        theme,
+        input: inner,
+        pos: 0,
+    };
+    parser.skip_ws();
+    let first = parser.parse_literal()?;
+    let before_ws = parser.pos;
+    parser.skip_ws();
+    let ws_before = parser.pos > before_ws;
+    let result = match parser.peek_byte()? {
+        op @ (b'+' | b'-') => {
+            let CalcValue::Length(a) = first else {
+                return None;
+            };
+            parser.pos += 1;
+            let after_op = parser.pos;
+            parser.skip_ws();
+            let ws_after = parser.pos > after_op;
+            // Allow both spaced CSS (`a + b`) and compact Tailwind (`a+b`),
+            // while rejecting asymmetric forms like `10px -4px`.
+            if ws_before != ws_after {
+                return None;
+            }
+            let CalcValue::Length(b) = parser.parse_literal()? else {
+                return None;
+            };
+            if op == b'+' { a + b } else { a - b }
+        }
+        op @ (b'*' | b'/') => {
+            parser.pos += 1;
+            parser.skip_ws();
+            let rhs = parser.parse_literal()?;
+            let mut acc = match (op, first, rhs) {
+                (b'*', CalcValue::Length(l), CalcValue::Number(n))
+                | (b'*', CalcValue::Number(n), CalcValue::Length(l)) => l * n,
+                (b'/', CalcValue::Length(l), CalcValue::Number(n)) if n != 0.0 => l / n,
+                _ => return None,
+            };
+            if !acc.is_finite() {
+                return None;
+            }
+            loop {
+                parser.skip_ws();
+                let Some(op @ (b'*' | b'/')) = parser.peek_byte() else {
+                    break;
+                };
+                parser.pos += 1;
+                parser.skip_ws();
+                let CalcValue::Number(n) = parser.parse_literal()? else {
+                    return None;
+                };
+                if op == b'/' && n == 0.0 {
+                    return None;
+                }
+                acc = if op == b'*' { acc * n } else { acc / n };
+                if !acc.is_finite() {
+                    return None;
+                }
+            }
+            acc
+        }
+        _ => return None,
+    };
+    parser.skip_ws();
+    if parser.pos != parser.input.len() || !result.is_finite() {
+        return None;
+    }
+    Some(if result == 0.0 { 0.0 } else { result })
+}
+
+struct CalcParser<'a> {
+    theme: &'a Theme,
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> CalcParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let rest = self.rest();
+        self.pos += rest.len() - rest.trim_start().len();
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn parse_literal(&mut self) -> Option<CalcValue> {
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut has_digits = false;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if !has_digits {
+            return None;
+        }
+        // Only consume an exponent when followed by digits, so units starting
+        // with `e` (`10em`) stay part of the unit suffix.
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut exp = i + 1;
+            if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                exp += 1;
+            }
+            if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                i = exp + 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+        }
+        let unit_start = i;
+        if bytes.get(i) == Some(&b'%') {
+            i += 1;
+        } else {
+            while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                i += 1;
+            }
+        }
+        let token = &self.input[start..i];
+        self.pos = i;
+        if unit_start == i {
+            css::number(token).map(CalcValue::Number)
+        } else {
+            class_length_literal(self.theme, token).map(CalcValue::Length)
+        }
+    }
 }
 
 /// A length value of a spacing-like utility: steps, `px`, fractions,
@@ -1658,9 +1811,9 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             sets(K::Overflow, "hidden")
         }
         "overflow-visible" => sets(K::Overflow, "visible"),
-        // Corner shapes: the names of `corner-shape`'s keywords.
-        "corner-squircle" => sets(K::BorderCurve, "continuous"),
-        "corner-round" => sets(K::BorderCurve, "circular"),
+        // Native border curves are separate from CSS corner shapes.
+        "border-continuous" => sets(K::BorderCurve, "continuous"),
+        "border-circular" => sets(K::BorderCurve, "circular"),
         // Liquid Glass behind the view (`glassEffect`), as SwiftUI's
         // `.glassEffect()`: regular by default, `clear`, or none.
         "glass" => sets(K::GlassEffect, "regular"),
@@ -2675,15 +2828,31 @@ static PREFIXES: &[(&str, Handler)] = &[
         radius(t, v, &[K::BorderTopEndRadius, K::BorderBottomEndRadius])
     }),
     ("rounded", |t, v, _| radius(t, v, &[K::BorderRadius])),
-    // `corner-squircle` and `corner-round` keep their legacy meaning.
-    // The bracket form always means the CSS shape, including `squircle`.
-    ("corner", |_, v, _| {
-        let shape = match v {
-            "scoop" | "notch" | "bevel" | "square" => sets(K::CornerShape, v),
-            _ => arb(K::CornerShape, &arbitrary(v)?)?,
-        };
-        Some(vec![shape])
+    ("corner-tl", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape])
     }),
+    ("corner-tr", |_, v, _| {
+        corner_shape(v, &[K::CornerTopRightShape])
+    }),
+    ("corner-br", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomRightShape])
+    }),
+    ("corner-bl", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomLeftShape])
+    }),
+    ("corner-t", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape, K::CornerTopRightShape])
+    }),
+    ("corner-r", |_, v, _| {
+        corner_shape(v, &[K::CornerTopRightShape, K::CornerBottomRightShape])
+    }),
+    ("corner-b", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomRightShape, K::CornerBottomLeftShape])
+    }),
+    ("corner-l", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape, K::CornerBottomLeftShape])
+    }),
+    ("corner", |_, v, _| corner_shape(v, &[K::CornerShape])),
     ("border-x", |t, v, _| {
         border(
             t,
@@ -3189,6 +3358,16 @@ fn size(theme: &Theme, v: &str, key: StyleKey, width: bool) -> Option<Vec<Decl>>
     one(set(key, length_value(theme, v, false, auto)?))
 }
 
+/// CSS corner shapes: the shorthand accepts one to four values; each
+/// physical corner accepts one. A side lowers to its two corner longhands.
+fn corner_shape(v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
+    let value = match v {
+        "round" | "squircle" | "square" | "bevel" | "scoop" | "notch" => Cow::Borrowed(v),
+        _ => arbitrary(v)?,
+    };
+    keys.iter().map(|&key| arb(key, &value)).collect()
+}
+
 fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
     let r = match v {
         "none" => 0.0,
@@ -3503,6 +3682,19 @@ mod tests {
                 "border-x-2",
                 "border-x-red-500",
                 "rounded-tl-lg",
+                "corner-squircle",
+                "corner-[squircle_round]",
+                "corner-tl-scoop",
+                "corner-tr-[superellipse(2)]",
+                "corner-br-notch",
+                "corner-bl-bevel",
+                "corner-t-round",
+                "corner-r-square",
+                "corner-b-squircle",
+                "corner-l-[scoop]",
+                "corner-t-[round_squircle]",
+                "border-continuous",
+                "border-circular",
                 "outline-offset-2",
                 "ring-offset-2",
                 "bg-linear-45",

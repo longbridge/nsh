@@ -1827,20 +1827,22 @@ impl ViewStyle {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
     }
 
-    /// The CSS shape. A platform continuous corner uses the legacy path.
+    /// The four CSS corner shapes. A continuous curve uses the system path instead.
     #[inline]
-    pub fn corner_shape(&self) -> CornerShape {
+    pub fn corner_shape(&self) -> Corners<CornerShape> {
         if self.continuous_corners {
-            CornerShape::ROUND
+            Corners::default()
         } else {
             self.effects
                 .as_deref()
-                .map_or(CornerShape::ROUND, |e| e.corner_shape)
+                .map(|e| e.corner_shape)
+                .unwrap_or_default()
         }
     }
 
-    /// Selects the CSS curve in place of `borderCurve`.
-    pub fn set_corner_shape(&mut self, shape: CornerShape) {
+    /// Selects one CSS shape or four clockwise from the top left in place of `borderCurve`.
+    pub fn set_corner_shape(&mut self, shape: impl Into<Corners<CornerShape>>) {
+        let shape = shape.into();
         self.continuous_corners = false;
         if self.corner_shape() == shape {
             return;
@@ -2819,7 +2821,7 @@ style_keys! {
     BorderBottomEndRadius = "borderBottomEndRadius": View "number",
     BorderBottomStartRadius = "borderBottomStartRadius": View "number",
     BackgroundColor = "backgroundColor": View "ColorValue | AnimatedNode",
-    BorderRadius = "borderRadius": View "number | `calc(${string})`" "Points or a length expression, for example `calc(12px * pow(2, 0.5))`.",
+    BorderRadius = "borderRadius": View "number",
     BorderTopLeftRadius = "borderTopLeftRadius": View "number",
     BorderTopRightRadius = "borderTopRightRadius": View "number",
     BorderBottomRightRadius = "borderBottomRightRadius": View "number",
@@ -2830,7 +2832,11 @@ style_keys! {
     BorderBottomColor = "borderBottomColor": View "ColorValue",
     BorderLeftColor = "borderLeftColor": View "ColorValue",
     BorderStyle = "borderStyle": View "\"solid\" | \"dashed\" | \"dotted\" | \"none\" | \"hidden\"" "`none` and `hidden`: no border whatever the widths (they take no space).",
-    CornerShape = "cornerShape": View "\"round\" | \"squircle\" | \"square\" | \"bevel\" | \"scoop\" | \"notch\" | `superellipse(${string})`" "The CSS shape inside all four corner radii. The last of this and `borderCurve` wins.",
+    CornerShape = "cornerShape": View "CornerShapes" "One to four CSS shapes within the corner radii. The last of a shape and `borderCurve` wins.",
+    CornerTopLeftShape = "cornerTopLeftShape": View "CornerShape",
+    CornerTopRightShape = "cornerTopRightShape": View "CornerShape",
+    CornerBottomRightShape = "cornerBottomRightShape": View "CornerShape",
+    CornerBottomLeftShape = "cornerBottomLeftShape": View "CornerShape",
     BorderCurve = "borderCurve": View "\"circular\" | \"continuous\"" "`continuous`: corners whose curvature eases into the edges (iOS app icons).",
     TintColor = "tintColor": Image "ColorValue" "Recolors a template image.",
     AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
@@ -2976,7 +2982,7 @@ pub enum PropertyValue {
     /// continuous`, `backfaceVisibility: hidden`).
     Bool(bool),
     /// The CSS shape of a view's corners.
-    CornerShape(CornerShape),
+    CornerShape(Corners<CornerShape>),
     /// A color or unset.
     Color(Option<Color>),
     /// CSS's `currentColor`, written out: the node's text color.
@@ -3349,6 +3355,15 @@ impl StylePatch {
         {
             self.insert_current_color(color);
         }
+        if key == StyleKey::BorderCurve {
+            // A curve resets the whole view. Do not replay a longhand from
+            // before it over a subsequent cornerShape shorthand.
+            let corners = StyleKey::CornerShape.longhands();
+            self.decls.retain(|d| {
+                !matches!(d, StyleDecl::Set(k, _)
+                if *k == StyleKey::CornerShape || corners.contains(k))
+            });
+        }
         let decl = StyleDecl::Set(key, parsed);
         let longhands = key.longhands();
         let after = if !longhands.is_empty() {
@@ -3528,6 +3543,12 @@ impl StyleKey {
                 K::PaddingEnd,
             ],
             K::PaddingVertical => &[K::PaddingTop, K::PaddingBottom],
+            K::CornerShape => &[
+                K::CornerTopLeftShape,
+                K::CornerTopRightShape,
+                K::CornerBottomRightShape,
+                K::CornerBottomLeftShape,
+            ],
             K::BorderWidth => &[
                 K::BorderTopWidth,
                 K::BorderRightWidth,
@@ -4343,16 +4364,21 @@ impl StyleKey {
                 let (points, em) = font_size(value)?;
                 PropertyValue::FontSize(points, em.map(of))
             }
-            K::BorderRadius => PropertyValue::Points(px(match value {
-                StyleValue::Str(s) => crate::calc::length(s, REM_SIZE.0)
-                    .filter(|&n| n >= 0.0)
-                    .ok_or(StyleError::InvalidValue)?,
-                _ => number(value, 0.0)?,
-            })),
+            K::BorderRadius => PropertyValue::Points(px(number(value, 0.0)?)),
             K::CornerShape => PropertyValue::CornerShape(match keyword(value)? {
-                None => CornerShape::ROUND,
-                Some(s) => CornerShape::parse(s).ok_or(StyleError::InvalidValue)?,
+                None => Corners::default(),
+                Some(s) => Corners::parse_shapes(s).ok_or(StyleError::InvalidValue)?,
             }),
+            K::CornerTopLeftShape
+            | K::CornerTopRightShape
+            | K::CornerBottomRightShape
+            | K::CornerBottomLeftShape => {
+                let shape = match keyword(value)? {
+                    None => CornerShape::ROUND,
+                    Some(s) => CornerShape::parse(s).ok_or(StyleError::InvalidValue)?,
+                };
+                PropertyValue::CornerShape(shape.into())
+            }
             K::BorderStyle | K::OutlineStyle => {
                 // `none` (and `hidden`) draws and lays out no line whatever
                 // the width, set before or after it (CSS).
@@ -5332,6 +5358,17 @@ impl Style {
                 }
             }
             (K::CornerShape, V::CornerShape(shape)) => self.view.set_corner_shape(*shape),
+            (key, V::CornerShape(value)) => {
+                let mut shapes = self.view.corner_shape();
+                match key {
+                    K::CornerTopLeftShape => shapes.top_left = value.top_left,
+                    K::CornerTopRightShape => shapes.top_right = value.top_right,
+                    K::CornerBottomRightShape => shapes.bottom_right = value.bottom_right,
+                    K::CornerBottomLeftShape => shapes.bottom_left = value.bottom_left,
+                    _ => return Err(StyleError::InvalidValue),
+                }
+                self.view.set_corner_shape(shapes);
+            }
             (K::BorderCurve, V::Bool(v)) => {
                 self.view.set_corner_shape(CornerShape::ROUND);
                 self.view.continuous_corners = *v;
@@ -7198,14 +7235,14 @@ mod tests {
         s.view.set_corner_shape(CornerShape::SQUIRCLE);
         let original = s.view.clone();
         s.view.set_corner_shape(CornerShape::SCOOP);
-        assert_eq!(original.corner_shape(), CornerShape::SQUIRCLE);
-        assert_eq!(s.view.corner_shape(), CornerShape::SCOOP);
+        assert_eq!(original.corner_shape(), CornerShape::SQUIRCLE.into());
+        assert_eq!(s.view.corner_shape(), CornerShape::SCOOP.into());
         s.set("cornerShape", StyleValue::Null).unwrap();
         assert_eq!(s.view, super::ViewStyle::DEFAULT);
 
         s.view.set_corner_shape(CornerShape::BEVEL);
         s.edit_effects(|e| e.background_clip_text = true);
-        assert_eq!(s.view.corner_shape(), CornerShape::BEVEL);
+        assert_eq!(s.view.corner_shape(), CornerShape::BEVEL.into());
         s.set("borderCurve", StyleValue::Str("continuous")).unwrap();
         assert!(s.view.continuous_corners);
         let effects = s.view.effects.as_deref().unwrap();
@@ -7215,42 +7252,86 @@ mod tests {
     }
 
     #[test]
-    fn corner_shape_and_radius_expressions() {
-        use StyleValue::{Null, Str};
+    fn corner_shapes_expand_in_css_order_and_keep_the_radius() {
+        use CornerShape as C;
+        use StyleValue::{Null, Number, Str};
         let mut s = Style::default();
-        s.set("borderCurve", Str("continuous")).unwrap();
-        s.set("cornerShape", Str("superellipse(calc(1 + 1))"))
-            .unwrap();
-        assert_eq!(s.view.corner_shape(), CornerShape::SQUIRCLE);
-        assert!(!s.view.continuous_corners);
-        s.set(
-            "borderRadius",
-            Str("calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))"),
-        )
-        .unwrap();
-        let r = CornerShape::SQUIRCLE.compensated_radius(px(60.0)).unwrap();
-        assert!((s.view.radii().top_left.0 - r.0).abs() < 0.001);
-        s.set("cornerShape", Null).unwrap();
-        assert!(s.view.corner_shape().is_round());
+        s.set("borderRadius", Number(60.0)).unwrap();
+        for (value, expected) in [
+            ("squircle", [C::SQUIRCLE; 4]),
+            (
+                "squircle round",
+                [C::SQUIRCLE, C::ROUND, C::SQUIRCLE, C::ROUND],
+            ),
+            (
+                "scoop bevel notch",
+                [C::SCOOP, C::BEVEL, C::NOTCH, C::BEVEL],
+            ),
+            (
+                " superellipse( -1 )  square\tbevel round ",
+                [C::SCOOP, C::SQUARE, C::BEVEL, C::ROUND],
+            ),
+        ] {
+            s.set("cornerShape", Str(value)).unwrap();
+            assert_eq!(s.view.corner_shape().to_array(), expected);
+            assert_eq!(s.view.border_radius, px(60.0));
+        }
+        let before = s.view.clone();
         for bad in [
+            "",
             "superellipse()",
             "superellipse(1e99)",
             "superellipse(1px)",
             "superellipse(NaN)",
-            "scoop bevel",
+            "superellipse(calc(1 + 1))",
+            "superellipse(2)round",
+            "scoop bevel round notch square",
             "continuous",
+            "round, scoop",
+            "bevel bad",
         ] {
             assert!(s.set("cornerShape", Str(bad)).is_err(), "{bad}");
         }
-        for bad in [
-            "60px",
-            "calc(2)",
-            "calc(2px * pow(-2, 0.5))",
-            "calc(2px / 0)",
-            "calc(1px - 2px)",
+        assert!(s.set("cornerTopRightShape", Str("round scoop")).is_err());
+        assert!(s.set("borderRadius", Str("calc(2px * 2)")).is_err());
+        assert_eq!(s.view, before);
+        s.set("borderCurve", Str("continuous")).unwrap();
+        s.set("cornerBottomLeftShape", Str("notch")).unwrap();
+        assert!(!s.view.continuous_corners);
+        assert_eq!(
+            s.view.corner_shape().to_array(),
+            [C::ROUND, C::ROUND, C::ROUND, C::NOTCH]
+        );
+        s.set("cornerBottomLeftShape", Null).unwrap();
+        assert!(s.view.effects.is_none());
+    }
+
+    #[test]
+    fn a_curve_resets_all_earlier_corner_declarations_on_replay() {
+        use CornerShape as C;
+        let mut patch = StylePatch::default();
+        let mut s = Style::default();
+        for (key, value) in [
+            ("cornerTopLeftShape", "square"),
+            ("borderCurve", "continuous"),
+            ("cornerBottomRightShape", "bevel"),
+            ("cornerShape", "squircle scoop"),
         ] {
-            assert!(s.set("borderRadius", Str(bad)).is_err(), "{bad}");
+            patch.set(&mut s, key, StyleValue::Str(value)).unwrap();
         }
+        assert!(!s.view.continuous_corners);
+        assert_eq!(
+            s.view.corner_shape().to_array(),
+            [C::SQUIRCLE, C::SCOOP, C::BEVEL, C::SCOOP]
+        );
+        let mut replayed = Style::default();
+        patch.apply(&mut replayed);
+        assert_eq!(replayed.view, s.view);
+        patch
+            .set(&mut s, "borderCurve", StyleValue::Str("circular"))
+            .unwrap();
+        patch.apply(&mut replayed);
+        assert_eq!(replayed.view, super::ViewStyle::DEFAULT);
     }
 
     #[test]

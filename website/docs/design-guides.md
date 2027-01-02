@@ -1834,9 +1834,10 @@ Small calibration mistakes are what make Liquid Glass look either muddy or unrea
   switching a tab or pill from bordered (unselected or Classic) to borderless glass (selected), add the 1 pt border
   width into its horizontal padding so icons and labels never shift by a pixel.
 - **Keep corners on one curve.** Use `borderCurve: "continuous"` (`.border_curve(BorderCurve::Continuous)`,
-  `corner-squircle`) on cards, menus, dialogs, and sheets, and `borderCurve: "circular"` on capsules and pills so the
+  `border-continuous`) on cards, menus, dialogs, and sheets, and `borderCurve: "circular"` on capsules and pills so the
   glass material, tint fill, hairline, and clipping mask match identically. Give rows inside a glass popup concentric
-  radii (`outerRadius − padding`).
+  radii (`outerRadius − padding`). `corner-squircle` is CSS squircle (K=2), visibly squarer than the old continuous curve.
+  Migrate old uses to `border-continuous`; do not substitute `corner-squircle` for smooth surfaces.
 - **Lighten hover, pressed, and shadow treatments on glass.** Solid opaque hover tokens look like flat patches pasted
   onto glass. Switch hover and pressed fills on glass to low-alpha foreground washes (and scale highlights to ~0.6× on
   Windows Acrylic) so the material stays visible beneath them. On floating glass panels, drop the solid border and

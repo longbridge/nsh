@@ -611,8 +611,8 @@ const KEYFRAMES = `
 .nsh-empty > .nsh-border { display: none; }
 .nsh-empty > .nsh-inset { display: none; }
 .nsh-v.nsh-empty { outline: none; box-shadow: none; }
-/* The mounter's own styles: no element has an inline style but its frame
-   and animated values (generated classes, \`op_css\`, come after these). */
+/* The mounter's own styles: inline geometry, corner overrides and animated
+   values (generated classes, \`op_css\`, come after these). */
 .nsh-page { overscroll-behavior: none; }
 .nsh-scheme-light { color-scheme: light; }
 .nsh-scheme-dark { color-scheme: dark; }
@@ -1292,12 +1292,13 @@ function defineClass(name, text, replace, weight = 2) {
 
 /** Whether the browser draws the numeric `corner-shape` values we use. */
 const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "superellipse(2)");
-/** Cache support for explicit shapes, including the square and notch limits. */
-const CORNER_SHAPES = new Map();
-function supportsCornerShape(shape) {
-  if (!CORNER_SHAPE) return false;
-  if (!CORNER_SHAPES.has(shape)) CORNER_SHAPES.set(shape, !!CSS.supports("corner-shape", shape));
-  return CORNER_SHAPES.get(shape);
+/** Numeric exponents in CSS order, with keywords only for infinite limits.
+ * No app-supplied CSS is interpolated and no varying K is cached. */
+function cornerShapeValue(shapes) {
+  if (!Array.isArray(shapes) || shapes.length !== 4) return null;
+  const values = shapes.map((k) => typeof k === "number" && Number.isFinite(k)
+    ? `superellipse(${k})` : k === "square" || k === "notch" ? k : null);
+  return values.every((v) => v !== null) ? values.join(" ") : null;
 }
 /** The opaque color of a blurred view under Reduce Transparency; "" keeps its blur. */
 function solidFill(s) {
@@ -5729,7 +5730,6 @@ class Player {
     if (border) {
       if (!el._border) el._border = document.createElement("div");
       el._border.className = `nsh-border ${this.styleClass(border)}`;
-      el._border._cornerClass = null;
       if (el._animation["border-color"]) el._border.style.borderColor = el._animation["border-color"];
       // As on iOS and macOS: a view that does not clip has its border under
       // its child views (a label on an outlined field covers it), over its
@@ -5747,9 +5747,16 @@ class Player {
       el._border = null;
     }
     this.placeInset(el, border && this.styleClass(border), framed && el.isConnected);
-    el._corners = corners.length ? (corners.length > 4 ? corners.slice(0, 4) : corners) : null;
-    el._cornerShape = corners[4] || null;
-    this.placeCorners(el);
+    // Untouched ordinary corners need no inline writes. A previous override
+    // still has to be cleared when this style has no corner payload.
+    if (corners.length || el._corners) {
+      const radii = corners.length > 4 ? corners.slice(0, 4) : corners;
+      el._corners = radii.length === 4 && radii.every((r) => typeof r === "number" && Number.isFinite(r) && r >= 0) ? radii : null;
+      el._cornerShape = corners.length > 4 ? cornerShapeValue(corners[4]) : null;
+      // Invalid explicit shapes must not become legacy continuous corners.
+      if (corners.length > 4 && !el._cornerShape) el._corners = null;
+      this.placeCorners(el);
+    }
     if (el._kind === "image") {
       el._tint = tint;
       this.applyTint(el);
@@ -5775,7 +5782,6 @@ class Player {
       const made = !el._inset;
       if (made) el._inset = document.createElement("div");
       el._inset.className = `nsh-inset ${border}`;
-      el._inset._cornerClass = null;
       if (el._inset.parentNode !== el) el.insertBefore(el._inset, el.firstChild);
       if (made && framed && fades) {
         el._inset.style.boxShadow = "none";
@@ -5807,6 +5813,8 @@ class Player {
    * `nsh-platform-macos`'s; so do browsers without `corner-shape`.
    * Explicit shapes instead use their CSS radius unchanged, letting CSS
    * fit the radii to the box. Unsupported values retain the round base CSS.
+   * Overrides use the CSSOM (as frames do under strict style-src), not
+   * shared rules: varying K and mixtures must not grow a permanent sheet.
    *
    * Chromium (verified in 156) shows no backdrop filter, or one without its
    * mask, inside a view that clips with `corner-shape` corners. A clipping
@@ -5818,23 +5826,25 @@ class Player {
     const r = el._corners;
     const f = el._frame;
     const shape = el._cornerShape;
-    const fits = r && (shape
-      ? supportsCornerShape(shape)
-      : CORNER_SHAPE && f && Math.max(...r) * CONTINUOUS_REACH <= Math.min(f[2], f[3]) / 2);
-    const name = fits
-      ? cssClass(
-          `border-radius:${r.map((v) => `${shape ? v : v * CONTINUOUS_REACH}px`).join(" ")};corner-shape:${shape || `superellipse(${CONTINUOUS_SUPERELLIPSE})`};--nsh-round:${r.map((v) => `${v}px`).join(" ")};`,
-          3,
-        )
-      : null;
-    swapClass(el, "_cornerClass", name);
-    if (CORNER_SHAPE) {
-      const overflow = fits ? CLASSES.rules.get(el._class)?.style.overflow : "";
-      const clips = fits && ((overflow && overflow !== "visible") || el.classList.contains("nsh-scroll") || el.classList.contains("nsh-clip"));
-      el.classList.toggle("nsh-curve-clip", !!clips);
+    const fits = CORNER_SHAPE && r && (shape
+      ? CSS.supports("corner-shape", shape)
+      : f && Math.max(...r) * CONTINUOUS_REACH <= Math.min(f[2], f[3]) / 2);
+    const round = fits ? r.map((v) => `${v}px`).join(" ") : "";
+    const radius = fits && !shape ? r.map((v) => `${v * CONTINUOUS_REACH}px`).join(" ") : round;
+    const value = fits ? shape || `superellipse(${CONTINUOUS_SUPERELLIPSE})` : "";
+    for (const layer of [el, el._border, el._inset]) {
+      if (!layer) continue;
+      layer.style.borderRadius = radius;
+      if (value) {
+        layer.style.setProperty("corner-shape", value);
+        layer.style.setProperty("--nsh-round", round);
+      } else {
+        layer.style.removeProperty("corner-shape");
+        layer.style.removeProperty("--nsh-round");
+      }
     }
-    if (el._border) swapClass(el._border, "_cornerClass", name);
-    if (el._inset) swapClass(el._inset, "_cornerClass", name);
+    const clips = fits && (el._clips || el.classList.contains("nsh-clip"));
+    el.classList.toggle("nsh-curve-clip", !!clips);
   }
 
   /**

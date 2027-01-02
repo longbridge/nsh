@@ -862,7 +862,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             inPieces = false;
             for (int i = 0; i < size && !inPieces; i++) {
                 for (android.view.ViewParent p = attached.get(i).view.getParent(); p != null && !inPieces; p = p.getParent()) {
-                    inPieces = p instanceof Box && ((Box) p).clip && ((Box) p).decor.continuous;
+                    inPieces = p instanceof Box && ((Box) p).clip && ((Box) p).decor.clipsCustom();
                 }
             }
         }

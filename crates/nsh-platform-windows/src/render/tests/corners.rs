@@ -624,13 +624,36 @@ fn shaped_fill_clip_and_border_share_the_same_outline() {
         read(&gfx, &into, size)
     };
     clear_geometry_cache();
-    let round = draw(CornerShape::ROUND, false, false);
-    for shape in [
-        CornerShape::SQUIRCLE,
+    let round = draw(Corners::all(CornerShape::ROUND), false, false);
+    let mixed = [
+        CornerShape::SCOOP,
         CornerShape::BEVEL,
         CornerShape::NOTCH,
-        CornerShape::SCOOP,
-        CornerShape::SQUARE,
+        CornerShape::SQUIRCLE,
+    ];
+    let mixed_fill = draw(mixed.into(), false, false);
+    for (corner, shape) in mixed.into_iter().enumerate() {
+        let uniform = draw(Corners::all(shape), false, false);
+        let (left, top) = match corner {
+            0 => (0, 0),
+            1 => (100, 0),
+            2 => (100, 80),
+            _ => (0, 80),
+        };
+        for y in top..top + 80 {
+            for x in left..left + 100 {
+                let i = (y * 200 + x) * 4 + 1;
+                assert_eq!(mixed_fill[i], uniform[i], "corner {corner}: {x},{y}");
+            }
+        }
+    }
+    for shape in [
+        mixed.into(),
+        Corners::all(CornerShape::SQUIRCLE),
+        Corners::all(CornerShape::BEVEL),
+        Corners::all(CornerShape::NOTCH),
+        Corners::all(CornerShape::SCOOP),
+        Corners::all(CornerShape::SQUARE),
     ] {
         let fill = draw(shape, false, false);
         let clip = draw(shape, true, false);
@@ -655,7 +678,7 @@ fn shaped_fill_clip_and_border_share_the_same_outline() {
             }
         }
         assert_eq!(border[(80 * 200 + 100) * 4 + 1], 255);
-        assert_eq!(draw(CornerShape::ROUND, false, false), round);
+        assert_eq!(draw(Corners::all(CornerShape::ROUND), false, false), round);
     }
 }
 
@@ -666,12 +689,12 @@ fn shaped_geometry_cache_distinguishes_shapes_and_reuses_paths() {
     let bounds = rect(0.0, 0.0, 200.0, 160.0);
     let radii = CornerRadii::all(Points(48.0));
     for (i, shape) in [
-        CornerShape::ROUND,
-        CornerShape::SQUIRCLE,
-        CornerShape::BEVEL,
-        CornerShape::NOTCH,
-        CornerShape::SCOOP,
-        CornerShape::SQUARE,
+        Corners::all(CornerShape::ROUND),
+        Corners::all(CornerShape::SQUIRCLE),
+        Corners::all(CornerShape::BEVEL),
+        Corners::all(CornerShape::NOTCH),
+        Corners::all(CornerShape::SCOOP),
+        Corners::all(CornerShape::SQUARE),
     ]
     .into_iter()
     .enumerate()
@@ -681,6 +704,30 @@ fn shaped_geometry_cache_distinguishes_shapes_and_reuses_paths() {
         assert_eq!(first.as_raw(), next.as_raw());
         assert_eq!(rounded_geometry_cache_len(), i + 1);
     }
+    let mut corners = [
+        CornerShape::SCOOP,
+        CornerShape::BEVEL,
+        CornerShape::NOTCH,
+        CornerShape::SQUIRCLE,
+    ];
+    let mut paths = Vec::new();
+    for i in 0..4 {
+        let first = shaped_geometry(&gfx, bounds, radii, corners.into()).unwrap();
+        let next = shaped_geometry(&gfx, bounds, radii, corners.into()).unwrap();
+        assert_eq!(first.as_raw(), next.as_raw());
+        assert!(
+            paths
+                .iter()
+                .all(|old: &ID2D1Geometry| old.as_raw() != first.as_raw())
+        );
+        assert_eq!(rounded_geometry_cache_len(), 7 + i);
+        paths.push(first);
+        corners.rotate_left(1);
+    }
+    let round = shaped_geometry(&gfx, bounds, radii, Corners::default()).unwrap();
+    let reset = shaped_geometry(&gfx, bounds, radii, Corners::all(CornerShape::ROUND)).unwrap();
+    assert_eq!(round.as_raw(), reset.as_raw());
+    assert_eq!(rounded_geometry_cache_len(), 10);
 }
 
 #[test]
@@ -697,7 +744,9 @@ fn shaped_rings_reuse_geometry_until_the_shape_changes() {
     );
     {
         let mut state = card.state_mut();
-        state.style.set_corner_shape(CornerShape::SQUIRCLE);
+        state
+            .style
+            .set_corner_shape(Corners::all(CornerShape::SQUIRCLE));
         state.style.border_radius = Points(24.0);
         state.style.borders.widths = Edges::all(Points(2.0));
         state.style.borders.colors = [Color::BLACK; 4];
@@ -715,10 +764,50 @@ fn shaped_rings_reuse_geometry_until_the_shape_changes() {
     card.state_mut().frame.origin.x = Points(12.0);
     card.state_mut().style.borders.colors = [Color(0xff0000ff); 4];
     assert_eq!(draw(), (2, 0));
-    card.state_mut().style.set_corner_shape(CornerShape::BEVEL);
+    card.state_mut()
+        .style
+        .set_corner_shape(Corners::all(CornerShape::BEVEL));
     assert_eq!(draw(), (0, 2));
     card.state_mut()
         .style
-        .set_corner_shape(CornerShape::SQUIRCLE);
+        .set_corner_shape(Corners::all(CornerShape::SQUIRCLE));
     assert_eq!(draw(), (2, 0));
+}
+
+#[test]
+fn mixed_corners_reset_to_round_on_the_same_view() {
+    let Ok(gfx) = gfx::get() else { return };
+    let size = (200, 160);
+    let surface = Surface::new(Default::default());
+    surface.resized(size, 1.0);
+    surface.root.state_mut().style.background_color = Color(0xffffffff);
+    let card = view(
+        Some(&surface.root),
+        2,
+        ViewKind::View,
+        rect(0.0, 0.0, 200.0, 160.0),
+    );
+    {
+        let mut state = card.state_mut();
+        state.style.background_color = Color::BLACK;
+        state.style.border_radius = Points(48.0);
+    }
+    let into = target(&gfx, size);
+    let draw = || {
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        read(&gfx, &into, size)
+    };
+    let round = draw();
+    card.state_mut().style.set_corner_shape([
+        CornerShape::SCOOP,
+        CornerShape::BEVEL,
+        CornerShape::NOTCH,
+        CornerShape::SQUIRCLE,
+    ]);
+    assert_ne!(draw(), round);
+    card.state_mut()
+        .style
+        .set_corner_shape(Corners::all(CornerShape::ROUND));
+    assert_eq!(draw(), round);
+    assert!(!card.state().style.continuous_corners);
 }

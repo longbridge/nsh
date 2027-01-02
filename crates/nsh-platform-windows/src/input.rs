@@ -6020,6 +6020,28 @@ mod tests {
     }
 
     #[test]
+    fn cut_out_corners_keep_rectangular_hit_areas() {
+        let root = root();
+        let card = view(&root, 2, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));
+        {
+            let mut state = card.state_mut();
+            state.style.border_radius = Points(40.0);
+            state.style.set_corner_shape([
+                nsh_core::CornerShape::NOTCH,
+                nsh_core::CornerShape::BEVEL,
+                nsh_core::CornerShape::SCOOP,
+                nsh_core::CornerShape::SQUIRCLE,
+            ]);
+            state.style.overflow_hidden = true;
+        }
+        // Corner shape changes painting, not the existing rectangular hit test.
+        assert_eq!(at(&root, 1.0, 1.0), Some(2));
+        assert_eq!(at(&root, 99.0, 99.0), Some(2));
+        let child = view(&card, 4, ViewKind::View, rect(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(at(&root, 1.0, 1.0), Some(child.id()));
+    }
+
+    #[test]
     fn overflow_hidden_clips_and_overflow_areas_extend() {
         let root = root();
         let a = view(&root, 2, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));

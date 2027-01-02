@@ -14,12 +14,15 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Filter,
-    GlassEffect, Gradient, GradientKind, GradientSize, ViewStyle,
+    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Corners,
+    Filter, GlassEffect, Gradient, GradientKind, GradientSize, ViewStyle,
     canvas::FillRule,
     geometry::{Points, px},
 };
-use nsh_platform_apple::gradient_layer::set_colors;
+use nsh_platform_apple::{
+    gradient_layer::set_colors,
+    outline::{add_shaped, shaped},
+};
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -38,7 +41,7 @@ use objc2_ui_kit::{
     UIViewPropertyAnimator, UIVisualEffect, UIVisualEffectView,
 };
 
-use crate::decor::{Kind, cg_color, inset, shaped};
+use crate::decor::{Kind, cg_color, inset};
 
 /// Shadows sit below the background and the children.
 const SHADOW_Z: CGFloat = -2048.0;
@@ -150,7 +153,7 @@ impl BackdropSpec {
 struct BackdropCorners {
     raw: CornerRadii,
     fitted: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
 }
 
 /// Corner shape applied to a `UIGlassEffect` view via iOS 26's `UICornerConfiguration`.
@@ -189,7 +192,7 @@ struct Backdrop {
     glass_corners: Option<GlassCornerKey>,
     /// The size and radii the effect view's mask view was made for, while
     /// it has one (custom shapes or corners of unequal radii).
-    mask: Option<(CGSize, CornerRadii, CornerShape)>,
+    mask: Option<(CGSize, CornerRadii, Corners<CornerShape>)>,
 }
 
 impl Drop for Backdrop {
@@ -663,7 +666,7 @@ impl Visual {
         shadows: &[&BoxShadow],
         local: CGRect,
         radii: CornerRadii,
-        shape: CornerShape,
+        shape: Corners<CornerShape>,
     ) {
         let corner_shape = shape;
         resize(&mut self.shadows, shadows.len(), layer, || {
@@ -716,7 +719,7 @@ impl Visual {
         shadows: &[&BoxShadow],
         local: CGRect,
         radii: CornerRadii,
-        shape: CornerShape,
+        shape: Corners<CornerShape>,
         border: f32,
     ) {
         if shadows.is_empty() {
@@ -772,7 +775,7 @@ impl Visual {
         gradients: &[Gradient],
         local: CGRect,
         radii: CornerRadii,
-        shape: CornerShape,
+        shape: Corners<CornerShape>,
     ) {
         resize(&mut self.gradients, gradients.len(), layer, || {
             let g = CAGradientLayer::new();
@@ -879,7 +882,7 @@ impl Visual {
         brightness: f32,
         local: CGRect,
         radii: CornerRadii,
-        shape: CornerShape,
+        shape: Corners<CornerShape>,
     ) {
         if brightness >= 1.0 {
             if let Some(v) = self.veil.take() {
@@ -1287,9 +1290,13 @@ fn add_reversed(
     path: &CFRetained<CGMutablePath>,
     rect: CGRect,
     radii: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
 ) {
-    crate::decor::add_shaped(path, rect, radii, shape, true);
+    if shape.is_round() {
+        crate::decor::add_rounded(path, rect, radii, true);
+    } else {
+        add_shaped(path, rect, radii, shape, true);
+    }
 }
 
 /// The scale of a gradient line's picture: the finest displays', which one of
@@ -1640,6 +1647,66 @@ mod tests {
         let backdrop = backdrop_of(&host);
         backdrop.layoutIfNeeded();
         assert_eq!(corners_of(&backdrop), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mixed_backdrop_shapes_replace_mask_views_and_restore_round_corners() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        let radii = CornerRadii::all(px(20.0));
+        for effect in [GlassEffect::None, GlassEffect::Regular] {
+            if effect != GlassEffect::None && !has_glass() {
+                continue;
+            }
+            let host = UIView::initWithFrame(UIView::alloc(mtm), local);
+            let mut visual = Visual::default();
+            let mut corners = BackdropCorners {
+                raw: radii,
+                fitted: radii,
+                shape: Corners {
+                    top_left: CornerShape::SCOOP,
+                    top_right: CornerShape::BEVEL,
+                    bottom_right: CornerShape::SQUIRCLE,
+                    bottom_left: CornerShape::NOTCH,
+                },
+            };
+            let spec = backdrop(effect, None);
+            visual.set_backdrop(&host, None, spec, local, corners, mtm);
+            let b = visual.backdrop.as_ref().unwrap();
+            let view = b.view.clone();
+            let mask = view.maskView().expect("custom shape mask");
+            assert_eq!(b.mask, Some((local.size, radii, corners.shape)));
+            assert_eq!(view.layer().cornerRadius(), 0.0);
+            visual.set_backdrop(&host, None, spec, local, corners, mtm);
+            assert_eq!(
+                view.maskView().as_deref(),
+                Some(&*mask),
+                "same shape keeps its mask"
+            );
+
+            corners.shape.bottom_left = CornerShape::ROUND;
+            visual.set_backdrop(&host, None, spec, local, corners, mtm);
+            let b = visual.backdrop.as_ref().unwrap();
+            assert_eq!(b.view, view, "corner changes keep the effect view");
+            assert_eq!(b.mask, Some((local.size, radii, corners.shape)));
+            assert_ne!(
+                view.maskView().as_deref(),
+                Some(&*mask),
+                "one corner rebuilds the copied mask"
+            );
+
+            corners.shape = Corners::all(CornerShape::ROUND);
+            visual.set_backdrop(&host, None, spec, local, corners, mtm);
+            assert!(visual.backdrop.as_ref().unwrap().mask.is_none());
+            assert!(view.maskView().is_none());
+            assert!(view.clipsToBounds());
+            if effect != GlassEffect::None {
+                assert!(visual.backdrop.as_ref().unwrap().glass_corners.is_some());
+            } else {
+                assert_eq!(view.layer().cornerRadius(), 20.0);
+            }
+        }
     }
 
     /// Plain `backdropFilter: blur(...)` views (without `UIGlassEffect`) keep

@@ -4232,7 +4232,7 @@ mod tests {
             },
             radii: [0.0; 4],
             continuous: false,
-            corner_shape: nsh_core::CornerShape::ROUND,
+            corner_shape: nsh_core::geometry::Corners::all(nsh_core::CornerShape::ROUND),
             alpha: 1.0,
         };
 
@@ -4769,7 +4769,7 @@ mod tests {
             },
             radii: [0.0; 4],
             continuous: false,
-            corner_shape: nsh_core::CornerShape::ROUND,
+            corner_shape: nsh_core::geometry::Corners::all(nsh_core::CornerShape::ROUND),
             alpha: 1.0,
         }
     }

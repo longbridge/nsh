@@ -197,26 +197,34 @@ view()
 - **文字与触摸的设置都是样式键**：`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 两者都设置，`select-*` 设置 `userSelect`，`pointer-events-*` 设置 `pointerEvents`，因此它们可以用在状态变体中，并且和所有类一样会被内联 `style` 覆盖；`caret-*`、`placeholder:text-*` 和 `selection:bg-*` 同样设置 `caretColor`、`placeholderColor` 和 `selectionColor` 样式。在 Rust 中它们是 `Styled` 方法（`.number_of_lines(..)`、`.truncate()`、`.text_overflow(..)`、`.select_text()`、`.pointer_events(..)` 等）。`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行，`text-pretty`（`.text_pretty()`）避免末行孤字；它们没有样式键，设在视图上会作用到其中的文本。`object-*` 设置图片和视频的 `objectFit` 与 `objectPosition` 样式，样式中的同名键会像其他样式一样替换它们。
 - **支持的范围**：Tailwind 4 中在原生层有意义的工具类和变体。`peer-*` 变体、伪元素（`before:`、`after:`）和任意属性（`[mask-type:luminance]`）会报告为未知类；NSH 在原生层没有对应含义的工具类也都是未知类，因此一个类不会有与浏览器不同的含义。渲染提示类（`will-change-transform`、`appearance-none`、`box-border` 等）会被接受，但不改变任何东西。
 
-其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`rounded-[calc(10px*0.8)]`、`grid-cols-[1fr_2fr]`；长度 `calc()` 支持 `px`、`rem`、`pt`、括号、四则运算和无单位的 `pow()`；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*`（`transition-[transform,box-shadow]`）和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
+其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`rounded-[calc(10px*0.8)]`、`grid-cols-[1fr_2fr]`；任意长度工具类也支持受限 `calc()`——在 `px`、`rem`、`pt` 上做两项长度的 `+` / `-`，或对长度连续乘/除无单位系数；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*`（`transition-[transform,box-shadow]`）和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
 
-### 用主题调整圆角
+### 角形
 
-`corner-squircle` 沿用 Apple 风格的连续圆角。要使用 CSS 的 `squircle`，请写 `corner-[squircle]` 或 `corner-[superellipse(2)]`。例如，在主题文件中用一个数值 `k` 同时控制形状和补偿后的半径：
+`rounded-*` 设置半径。角形类不会改变这个半径：
 
-```json
-{ "cssVars": { "theme": {
-  "r": "60px",
-  "k": 2,
-  "n": "pow(2, var(--k))",
-  "cut": "calc(var(--r) * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / var(--n))))"
-} } }
-```
+| 类名 | 设置 |
+|---|---|
+| `corner-round`、`corner-squircle`、`corner-square`、`corner-bevel`、`corner-scoop`、`corner-notch` | 四个角的 `cornerShape` |
+| `corner-[<shape>]` | 关键字或 `superellipse(K)`，例如 `corner-[superellipse(2)]` |
+| `corner-[A_B]`、`corner-[A_B_C]`、`corner-[A_B_C_D]` | CSS 简写，角形之间用下划线分隔 |
+| `corner-{tl,tr,br,bl}-<shape>`、`corner-{tl,tr,br,bl}-[<shape>]` | 单个角：左上、右上、右下、左下 |
+| `corner-{t,r,b,l}-<shape>`、`corner-{t,r,b,l}-[<shape>]` | 上、右、下、左一侧的两个角 |
+| `border-continuous`、`border-circular` | `borderCurve: "continuous"`、`borderCurve: "circular"` |
+
+这里的 `<shape>` 是上面六个关键字之一，方括号内还可以使用 `superellipse(K)`。例如，`corner-t-scoop` 设置顶部两个角，`corner-br-[superellipse(-1)]` 只设置右下角。单角类和按边设置的类都只接受一个角形。
 
 ```tsx
-<View class="w-[300px] h-[240px] bg-blue-600 corner-[superellipse(var(--k))] rounded-(--cut)" />
+import { View } from "nsh";
+
+<View class="rounded-3xl corner-[scoop_round_notch_squircle]" />
+<View class="rounded-3xl corner-t-scoop corner-br-[superellipse(2)]" />
+<View class="rounded-3xl border-continuous" />
 ```
 
-这条公式适用于非负的 `k`。`var()` 引用主题里的 token，不是视图的局部 CSS 变量。内联样式可以用 JavaScript 变量或数字常量，见[样式](./styling.md)。
+平滑的卡片、菜单和 sheet 使用 `border-continuous`。**破坏性迁移：** `corner-squircle` 现在设置 CSS 方圆角（`K=2`），比原来的连续圆角明显更方。旧用法请改为 `border-continuous`。不存在 `corner-continuous` 类。
+
+`borderCurve` 与角形设置之间，最后设置的生效。在连续圆角后设置单个角，会将其余角重置为 `round`。角形立即改变，不做插值。简写、Rust 方法、浏览器回退和按压区域限制见[样式](./styling.md#角形)。
 
 ## 主题
 
@@ -304,7 +312,7 @@ token 的名称就是主题文件中 CSS 变量去掉 `--` 后的名称：`muted
 | 任意颜色类里的颜色名 | 主题颜色，也可带不透明度 | `bg-primary`、`text-muted-foreground/70`、`bg-up/30`、`border-t-border`、`ring-ring`、`from-accent`、`placeholder:text-muted-foreground` |
 | `(--name)`，Tailwind 4 的变量简写 | 主题颜色或数值；数值是以点为单位的长度，给 `scale`、`scale-x`、`scale-y` 时是倍数 | `bg-(--primary)`、`rounded-(--radius)`、`p-(--gap-card)`、`active:scale-(--press-scale)` |
 | `(color:--name)`、`(length:--name)`、`(number:--name)`、`(family-name:--name)` | 同上，在一个类可以接受多种值时标明类型 | `text-(color:--up)`、`text-(length:--text-title)`、`ring-(length:--ring-width)`、`font-(family-name:--font-mono)` |
-| 任意值中的 `var(--name)`，也可跟在类型提示之后或用于长度 `calc()` 中，即 Tailwind 4 简写的完整写法 | 与 `(--name)` 相同；`calc()` 支持同类数值相加减、乘除无单位系数，以及嵌套的 `pow()` | `rounded-[var(--radius)]`、`rounded-[calc(var(--radius)*0.8)]`、`text-[length:calc(var(--text-title)*14/13)]`、`bg-[var(--primary)]`、`ring-[length:var(--ring-width)]` |
+| 任意值中的 `var(--name)`，也可跟在类型提示之后或用于长度 `calc()` 中，即 Tailwind 4 简写的完整写法 | 与 `(--name)` 相同；受限长度 `calc()` 支持两项长度的 `+` / `-`，或对长度连续乘/除无单位系数 | `rounded-[var(--radius)]`、`rounded-[calc(var(--radius)*0.8)]`、`text-[length:calc(var(--text-title)*14/13)]`、`bg-[var(--primary)]`、`ring-[length:var(--ring-width)]` |
 | `font-sans`、`font-mono` | 主题设置的字体 | `font-mono` |
 | `rounded-<step>`、`text-<step>` | 主题设置的数值 `radius-<step>` 作为圆角、`text-<step>` 作为字号、`text-<step>--line-height` 作为行高，即 Tailwind 4 的 `--radius-*`、`--text-*` 和 `--text-*--line-height` | `rounded-md`（`radius-md`）、`rounded`（`radius-sm`）、`text-sm`（`text-sm`、`text-sm--line-height`）、`text-sm/6`（`text-sm`） |
 

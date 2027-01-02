@@ -261,7 +261,7 @@ impl ClassTokens {
                             || (hint.is_none()
                                 && (factor
                                     || (self.unitless.contains(name)
-                                        && inside_number_function(&out)))) =>
+                                        && inside_superellipse(&out)))) =>
                     {
                         let _ = write!(out, "{n}");
                     }
@@ -312,20 +312,10 @@ fn value_hint(before: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Preserve the kind of a `pow()` or `superellipse()` argument. Outside
-/// those functions, number tokens keep their default length interpretation.
-fn inside_number_function(prefix: &str) -> bool {
-    let mut depth = 0;
-    for (i, c) in prefix.match_indices(['(', ')']).rev() {
-        if c == ")" {
-            depth += 1;
-        } else if depth > 0 {
-            depth -= 1;
-        } else if prefix[..i].ends_with("pow") || prefix[..i].ends_with("superellipse") {
-            return true;
-        }
-    }
-    false
+/// A unitless token can supply the scalar argument of `superellipse()`.
+/// Other number tokens keep their default length interpretation.
+fn inside_superellipse(prefix: &str) -> bool {
+    prefix.ends_with("superellipse(")
 }
 
 /// Whether `utility`'s value is a unitless factor, as CSS's `scale`

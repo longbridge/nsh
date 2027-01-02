@@ -54,9 +54,25 @@ function App() {
       <View testID="continuous" style={{ height: 8, borderRadius: 4, borderCurve: "continuous" }} />
       <View
         testID="superellipse"
-        class="corner-squircle"
-        style={{ height: 8, borderRadius: "calc(1px * pow(2, 2))", cornerShape: "superellipse(2)" }}
+        class="border-continuous"
+        style={{ height: 8, borderRadius: 4, cornerShape: "superellipse(2)" }}
       />
+      <View testID="opposites" style={{ height: 8, borderRadius: 4, cornerShape: "squircle round" }} />
+      <View testID="three" style={{ height: 8, borderRadius: 4, cornerShape: "notch scoop bevel" }} />
+      <View testID="four" style={{ height: 8, borderRadius: 4, cornerShape: "round square bevel superellipse(-1.75)" }} />
+      <View
+        testID="each-shape"
+        class="border-continuous"
+        style={{
+          height: 8,
+          borderRadius: 4,
+          cornerTopLeftShape: "scoop",
+          cornerTopRightShape: "bevel",
+          cornerBottomRightShape: "notch",
+          cornerBottomLeftShape: "square",
+        }}
+      />
+      <View testID="shape-classes" class="h-2 rounded corner-squircle corner-t-bevel corner-tr-notch" />
       <View style={{ direction: "ltr" }}>
         <View
           testID="ltr"

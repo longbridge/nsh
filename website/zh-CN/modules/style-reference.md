@@ -258,7 +258,7 @@ view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `borderRadius` | `number` \| `"calc(...)"` | `.rounded(r)`、`.rounded_lg()` | 四个角的半径。 |
+| `borderRadius` | `number` | `.rounded(r)`、`.rounded_lg()` | 四个角的半径。 |
 | `borderTopLeftRadius` | `number` | `.rounded_tl(r)` | 左上角。 |
 | `borderTopRightRadius` | `number` | `.rounded_tr(r)` | 右上角。 |
 | `borderBottomRightRadius` | `number` | `.rounded_br(r)` | 右下角。 |
@@ -267,8 +267,14 @@ view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x
 | `borderTopEndRadius` | `number` | `.rounded_se(r)` | 行内结束侧的上角。 |
 | `borderBottomStartRadius` | `number` | `.rounded_es(r)` | 行内起始侧的下角。 |
 | `borderBottomEndRadius` | `number` | `.rounded_ee(r)` | 行内结束侧的下角。 |
-| `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`：曲率平滑过渡到直边的圆角，类似 iOS 应用图标。盒子太小时退回普通圆角，所以胶囊形依然是胶囊形。两个平台都支持。 |
-| `cornerShape` | `"round"`、`"squircle"`、`"square"`、`"bevel"`、`"scoop"`、`"notch"` 或 `"superellipse(K)"` | `.corner_shape(CornerShape::SQUIRCLE)` | 默认 `round`。四个角共用一个形状，半径不自动补偿。与 `borderCurve` 后设置者生效。 |
+| `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`：曲率平滑过渡到直边的圆角，类似 iOS 应用图标。盒子太小时退回普通圆角，所以胶囊形依然是胶囊形。六个平台均支持，浏览器回退见[样式](../docs/styling.md#角形)。 |
+| `cornerShape` | `string`（1–4 个以空格分隔的角形） | `.corner_shape(shape)` | CSS 简写，顺序为左上、右上、右下、左下。六个关键字或 `superellipse(K)`。Rust 接受单个 `CornerShape`、`Corners<CornerShape>` 或四元素数组。默认全为 `round`。 |
+| `cornerTopLeftShape` | `string`（一个角形） | `.corner_top_left_shape(shape)` | 左上角。 |
+| `cornerTopRightShape` | `string`（一个角形） | `.corner_top_right_shape(shape)` | 右上角。 |
+| `cornerBottomRightShape` | `string`（一个角形） | `.corner_bottom_right_shape(shape)` | 右下角。 |
+| `cornerBottomLeftShape` | `string`（一个角形） | `.corner_bottom_left_shape(shape)` | 左下角。 |
+
+角形为 `round`、`squircle`、`square`、`bevel`、`scoop`、`notch` 或 `superellipse(K)`。任意角形设置与 `borderCurve` 之间，最后设置的生效。在连续圆角后设置单个角，会将其余三个角重置为 `round`。角形立即改变，不做插值，也不改变数字半径。简写展开和平台限制见[样式](../docs/styling.md#角形)。
 
 ### 轮廓线
 

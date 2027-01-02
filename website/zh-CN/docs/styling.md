@@ -188,44 +188,82 @@ view()
 - **宽度和颜色**可按边设置：`borderTopWidth`、`borderRightWidth`……`borderTopColor`……，它们在两个方向上都保持各自的一侧；以及跟随[布局方向](./layout.md)的 `borderStartWidth`、`borderEndWidth`、`borderStartColor`、`borderEndColor`（Rust 中的 `.border_t(..)`、`.border_t_color(..)`、`.border_s(..)`、`.border_e_color(..)` 等）。
 - **颜色**：设置了宽度而没有设置颜色的边，用文字颜色绘制，与 CSS 的 `currentColor` 相同：`{ borderWidth: 1, color: "#0969da" }` 画出蓝色边框。
 - **圆角半径**可按角设置：`borderTopLeftRadius`、`borderTopRightRadius`、`borderBottomRightRadius`、`borderBottomLeftRadius`，以及跟随[布局方向](./layout.md)的 `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius`（顶部起始、顶部结束、底部起始、底部结束；Rust 中的 `.rounded_tl(..)` 等、`.rounded_ss(..)`、`.rounded_se(..)`、`.rounded_es(..)`、`.rounded_ee(..)`，以及预设 `.rounded_lg()`、`.rounded_full()` 等）。
-- **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
-- **`cornerShape`** 指定四个角的 CSS 形状。`"squircle"` 等于 `"superellipse(2)"`，与 `borderCurve: "continuous"` 不同。两者同时设置时，后设置的生效。
+- **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `border-continuous`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
+- **`cornerShape`** 在指定半径内设置 CSS 角形。可以为四个角设置同一形状，也可以使用下面的简写。`"squircle"` 等于 `"superellipse(2)"`，不是连续圆角。
 - **`overflow: "hidden"`**（`.overflow_hidden()`）把子视图裁剪到圆角形状内。裁掉的部分在布局上同样被裁掉：它不会进入外层滚动视图的内容尺寸，所以一个盒子把子视图按更大的尺寸排版、再用 `transform` 缩小（transform 不影响布局）时，不会让滚动视图多出可滚动的范围。
 - **Android [原生组件](./native-components.md)** 会把视图裁剪到元素边界内，和普通 Android 子视图一样。设置 `overflow: "visible"`（`.overflow_visible()`）后，视图可以绘制到边界之外。设置 `overflow: "hidden"` 后按圆角裁剪。
 
 超过边长一半的半径会被截断，所以 `borderRadius: 9999`（`.rounded_full()`）会得到圆形或胶囊。
 
-### 改变角形，保持切入深度
+### 角形
 
-`superellipse(K)` 的 `K` 决定角形。`1` 是圆角（`round`），`0` 是斜切（`bevel`），`-1` 是内凹圆弧（`scoop`）。`square` 保留直角，`notch` 切去一个矩形。半径为零时，这些角形看起来都一样。
+平滑的卡片、菜单、对话框和 sheet 使用 `borderCurve: "continuous"`（`border-continuous`）。需要 CSS 方圆角、斜切或缺口时，使用 `cornerShape`。
 
-改变 `K` 不会自动改变半径。要让 `squircle` 在 45° 对角线上经过与 60px 圆角相同的点，可以这样换算：
+`cornerShape` 接受一到四个以空格分隔的角形，展开规则与 CSS 简写相同：
+
+| 值 | 对应角 |
+|---|---|
+| `A` | 四个角 |
+| `A B` | 左上 / 右下用 A，右上 / 左下用 B |
+| `A B C` | 左上 A，右上 / 左下 B，右下 C |
+| `A B C D` | 左上、右上、右下、左下 |
+
+每个值可用 `round`、`squircle`、`square`、`bevel`、`scoop`、`notch` 或 `superellipse(K)`。`round` 是 `K=1`，`squircle` 是 `K=2`，`bevel` 是 `K=0`，`scoop` 是 `K=-1`。`square`（`superellipse(infinity)`）保留直角，`notch`（`superellipse(-infinity)`）切去一个矩形。负 K 产生内凹曲线。半径为零时，各种角形看起来都一样。
+
+用 `cornerTopLeftShape`、`cornerTopRightShape`、`cornerBottomRightShape` 或 `cornerBottomLeftShape` 单独设置一个角，每项只接受一个角形。`borderCurve` 与任意角形属性之间，最后设置的生效。在 `borderCurve: "continuous"` 后设置单个角，会切换到角形模式，并将其余三个角重置为 `round`。
 
 ```tsx tabs
-import { platform, View } from "nsh";
-
-const css = (globalThis as { CSS?: { supports(key: string, value: string): boolean } }).CSS;
-const shaped = platform.os !== "web" || css?.supports("corner-shape", "superellipse(2)");
+import { View } from "nsh";
 
 <View style={{
   width: 300, height: 240, backgroundColor: "#0969da",
-  cornerShape: shaped ? "superellipse(2)" : "round",
-  borderRadius: shaped
-    ? "calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))"
-    : 60,
+  borderRadius: 24,
+  cornerShape: "scoop round notch squircle",
+  cornerTopRightShape: "bevel",
 }} />
 ```
 
 ```rust tabs
-let shape = CornerShape::SQUIRCLE;
-let radius = shape.compensated_radius(px(60.0)).unwrap();
+use nsh_core::{CornerShape, prelude::*};
+
 view().w(px(300.0)).h(px(240.0)).bg(rgb(0x0969da))
-    .corner_shape(shape).rounded(radius)
+    .rounded(px(24.0))
+    .corner_shape([
+        CornerShape::SCOOP, CornerShape::ROUND,
+        CornerShape::NOTCH, CornerShape::SQUIRCLE,
+    ])
+    .corner_top_right_shape(CornerShape::BEVEL)
 ```
 
-换算后的半径约为 110.454px。两条曲线与对角线的交点距相邻两边各约 17.574px。盒子太小时，半径仍会缩小。Rust 也可以用 `CornerShape::superellipse(k)` 自定义 `K`。直角无法保留非零切入深度，此时 `compensated_radius` 返回 `None`。
+Rust 的 `.corner_shape(..)` 接受单个 `CornerShape`、`Corners<CornerShape>` 或四元素数组，数组顺序为左上、右上、右下、左下。单角方法为 `.corner_top_left_shape(..)`、`.corner_top_right_shape(..)`、`.corner_bottom_right_shape(..)` 和 `.corner_bottom_left_shape(..)`。自定义 K 用 `CornerShape::superellipse(k)`，重置一个角用 `CornerShape::ROUND`。将四个角都设为 `round` 会恢复普通圆角。
 
-浏览器不支持指定的形状时，NSH 按传入的半径画圆角。上面的 TSX 示例在换算半径前也做了一次检测，相当于 CSS 的 `@supports`，让旧浏览器保留最初的 60px。要通过主题调整 `K` 和半径，见 [Tailwind](./tailwind.md)。
+角形立即改变，不做插值，设置 `transition-all` 也一样。改变角形不会改变半径。`borderRadius` 用点数表示。
+
+**迁移：** `corner-squircle` 现在表示 CSS 的 `squircle`（`K=2`），外观明显更方。要保留原来的连续圆角，请改用 `border-continuous`。`corner-round` 设置 `round` 角形；`borderCurve: "circular"` 对应 `border-circular`。
+
+```diff
+- <View class="rounded-xl corner-squircle" />
++ <View class="rounded-xl border-continuous" />
+```
+
+### 按在切去的角上会怎样
+
+绘制出的缺口不一定改变按压区域。下表针对未显式设置 `clipPath` 的普通视图，仍遵守可见性和 `pointerEvents` 规则。
+
+| 平台 | 只设置半径 | `scoop` / `notch` |
+|---|---|---|
+| iOS | UIKit 按矩形边界命中，切去的圆角区域仍在其中。 | 仍按这个矩形接收按压，图层遮罩不改变 `pointInside`。 |
+| Android | 按矩形边界命中。 | 设置 `overflow: "hidden"` 时，从缺口开始的按压可以落到下层视图。图片也会排除缺口。未裁剪的视图仍按矩形边界命中。 |
+| macOS | NSH 按矩形边界和 hit slop 命中。 | 仍按这个矩形接收按压，只有显式 `clipPath` 会改变这个判定。 |
+| Linux | NSH 按矩形边界和 hit slop 命中。 | 仍按这个矩形接收按压，snapshot 的角形裁剪不改变目标。 |
+| Windows | NSH 按矩形边界和 hit slop 命中。 | 仍按这个矩形接收按压，Direct2D 的角形不改变目标。 |
+| Web | 浏览器命中测试排除切去的圆角区域。 | 支持 CSS `corner-shape` 时，浏览器排除缺口，可以命中后面符合条件的视图。不支持时退回指定半径的普通圆角。 |
+
+iOS、macOS、Linux 和 Windows 上，`overflow: "hidden"` 会裁剪绘制内容，但不会改变按压区域的形状。Web 上允许溢出的子元素仍可能在父元素角形之外接收按压。
+
+宿主内容还有额外限制。Windows WebView 和原生子窗口只支持圆角矩形裁剪，不支持 scoop/notch 路径。原生子窗口还会盖在 NSH 内容上方，这是 Windows 的 airspace 限制。嵌入的原生控件和系统材质仍遵循各平台的裁剪与输入行为，不能假定所有宿主内容都跟随任意角形。
+
+Web 上不支持的 CSS 角形会退回指定半径的普通圆角。包含背景滤镜的裁剪祖先也会改用普通圆角，以绕过 Chromium 的问题。Canvas 截图仍使用 `roundRect`，可能无法复现 DOM 的角形。
 
 ## 阴影
 

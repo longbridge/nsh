@@ -74,7 +74,7 @@ struct Shape {
     /// top right, bottom right, bottom left).
     radii: [(f32, f32); 4],
     continuous: bool,
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
 }
 
 impl Shape {
@@ -88,17 +88,17 @@ impl Shape {
             h,
             radii: radii.map(|r| (r.max(0.0), r.max(0.0))),
             continuous,
-            corner_shape: CornerShape::ROUND,
+            corner_shape: Corners::all(CornerShape::ROUND),
         }
     }
 
-    fn with_corner_shape(mut self, corner_shape: CornerShape) -> Self {
+    fn with_corner_shape(mut self, corner_shape: Corners<CornerShape>) -> Self {
         self.corner_shape = corner_shape;
         self
     }
 
     /// The view's bounds when its corners need a path: circular corners use
-    /// GSK's cheaper rounded nodes. Radii already include user compensation.
+    /// GSK's cheaper rounded nodes. Radii are fitted without compensation.
     fn of(state: &ViewState) -> Option<Self> {
         let radii = state.radii();
         let corner_shape = state.style.corner_shape();

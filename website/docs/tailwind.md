@@ -198,26 +198,34 @@ A component in a split pane, a dock or a resizable sidebar is as wide as its con
 - **A focus ring is never clipped away.** In a browser an ancestor with `overflow: hidden` or a scroll container cuts an outline or a `ring-*` past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH draws such a ring inside the view's border instead (`outline-offset` becomes minus the outline's width, `ring-*` becomes `inset-ring-*`), so the keyboard focus stays visible. Other outlines and shadows are drawn as written.
 - **The supported set**: utilities and variants of Tailwind 4 that have a native meaning. `peer-*` variants, pseudo-elements (`before:`, `after:`) and arbitrary properties (`[mask-type:luminance]`) are reported as unknown classes, and so is every utility NSH has no native meaning for, so a class never means something else than in a browser. Rendering hints (`will-change-transform`, `appearance-none`, `box-border`, ...) are accepted and change nothing.
 
-Everything else works as documented by Tailwind 4: the color palette, opacity modifiers (`bg-black/40`), arbitrary values (`bg-[#34c759]`, `w-[72px]`, `rounded-[calc(10px*0.8)]`, `grid-cols-[1fr_2fr]`; length `calc()` accepts `px`, `rem`, `pt`, parentheses, arithmetic and unitless `pow()`; on `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl` and the `m` utilities also the environment variables, `pt-[env(safe-area-inset-top)]`, `pb-[calc(env(keyboard-inset-height)+49px)]`, see [Safe area](../elements/safe-area.md) and [Keyboard](../elements/keyboard.md)), fractions (`w-1/2`, `translate-x-1/2`), shadows and rings, gradients (`bg-linear-to-r`, `bg-radial`, `bg-conic` with `from-` / `via-` / `to-`, or one written out, `bg-[linear-gradient(45deg,#f00,#00f)]`, with Tailwind's `image:` hint too), filters, `backdrop-blur-*`, `mix-blend-*`, transforms, `transition-*` (`transition-[transform,box-shadow]`) and `duration-*`, `animate-spin` / `ping` / `pulse` / `bounce`, and grid, each with its typed method in Rust. The platform limits of [filters and blending](./styling.md#filters-and-blending) apply to classes too.
+Everything else works as documented by Tailwind 4: the color palette, opacity modifiers (`bg-black/40`), arbitrary values (`bg-[#34c759]`, `w-[72px]`, `rounded-[calc(10px*0.8)]`, `grid-cols-[1fr_2fr]`; arbitrary length utilities also evaluate a restricted `calc()` — either `length + length` / `length - length` in `px`, `rem` or `pt`, or a length scaled by unitless `*` / `/` factors; on `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl` and the `m` utilities also the environment variables, `pt-[env(safe-area-inset-top)]`, `pb-[calc(env(keyboard-inset-height)+49px)]`, see [Safe area](../elements/safe-area.md) and [Keyboard](../elements/keyboard.md)), fractions (`w-1/2`, `translate-x-1/2`), shadows and rings, gradients (`bg-linear-to-r`, `bg-radial`, `bg-conic` with `from-` / `via-` / `to-`, or one written out, `bg-[linear-gradient(45deg,#f00,#00f)]`, with Tailwind's `image:` hint too), filters, `backdrop-blur-*`, `mix-blend-*`, transforms, `transition-*` (`transition-[transform,box-shadow]`) and `duration-*`, `animate-spin` / `ping` / `pulse` / `bounce`, and grid, each with its typed method in Rust. The platform limits of [filters and blending](./styling.md#filters-and-blending) apply to classes too.
 
-### Set the corner shape from the theme
+### Corner shapes
 
-`corner-squircle` keeps the Apple-style continuous curve. For a CSS squircle use `corner-[squircle]` or `corner-[superellipse(2)]`. To change the shape and the adjusted radius together, set a number `k` in the theme file:
+`rounded-*` sets the radius. Corner-shape classes leave that radius unchanged:
 
-```json
-{ "cssVars": { "theme": {
-  "r": "60px",
-  "k": 2,
-  "n": "pow(2, var(--k))",
-  "cut": "calc(var(--r) * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / var(--n))))"
-} } }
-```
+| Class | Sets |
+|---|---|
+| `corner-round`, `corner-squircle`, `corner-square`, `corner-bevel`, `corner-scoop`, `corner-notch` | `cornerShape` for all four corners |
+| `corner-[<shape>]` | A keyword or `superellipse(K)`, such as `corner-[superellipse(2)]` |
+| `corner-[A_B]`, `corner-[A_B_C]`, `corner-[A_B_C_D]` | CSS shorthand; underscores separate shapes |
+| `corner-{tl,tr,br,bl}-<shape>`, `corner-{tl,tr,br,bl}-[<shape>]` | One corner: top-left, top-right, bottom-right, bottom-left |
+| `corner-{t,r,b,l}-<shape>`, `corner-{t,r,b,l}-[<shape>]` | Both corners on the top, right, bottom or left edge |
+| `border-continuous`, `border-circular` | `borderCurve: "continuous"`, `borderCurve: "circular"` |
+
+Here `<shape>` is one of the six keywords above; bracketed values also accept `superellipse(K)`. For example, `corner-t-scoop` shapes the two top corners and `corner-br-[superellipse(-1)]` shapes only the bottom-right corner. Side and single-corner classes each take one shape.
 
 ```tsx
-<View class="w-[300px] h-[240px] bg-blue-600 corner-[superellipse(var(--k))] rounded-(--cut)" />
+import { View } from "nsh";
+
+<View class="rounded-3xl corner-[scoop_round_notch_squircle]" />
+<View class="rounded-3xl corner-t-scoop corner-br-[superellipse(2)]" />
+<View class="rounded-3xl border-continuous" />
 ```
 
-This formula is for nonnegative `k`. `var()` reads a theme token, not a CSS variable declared on a view. For inline styles use JavaScript variables or literal numbers, as in [Styling](./styling.md).
+Use `border-continuous` for smooth cards, menus and sheets. **Breaking migration:** `corner-squircle` now sets CSS squircle (`K=2`), which is visibly squarer than its old continuous curve. Replace old uses with `border-continuous`. There is no `corner-continuous` class.
+
+The last setting wins between `borderCurve` and corner shapes. A single corner set after continuous corners resets the others to `round`. Shapes change immediately, without interpolation. See [Styling](./styling.md#corner-shapes) for shorthand, Rust builders, browser fallbacks and press-area limits.
 
 ## Theme
 
@@ -305,7 +313,7 @@ A token's name is its CSS variable's without `--`, as the theme file writes it: 
 | A color name in any color utility | A theme color, with an opacity too | `bg-primary`, `text-muted-foreground/70`, `bg-up/30`, `border-t-border`, `ring-ring`, `from-accent`, `placeholder:text-muted-foreground` |
 | `(--name)`, Tailwind 4's variable shorthand | A theme color or number; a number is a length in points, and a factor to `scale`, `scale-x` and `scale-y` | `bg-(--primary)`, `rounded-(--radius)`, `p-(--gap-card)`, `active:scale-(--press-scale)` |
 | `(color:--name)`, `(length:--name)`, `(number:--name)`, `(family-name:--name)` | The same, typed where a utility takes several kinds | `text-(color:--up)`, `text-(length:--text-title)`, `ring-(length:--ring-width)`, `font-(family-name:--font-mono)` |
-| `var(--name)` inside an arbitrary value, also after a type hint or inside a length `calc()`, as Tailwind 4 writes the shorthand out | The same as `(--name)`; `calc()` adds or subtracts like dimensions, scales by unitless factors and accepts nested `pow()` | `rounded-[var(--radius)]`, `rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-title)*14/13)]`, `bg-[var(--primary)]`, `ring-[length:var(--ring-width)]` |
+| `var(--name)` inside an arbitrary value, also after a type hint or inside a length `calc()`, as Tailwind 4 writes the shorthand out | The same as `(--name)`; restricted length `calc()` supports `length + length`, `length - length`, or a length scaled by unitless `*` / `/` factors | `rounded-[var(--radius)]`, `rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-title)*14/13)]`, `bg-[var(--primary)]`, `ring-[length:var(--ring-width)]` |
 | `font-sans`, `font-mono` | The theme's fonts, when it sets them | `font-mono` |
 | `rounded-<step>`, `text-<step>` | The theme's number `radius-<step>` as the radius, `text-<step>` as the font size and `text-<step>--line-height` as the line height, when it sets them, as Tailwind 4's `--radius-*`, `--text-*` and `--text-*--line-height` | `rounded-md` (`radius-md`), `rounded` (`radius-sm`), `text-sm` (`text-sm`, `text-sm--line-height`), `text-sm/6` (`text-sm`) |
 

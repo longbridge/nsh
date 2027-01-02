@@ -1358,12 +1358,14 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
     for r in radii.to_array() {
         e.float(r.0);
     }
-    // Mounter.style: bit 0 retains legacy smoothing; bit 1 adds a CSS K.
+    // Mounter.style: bit 0 retains legacy smoothing; bit 1 adds four CSS Ks (TL, TR, BR, BL).
     // Ordinary rounded views keep the same payload size and native fast path.
     let shape = s.corner_shape();
     e.int(i32::from(radii.continuous) | if shape.is_round() { 0 } else { 2 });
     if !shape.is_round() {
-        e.float(shape.exponent());
+        for corner in shape.to_array() {
+            e.float(corner.exponent());
+        }
     }
     let b = &s.borders;
     for w in b.widths.to_array() {
@@ -2542,6 +2544,49 @@ mod tests {
     use nsh_core::file_dialog::{self, FileRequest};
 
     use super::*;
+
+    #[test]
+    fn corner_shapes_keep_the_round_packet_and_encode_four_css_exponents_in_order() {
+        use nsh_core::CornerShape;
+
+        let mut style = ViewStyle::default();
+        let mut round = Encoded::default();
+        view_style(&mut round, &style);
+        // Background, four radii, then Mounter.style's corner flags.
+        assert_eq!(&round.bytes[20..24], &0_i32.to_le_bytes());
+
+        style.set_corner_shape([
+            CornerShape::SCOOP,
+            CornerShape::SQUIRCLE,
+            CornerShape::NOTCH,
+            CornerShape::BEVEL,
+        ]);
+        let mut mixed = Encoded::default();
+        view_style(&mut mixed, &style);
+        assert_eq!(&mixed.bytes[20..24], &2_i32.to_le_bytes());
+        let exponents: Vec<_> = mixed.bytes[24..40]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(exponents, vec![-1.0, 2.0, f32::NEG_INFINITY, 0.0]);
+        assert_eq!(mixed.bytes.len(), round.bytes.len() + 16);
+        // Every field after the optional corners stays aligned.
+        assert_eq!(&mixed.bytes[40..], &round.bytes[24..]);
+
+        style.set_corner_shape(CornerShape::ROUND);
+        let mut reset = Encoded::default();
+        view_style(&mut reset, &style);
+        assert_eq!(reset.bytes, round.bytes);
+
+        style.continuous_corners = true;
+        let mut legacy = Encoded::default();
+        view_style(&mut legacy, &style);
+        assert_eq!(&legacy.bytes[20..24], &1_i32.to_le_bytes());
+        assert_eq!(legacy.bytes.len(), round.bytes.len());
+        assert_eq!(&legacy.bytes[24..], &round.bytes[24..]);
+    }
 
     /// A text box is the edit text class, after the roles `A11y.java`
     /// already names.

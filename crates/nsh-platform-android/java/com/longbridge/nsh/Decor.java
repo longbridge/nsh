@@ -26,8 +26,16 @@ final class Decor extends Drawable {
     final float[] radii = new float[4];
     /** `borderCurve: "continuous"`. */
     boolean continuous;
-    /** CSS corner-shape exponent K; 1 keeps circular and legacy continuous corners. */
-    float cornerShape = 1;
+    /** CSS Ks in TL, TR, BR, BL order; all 1 retains circular and legacy continuous corners. */
+    final float[] cornerShapes = {1, 1, 1, 1};
+
+    boolean roundShapes() {
+        return cornerShapes[0] == 1 && cornerShapes[1] == 1 && cornerShapes[2] == 1 && cornerShapes[3] == 1;
+    }
+
+    private boolean concaveShapes() {
+        return cornerShapes[0] < 0 || cornerShapes[1] < 0 || cornerShapes[2] < 0 || cornerShapes[3] < 0;
+    }
     /** Top, right, bottom, left (px). */
     final float[] borderWidths = new float[4];
     /** Top, right, bottom, left. */
@@ -248,7 +256,7 @@ final class Decor extends Drawable {
      * neither it nor its children take a touch there.
      */
     boolean clipsOut(View v, float x, float y) {
-        if (cornerShape != 1 && rounded() && (clips || v instanceof ImageBox || v instanceof Box && ((Box) v).clip)
+        if (!roundShapes() && rounded() && (clips || v instanceof ImageBox || v instanceof Box && ((Box) v).clip)
                 && outsideShapedCorners(v, x, y)) return true;
         if (clipPath == null) return false;
         if (clipKind != CLIP_INSET) return outsidePolygon(v.getWidth(), v.getHeight(), x, y);
@@ -268,12 +276,12 @@ final class Decor extends Drawable {
         float w = view.getWidth(), h = view.getHeight();
         if (!(x >= 0 && y >= 0 && x < w && y < h)) return true;
         float[] r = fit(new Rect(0, 0, view.getWidth(), view.getHeight()));
-        return outsideShapedCorner(x, y, r[0]) || outsideShapedCorner(w - x, y, r[1])
-                || outsideShapedCorner(w - x, h - y, r[2]) || outsideShapedCorner(x, h - y, r[3]);
+        return outsideShapedCorner(x, y, r[0], cornerShapes[0]) || outsideShapedCorner(w - x, y, r[1], cornerShapes[1])
+                || outsideShapedCorner(w - x, h - y, r[2], cornerShapes[2]) || outsideShapedCorner(x, h - y, r[3], cornerShapes[3]);
     }
 
-    private boolean outsideShapedCorner(float x, float y, float radius) {
-        if (radius <= 0 || x >= radius || y >= radius) return false;
+    private static boolean outsideShapedCorner(float x, float y, float radius, float cornerShape) {
+        if (radius <= 0 || cornerShape >= 24 || x >= radius || y >= radius) return false;
         double a = x / radius, b = y / radius;
         if (cornerShape == 0) return a + b < 1;
         if (cornerShape <= -24) return true;
@@ -313,7 +321,7 @@ final class Decor extends Drawable {
         boolean outline = v.getClipToOutline() && (!canvas.isHardwareAccelerated() || v == drawnWithoutNode);
         // Before API 33 a native text/input/scroll view cannot clip to a custom outline.
         // Boxes instead clip just their content, keeping outer shadows and outlines outside it.
-        boolean shaped = clips && cornerShape != 1 && rounded() && !(v instanceof Box) && !v.getClipToOutline();
+        boolean shaped = clips && !roundShapes() && rounded() && !(v instanceof Box) && !v.getClipToOutline();
         int save = clipPath != null || outline || shaped ? canvas.save() : -1;
         if (clipPath != null) canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
         if (outline || shaped) {
@@ -431,12 +439,12 @@ final class Decor extends Drawable {
 
     /** One circular radius: the outline is a plain round rect. */
     boolean uniformRadius() {
-        return cornerShape == 1 && !continuous && equalRadii();
+        return roundShapes() && !continuous && equalRadii();
     }
 
     boolean rounded() {
-        return cornerShape < 24
-                && (radii[0] > 0 || radii[1] > 0 || radii[2] > 0 || radii[3] > 0);
+        return radii[0] > 0 && cornerShapes[0] < 24 || radii[1] > 0 && cornerShapes[1] < 24
+                || radii[2] > 0 && cornerShapes[2] < 24 || radii[3] > 0 && cornerShapes[3] < 24;
     }
 
     /** The rounded outline of `bounds`, inset by `inset`. */
@@ -460,8 +468,8 @@ final class Decor extends Drawable {
     }
 
     /** Normalized corner points, made only for a non-round curve and reused across sizes and insets. */
-    private float[] shapedCurve;
-    private float shapedCurveFor = Float.NaN;
+    private float[][] shapedCurves;
+    private float[] shapedCurveFor;
     private static final int HALF_CURVE_STEPS = 10;
 
     /**
@@ -470,9 +478,15 @@ final class Decor extends Drawable {
      * In the corner frame it runs from (-1, 0) to (0, 1); negative K reflects
      * it across the bevel (u, v) -> (v - 1, u + 1), not a sub-unit power.
      */
-    private float[] shapedCurve() {
-        if (shapedCurve != null && shapedCurveFor == cornerShape) return shapedCurve;
-        if (shapedCurve == null) shapedCurve = new float[HALF_CURVE_STEPS * 2 * 6];
+    private float[] shapedCurve(int corner, float cornerShape) {
+        // Each corner owns one reusable buffer: animated K values cannot grow a cache.
+        if (shapedCurves == null) {
+            shapedCurves = new float[4][];
+            shapedCurveFor = new float[] {Float.NaN, Float.NaN, Float.NaN, Float.NaN};
+        }
+        float[] shapedCurve = shapedCurves[corner];
+        if (shapedCurve != null && shapedCurveFor[corner] == cornerShape) return shapedCurve;
+        if (shapedCurve == null) shapedCurves[corner] = shapedCurve = new float[HALF_CURVE_STEPS * 2 * 6];
         double n = Math.pow(2, Math.abs((double) cornerShape));
         double diagonal = Math.pow(0.5, 1 / n);
         double[][] knots = new double[HALF_CURVE_STEPS + 1][3];
@@ -495,35 +509,30 @@ final class Decor extends Drawable {
                 double y1 = Math.min(a[1] + a[2] * dx, b[1]);
                 double y2 = Math.max(b[1] - b[2] * dx, y1);
                 if (half == 0) {
-                    curvePoint(at, a[0] + dx, y1);
-                    curvePoint(at + 2, b[0] - dx, y2);
-                    curvePoint(at + 4, b[0], b[1]);
+                    curvePoint(shapedCurve, cornerShape, at, a[0] + dx, y1);
+                    curvePoint(shapedCurve, cornerShape, at + 2, b[0] - dx, y2);
+                    curvePoint(shapedCurve, cornerShape, at + 4, b[0], b[1]);
                 } else {
-                    curvePoint(at, 1 - y2, 1 - b[0] + dx);
-                    curvePoint(at + 2, 1 - y1, 1 - a[0] - dx);
-                    curvePoint(at + 4, 1 - a[1], 1 - a[0]);
+                    curvePoint(shapedCurve, cornerShape, at, 1 - y2, 1 - b[0] + dx);
+                    curvePoint(shapedCurve, cornerShape, at + 2, 1 - y1, 1 - a[0] - dx);
+                    curvePoint(shapedCurve, cornerShape, at + 4, 1 - a[1], 1 - a[0]);
                 }
                 at += 6;
             }
         }
-        shapedCurveFor = cornerShape;
+        shapedCurveFor[corner] = cornerShape;
         return shapedCurve;
     }
 
-    private void curvePoint(int at, double x, double y) {
+    private static void curvePoint(float[] shapedCurve, float cornerShape, int at, double x, double y) {
         shapedCurve[at] = (float) ((cornerShape < 0 ? y : x) - 1);
         shapedCurve[at + 1] = (float) (cornerShape < 0 ? x : y);
     }
 
     /** The native path equivalent of nsh_core::shape::shaped_rect; callers already fitted the radii. */
     private void shapedRect(Path out, RectF r, float[] c, boolean continuous) {
-        if (cornerShape == 1) {
+        if (roundShapes()) {
             roundedRect(out, r, c, continuous);
-            return;
-        }
-        // Shared geometry treats |K| >= 24 as the f32-precision square/notch limit.
-        if (cornerShape >= 24) {
-            out.addRect(r, Path.Direction.CW);
             return;
         }
         if (r.width() <= 0 || r.height() <= 0) return;
@@ -533,24 +542,29 @@ final class Decor extends Drawable {
         f = Math.min(f, ratio(r.width(), c[6], c[4]));
         f = Math.min(f, ratio(r.height(), c[1], c[7]));
         f = Math.min(f, ratio(r.height(), c[3], c[5]));
-        boolean limit = cornerShape <= -24;
-        float[] curve = cornerShape != 0 && !limit ? shapedCurve() : null;
-        shapedCorner(out, r.right, r.top, 1, 0, 0, 1, c[2] * f, c[3] * f, true, curve, limit);
-        shapedCorner(out, r.right, r.bottom, 0, 1, -1, 0, c[5] * f, c[4] * f, false, curve, limit);
-        shapedCorner(out, r.left, r.bottom, -1, 0, 0, -1, c[6] * f, c[7] * f, false, curve, limit);
-        shapedCorner(out, r.left, r.top, 0, -1, 1, 0, c[1] * f, c[0] * f, false, curve, limit);
+        shapedCorner(out, r.right, r.top, 1, 0, 0, 1, c[2] * f, c[3] * f, true, 1);
+        shapedCorner(out, r.right, r.bottom, 0, 1, -1, 0, c[5] * f, c[4] * f, false, 2);
+        shapedCorner(out, r.left, r.bottom, -1, 0, 0, -1, c[6] * f, c[7] * f, false, 3);
+        shapedCorner(out, r.left, r.top, 0, -1, 1, 0, c[1] * f, c[0] * f, false, 0);
         out.close();
     }
 
     private void shapedCorner(Path out, float x, float y, float ux, float uy, float vx, float vy,
-            float rx, float ry, boolean first, float[] curve, boolean limit) {
+            float rx, float ry, boolean first, int corner) {
+        float cornerShape = cornerShapes[corner];
+        // Shared geometry treats |K| >= 24 as the f32-precision square/notch limit.
+        if (cornerShape >= 24) rx = ry = 0;
         if (first) out.moveTo(x - ux * rx, y - uy * rx);
         else out.lineTo(x - ux * rx, y - uy * rx);
         if (rx > 0 && ry > 0) {
-            if (limit) {
-                if (cornerShape < 0) out.lineTo(x - ux * rx + vx * ry, y - uy * rx + vy * ry);
-                else out.lineTo(x, y);
-            } else if (curve != null) {
+            if (cornerShape <= -24) {
+                out.lineTo(x - ux * rx + vx * ry, y - uy * rx + vy * ry);
+            } else if (cornerShape == 1) {
+                float k = 0.55228475f;
+                out.cubicTo(x - ux * (1 - k) * rx, y - uy * (1 - k) * rx,
+                        x + vx * (1 - k) * ry, y + vy * (1 - k) * ry, x + vx * ry, y + vy * ry);
+            } else if (cornerShape != 0) {
+                float[] curve = shapedCurve(corner, cornerShape);
                 for (int i = 0; i < curve.length; i += 6) {
                     out.cubicTo(x + ux * curve[i] * rx + vx * curve[i + 1] * ry,
                             y + uy * curve[i] * rx + vy * curve[i + 1] * ry,
@@ -1064,7 +1078,7 @@ final class Decor extends Drawable {
 
         StringBuilder key = new StringBuilder(inset ? "i" : "o");
         key.append(sw).append(',').append(sh).append(',').append(continuous);
-        if (cornerShape != 1) key.append(",k").append(cornerShape);
+        if (!roundShapes()) for (float shape : cornerShapes) key.append(",k").append(shape);
         for (float v : r) key.append(',').append(v);
         if (inset) for (float v : borderWidths) key.append(',').append(v);
         for (float v : boxShadows) key.append(',').append(v);
@@ -1158,7 +1172,7 @@ final class Decor extends Drawable {
         float[] inner = innerRadii(b), c = corners();
         for (int i = 0; i < 8; i++) c[i] = inner[i] > 0 ? Math.max(0, inner[i] - inset) : 0;
         out.reset();
-        roundedRect(out, r, c, continuous);
+        shapedRect(out, r, c, continuous);
         return out;
     }
 
@@ -1271,7 +1285,7 @@ final class Decor extends Drawable {
 
         StringBuilder key = new StringBuilder("l");
         key.append(sw).append(',').append(sh).append(',').append(continuous);
-        if (cornerShape != 1) key.append(",k").append(cornerShape);
+        if (!roundShapes()) for (float shape : cornerShapes) key.append(",k").append(shape);
         for (float v : radii) key.append(',').append(v);
         for (float v : borderWidths) key.append(',').append(v);
         for (int j = i; j < i + 5; j++) key.append(',').append(boxShadows[j]);
@@ -1987,7 +2001,7 @@ final class Decor extends Drawable {
 
     /** Non-round corners must stay exact while radii move; only legacy smoothing approximates a circle. */
     boolean clipsCustom() {
-        return (cornerShape != 1 && rounded()) || clipsContinuous();
+        return (!roundShapes() && rounded()) || clipsContinuous();
     }
 
     private boolean equalRadii() {
@@ -2016,7 +2030,7 @@ final class Decor extends Drawable {
                     outline.setRoundRect(r, rounded() ? fit(r)[0] : 0);
                 } else if (Build.VERSION.SDK_INT >= 30) {
                     outline.setPath(contentShape(r, 0, outlineProviderPath()));
-                } else if (clipsContinuous() || cornerShape < 0) {
+                } else if (clipsContinuous() || concaveShapes()) {
                     // Continuous and concave corners are not convex; before API 30
                     // only convex outlines are supported. Clipping is by path here
                     // (`needsPathClip`), so the outline only casts the shadow:

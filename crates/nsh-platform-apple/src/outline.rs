@@ -1,5 +1,7 @@
 //! Boxes with rounded corners as Core Graphics paths: the shapes the macOS
 //! and iOS decorations fill, stroke and mask with.
+//! Explicit shapes follow the radii's top-left, top-right, bottom-right,
+//! bottom-left order; all-round shapes keep the circular/continuous path.
 
 use nsh_core::{
     CornerRadii, CornerShape, Corners, Point, Points,
@@ -22,11 +24,15 @@ pub fn inset(rect: CGRect, d: CGFloat) -> CGRect {
 
 /// A rectangle with the corners `radii` (circular or continuous).
 pub fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
-    shaped(rect, radii, CornerShape::ROUND)
+    shaped(rect, radii, Corners::all(CornerShape::ROUND))
 }
 
-/// A rectangle with an explicit corner shape; round corners retain their curve.
-pub fn shaped(rect: CGRect, radii: CornerRadii, shape: CornerShape) -> CFRetained<CGMutablePath> {
+/// A rectangle with an explicit shape per corner; round corners retain their curve.
+pub fn shaped(
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: Corners<CornerShape>,
+) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
     add_shaped(&path, rect, radii, shape, false);
     path
@@ -35,7 +41,7 @@ pub fn shaped(rect: CGRect, radii: CornerRadii, shape: CornerShape) -> CFRetaine
 /// Adds a rectangle with the corners `radii` to `path`, counterclockwise
 /// with `reverse` (a hole under the non-zero rule).
 pub fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, reverse: bool) {
-    add_shaped(path, rect, radii, CornerShape::ROUND, reverse);
+    add_shaped(path, rect, radii, Corners::all(CornerShape::ROUND), reverse);
 }
 
 /// Adds a shaped rectangle, counterclockwise with `reverse` for a hole.
@@ -43,7 +49,7 @@ pub fn add_shaped(
     path: &CGMutablePath,
     rect: CGRect,
     radii: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
     reverse: bool,
 ) {
     let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
@@ -58,14 +64,14 @@ pub fn add_shaped(
 /// side without width, and Core Animation draws a line between edges that run
 /// alike as soon as they are off the pixel grid.
 pub fn ring(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
-    shaped_ring(rect, radii, CornerShape::ROUND, widths)
+    shaped_ring(rect, radii, Corners::all(CornerShape::ROUND), widths)
 }
 
-/// Like [`ring`], with an explicit corner shape on both edges.
+/// Like [`ring`], with explicit shapes per corner on both edges.
 pub fn shaped_ring(
     rect: CGRect,
     radii: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
     widths: [CGFloat; 4],
 ) -> CFRetained<CGMutablePath> {
     let path = shaped(rect, radii, shape);
@@ -120,17 +126,17 @@ pub fn bars(rect: CGRect, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
     path
 }
 
-/// Adds `nsh_core::shape::rounded_rect` to `path`: `rect` with elliptical
+/// Adds `nsh_core::shape::shaped_rect` to `path`: `rect` with elliptical
 /// `corners` (horizontal and vertical radii, clockwise from the top left).
 fn add_outline(
     path: &CGMutablePath,
     rect: CGRect,
     corners: [(CGFloat, CGFloat); 4],
     continuous: bool,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
     reverse: bool,
 ) {
-    segments(rect, corners, continuous, shape, reverse, &mut |s| {
+    shaped_segments(rect, corners, continuous, shape, reverse, &mut |s| {
         add(path, s)
     });
 }
@@ -146,25 +152,18 @@ pub fn rounded_side(rect: CGRect, radii: CornerRadii, side: usize) -> CFRetained
     let mut corners = [([none; 10], 0); 4];
     let mut count = 0;
     let circles = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
-    segments(
-        rect,
-        circles,
-        radii.continuous,
-        CornerShape::ROUND,
-        false,
-        &mut |s| match s {
-            Segment::Move(to) | Segment::Line(to) => {
-                corners[count] = ([to; 10], 1);
-                count += 1;
-            }
-            Segment::Cubic(curve) => {
-                let (points, len) = &mut corners[count - 1];
-                points[*len..*len + 3].copy_from_slice(&curve);
-                *len += 3;
-            }
-            Segment::Close => {}
-        },
-    );
+    segments(rect, circles, radii.continuous, false, &mut |s| match s {
+        Segment::Move(to) | Segment::Line(to) => {
+            corners[count] = ([to; 10], 1);
+            count += 1;
+        }
+        Segment::Cubic(curve) => {
+            let (points, len) = &mut corners[count - 1];
+            points[*len..*len + 3].copy_from_slice(&curve);
+            *len += 3;
+        }
+        Segment::Close => {}
+    });
     let (points, len) = &corners[side];
     let [corner, into @ ..] = first_half(&points[..*len]);
     let (points, len) = &mut corners[(side + 3) % 4];
@@ -191,7 +190,7 @@ pub fn rounded_side(rect: CGRect, radii: CornerRadii, side: usize) -> CFRetained
 pub fn shaped_side(
     rect: CGRect,
     radii: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
     side: usize,
 ) -> CFRetained<CGMutablePath> {
     if shape.is_round() {
@@ -203,7 +202,7 @@ pub fn shaped_side(
     ));
     let circles = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
     let mut all = Vec::new();
-    segments(rect, circles, radii.continuous, shape, false, &mut |s| {
+    shaped_segments(rect, circles, radii.continuous, shape, false, &mut |s| {
         all.push(s)
     });
     let mut remaining = all.as_slice();
@@ -219,11 +218,12 @@ pub fn shaped_side(
         corner.push(start);
         remaining = rest;
         let radius = radii.to_array()[(i + 1) % 4];
-        let lines = if radius <= Points::ZERO || shape.exponent() >= 24.0 {
+        let corner_shape = shape.to_array()[(i + 1) % 4];
+        let lines = if radius <= Points::ZERO || corner_shape.exponent() >= 24.0 {
             0
-        } else if shape.exponent() <= -24.0 {
+        } else if corner_shape.exponent() <= -24.0 {
             2
-        } else if shape == CornerShape::BEVEL {
+        } else if corner_shape == CornerShape::BEVEL {
             1
         } else {
             0
@@ -297,7 +297,18 @@ fn segments(
     rect: CGRect,
     corners: [(CGFloat, CGFloat); 4],
     continuous: bool,
-    shape: CornerShape,
+    reverse: bool,
+    out: &mut impl FnMut(Segment),
+) {
+    shaped_segments(rect, corners, continuous, Corners::default(), reverse, out);
+}
+
+/// The segments of `nsh_core::shape::shaped_rect` for arbitrary corner profiles.
+fn shaped_segments(
+    rect: CGRect,
+    corners: [(CGFloat, CGFloat); 4],
+    continuous: bool,
+    shape: Corners<CornerShape>,
     reverse: bool,
     out: &mut impl FnMut(Segment),
 ) {
@@ -386,16 +397,21 @@ mod tests {
             };
             same(
                 &rounded(rect, radii),
-                &shaped(rect, radii, CornerShape::ROUND),
+                &shaped(rect, radii, Corners::all(CornerShape::ROUND)),
             );
             same(
                 &ring(rect, radii, [2.0, 3.0, 4.0, 5.0]),
-                &shaped_ring(rect, radii, CornerShape::ROUND, [2.0, 3.0, 4.0, 5.0]),
+                &shaped_ring(
+                    rect,
+                    radii,
+                    Corners::all(CornerShape::ROUND),
+                    [2.0, 3.0, 4.0, 5.0],
+                ),
             );
             for side in 0..4 {
                 same(
                     &rounded_side(rect, radii, side),
-                    &shaped_side(rect, radii, CornerShape::ROUND, side),
+                    &shaped_side(rect, radii, Corners::all(CornerShape::ROUND), side),
                 );
             }
         }
@@ -406,11 +422,17 @@ mod tests {
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 60.0));
         let radii = CornerRadii::all(px(20.0));
         for shape in [
-            CornerShape::SQUIRCLE,
-            CornerShape::BEVEL,
-            CornerShape::SCOOP,
-            CornerShape::NOTCH,
-            CornerShape::SQUARE,
+            Corners::all(CornerShape::SQUIRCLE),
+            Corners::all(CornerShape::BEVEL),
+            Corners::all(CornerShape::SCOOP),
+            Corners::all(CornerShape::NOTCH),
+            Corners::all(CornerShape::SQUARE),
+            Corners {
+                top_left: CornerShape::SCOOP,
+                top_right: CornerShape::BEVEL,
+                bottom_right: CornerShape::SQUIRCLE,
+                bottom_left: CornerShape::NOTCH,
+            },
         ] {
             let ring = shaped_ring(rect, radii, shape, [2.0, 3.0, 4.0, 5.0]);
             // The center is a hole under the non-zero rule, not only even-odd.
@@ -433,13 +455,103 @@ mod tests {
     }
 
     #[test]
+    fn mixed_shapes_keep_corner_order_in_outlines_and_sides() {
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        let contains = |path: &CGPath, at| {
+            // SAFETY: a live path, a null transform and the non-zero winding rule.
+            unsafe { CGPath::contains_point(Some(path), std::ptr::null(), at, false) }
+        };
+        for mut shapes in [
+            [
+                CornerShape::SCOOP,
+                CornerShape::BEVEL,
+                CornerShape::SQUIRCLE,
+                CornerShape::NOTCH,
+            ],
+            [
+                CornerShape::ROUND,
+                CornerShape::SQUARE,
+                CornerShape::NOTCH,
+                CornerShape::BEVEL,
+            ],
+        ] {
+            for _ in 0..4 {
+                let shape = Corners {
+                    top_left: shapes[0],
+                    top_right: shapes[1],
+                    bottom_right: shapes[2],
+                    bottom_left: shapes[3],
+                };
+                for radii in [
+                    CornerRadii::all(px(20.0)),
+                    CornerRadii {
+                        top_left: px(0.0),
+                        ..CornerRadii::all(px(20.0))
+                    },
+                ] {
+                    let path = shaped(rect, radii, shape);
+                    let reversed = CGMutablePath::new();
+                    add_shaped(&reversed, rect, radii, shape, true);
+                    for (i, &corner) in shapes.iter().enumerate() {
+                        let uniform = shaped(rect, radii, Corners::all(corner));
+                        // Samples in each corner square are independent of the other corners.
+                        for x in [1.3, 5.3, 9.3, 15.3, 19.3] {
+                            for y in [1.7, 5.7, 9.7, 15.7, 19.7] {
+                                let at = match i {
+                                    0 => CGPoint::new(x, y),
+                                    1 => CGPoint::new(100.0 - x, y),
+                                    2 => CGPoint::new(100.0 - x, 80.0 - y),
+                                    _ => CGPoint::new(x, 80.0 - y),
+                                };
+                                let expected = contains(&uniform, at);
+                                assert_eq!(contains(&path, at), expected, "{shape:?}, corner {i}");
+                                assert_eq!(
+                                    contains(&reversed, at),
+                                    expected,
+                                    "reversed {shape:?}, corner {i}"
+                                );
+                            }
+                        }
+                    }
+                    for side in 0..4 {
+                        let mixed = elements(&shaped_side(rect, radii, shape, side));
+                        let before =
+                            elements(&shaped_side(rect, radii, Corners::all(shapes[side]), side));
+                        let after = elements(&shaped_side(
+                            rect,
+                            radii,
+                            Corners::all(shapes[(side + 1) % 4]),
+                            side,
+                        ));
+                        assert_eq!(
+                            mixed[0].points[2], before[0].points[2],
+                            "{shape:?}, side {side} start"
+                        );
+                        assert_eq!(
+                            mixed.last().unwrap().points[2],
+                            after.last().unwrap().points[2],
+                            "{shape:?}, side {side} end"
+                        );
+                        assert!(
+                            !mixed
+                                .iter()
+                                .any(|e| e.kind == CGPathElementType::CloseSubpath)
+                        );
+                    }
+                }
+                shapes.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
     fn custom_sides_are_open_and_stay_in_the_box() {
         for shape in [
-            CornerShape::SQUIRCLE,
-            CornerShape::BEVEL,
-            CornerShape::SCOOP,
-            CornerShape::NOTCH,
-            CornerShape::SQUARE,
+            Corners::all(CornerShape::SQUIRCLE),
+            Corners::all(CornerShape::BEVEL),
+            Corners::all(CornerShape::SCOOP),
+            Corners::all(CornerShape::NOTCH),
+            Corners::all(CornerShape::SQUARE),
         ] {
             for (w, h, radii) in [
                 (100.0, 60.0, CornerRadii::all(px(20.0))),

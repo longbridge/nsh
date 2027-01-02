@@ -19,7 +19,7 @@ fn render(renderer: &gsk::Renderer, draw: impl FnOnce(&gtk::Snapshot)) -> Vec<u8
     downloader.download_bytes().0.to_vec()
 }
 
-fn matches(actual: &[u8], expected: &[u8], label: &str, shape: CornerShape) {
+fn matches(actual: &[u8], expected: &[u8], label: &str, shape: Corners<CornerShape>) {
     assert_eq!(actual.len(), expected.len());
     let error = actual
         .iter()
@@ -28,6 +28,58 @@ fn matches(actual: &[u8], expected: &[u8], label: &str, shape: CornerShape) {
         .max()
         .unwrap();
     assert!(error <= 3, "{label}, {shape:?}: channel error {error}");
+}
+
+#[test]
+fn mixed_corner_shapes_keep_clockwise_order_and_rectangular_hit_area() {
+    gtk_test::run(|| {
+        let view = NshView::new(1, nsh_core::ViewKind::View);
+        view.state_mut().frame = gtk_test::frame(0.0, 0.0, 200.0, 100.0);
+        view.state_mut().style.border_radius = Points(20.0);
+        // GTK only dispatches contains() to a drawable widget.
+        let window = gtk::Window::new();
+        window.set_child(Some(&view));
+        window.set_default_size(200, 100);
+        window.present();
+        assert!(gtk_test::wait_until(|| view.is_mapped() && view.width() > 0));
+        let corners = [
+            CornerShape::SCOOP,
+            CornerShape::NOTCH,
+            CornerShape::SQUIRCLE,
+            CornerShape::BEVEL,
+        ];
+        view.state_mut().style.set_corner_shape(corners);
+        let path = Shape::of(&view.state()).unwrap().path();
+        // Distances from the physical corners distinguish both concave shapes
+        // and both convex shapes, independently of the shared path reference.
+        for (distance, expected) in [
+            (8.0, [false, false, true, false]),
+            (14.0, [false, false, true, true]),
+            (18.0, [true, false, true, true]),
+        ] {
+            for (index, (x, y)) in [
+                (distance, distance),
+                (200.0 - distance, distance),
+                (200.0 - distance, 100.0 - distance),
+                (distance, 100.0 - distance),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    path.in_fill(&graphene::Point::new(x, y), gsk::FillRule::Winding),
+                    expected[index],
+                    "corner {index}, distance {distance}"
+                );
+                // cornerShape only changes painting; GTK picking still sees
+                // the box unless an explicit clipPath excludes the point.
+                assert!(view.contains(x as f64, y as f64));
+            }
+        }
+        assert_eq!(view.state().radii(), [20.0; 4]);
+        window.destroy();
+    })
+    .expect("run this native regression test with xvfb-run -a");
 }
 
 #[test]
@@ -50,11 +102,23 @@ fn corner_shapes_share_native_background_clip_border_and_shadow_paths() {
         let mut previous = None;
         clear_caches();
         for corner_shape in [
-            CornerShape::SQUIRCLE,
-            CornerShape::BEVEL,
-            CornerShape::NOTCH,
-            CornerShape::SCOOP,
-            CornerShape::SQUARE,
+            Corners::all(CornerShape::SQUIRCLE),
+            Corners::all(CornerShape::BEVEL),
+            Corners::all(CornerShape::NOTCH),
+            Corners::all(CornerShape::SCOOP),
+            Corners::all(CornerShape::SQUARE),
+            Corners::from([
+                CornerShape::SCOOP,
+                CornerShape::NOTCH,
+                CornerShape::SQUIRCLE,
+                CornerShape::BEVEL,
+            ]),
+            Corners::from([
+                CornerShape::BEVEL,
+                CornerShape::SQUIRCLE,
+                CornerShape::NOTCH,
+                CornerShape::SCOOP,
+            ]),
         ] {
             *view.state_mut().style = nsh_core::ViewStyle {
                 border_radius: Points(20.0),
@@ -256,10 +320,28 @@ fn corner_shapes_share_native_background_clip_border_and_shadow_paths() {
             previous = Some(path);
         }
         // Opting back out restores the native circular fast path.
+        *view.state_mut().style = nsh_core::ViewStyle {
+            border_radius: Points(20.0),
+            overflow_hidden: true,
+            ..Default::default()
+        };
+        view.state_mut().style.continuous_corners = true;
+        view.state_mut().style.set_corner_shape([
+            CornerShape::SCOOP,
+            CornerShape::ROUND,
+            CornerShape::ROUND,
+            CornerShape::ROUND,
+        ]);
+        assert!(!view.state().style.continuous_corners);
+        assert!(Shape::of(&view.state()).is_some());
         view.state_mut().style.set_corner_shape(CornerShape::ROUND);
         assert!(Shape::of(&view.state()).is_none());
+        view.sync_overflow();
+        assert_eq!(view.overflow(), gtk::Overflow::Hidden);
         view.state_mut().style.continuous_corners = true;
         assert!(Shape::of(&view.state()).is_some());
+        view.sync_overflow();
+        assert_eq!(view.overflow(), gtk::Overflow::Visible);
         clear_caches();
         window.destroy();
     })

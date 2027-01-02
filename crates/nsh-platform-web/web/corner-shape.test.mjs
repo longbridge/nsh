@@ -7,11 +7,16 @@ const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 
 function element() {
   const names = new Set();
+  const properties = new Map();
   return {
     _animation: {},
     _frame: [0, 0, 40, 40],
     _kind: "view",
-    style: {},
+    style: {
+      setProperty: (name, value) => properties.set(name, value),
+      removeProperty: (name) => properties.delete(name),
+      getPropertyValue: (name) => properties.get(name) || "",
+    },
     classList: {
       add: (name) => names.add(name),
       remove: (name) => names.delete(name),
@@ -22,9 +27,9 @@ function element() {
 }
 
 for (const supported of [true, false]) {
-  test(`explicit corner shapes and reset, CSS support ${supported}`, async () => {
+  test(`four corner shapes, bounded updates and reset, CSS support ${supported}`, async () => {
     const saved = { CSS: globalThis.CSS, document: globalThis.document };
-    globalThis.CSS = { supports: (_, value) => supported && value !== "superellipse(3)" };
+    globalThis.CSS = { supports: (_, value) => supported && !value.includes("superellipse(3)") };
     globalThis.document = {
       createElement: () => ({ sheet: {
         cssRules: [],
@@ -47,48 +52,89 @@ for (const supported of [true, false]) {
         updateAsleep() {},
         springs() {},
         placeInset() {},
+        placeChild() {},
       });
       CLASSES.rules.set("base", { style: { overflow: "clip" } });
-      for (const shape of ["superellipse(2)", "superellipse(0)", "superellipse(-1)", "square", "notch"]) {
-        player.op_s(["s", 1, "base", null, null, null, 12, 10, 8, 6, shape]);
+      const update = (...corners) => player.op_s(["s", 1, "base", el._border ? "border" : null, null, null, ...corners]);
+      const apply = (shapes) => update(12, 10, 8, 6, shapes);
+      const assertCorners = (layer, shape, radius = "12px 10px 8px 6px") => {
+        assert.equal(layer.style.getPropertyValue("corner-shape"), supported ? shape : "");
+        assert.equal(layer.style.borderRadius, supported ? radius : "");
+        assert.equal(layer.style.getPropertyValue("--nsh-round"), supported ? "12px 10px 8px 6px" : "");
+      };
+      const assertCleared = (layer) => {
+        assert.equal(layer.style.borderRadius, "");
+        assert.equal(layer.style.getPropertyValue("corner-shape"), "");
+        assert.equal(layer.style.getPropertyValue("--nsh-round"), "");
+      };
+      for (const [shapes, value] of [
+        [[2, 2, 2, 2], "superellipse(2) superellipse(2) superellipse(2) superellipse(2)"],
+        [[0, 0, 0, 0], "superellipse(0) superellipse(0) superellipse(0) superellipse(0)"],
+        [[-1, -1, -1, -1], "superellipse(-1) superellipse(-1) superellipse(-1) superellipse(-1)"],
+        [["square", "square", "square", "square"], "square square square square"],
+        [["notch", "notch", "notch", "notch"], "notch notch notch notch"],
+        [[-1, 2, 0, "notch"], "superellipse(-1) superellipse(2) superellipse(0) notch"],
+        [[1, "square", 1.234567, -1], "superellipse(1) square superellipse(1.234567) superellipse(-1)"],
+      ]) {
+        apply(shapes);
         assert.deepEqual(el._corners, [12, 10, 8, 6]);
-        assert.equal(el._cornerShape, shape);
-        if (supported) {
-          assert.equal(CLASSES.texts.get(el._cornerClass),
-            `border-radius:12px 10px 8px 6px;corner-shape:${shape};--nsh-round:12px 10px 8px 6px;`);
-        } else {
-          assert.equal(el._cornerClass, null);
-        }
+        assert.equal(el._cornerShape, value);
+        assertCorners(el, value);
         assert.equal(el.classList.contains("nsh-curve-clip"), supported);
       }
-      // A browser may accept corner-shape but reject a particular value.
-      player.op_s(["s", 1, "base", null, null, null, 12, 10, 8, 6, "superellipse(3)"]);
-      assert.equal(el._cornerClass, null);
-      assert.equal(el.classList.contains("nsh-curve-clip"), false);
 
-      // Legacy continuous corners still use the native reach/diagonal fit.
-      el._frame = [0, 0, 100, 100];
-      player.op_s(["s", 1, "base", null, null, null, 12, 12, 12, 12]);
-      assert.equal(el._cornerShape, null);
-      if (supported) {
-        assert.equal(CLASSES.texts.get(el._cornerClass),
-          "border-radius:18.336px 18.336px 18.336px 18.336px;corner-shape:superellipse(1.7);--nsh-round:12px 12px 12px 12px;");
-        // Border and inset overlays share the shape, and clear on reset.
-        el._border = element();
-        el._inset = element();
-        player.placeCorners(el);
-        assert.equal(el._border._cornerClass, el._cornerClass);
-        assert.equal(el._inset._cornerClass, el._cornerClass);
-        el._frame = [0, 0, 30, 30];
-        player.placeCorners(el);
-        assert.equal(el._cornerClass, null);
-        el._border = null;
-        el._inset = null;
+      // Replacing the shape (including mixtures) never retains K or a rule.
+      const rules = CLASSES.rules.size, texts = CLASSES.texts.size;
+      const sheetSizes = Object.values(CLASSES.sheets).map((s) => s.cssRules.length);
+      for (let i = 0; i < 2048; i++) apply([-1 - i / 1000, 2 + i / 1000, 1, "square"]);
+      assert.equal(CLASSES.rules.size, rules);
+      assert.equal(CLASSES.texts.size, texts);
+      assert.deepEqual(Object.values(CLASSES.sheets).map((s) => s.cssRules.length), sheetSizes);
+
+      // A rejected mixture clears the previous inline override, not to continuous.
+      apply([-1, 3, 0, "notch"]);
+      assertCleared(el);
+      assert.equal(el.classList.contains("nsh-curve-clip"), false);
+      for (const invalid of [[2], [2, 2, 2, "round; color:red"], [2, 2, NaN, 2], [2, 2, Infinity, 2]]) {
+        apply([2, 0, -1, "notch"]);
+        apply(invalid);
+        assertCleared(el);
+        assert.equal(el._corners, null);
       }
-      player.op_s(["s", 1, "base", null, null, null]);
+      player.op_s(["s", 1, "base", null, null, null, 12, 10, -8, 6, [2, 0, -1, 1]]);
+      assertCleared(el);
+      player.op_s(["s", 1, "base", null, null, null, 12, 10, Infinity, 6, [2, 0, -1, 1]]);
+      assertCleared(el);
+
+      // Border and inset layers made/replaced after styling get every corner.
+      apply([-1, 2, 0, "notch"]);
+      el._border = element();
+      el._inset = element();
+      player.placeCorners(el);
+      assertCorners(el._border, "superellipse(-1) superellipse(2) superellipse(0) notch");
+      assertCorners(el._inset, "superellipse(-1) superellipse(2) superellipse(0) notch");
+      el._border = element();
+      player.placeCorners(el);
+      assertCorners(el._border, "superellipse(-1) superellipse(2) superellipse(0) notch");
+
+      // Shape -> continuous -> explicit single corner -> round/reset.
+      el._frame = [0, 0, 100, 100];
+      update(12, 10, 8, 6);
+      assert.equal(el._cornerShape, null);
+      for (const layer of [el, el._border, el._inset]) {
+        assertCorners(layer, "superellipse(1.7)", [12, 10, 8, 6].map((r) => `${r * 1.528}px`).join(" "));
+      }
+      apply([0, 1, 1, 1]);
+      for (const layer of [el, el._border, el._inset]) assertCorners(layer, "superellipse(0) superellipse(1) superellipse(1) superellipse(1)");
+      el._frame = [0, 0, 10, 10];
+      player.placeCorners(el);
+      assertCorners(el, "superellipse(0) superellipse(1) superellipse(1) superellipse(1)");
+      update(12, 10, 8, 6);
+      for (const layer of [el, el._border, el._inset]) assertCleared(layer);
+      update();
       assert.equal(el._corners, null);
       assert.equal(el._cornerShape, null);
-      assert.equal(el._cornerClass, null);
+      for (const layer of [el, el._border, el._inset]) assertCleared(layer);
       assert.equal(el.classList.contains("nsh-curve-clip"), false);
     } finally {
       globalThis.CSS = saved.CSS;

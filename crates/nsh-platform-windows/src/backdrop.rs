@@ -131,7 +131,7 @@ pub(crate) struct Backdrops {
 struct Outline {
     size: (i32, i32),
     radii: CornerRadii,
-    corner_shape: nsh_core::CornerShape,
+    corner_shape: nsh_core::geometry::Corners<nsh_core::CornerShape>,
 }
 
 impl IGeometrySource2D_Impl for Outline_Impl {}

@@ -3611,7 +3611,7 @@ impl<M: TextEngine> Core<M> {
     /// edge, with one radius a corner), so a box filling it clips as its
     /// rounded border does. A view whose own corners follow its parent
     /// ([`crate::Prop::ParentCorners`]) passes its parent's on.
-    fn inner_corners(&self, key: Key) -> (Corners<Points>, bool, crate::CornerShape) {
+    fn inner_corners(&self, key: Key) -> (Corners<Points>, bool, Corners<crate::CornerShape>) {
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
         let (radii, continuous, shape) = if node.rare().parent_corners && node.parent != NO_KEY {

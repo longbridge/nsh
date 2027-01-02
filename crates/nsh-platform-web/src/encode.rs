@@ -4,7 +4,9 @@
 //! CSS text is a class, `nsh-` and 8 hex digits of its hash
 //! ([`class_key`]), defined once per page (`["css", name, text]`, before
 //! the first item that uses it), so the browser parses it once, elements
-//! carry no inline style but their geometry, and batches carry names.
+//! carry inline geometry and corner overrides, and batches carry names.
+//! Corner shapes cross as four numeric exponents (or square/notch limits),
+//! avoiding a permanent stylesheet rule for every animated exponent.
 //!
 //! Native animation items stay in Rust ([`crate::animation::UiAnimation`]); the DOM
 //! gets their results each frame.
@@ -1622,8 +1624,9 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             } else {
                 out.str(css_transform(&style.transform, |_| None).trim_end());
             }
-            // Keep the four-radius legacy payload; explicit shapes append
-            // their CSS value without scaling the already compensated radii.
+            // Keep the four-radius legacy payload. Explicit shapes append
+            // four exponents in CSS order (TL, TR, BR, BL), with unchanged
+            // radii. Limit keywords keep the payload valid JSON.
             let shape = style.corner_shape();
             if style.continuous_corners || !shape.is_round() {
                 let radii = style.radii();
@@ -1632,14 +1635,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(radii.bottom_right.0)
                     .num(radii.bottom_left.0);
                 if !shape.is_round() {
-                    let k = shape.exponent();
-                    if k == f32::INFINITY {
-                        out.str("square");
-                    } else if k == f32::NEG_INFINITY {
-                        out.str("notch");
-                    } else {
-                        out.str(&format!("superellipse({k})"));
+                    out.s.push_str(",[");
+                    for (i, shape) in shape.to_array().into_iter().enumerate() {
+                        if i != 0 {
+                            out.s.push(',');
+                        }
+                        let k = shape.exponent();
+                        if k == f32::INFINITY {
+                            push_str(&mut out.s, "square");
+                        } else if k == f32::NEG_INFINITY {
+                            push_str(&mut out.s, "notch");
+                        } else {
+                            // K is not a length: retain its full precision.
+                            let _ = write!(out.s, "{k}");
+                        }
                     }
+                    out.s.push(']');
                 }
             }
             out.end();
@@ -3394,13 +3405,13 @@ mod tests {
     fn corner_shapes_keep_css_radii_and_append_only_explicit_shapes() {
         use nsh_core::CornerShape;
 
-        for (shape, css_shape) in [
+        for (shape, exponent) in [
             (CornerShape::ROUND, None),
-            (CornerShape::SQUIRCLE, Some("superellipse(2)")),
-            (CornerShape::BEVEL, Some("superellipse(0)")),
-            (CornerShape::SCOOP, Some("superellipse(-1)")),
-            (CornerShape::SQUARE, Some("square")),
-            (CornerShape::NOTCH, Some("notch")),
+            (CornerShape::SQUIRCLE, Some(serde_json::json!(2))),
+            (CornerShape::BEVEL, Some(serde_json::json!(0))),
+            (CornerShape::SCOOP, Some(serde_json::json!(-1))),
+            (CornerShape::SQUARE, Some(serde_json::json!("square"))),
+            (CornerShape::NOTCH, Some(serde_json::json!("notch"))),
         ] {
             let mut style = ViewStyle::default();
             style.border_radius = Points(12.0);
@@ -3425,9 +3436,9 @@ mod tests {
                 .iter()
                 .find(|op| op[0] == "s")
                 .unwrap();
-            if let Some(css_shape) = css_shape {
+            if let Some(exponent) = exponent {
                 assert_eq!(op.as_array().unwrap().len(), 11);
-                assert_eq!(op[10], css_shape);
+                assert_eq!(op[10], serde_json::Value::Array(vec![exponent; 4]));
                 for i in 6..10 {
                     assert_eq!(op[i], 12.0);
                 }
@@ -3456,6 +3467,84 @@ mod tests {
             .unwrap();
         assert_eq!(op.as_array().unwrap().len(), 10);
         assert_eq!(op[6], 12.0);
+    }
+
+    #[test]
+    fn mixed_corner_shapes_encode_in_css_order_and_reset() {
+        use nsh_core::{CornerShape, geometry::Corners};
+
+        let mut style = ViewStyle::default();
+        style.border_radius = Points(20.0);
+        style.corner_radius = Corners::from([
+            Some(Points(12.0)),
+            Some(Points(10.0)),
+            Some(Points(8.0)),
+            Some(Points(6.0)),
+        ]);
+        for (shapes, expected) in [
+            (
+                [
+                    CornerShape::SCOOP,
+                    CornerShape::SQUIRCLE,
+                    CornerShape::BEVEL,
+                    CornerShape::NOTCH,
+                ],
+                serde_json::json!([-1, 2, 0, "notch"]),
+            ),
+            (
+                [
+                    CornerShape::ROUND,
+                    CornerShape::SQUARE,
+                    CornerShape::superellipse(1.234567).unwrap(),
+                    CornerShape::SCOOP,
+                ],
+                serde_json::json!([1, "square", 1.234567, -1]),
+            ),
+        ] {
+            style.set_corner_shape(shapes);
+            assert!(
+                view_css(&style)
+                    .0
+                    .contains("border-radius:12px 10px 8px 6px;")
+            );
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::ViewStyle {
+                    id: 99_993,
+                    style: Box::new(style.clone()),
+                },
+            );
+            let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+            let op = batch
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op[0] == "s")
+                .unwrap();
+            assert_eq!(op[10], expected);
+            assert_eq!(
+                &op.as_array().unwrap()[6..10],
+                &[12, 10, 8, 6].map(serde_json::Value::from)
+            );
+        }
+        style.set_corner_shape(Corners::all(CornerShape::ROUND));
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ViewStyle {
+                id: 99_993,
+                style: Box::new(style),
+            },
+        );
+        let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+        let op = batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op[0] == "s")
+            .unwrap();
+        assert_eq!(op.as_array().unwrap().len(), 6);
     }
 
     /// A view style with background `rgb`.

@@ -16,7 +16,6 @@ pub mod actions;
 pub mod animation;
 mod app_dirs;
 pub mod audio;
-mod calc;
 pub mod canvas;
 pub mod clipboard;
 pub mod color;

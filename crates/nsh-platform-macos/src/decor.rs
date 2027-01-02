@@ -2,8 +2,9 @@
 //! Core Animation on a view's layer and sublayers ([`apply`]).
 //!
 //! The cheap path is the view's own layer: `cornerRadius` covers every
-//! round shape whose corners share one radius. Other corners need shape layers
-//! (scroll views take the largest radius instead). A view
+//! all-round shape whose corners share one radius. Other corners need shape layers
+//! (all-round scroll views take the largest radius instead; custom shapes use
+//! a viewport-fixed mask). A view
 //! that both clips its children and draws outside its box (an outer box
 //! shadow, an outline) gets a container ([`NshView::ensure_container`])
 //! that clips the children, so its own layer keeps what it draws outside
@@ -30,14 +31,14 @@
 //! only sets the colors when nothing else changed.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, CornerShape, Edges, ImageRendering, ObjectPosition,
-    Points, ResizeMode, ViewKind, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, CornerShape, Corners, Edges, ImageRendering,
+    ObjectPosition, Points, ResizeMode, ViewKind, ViewStyle,
     geometry::{px, size},
 };
-pub(crate) use nsh_platform_apple::outline::{add_rounded, add_shaped, inset, rounded, shaped};
+pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
-    outline,
+    outline::{self, shaped},
 };
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
@@ -97,7 +98,7 @@ struct Shape {
     /// below 1 would hide nothing (see [`crate::visual::opaque_background`]).
     opaque: bool,
     radii: CornerRadii,
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
     clips: bool,
     widths: Edges<Points>,
     border_style: BorderStyle,
@@ -809,7 +810,7 @@ impl Decor {
         borders: Option<&Borders>,
         local: CGRect,
         radii: CornerRadii,
-        corner_shape: CornerShape,
+        corner_shape: Corners<CornerShape>,
         behind: bool,
     ) {
         let Some(b) = borders else {
@@ -1316,7 +1317,7 @@ fn shape_mask(
     slot: &mut Option<Retained<CAShapeLayer>>,
     rect: CGRect,
     radii: CornerRadii,
-    corner_shape: CornerShape,
+    corner_shape: Corners<CornerShape>,
 ) -> Retained<CAShapeLayer> {
     let mask = slot.get_or_insert_with(CAShapeLayer::new).clone();
     // A scroll clip may carry a viewport-to-content coordinate transform.
@@ -1411,7 +1412,7 @@ mod tests {
                         Some(&border),
                         rect,
                         CornerRadii::default(),
-                        CornerShape::ROUND,
+                        Corners::all(CornerShape::ROUND),
                         false,
                     );
                     decor.set_border_colors(&layer, None, &border);
@@ -1429,7 +1430,7 @@ mod tests {
                         Some(&border),
                         rect,
                         CornerRadii::default(),
-                        CornerShape::ROUND,
+                        Corners::all(CornerShape::ROUND),
                         false,
                     );
                     decor.set_border_colors(&layer, None, &border);
@@ -1464,7 +1465,7 @@ mod tests {
                     Some(&border),
                     rect,
                     radii,
-                    CornerShape::ROUND,
+                    Corners::all(CornerShape::ROUND),
                     false,
                 );
                 decor.set_border_colors(&layer, None, &border);
@@ -1519,7 +1520,7 @@ mod tests {
                     Some(&border),
                     rect,
                     CornerRadii::all(px(16.0)),
-                    CornerShape::ROUND,
+                    Corners::all(CornerShape::ROUND),
                     false,
                 );
                 decor.set_border_colors(&layer, None, &border);
@@ -1564,7 +1565,7 @@ mod tests {
                     Some(&border),
                     rect,
                     radii,
-                    CornerShape::ROUND,
+                    Corners::all(CornerShape::ROUND),
                     false,
                 );
                 decor.set_border_colors(&layer, None, &border);
@@ -1641,7 +1642,7 @@ mod tests {
                 Some(&borders),
                 b.bounds(),
                 CornerRadii::default(),
-                CornerShape::ROUND,
+                Corners::all(CornerShape::ROUND),
                 true,
             );
             d.set_border_colors(&b, None, &borders);
@@ -1668,6 +1669,23 @@ mod tests {
         s.style_box_mut().set_corner_shape(CornerShape::SQUIRCLE);
         assert!(shape_of(&s, Kind::View) != round);
         assert!(!boxable(&s));
+        let uniform = shape_of(&s, Kind::View);
+        s.style_box_mut().set_corner_shape([
+            CornerShape::SCOOP,
+            CornerShape::BEVEL,
+            CornerShape::SQUIRCLE,
+            CornerShape::NOTCH,
+        ]);
+        let mixed = shape_of(&s, Kind::View);
+        assert!(mixed != uniform);
+        let mut corners = s.style().corner_shape();
+        corners.bottom_left = CornerShape::ROUND;
+        s.style_box_mut().set_corner_shape(corners);
+        assert!(shape_of(&s, Kind::View) != mixed);
+        assert!(!boxable(&s));
+        s.style_box_mut().set_corner_shape(CornerShape::ROUND);
+        assert!(shape_of(&s, Kind::View) == round);
+        assert!(boxable(&s));
     }
 
     #[test]
@@ -1683,16 +1701,20 @@ mod tests {
         };
         assert!(!contains(&rounded(rect, radii), 4.0, 4.0));
         assert!(contains(
-            &shaped(rect, radii, CornerShape::SQUIRCLE),
+            &shaped(rect, radii, Corners::all(CornerShape::SQUIRCLE)),
             4.0,
             4.0
         ));
         assert!(contains(
-            &shaped(rect, radii, CornerShape::SQUARE),
+            &shaped(rect, radii, Corners::all(CornerShape::SQUARE)),
             1.0,
             1.0
         ));
-        for shape in [CornerShape::BEVEL, CornerShape::SCOOP, CornerShape::NOTCH] {
+        for shape in [
+            Corners::all(CornerShape::BEVEL),
+            Corners::all(CornerShape::SCOOP),
+            Corners::all(CornerShape::NOTCH),
+        ] {
             assert!(!contains(&shaped(rect, radii, shape), 7.0, 7.0));
             let ring = outline::shaped_ring(rect, radii, shape, [2.0, 3.0, 4.0, 5.0]);
             assert!(!contains(&ring, 7.0, 7.0));

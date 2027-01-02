@@ -70,6 +70,7 @@ public final class ClipCornersRegression extends Instrumentation {
             waitForIdleSync();
             onMain(this::styledLabel);
             onMain(this::textInk);
+            onMain(this::mixedCorners);
             onMain(() -> styles(0, false));
             Thread.sleep(500);
             StringBuilder failures = new StringBuilder();
@@ -84,6 +85,129 @@ public final class ClipCornersRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** Four independent CSS corners keep their wire order, clipping and round reset across native paths. */
+    private void mixedCorners() {
+        float[] shapes = {-1, 2, Float.NEGATIVE_INFINITY, 0}; // scoop, squircle, notch, bevel
+        for (int k : new int[] {0, SHADOW, SCROLL}) {
+            style(k, 20, false, shapes);
+            Decor decor = Decor.of(host.views[k]);
+            require(java.util.Arrays.equals(decor.cornerShapes, shapes), "four CSS Ks lost their wire order");
+            require(!decor.continuous && !decor.uniformRadius(), "mixed shapes took the legacy round fast path");
+            // An omitted optional record must reset every corner, not retain a previous shape.
+            style(k, 20, false);
+            require(decor.roundShapes() && decor.uniformRadius(), "round packet retained mixed corners");
+        }
+        style(CONTINUOUS, 20, false);
+        Decor legacy = Decor.of(host.views[CONTINUOUS]);
+        require(legacy.continuous && legacy.roundShapes(), "legacy continuous packet changed");
+        style(CONTINUOUS, 20, false, new float[] {2, 1, 1, 1});
+        require(!legacy.continuous && java.util.Arrays.equals(legacy.cornerShapes, new float[] {2, 1, 1, 1}),
+                "a single CSS corner did not replace continuous with three round corners");
+
+        Box box = new Box(host, host.owner.mounter(), 90);
+        box.layout(0, 0, 120, 120);
+        box.clip = true;
+        Decor decor = box.decor;
+        java.util.Arrays.fill(decor.radii, 40);
+        System.arraycopy(shapes, 0, decor.cornerShapes, 0, 4);
+        decor.clip(box, true);
+        require(decor.needsPathClip(true), "mixed corners did not select path clipping");
+        Path path = decor.shape(new Rect(0, 0, 120, 120), 0, new Path());
+        Region region = new Region();
+        region.setPath(path, new Region(0, 0, 120, 120));
+        int[][] points = {{15, 15}, {105, 15}, {105, 105}, {15, 105}};
+        boolean[] inside = {false, true, false, false};
+        for (int i = 0; i < 4; i++) {
+            int x = points[i][0], y = points[i][1];
+            require(region.contains(x, y) == inside[i], "wrong mixed painted corner " + i);
+            require(decor.clipsOut(box, x, y) != inside[i], "wrong mixed touch corner " + i);
+        }
+        // A round corner in a mixed path must remain convex, not take scoop's reflection.
+        decor.cornerShapes[0] = 1;
+        region.setPath(decor.shape(new Rect(0, 0, 120, 120), 0, path), new Region(0, 0, 120, 120));
+        require(region.contains(15, 15) && !decor.clipsOut(box, 15, 15), "mixed round corner became concave");
+        decor.cornerShapes[0] = -2;
+        region.setPath(decor.shape(new Rect(0, 0, 120, 120), 0, path), new Region(0, 0, 120, 120));
+        require(!region.contains(15, 15) && decor.clipsOut(box, 15, 15), "changed K reused a stale curve");
+        cornerCaches(box);
+        // Changing K reuses bounded per-corner buffers; a square ignores its numeric radius.
+        java.util.Arrays.fill(decor.cornerShapes, Float.POSITIVE_INFINITY);
+        region.setPath(decor.shape(new Rect(0, 0, 120, 120), 0, path), new Region(0, 0, 120, 120));
+        require(region.contains(1, 1) && !decor.clipsOut(box, 1, 1), "square still cut into its radius");
+        java.util.Arrays.fill(decor.cornerShapes, 1);
+        decor.cornersChanged(box, false);
+        region.setPath(decor.shape(new Rect(0, 0, 120, 120), 0, path), new Region(0, 0, 120, 120));
+        require(decor.uniformRadius() && box.getClipToOutline() && region.contains(15, 15),
+                "round reset lost native outline clipping");
+    }
+
+    /** Private geometry caches keep all four Ks in their keys, without growing the curve buffers. */
+    private void cornerCaches(Box box) {
+        try {
+            Decor decor = box.decor;
+            Rect bounds = new Rect(0, 0, 120, 120);
+            Path shape = decor.shape(bounds, 0, new Path());
+            java.lang.reflect.Field curvesField = Decor.class.getDeclaredField("shapedCurves");
+            curvesField.setAccessible(true);
+            float[][] buffers = ((float[][]) curvesField.get(decor)).clone();
+            decor.cornerShapes[0] = -3;
+            decor.shape(bounds, 2, shape);
+            float[][] after = (float[][]) curvesField.get(decor);
+            require(after.length == 4 && after[0] == buffers[0] && after[1] == buffers[1],
+                    "changing K or inset allocated another curve buffer");
+
+            java.lang.reflect.Method outside = Box.class.getDeclaredMethod("outside", Path.class, float.class);
+            outside.setAccessible(true);
+            require((Boolean) outside.invoke(box, decor.shape(bounds, 0, shape), 0f), "could not build corner pieces");
+            java.lang.reflect.Field keyField = Box.class.getDeclaredField("outsideFor");
+            keyField.setAccessible(true);
+            float[] key = (float[]) keyField.get(box);
+            for (int i = 0; i < 4; i++) {
+                decor.cornerShapes[i] = i % 2 == 0 ? -1 : 2;
+                require((Boolean) outside.invoke(box, decor.shape(bounds, 0, shape), 0f), "could not update corner pieces");
+                require(key == keyField.get(box) && key[8 + i] == decor.cornerShapes[i], "stale corner pieces " + i);
+            }
+            decor.cornerShapes[2] = Float.NEGATIVE_INFINITY;
+            decor.borderWidths[0] = 4;
+            decor.borderWidths[1] = 6;
+            decor.borderWidths[2] = 8;
+            decor.borderWidths[3] = 10;
+            java.lang.reflect.Method padding = Decor.class.getDeclaredMethod("paddingShape", Rect.class, float.class, Path.class);
+            padding.setAccessible(true);
+            Path inner = (Path) padding.invoke(decor, bounds, 0f, new Path());
+            Region region = new Region();
+            region.setPath(inner, new Region(bounds));
+            require(!region.contains(105, 105) && region.contains(60, 60), "padding shadow ignored the notch corner");
+
+            Decor.clearCaches();
+            decor.boxShadows = new float[] {0, 0, 4, 0, 0};
+            decor.boxShadowColors = new int[] {0x80000000};
+            java.lang.reflect.Field shadowsField = Decor.class.getDeclaredField("SHADOWS");
+            shadowsField.setAccessible(true);
+            android.util.LruCache<?, ?> shadows = (android.util.LruCache<?, ?>) shadowsField.get(null);
+            Bitmap image = Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(image);
+            for (String method : new String[] {"drawShadowSlices", "drawCachedShadow"}) {
+                java.lang.reflect.Method draw = Decor.class.getDeclaredMethod(method, Canvas.class, Rect.class,
+                        method.equals("drawShadowSlices") ? boolean.class : int.class);
+                draw.setAccessible(true);
+                for (boolean inset : new boolean[] {false, true}) {
+                    decor.boxShadows[4] = inset ? 1 : 0;
+                    decor.cornerShapes[1] = 2;
+                    draw.invoke(decor, canvas, bounds, method.equals("drawShadowSlices") ? (Object) inset : (Object) 0);
+                    int misses = shadows.missCount();
+                    decor.cornerShapes[1] = 0;
+                    draw.invoke(decor, canvas, bounds, method.equals("drawShadowSlices") ? (Object) inset : (Object) 0);
+                    require(shadows.missCount() > misses, method + " reused a stale " + (inset ? "inset" : "outer") + " shadow");
+                }
+            }
+            image.recycle();
+            Decor.clearCaches();
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     /** Updating the tick beside a price should not damage the list just because the price has two colors. */
@@ -294,10 +418,16 @@ public final class ClipCornersRegression extends Instrumentation {
 
     /** {@code VIEW_STYLE} (`encode.rs`) of view {@code k}. */
     private void style(int k, float radius, boolean moving) {
+        style(k, radius, moving, null);
+    }
+
+    private void style(int k, float radius, boolean moving, float[] shapes) {
         ByteBuffer b = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(VIEW_STYLE).putInt(k + 1).putInt(0xffffffff);
         for (int i = 0; i < 4; i++) b.putFloat(k == UNEVEN && i % 2 == 1 ? 0 : radius);
-        b.putInt(k == CONTINUOUS || k == CONTINUOUS_SHADOW || k == CONTINUOUS_MANY ? 1 : 0);
+        // Optional four Ks follow cornerFlags, before any border width (Mounter.style / encode.rs).
+        b.putInt(shapes != null ? 2 : k == CONTINUOUS || k == CONTINUOUS_SHADOW || k == CONTINUOUS_MANY ? 1 : 0);
+        if (shapes != null) for (float shape : shapes) b.putFloat(shape);
         for (int i = 0; i < 8; i++) b.putInt(0); // border widths and colors
         b.putInt(0).putFloat(1).putInt(1); // border style, opacity, overflow: hidden
         b.putFloat(0).putFloat(0).putFloat(1).putFloat(1);

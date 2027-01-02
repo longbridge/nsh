@@ -402,7 +402,7 @@ fn unreadable_reason(value: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("var") {
         return Some("is no color or number");
     }
-    if ["calc", "min", "max", "clamp", "pow"]
+    if ["calc", "min", "max", "clamp"]
         .iter()
         .any(|f| name.eq_ignore_ascii_case(f))
     {
@@ -1328,31 +1328,6 @@ mod tests {
         for (name, _, expected) in cases {
             assert_eq!(theme.number(name), Some(expected), "{name}");
         }
-    }
-
-    #[test]
-    fn corner_radius_from_superellipse_tokens() {
-        let (theme, ignored) = Theme::from_json_lenient(
-            r#"{ "cssVars": { "theme": {
-            "r": "60px", "k": 2, "n": "pow(2, var(--k))",
-            "cut": "calc(var(--r) * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / var(--n))))"
-        } } }"#,
-        )
-        .unwrap();
-        assert!(ignored.is_empty(), "{ignored:?}");
-        assert_eq!(theme.number("n"), Some(4.0));
-        assert!((theme.number("cut").unwrap() - 110.453_78).abs() < 0.001);
-        let tokens = theme.tokens();
-        assert!(tokens.is_unitless("k") && tokens.is_unitless("n"));
-        assert!(!tokens.is_unitless("cut"));
-        let mut classes = nsh_core::tailwind::Theme::default();
-        classes.set_tokens(tokens);
-        let names = "corner-[superellipse(var(--k))] rounded-(--cut)";
-        assert!(
-            nsh_core::tailwind::parse(&classes, names)
-                .unknown()
-                .is_empty()
-        );
     }
 
     /// A number written with a length unit is a length, one written

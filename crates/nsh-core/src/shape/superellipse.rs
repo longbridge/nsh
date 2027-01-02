@@ -5,7 +5,10 @@
 use ordered_float::OrderedFloat;
 
 use super::Segment;
-use crate::geometry::{Point, Points};
+use crate::{
+    css,
+    geometry::{Corners, Point, Points},
+};
 
 /// The shape drawn inside a view's corner radii (`cornerShape`).
 /// Independent of the radius: `SQUIRCLE` is CSS `superellipse(2)`, not
@@ -50,28 +53,6 @@ impl CornerShape {
         self == Self::ROUND
     }
 
-    /// The radius that keeps a circular corner's diagonal intersection
-    /// before fitting to the box. A square cannot cut into a nonzero radius.
-    /// Returns `None` for negative, non-finite or unrepresentable lengths.
-    pub fn compensated_radius(self, radius: Points) -> Option<Points> {
-        if !radius.0.is_finite() || radius < Points::ZERO {
-            return None;
-        }
-        if radius == Points::ZERO || self.is_round() {
-            return Some(radius);
-        }
-        let k = f64::from(self.exponent());
-        let power = -std::f64::consts::LN_2 * (-k.abs()).exp2();
-        // exp_m1 avoids subtracting nearly equal numbers for large K.
-        let cut = if k < 0.0 {
-            power.exp()
-        } else {
-            -power.exp_m1()
-        };
-        let result = (f64::from(radius.0) * (1.0 - std::f64::consts::FRAC_1_SQRT_2) / cut) as f32;
-        (result.is_finite() && result >= 0.0).then_some(Points(result))
-    }
-
     pub(crate) fn parse(value: &str) -> Option<Self> {
         Some(match value.trim() {
             "round" => Self::ROUND,
@@ -87,15 +68,53 @@ impl CornerShape {
             {
                 "infinity" => Self::SQUARE,
                 "-infinity" => Self::NOTCH,
-                k => Self::superellipse(crate::calc::number(k)?)?,
+                k => Self::superellipse(css::number(k)?)?,
             },
         })
     }
 }
 
+impl From<CornerShape> for Corners<CornerShape> {
+    fn from(shape: CornerShape) -> Self {
+        Self::all(shape)
+    }
+}
+
+impl Corners<CornerShape> {
+    /// Whether all four corners can use the ordinary rounded rectangle path.
+    #[inline]
+    pub fn is_round(&self) -> bool {
+        !self.any(|shape| !shape.is_round())
+    }
+
+    /// CSS `corner-shape`: clockwise from the top left, repeating opposite
+    /// corners. Only `superellipse()` can contain whitespace within a value.
+    pub(crate) fn parse_shapes(mut s: &str) -> Option<Self> {
+        let mut shapes = [CornerShape::ROUND; 4];
+        s = s.trim();
+        for i in 0..4 {
+            let end = if s.starts_with("superellipse(") {
+                s.find(')')? + 1
+            } else {
+                s.find(char::is_whitespace).unwrap_or(s.len())
+            };
+            shapes[i] = CornerShape::parse(&s[..end])?;
+            s = &s[end..];
+            if s.is_empty() {
+                return css::sides(&shapes[..=i]).map(Self::from);
+            }
+            if !s.starts_with(char::is_whitespace) {
+                return None;
+            }
+            s = s.trim_start();
+        }
+        None
+    }
+}
+
 // Sample only the octant between the edge and the diagonal. Its slope
 // never exceeds one. Mirror it for the other octant and share the knots
-// between all four corners; no allocation or recursion in a paint pass.
+// between consecutive corners of the same shape; no allocation or recursion in a paint pass.
 #[derive(Clone, Copy)]
 struct Knot {
     x: f64,
@@ -173,7 +192,7 @@ mod tests {
         shape::shaped_rect,
     };
 
-    fn outline(shape: CornerShape, radius: f32, reverse: bool) -> Vec<Segment> {
+    fn outline(shape: impl Into<Corners<CornerShape>>, radius: f32, reverse: bool) -> Vec<Segment> {
         let mut result = Vec::new();
         let c = size(px(radius), px(radius));
         shaped_rect(
@@ -185,7 +204,7 @@ mod tests {
                 bottom_left: c,
             },
             false,
-            shape,
+            shape.into(),
             reverse,
             &mut |s| result.push(s),
         );
@@ -193,39 +212,30 @@ mod tests {
     }
 
     #[test]
-    fn compensated_corners_keep_the_diagonal() {
-        let r = px(60.0);
-        let cut = 60.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
-        assert_eq!(CornerShape::ROUND.compensated_radius(r), Some(r));
-        assert_eq!(CornerShape::SQUARE.compensated_radius(r), None);
-        assert_eq!(
-            CornerShape::SQUARE.compensated_radius(px(0.0)),
-            Some(px(0.0))
-        );
-        assert!(CornerShape::superellipse(f32::NAN).is_none());
-        assert!(
-            (CornerShape::SQUIRCLE.compensated_radius(r).unwrap().0 - 110.453_78).abs() < 0.001
-        );
-        for k in [-2.0, -1.0, -0.5, 0.5, 1.7, 2.0] {
-            let shape = CornerShape::superellipse(k).unwrap();
-            let radius = shape.compensated_radius(r).unwrap();
-            for reverse in [false, true] {
-                let path = outline(shape, radius.0, reverse);
-                let Segment::Cubic([_, _, mid]) = path[STEPS] else {
-                    panic!()
-                };
-                let x = if reverse { mid.x.0 } else { 300.0 - mid.x.0 };
-                assert!(
-                    (x - cut).abs() < 0.001 && (mid.y.0 - cut).abs() < 0.001,
-                    "{k}"
-                );
-                assert_eq!(path.last(), Some(&Segment::Close));
-            }
-        }
+    fn mixed_corners_stay_in_place_when_drawing_a_hole() {
+        use CornerShape as C;
+        let shapes = [C::NOTCH, C::SQUARE, C::BEVEL, C::SQUIRCLE];
+        let p = |x, y| point(px(x), px(y));
+        let path = outline(shapes, 20.0, false);
+        assert_eq!(path[0], Segment::Move(p(300.0, 0.0)));
+        assert_eq!(path[1], Segment::Line(p(300.0, 220.0)));
+        assert_eq!(path[2], Segment::Line(p(280.0, 240.0)));
+        assert_eq!(path[3], Segment::Line(p(20.0, 240.0)));
+        assert_eq!(path[5 + 2 * STEPS], Segment::Line(p(20.0, 20.0)));
+        let hole = outline(shapes, 20.0, true);
+        assert_eq!(hole[0], Segment::Move(p(20.0, 0.0)));
+        assert_eq!(hole[1], Segment::Line(p(20.0, 20.0)));
+        assert_eq!(hole[2], Segment::Line(p(0.0, 20.0)));
+        assert_eq!(hole[3], Segment::Line(p(0.0, 220.0)));
+        assert_eq!(hole[4 + 2 * STEPS], Segment::Line(p(280.0, 240.0)));
+        assert_eq!(hole[5 + 2 * STEPS], Segment::Line(p(300.0, 220.0)));
+        assert_eq!(hole[6 + 2 * STEPS], Segment::Line(p(300.0, 0.0)));
+        assert_eq!(hole.last(), Some(&Segment::Close));
     }
 
     #[test]
     fn straight_edges_and_limits() {
+        assert!(CornerShape::superellipse(f32::NAN).is_none());
         assert_eq!(
             CornerShape::parse("superellipse(infinity)"),
             Some(CornerShape::SQUARE)

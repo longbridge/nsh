@@ -1893,7 +1893,7 @@ pub struct Effects {
     pub clip_path: Option<ClipPath>,
     /// CSS `cornerShape`. Use [`crate::ViewStyle::set_corner_shape`] to
     /// replace a platform continuous curve with this shape.
-    pub corner_shape: crate::CornerShape,
+    pub corner_shape: Corners<crate::CornerShape>,
 }
 
 impl Effects {

@@ -1852,6 +1852,7 @@ mod tests {
             clip: crate::render::rect_f(0.0, 0.0, 64.0, 28.0),
             radii: [0.0; 4],
             continuous: false,
+            corner_shape: nsh_core::geometry::Corners::all(nsh_core::CornerShape::ROUND),
             alpha: 1.0,
         };
         preview.popup.composition.backdrops_placed(&[at]);

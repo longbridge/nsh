@@ -13,14 +13,15 @@
 //! radius (the largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, CornerShape, ImageRendering, ObjectPosition, Points,
-    ResizeMode, SharedResize, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, CornerShape, Corners, ImageRendering, ObjectPosition,
+    Points, ResizeMode, SharedResize, ViewStyle,
     geometry::{Point, Size, px, size},
 };
-pub(crate) use nsh_platform_apple::outline::{add_shaped, inset, rounded, shaped};
+pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
-    gradient_layer, outline,
+    gradient_layer,
+    outline::{self, shaped},
 };
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
@@ -1001,7 +1002,7 @@ impl Decor {
         borders: Option<&Borders>,
         local: CGRect,
         radii: CornerRadii,
-        shape: CornerShape,
+        shape: Corners<CornerShape>,
         behind: bool,
     ) {
         let Some(b) = borders else {
@@ -1369,7 +1370,7 @@ fn shape_mask(
     slot: &mut Option<Retained<CAShapeLayer>>,
     rect: CGRect,
     radii: CornerRadii,
-    shape: CornerShape,
+    shape: Corners<CornerShape>,
 ) -> Retained<CAShapeLayer> {
     let mask = slot.get_or_insert_with(CAShapeLayer::new).clone();
     mask.setFrame(rect);
@@ -1568,7 +1569,12 @@ mod tests {
             } else {
                 Decor::default()
             };
-            style.set_corner_shape(CornerShape::SQUIRCLE);
+            style.set_corner_shape([
+                CornerShape::SCOOP,
+                CornerShape::BEVEL,
+                CornerShape::SQUIRCLE,
+                CornerShape::NOTCH,
+            ]);
             decor.apply(&view, kind, &style, Color::BLACK, mtm);
             assert_eq!(view.layer().cornerRadius(), 0.0);
             assert!(view.layer().mask().is_some());
@@ -1593,7 +1599,12 @@ mod tests {
         }
         let layer = CALayer::new();
         let mut mask = None;
-        style.set_corner_shape(CornerShape::SQUIRCLE);
+        style.set_corner_shape([
+            CornerShape::ROUND,
+            CornerShape::SCOOP,
+            CornerShape::ROUND,
+            CornerShape::BEVEL,
+        ]);
         clip_to_box(&layer, &mut mask, local.size, &style, 2.0);
         assert_eq!(layer.cornerRadius(), 0.0);
         assert!(mask.is_some());
@@ -1628,11 +1639,17 @@ mod tests {
         }
         let mut decor = Decor::default();
         for shape in [
-            CornerShape::SQUIRCLE,
-            CornerShape::BEVEL,
-            CornerShape::NOTCH,
-            CornerShape::SCOOP,
-            CornerShape::SQUARE,
+            Corners::all(CornerShape::SQUIRCLE),
+            Corners::all(CornerShape::BEVEL),
+            Corners::all(CornerShape::NOTCH),
+            Corners::all(CornerShape::SCOOP),
+            Corners::all(CornerShape::SQUARE),
+            Corners {
+                top_left: CornerShape::SCOOP,
+                top_right: CornerShape::BEVEL,
+                bottom_right: CornerShape::SQUIRCLE,
+                bottom_left: CornerShape::NOTCH,
+            },
         ] {
             style.view.set_corner_shape(shape);
             decor.apply(&view, Kind::View, &style.view, Color::BLACK, mtm);
