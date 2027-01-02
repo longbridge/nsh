@@ -11,31 +11,12 @@ use super::{Error, MAX_DEPTH, nesting::Copies};
 
 mod lots;
 
-use lots::{
-    Powers, has_brief_arcs, has_few_curves, has_middle_numbers, has_middle_radii, has_small_numbers,
-};
+use lots::Powers;
 
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
 /// the largest is 570 000.
 pub(super) const MAX_RADIUS: f64 = 1e14;
-
-/// The bytes of the shortest arc, `1 1 1 001 1` and one before it. An arc of a radius up to
-/// [`FEW_CURVES`] has no more vertices.
-const ARC: u32 = 12;
-const FEW_CURVES: f64 = 158_000.0;
-
-/// The fewest bytes of path data with an arc of a larger one: `M0 0` and an arc of seven
-/// numbers, one of which has three bytes.
-pub(super) const SHORTEST_OF_MANY: u32 = "M0 0a1e6 1 0 001 1".len() as u32;
-
-/// The most vertices that path data has for each of its bytes: an arc of the largest radius
-/// has 324.
-pub(super) const MOST_VERTICES: u32 = 27;
-
-/// The same where all numbers are short: an arc of a radius of 2e7 has 26. See
-/// [`more_vertices_or`].
-pub(super) const FEW_VERTICES: u32 = 3;
 
 /// The most degrees that an arc is turned by for [`arc_drift`] not to matter. Nothing that
 /// draws pictures writes more than 360.
@@ -339,7 +320,7 @@ fn look_at<const WIDE: bool>(bytes: &[u8]) -> bool {
         return bytes.len() > MANY_SHORT
             && adds_up(data)
             && (has_exponent || has_zero(data))
-            && !has_small_arcs(data, Some(1e4), MAX_RADIUS);
+            && !has_small_arcs(data, Some(1e4));
     }
     // An exponent of up to 3 is no more than three more digits.
     let is_plain = match has_power {
@@ -347,9 +328,7 @@ fn look_at<const WIDE: bool>(bytes: &[u8]) -> bool {
         false => !(has_exponent || has_eight_digits_or_zero::<WIDE>(data)),
     };
     if is_plain {
-        return bytes.len() > MANY_LONG
-            && adds_up(data)
-            && !has_small_arcs(data, Some(1e7), MAX_RADIUS);
+        return bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(1e7));
     }
     look_closer(data, has_exponent, has_power.then_some(f64::INFINITY))
 }
@@ -432,9 +411,9 @@ fn may_have_large_arc<const WIDE: bool>(
             (true, None) => lots::has_even_arcs::<WIDE>(data, Powers::Negative),
             (true, Some(_)) => lots::has_even_arcs::<WIDE>(data, Powers::Any),
         };
-        return !are_even && !has_small_arcs(data, longest, MAX_RADIUS);
+        return !are_even && !has_small_arcs(data, longest);
     }
-    data.bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(2e8), MAX_RADIUS)
+    data.bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(2e8))
 }
 
 /// Whether there is an arc, and with one whether there is an exponent. Most data
@@ -786,107 +765,6 @@ fn is_small_arc(arc: [f64; 4], length: f64) -> bool {
     largest_radius(arc, length) <= MAX_RADIUS
 }
 
-/// Whether the document with this `text` may have an arc in path data. This takes less than
-/// to look at each path.
-pub(super) fn may_be_in(text: &str) -> bool {
-    lots::may_have_arcs(Data::new(text.as_bytes(), &mut [0; PADDED]))
-        // One may be written as the number of a character, or in an entity.
-        || find::<0>(text.as_bytes(), b'&').is_some()
-}
-
-/// Whether `data` may have [`more_vertices`]: an arc, and as many bytes as that takes. Long
-/// data is not looked at, as this is asked again and again.
-#[inline]
-pub(super) fn may_have_many(data: &str) -> bool {
-    data.len() >= SHORTEST_OF_MANY as usize
-        && (data.len() > SEARCHED || has_arc(Data::new(data.as_bytes(), &mut [0; PADDED])))
-}
-
-#[inline(always)]
-fn has_arc(data: Data<'_>) -> bool {
-    if data.bytes.len() <= SEARCHED {
-        return lots::has_arc(data);
-    }
-    // Most that have one start with it.
-    let (near, far) = data.bytes.split_at(LOT);
-    find_near(near, b'a', 0x20).is_some() || has_arc_most(far)
-}
-
-/// The same for much data.
-#[inline(always)]
-fn has_arc_far(data: &[u8]) -> bool {
-    // Most have none, which takes less to tell there.
-    #[cfg(target_arch = "aarch64")]
-    let data = {
-        let (lots, rest) = data.as_chunks();
-        let mut lots = lots.iter().filter(|lot| lots::may_have_arc(lot));
-        if lots.any(|lot| find_far::<0x20>(lot, b'a').is_some()) {
-            return true;
-        }
-        rest
-    };
-    find_far::<0x20>(data, b'a').is_some()
-}
-
-with_avx2!(has_arc_most, has_arc_far(data: &[u8]) -> bool);
-with_avx2!(has_small_numbers_most, has_small_numbers::<WIDE>(data: Data<'_>) -> bool);
-with_avx2!(has_middle_numbers_most, has_middle_numbers::<WIDE>(data: Data<'_>) -> bool);
-with_avx2!(has_middle_radii_most, has_middle_radii::<WIDE>(data: Data<'_>) -> bool);
-with_avx2!(has_brief_arcs_most, has_brief_arcs::<WIDE>(data: Data<'_>) -> bool);
-with_avx2!(has_few_curves_most, has_few_curves::<WIDE>(data: Data<'_>) -> bool);
-
-/// The most vertices of the arcs in `data` that it does not have a byte for, if each byte
-/// counts as one. Few paths have any: most have no arc, or none of a large radius.
-pub(super) fn more_vertices(data: &str) -> u32 {
-    more_vertices_or(data, false).unwrap_or(0)
-}
-
-/// The same. If `may_be_few`, None for data with no more than [`FEW_VERTICES`] for each of its
-/// bytes where that is told without a look at each arc, which takes a fraction.
-pub(super) fn more_vertices_or(data: &str, may_be_few: bool) -> Option<u32> {
-    if data.len() < SHORTEST_OF_MANY as usize {
-        return Some(0);
-    }
-    let mut padded = [0; PADDED];
-    let bytes = Data::new(data.as_bytes(), &mut padded);
-    if !has_arc(bytes) {
-        return Some(0);
-    }
-    // Each stops at the first number that is not for it.
-    if has_small_numbers_most(bytes)
-        || has_middle_numbers_most(bytes)
-        || has_middle_radii_most(bytes)
-    {
-        return Some(0);
-    }
-    // One radius is less than 10,000 times the other, and the ends of an arc are less than
-    // 4,000 apart, half of which it grows to.
-    if may_be_few && has_brief_arcs_most(bytes) {
-        return None;
-    }
-    if has_few_curves_most(bytes) || has_small_arcs(bytes, Some(f64::INFINITY), FEW_CURVES) {
-        return Some(0);
-    }
-    let mut more = 0u32;
-    any_arc(data, |radius| {
-        more = more.saturating_add(arc_vertices(radius).saturating_sub(ARC));
-        false
-    });
-    Some(more)
-}
-
-/// The most vertices of an arc of this radius: the curves that kurbo makes of a whole
-/// ellipse for an error of a tenth, and one for what is rounded.
-fn arc_vertices(radius: f64) -> u32 {
-    // usvg makes no curves of a larger one, see `check_drawn`, or of what is no number.
-    let radius = match radius <= MAX_RADIUS {
-        true => radius,
-        false => MAX_RADIUS,
-    };
-    let curves = (11.163 * radius).powf(1.0 / 6.0);
-    curves.max(4.0).ceil() as u32 + 1
-}
-
 /// The most that a radius of such an arc is.
 #[inline(always)]
 fn largest_radius([rx, ry, ..]: [f64; 4], length: f64) -> f64 {
@@ -899,11 +777,11 @@ fn largest_radius([rx, ry, ..]: [f64; 4], length: f64) -> f64 {
 }
 
 /// Whether the arcs in `data`, whose numbers are up to `longest`, have no radius
-/// over `most` for certain. This reads nothing but the arcs, and the command
+/// over [`MAX_RADIUS`] for certain. This reads nothing but the arcs, and the command
 /// before one where that tells more. Without `longest`, no number has an exponent that
 /// is not negative.
 #[inline(always)]
-fn has_small_arcs(data: Data<'_>, longest: Option<f64>, most: f64) -> bool {
+fn has_small_arcs(data: Data<'_>, longest: Option<f64>) -> bool {
     let bytes = data.bytes;
     // How far the last arc ends, if that is known, and how far usvg may be from it, as
     // in `has_large_arc`.
@@ -939,7 +817,7 @@ fn has_small_arcs(data: Data<'_>, longest: Option<f64>, most: f64) -> bool {
             };
             let radius = largest_radius(arc, length);
             // It may not be a number, which is not small.
-            if radius.is_nan() || radius > most {
+            if radius.is_nan() || radius > MAX_RADIUS {
                 return false;
             }
             drift += 1e-12 * (length + radius);
@@ -1073,15 +951,8 @@ fn has_large_shape(doc: &Document<'_>) -> bool {
     shapes.any(|node| has_large_radius(node, &units))
 }
 
+/// Goes through path data as usvg does, with the same parser.
 fn has_large_arc(data: &str) -> bool {
-    // Numbers may be too large to tell.
-    any_arc(data, |radius| radius.is_nan() || radius > MAX_RADIUS)
-}
-
-/// Whether `is_it` is true for the larger radius of an arc in path data. It goes through that
-/// as usvg does, with the same parser, until then.
-#[inline(always)]
-fn any_arc(data: &str, mut is_it: impl FnMut(f64) -> bool) -> bool {
     let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
     // How far usvg may be from `at`: it goes on from where the last curve of an
     // arc ends, which is not quite where the arc does.
@@ -1114,7 +985,8 @@ fn any_arc(data: &str, mut is_it: impl FnMut(f64) -> bool) -> bool {
                 let radii = (rx.abs(), ry.abs());
                 turn = arc_drift(x_axis_rotation);
                 radius = arc_radius(from, at, radii, x_axis_rotation, drift);
-                if is_it(radius) {
+                // Numbers may be too large to tell.
+                if radius.is_nan() || radius > MAX_RADIUS {
                     return true;
                 }
             }
@@ -1430,7 +1302,7 @@ mod tests {
     /// Converts all of it, as to draw it.
     fn read(body: &str) -> Result<(), Error> {
         guarded(document(body).as_bytes(), |checked, text| {
-            parse_drawing(text, checked.css, checked.nesting).map(drop)
+            parse_drawing(text, checked.css).map(drop)
         })
     }
 
@@ -1475,20 +1347,6 @@ mod tests {
                     let wide = $($name)::+::<true>(data $(, $arg)*);
                     assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
                 }
-            }
-            told
-        }};
-    }
-
-    /// As `look_both`, for what always has the copy of short data.
-    macro_rules! look_padded {
-        ($bytes:expr, $name:ident) => {{
-            let bytes: &[u8] = $bytes.as_ref();
-            let told = look(bytes, $name::<false>);
-            #[cfg(target_arch = "x86_64")]
-            if has_wide() {
-                let wide = look(bytes, $name::<true>);
-                assert_eq!(wide, told, "{:?}", str::from_utf8(bytes));
             }
             told
         }};
@@ -1777,23 +1635,6 @@ mod tests {
         ] {
             let data = format!("M0 0{}{arc}", "l1 1".repeat(200));
             assert_eq!(may_be_large(&data), is_large, "{arc}");
-        }
-    }
-
-    /// Each byte is told from those of an arc, wherever it is in much data.
-    #[test]
-    fn svg_arc_in_much_data_is_found() {
-        for length in [1usize, 64, 255, 256, 257, 511, 512, 900] {
-            for byte in 0..=u8::MAX {
-                let is_arc = byte.eq_ignore_ascii_case(&b'a');
-                for at in [0, length / 2, length - 1] {
-                    for fill in [b' ', b'!', b'9', b'z'] {
-                        let mut data = vec![fill; length];
-                        data[at] = byte;
-                        assert_eq!(has_arc_far(&data), is_arc, "{byte} at {at} of {length}");
-                    }
-                }
-            }
         }
     }
 
@@ -2189,11 +2030,7 @@ mod tests {
             }
             let is_even = look_both!(&data, lots::has_even_arcs, Powers::Any);
             even += usize::from(is_even && data.contains(['A', 'a']));
-            if is_even
-                || look(&data, |data| {
-                    has_small_arcs(data, Some(f64::INFINITY), MAX_RADIUS)
-                })
-            {
+            if is_even || look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
                 small += 1;
                 // As usvg makes them. An ellipse of the largest radius has 300.
                 let curves = svgtypes::SimplifyingPathParser::from(data.as_str());
@@ -2257,351 +2094,6 @@ mod tests {
                 assert!(found || !is_distance || at == 99 - at, "{letter} at {at}");
                 assert!(!found || is_distance || is_other, "{letter} at {at}");
             }
-        }
-    }
-
-    #[test]
-    fn svg_documents_with_arcs_are_told() {
-        for (text, has_arcs) in [
-            (r#"<path d="M0 0a1 1 0 0 1 1 1"/>"#, true),
-            (r#"<path d="M0 0A1 1 0 0 1 1 1"/>"#, true),
-            (r#"<path d="M0 0zA.5.5 0 0 1 1 1"/>"#, true),
-            (r#"<path d="M0 0a-1-1 0 0 1 1 1"/>"#, true),
-            (r#"<path d="M0 0a+1,1 0 0 1 1 1"/>"#, true),
-            ("<path d=\"M0 0a\n1,1 0 0 1 1 1\"/>", true),
-            ("<path d=\"M0 0a\t1,1 0 0 1 1 1\"/>", true),
-            ("<path d=\"M0 0a\r\n1,1 0 0 1 1 1\"/>", true),
-            (r##"<g fill="#"/><path d="M0 0a1 1 0 0 1 1 1"/>"##, true),
-            // These may have one.
-            (r#"<path d="M0 0&#97;1 1 0 0 1 1 1"/>"#, true),
-            (r#"<path d="M0 0&a;"/>"#, true),
-            (
-                r##"<path class="a" fill="#1a2b3c" stroke="#a1a1a1" d="M0 0h1"/>"##,
-                false,
-            ),
-            (r#"<path marker-mid="url(#a)" d="M0 0h1"/>"#, false),
-            ("", false),
-        ] {
-            // Wherever it is, in a lot or across two.
-            for before in (0..70).chain([250]) {
-                let text = format!(
-                    "{}{text}",
-                    "<g/>".repeat(before / 4) + &" ".repeat(before % 4)
-                );
-                assert_eq!(may_be_in(&text), has_arcs, "{text}");
-            }
-        }
-    }
-
-    /// Where a look tells that no arc has many curves, none has, wherever the arcs start.
-    #[test]
-    fn svg_arcs_told_to_have_few_curves_do() {
-        const NUMBERS: &[&str] = &[
-            "0", "1", "5", "9", "10", "25.5", "0.5", ".5", ".05", "0.01", "50", "99", "100", "999",
-            "999.5", "1000", "9999", "9999.9", "10000", "158000", "1e3", "1e-3", "1e6", "0012",
-        ];
-        // xorshift
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut any = |count: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 20) as usize % count
-        };
-        let (mut few, mut many, mut brief) = (0, 0, 0);
-        let (mut small, mut middle, mut radii) = (0, 0, 0);
-        for _ in 0..60_000 {
-            // Most have short numbers only, and a few of all kinds.
-            let kinds = [14, 17, NUMBERS.len()][any(3)];
-            let numbers = [0; 3].map(|_| NUMBERS[any(kinds)]);
-            let run = ["l9999 9999", "m999 999", "h99", "L9 9", "z"][any(5)];
-            let mut data = format!("M1 1{}", run.repeat([0, 1, 9, 40, 300][any(5)]));
-            let is_even = any(2) == 0;
-            for _ in 0..1 + any(5) {
-                let (letter, count) = [
-                    ("A", 7),
-                    ("a", 7),
-                    ("a", 7),
-                    ("A", 14),
-                    ("l", 2),
-                    ("m", 2),
-                    ("z", 0),
-                ][any(7)];
-                data += letter;
-                let radius = numbers[any(3)];
-                for at in 0..count {
-                    let is_flag = matches!(at % 7, 3 | 4) && count >= 7;
-                    data += match at % 7 {
-                        _ if is_flag => ["0", "1"][any(2)],
-                        0 | 1 if is_even => radius,
-                        _ => numbers[any(3)],
-                    };
-                    data += match is_flag {
-                        true => ["", " "][any(2)],
-                        false => [" ", " ", " ", ",", "-"][any(5)],
-                    };
-                }
-            }
-            let is_large = any_arc(&data, |radius| radius.is_nan() || radius > FEW_CURVES);
-            let told = look_padded!(data, has_few_curves);
-            assert!(!(told && is_large), "{data}");
-            let is_small = look_padded!(data, has_small_numbers);
-            assert!(!(is_small && is_large), "{data}");
-            small += usize::from(is_small);
-            let is_middle = look_padded!(data, has_middle_numbers);
-            let has_radii = look_padded!(data, has_middle_radii);
-            // `any_arc` takes the ends to be up to two times as far apart as half of that is.
-            let is_far = (is_middle || has_radii) && any_arc(&data, |radius| radius > 4.0 * 7.1e7);
-            assert!(!is_far, "{data}");
-            middle += usize::from(is_middle && !is_small);
-            radii += usize::from(has_radii && !is_middle && !is_small);
-            assert!(is_large || more_vertices(&data) == 0, "{data}");
-            few += usize::from(told);
-            many += usize::from(is_large);
-            // The same look for a few more of them than bytes.
-            if more_vertices_or(&data, true).is_none() {
-                let is_larger = any_arc(&data, |radius| radius.is_nan() || radius > 2e7);
-                assert!(!is_larger, "{data}");
-                let times = 1 + more_vertices(&data).div_ceil(data.len() as u32);
-                assert!(times <= FEW_VERTICES, "{data}");
-                brief += 1;
-            }
-        }
-        assert!(
-            few > 20_000 && many > 5_000 && brief > 100,
-            "{few} {many} {brief}"
-        );
-        assert!(
-            small > 1_000 && middle > 1_000 && radii > 1_000,
-            "{small} {middle} {radii}"
-        );
-        for (data, is_brief) in [
-            ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
-            ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),
-            ("M10 10l5 5v9h9a999.1234567 0.1 0 0 1 12.5-999.99z", true),
-            ("M10 10a25.5 .05 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 1000 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 1e2 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 1E2 0 0 1 12.5 7.25", false),
-        ] {
-            // Wherever it is, in a lot or across two.
-            for before in 0..70 {
-                let data = format!("{}{data}", " ".repeat(before));
-                assert_eq!(look_padded!(data, has_brief_arcs), is_brief, "{data}");
-            }
-        }
-        // The first is told by `has_middle_numbers`, the second by `has_middle_radii`.
-        for (data, is_middle, has_radii) in [
-            ("M110 110a125.5 125.05 0 0 1 112.5 107.25", true, true),
-            ("M1100 1100a1255.5 1255 0 0 1 9999.5 9999", true, true),
-            ("M110 110a125.5-125.05 30 01-112.5-107.25h100v0", true, true),
-            ("M1100 1100a1255 1255 0 01125 9999", true, true),
-            (
-                "M9 9A125 125 0 0 1 112.5 107.25V999A4,4 0 1 1 9 9z",
-                true,
-                true,
-            ),
-            (
-                "M9 9A1255 1 0 0 1 112.5 107V9999A4,4 0 1 1 9 9z",
-                true,
-                true,
-            ),
-            // Ends, and radii where all is less than 1,000.
-            ("M110 .5a125.5 125 0 0 1 .05 107.25.5 1", false, true),
-            ("M1100 1a1255 125 0 0 1 0.05 0.5", false, true),
-            ("M1100 1a1255 125 0 01.05.5", false, true),
-            ("M110 1a125 .5 0 0 1 5 5", false, true),
-            ("M110 1a125.5.5 0 0 1 5 5", false, true),
-            ("M110 1a125.5-.5 0 0 1 5-5", false, true),
-            ("M110 1a125 00.5 0 0 1 5-5a0 0 0 0 1 9 9", false, true),
-            (
-                "M110 110A125.5 125 0 0 1 112.5 107.25V-9A4,4 0 1 1 9 9z",
-                false,
-                true,
-            ),
-            ("M1100 1a125 .5 0 0 1 5 5", false, false),
-            ("M110 1a125 .05 0 0 1 5 5", false, false),
-            ("M110 1a125 0.05 0 0 1 5 5", false, false),
-            ("M110 1a0.05 1 0 0 1 5 5", false, false),
-            ("M110 1a125.5.05 0 0 1 5 5", false, false),
-            ("M110 1a125 1..5 0 0 1 5 5", false, false),
-            ("M110 1a125 1 0 0 1 5 5 125 .05 0 0 1 5 5", false, false),
-            ("M1100 1a12555 125 0 0 1 112.5 107.25", false, false),
-            ("M1100 1a125 125 0 0 1 11255.5 107.25", false, false),
-            (
-                "M1100 1A125 125 0 0 1 112.5 107.25V-9A4,4 0 1 1 9 9z",
-                false,
-                false,
-            ),
-            (
-                "M1100 1A125 125 0 0 1 112.5 107.25zA4,4 0 1 1 9 9z",
-                false,
-                false,
-            ),
-            (
-                "M110 110a125.5 125 0 0 1 112.5 107.25V9A4,4 0 1 1 9 9z",
-                false,
-                false,
-            ),
-            ("M110 110a125 1e2 0 0 1 112.5 107.25", false, false),
-            ("M110 110a125 1E2 0 0 1 112.5 107.25", false, false),
-        ] {
-            for before in 0..70 {
-                let data = format!("{}{data}", " ".repeat(before));
-                assert_eq!(look_padded!(data, has_middle_numbers), is_middle, "{data}");
-                assert_eq!(look_padded!(data, has_middle_radii), has_radii, "{data}");
-            }
-        }
-        // These have the most vertices for their bytes. The arcs of the last go back to a
-        // place that is far away, at no cost.
-        for (arcs, is_told) in [
-            ("A9999 1 1 000 0A9999 1 1 009999 9999", true),
-            ("A9999 1 1 000 9999A9999 1 1 009999 0", true),
-            ("a9999 1 1 009999 9999", true),
-            ("a9999 1 1 000 9999", true),
-            ("A999 .1 1 00-999-999A999 .1 1 00999 999", true),
-            ("A999 .1 1 000 0zM999 999", true),
-            ("A9999 1 1 000 0zM9999 9999", true),
-            ("A9999 1 1 000 0z", false),
-        ] {
-            let far = if arcs.contains("999 .1") {
-                "999 999"
-            } else {
-                "9999 9999"
-            };
-            let data = format!("M{far}{}", arcs.repeat(50));
-            let told =
-                look_padded!(data, has_middle_numbers) || look_padded!(data, has_middle_radii);
-            assert_eq!(told, is_told, "{arcs}");
-            assert!(any_arc(&data, |radius| radius > FEW_CURVES), "{arcs}");
-            let counted = data.len() + more_vertices(&data) as usize;
-            assert!(drawn(&data) <= counted, "{arcs}");
-            assert!(!is_told || counted == data.len(), "{arcs}");
-        }
-        for (data, is_small) in [
-            ("M10 10a25.5 20 0 0 1 12.5 7.25", true),
-            ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),
-            ("M10 10l5 5v9h9a99.12345 0.1 0 0 1 12.5-99.99z", true),
-            ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
-            ("M10 10a25.5 .05 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 20 0 0 1 12.05 7.25", false),
-            ("M10 10a100 20 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 20 0 0 1 12.5-100.25", false),
-            ("M10 10a25.5 1e2 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 1E2 0 0 1 12.5 7.25", false),
-        ] {
-            for before in 0..70 {
-                let data = format!("{}{data}", " ".repeat(before));
-                assert_eq!(look_padded!(data, has_small_numbers), is_small, "{data}");
-            }
-        }
-        // No arc is none, whatever the numbers are.
-        assert_eq!(more_vertices_or("M10 10h25.5v20h9h9v9h9", true), Some(0));
-        // What most path data has is told by the look.
-        for data in [
-            "M10 10a25.5 25.5 0 0 1 12.5 7.25A4,4 0 1 1 9 9",
-            "M10 10a25.5 20 0 0 1 12.5 7.25h5A.5.5 0 0 1 9 9",
-            "M10 10l5 5A9999 9999 0 0 1 12.5 7.25",
-        ] {
-            let data = data.replace(".5.5", ".5 .5");
-            assert!(look_padded!(data, has_few_curves), "{data}");
-        }
-        // It may have more in these.
-        for data in [
-            "M10 10a25.5.5 20 0 0 1 12.5 7.25",
-            "M10 10a5 5 0 0 1 9 9 5 5 0 0 1 9 9",
-            "M10 10a10000 10000 0 0 1 12.5 7.25",
-            "M10 10a5 5 0 0 1 1e9 7.25",
-            "M10 10a999 1 0 0 1 9 9",
-            "M-9999-9999A15.5 1 45 0 1 9999 9999",
-        ] {
-            assert!(!look_padded!(data, has_few_curves), "{data}");
-        }
-    }
-
-    /// The vertices that usvg makes of the path data.
-    fn drawn(data: &str) -> usize {
-        use resvg::usvg::{Node, tiny_skia_path::PathSegment};
-
-        let doc = document(&format!(r#"<path d="{data}" stroke="red"/>"#));
-        let tree = resvg::usvg::Tree::from_str(&doc, &Default::default(), &Default::default());
-        let tree = tree.unwrap();
-        let mut group = tree.root();
-        while let [Node::Group(inner)] = group.children() {
-            group = inner;
-        }
-        let [Node::Path(path)] = group.children() else {
-            panic!("{data}");
-        };
-        let segments = path.data().segments();
-        segments
-            .filter(|segment| !matches!(segment, PathSegment::Close))
-            .count()
-    }
-
-    #[test]
-    fn svg_arcs_have_no_more_vertices_than_are_counted() {
-        for (arc, is_large) in [
-            ("1 1 1 001 1", false),
-            ("1 1 0 119 9", false),
-            ("3000 3000 0 119 9", false),
-            ("158000 158000 0 119 9", false),
-            ("2e6 2e6 0 119 9", true),
-            ("9e13 9e13 0 119 9", true),
-            // Radii that are too small to reach grow, those of a flat ellipse more.
-            ("1 1 0 119e13 0", true),
-            ("1 1 30 009e9-1", true),
-            ("90000 .0001 0 110 99999", true),
-            ("9 9e12 0 119 9", true),
-            // These are lines.
-            ("0 9e13 0 119 9", false),
-            ("1e-6 9e13 0 119 9", false),
-            // The next one starts somewhere else than this ends.
-            ("1e9 1e9 1e20 119 9", true),
-            ("3e5 1 1e17 119 9", true),
-        ] {
-            for times in [1, 2, 20] {
-                for data in [
-                    format!("M0 0a{}", format!("{arc} ").repeat(times)),
-                    format!("M0 0{}", format!("a{arc}h1").repeat(times)),
-                    format!("M5 5{}", format!("A{arc}zl1 1").repeat(times)),
-                    format!("M5 5{}", format!("A{arc}M9e9 0").repeat(times)),
-                ] {
-                    let more = more_vertices(&data);
-                    let counted = data.len() + more as usize;
-                    if !has_large_arc(&data) {
-                        let drawn = drawn(&data);
-                        assert!(drawn <= counted, "{drawn} {counted} {data}");
-                    }
-                    assert!(counted <= MOST_VERTICES as usize * data.len(), "{data}");
-                    // These start far from where they end.
-                    if !data.contains("M9e9") {
-                        assert_eq!(more > 0, is_large, "{data}");
-                    }
-                }
-            }
-        }
-        // Each starts far from where it ends, but every other one has no long number.
-        let data = format!("M0 0A{}", "1 9 0 009e12 1 1 9 0 000 1 ".repeat(20));
-        assert!(drawn(&data) <= data.len() + more_vertices(&data) as usize);
-        assert!(data.len() + more_vertices(&data) as usize > 15 * data.len());
-        // An arc of the most curves, and one that usvg does not read: nothing overflows.
-        assert_eq!(arc_vertices(MAX_RADIUS), 324);
-        for data in ["M0 0a1e300 1e300 0 11 9 9", "M0 0a1 1 0 11 1e308 1e308"] {
-            assert_eq!(more_vertices(data), 324 - ARC, "{data}");
-        }
-        // No arc, or none that is read.
-        for data in [
-            "",
-            "M0 0h1e9l1e9 1e9 1e9 1e9",
-            "M0 0h1xa9e9 9e9 0 119 9 9 9",
-        ] {
-            assert_eq!(more_vertices(data), 0, "{data}");
-        }
-        // The shortest data that has more vertices than bytes.
-        for data in ["M0 0a9e9 1 0 001 1", "M0 0a1 1 0 009e9 1"] {
-            assert_eq!(data.len(), SHORTEST_OF_MANY as usize);
-            assert!(more_vertices(data) > 0, "{data}");
         }
     }
 

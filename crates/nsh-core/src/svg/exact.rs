@@ -21,7 +21,7 @@ use std::{
 use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
 use super::{
-    Error, MAX_DEPTH, MAX_STEPS, MAX_TEXT_CHARS, arcs, href, layers,
+    Error, MAX_DEPTH, MAX_STEPS, MAX_TEXT_CHARS, href, layers,
     limits::{is_known, style_text},
     matching::Random,
     references::{
@@ -1462,10 +1462,10 @@ fn is_shape(node: Node<'_, '_>) -> bool {
 /// An upper bound on the vertices a shape has, for counting middle markers: 0
 /// for another element.
 fn vertex_bound(node: Node<'_, '_>, side: &mut Option<f64>) -> u32 {
-    let of_path = |data| vertices(data).saturating_add(arcs::more_vertices(data));
+    let vertices = |name| attribute(node, name).map_or(1, vertices);
     match node.tag_name().name() {
-        "path" => attribute(node, "d").map_or(1, of_path),
-        "polyline" | "polygon" => attribute(node, "points").map_or(1, vertices),
+        "path" => vertices("d"),
+        "polyline" | "polygon" => vertices("points"),
         "line" => 2,
         _ if is_shape(node) => round_vertices(node, || {
             *side.get_or_insert_with(|| most_side(node.document().descendants()))
@@ -1475,10 +1475,11 @@ fn vertex_bound(node: Node<'_, '_>, side: &mut Option<f64>) -> u32 {
 }
 
 /// An upper bound on the vertices of path data or a list of points, close to
-/// what they are, without [`arcs::more_vertices`].
+/// what they are.
 fn vertices(text: &str) -> u32 {
     // The flags of an arc need no spaces around them and count as one number
-    // with what follows, so the length of an arc counts, as in `references.rs`.
+    // with what follows. usvg makes more curves of a larger arc, so its length
+    // counts, as in `references.rs`.
     let made = |command: u8, numbers: u32, length: usize| match command.to_ascii_uppercase() {
         b'H' | b'V' => numbers,
         b'C' => numbers.div_ceil(6),
@@ -1750,13 +1751,6 @@ mod tests {
             ("M0 0C1 1 2 2 3 3 4 4 5 5 6 6S1 1 2 2Q1 1 2 2T5 5", 7),
         ] {
             assert_eq!(vertices(data), bound, "{data}");
-        }
-        // A large arc has more.
-        for (radius, bound) in [("1", 15), ("1e13", 230)] {
-            let path = format!(r#"{OPEN}<path d="M0 0a{radius} {radius} 0 11 9 9"/></svg>"#);
-            let doc = xml(&path).unwrap();
-            let path = doc.root_element().first_child().unwrap();
-            assert_eq!(vertex_bound(path, &mut None), bound, "{radius}");
         }
     }
 

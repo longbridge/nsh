@@ -101,7 +101,7 @@ use self::{
     nesting::Nesting,
     references::{
         Cut, Element, Expanded, Link, Matched, ROUND_VERTICES, Reach, References, Resource,
-        ResourceKind, Rounds, Rules, Styled, Target, Told, layout_cost,
+        ResourceKind, Rounds, Rules, Styled, Target, layout_cost,
     },
     root::root_alone,
     sniff::sniff_text,
@@ -1202,7 +1202,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         self.references.marks_round |= self.has_middle;
-        self.references.marks_middle |= self.has_middle;
         self.made = (made, chars);
         let most = |rounds: Rounds, own: u64, more: u64| {
             own.saturating_mul(rounds.all).saturating_add(more)
@@ -1215,33 +1214,22 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     <= exact::MAX_REPEATED
         };
         // The radii take a while to read, and most do not matter.
-        let mut rounds = self.references.rounds(Told::Guess);
-        for told in [Told::Guess, Told::Arcs, Told::Short, Told::Each] {
-            if told > Told::Guess {
+        let mut rounds = self.references.rounds(false);
+        for is_told in [false, true] {
+            if is_told {
                 // No look tells more.
                 if rounds == Rounds::NONE {
                     break;
                 }
-                // None makes it less than what is drawn without rules and large arcs. The
-                // exact count reads the radii it needs.
+                // None makes it less than what is drawn without rules. The exact count reads
+                // the radii it needs.
                 let least = made.min(total.again.into());
                 if !is_little(Rounds::NONE, Added::default(), least) {
                     return None;
                 }
-                if told < Told::Each && !rounds.are_arcs {
-                    continue;
-                }
-                if told == Told::Short {
-                    let short = rounds.of_short();
-                    let (_, once) = self.added(&total, count, short);
-                    let made = most(short, total.again.into(), once.again);
-                    if !is_little(short, once, made) {
-                        continue;
-                    }
-                }
-                let told = self.references.rounds(told);
+                let told = self.references.rounds(true);
                 if told == rounds {
-                    continue;
+                    break;
                 }
                 rounds = told;
             }
@@ -1333,12 +1321,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
         styled: Styled,
         read: &mut StyleRules<'_, 'a>,
     ) -> bool {
-        let mut rounds = self.references.rounds(Told::Guess);
+        let mut rounds = self.references.rounds(false);
         if rounds != Rounds::NONE {
             if self.are_copies_few(sheets, styled, rounds, false, read) {
                 return true;
             }
-            rounds = self.references.rounds(Told::Each);
+            rounds = self.references.rounds(true);
         }
         self.are_copies_few(sheets, styled, rounds, true, read)
     }
@@ -1708,7 +1696,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let markers = if !resource.is_some_and(is_filter) && again - own == u64::from(out.nodes) {
             // A marker is a few paths in most documents. It is only looked at if that
             // matters.
-            let is_round = |index| self.references.may_be_round(index, rounds.are_arcs);
+            let is_round = |index| self.references.may_be_round(index);
             let has_rounds = self.has_middle && rounds.vertices > 1;
             let rounds = match has_rounds && resource.is_none_or(is_round) {
                 true => rounds,
@@ -2365,7 +2353,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // Most are drawn on a path alone, which is not round.
         let may_be_round = target.shapes != 1 || target.vertices <= ROUND_VERTICES.into();
         self.references.marks_round |= middle && may_be_round;
-        self.references.marks_middle |= middle;
         body.again = body.with_layout();
         // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
