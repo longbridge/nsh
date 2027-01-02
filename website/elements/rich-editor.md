@@ -284,11 +284,13 @@ files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size 
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens. A link that no view takes
+goes in as a link of the document.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
-`handlePaste`), as one undo step. iOS delivers text drops; the desktops and Android leave text drags to the platform.
+`handlePaste`), as one undo step. On the desktops and
+the web the drop cursor shows where while the text is dragged over the editor.
 
 ```tsx
 <RichEditor
