@@ -676,8 +676,32 @@ fn tag_typed(after: &str) -> bool {
 /// (`a<b then `), but for the attributes written without a value.
 fn attributes_typed(mut rest: &str) -> bool {
     const BOOLEAN: &[&str] = &[
-        "async", "autoplay", "checked", "controls", "defer", "disabled", "hidden", "loop", "muted",
-        "open", "reversed", "selected",
+        "allowfullscreen",
+        "async",
+        "autofocus",
+        "autoplay",
+        "checked",
+        "controls",
+        "default",
+        "defer",
+        "disabled",
+        "download",
+        "formnovalidate",
+        "hidden",
+        "inert",
+        "ismap",
+        "itemscope",
+        "loop",
+        "multiple",
+        "muted",
+        "nomodule",
+        "novalidate",
+        "open",
+        "playsinline",
+        "readonly",
+        "required",
+        "reversed",
+        "selected",
     ];
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
@@ -1016,6 +1040,7 @@ mod tests {
             "<details open ",
             "<details open class=\"x",
             "<input disabled type",
+            "<video playsinline controls src",
             "<https://例え.jp/あ",
             "<mailto:a@b.c",
             "<jo.doe+a@b-c.d",
