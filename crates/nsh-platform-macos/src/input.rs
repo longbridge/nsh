@@ -2842,6 +2842,17 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    chain(field)
+        .iter()
+        .find(|view| view.state().props().overlay_anchor.is_some())
+        .is_some_and(|popup| !views.contains(popup))
+}
+
 fn down(
     surface: &Rc<Surface>,
     x: f32,
@@ -2878,12 +2889,11 @@ fn down(
     // focus from a pointer, as AppKit's and Safari's do, so Return and
     // Space stay the app's shortcuts.
     //
-    // A press anywhere else in the window ends the editing of a field, as
-    // a click outside a field does on Windows and in browsers: a list's
-    // keys then reach the list, not the field. A press that starts a text
-    // selection keeps the field (Cmd+C copies the selection around a
-    // chat's composer), and so does a press in a `focusable={false}` view
-    // (a completion list, a format toolbar).
+    // A press on anything else (the page, a plain text, a control) leaves a
+    // field editing, as an `NSWindow` does. A press that starts a text
+    // selection keeps the field even in such a view (Cmd+C copies the
+    // selection around a chat's composer), and so does a press in a
+    // `focusable={false}` view (a completion list, a format toolbar).
     if hit.native.is_none()
         && let Some(window) = event_root(surface).ns().window()
     {
@@ -2898,14 +2908,18 @@ fn down(
                 let state = view.state();
                 state.kind == ViewKind::Input || state.props().focusable == Some(false)
             });
-        if leaves_field {
+        // A field in a popup, pressed beside it.
+        let beside = leaves_field
+            && crate::text_input::focused_in(&window)
+                .is_some_and(|field| beside_popup_of(&field, &views));
+        if leaves_field && (target.is_some() || beside) {
             // The window first: a focusable view under an editing field
             // would refuse it (`NshView::acceptsFirstResponder`).
             crate::popup::make_first_responder(&window, None);
         }
         if let Some(target) = target {
             crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
-        } else if leaves_field {
+        } else if beside {
             crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }

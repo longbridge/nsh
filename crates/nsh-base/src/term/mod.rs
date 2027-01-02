@@ -356,38 +356,48 @@ impl SinkText {
 
     /// The input reported its text `text`: what to send of it.
     fn changed(&mut self, text: &str) -> String {
-        if self.composing && self.live {
-            return self.rewrite(text);
-        }
-        if self.composing {
+        if self.composing && !self.live {
             self.pending = Some(text.to_owned());
             return String::new();
         }
-        self.commit(text)
+        self.rewrite(text)
     }
 
-    /// The input's text is `text` while composing, live: the program gets
-    /// it exactly, a backspace for each character sent that it no longer
-    /// has, then what it adds.
+    /// The input's text is `text`: what makes the program's the same, a
+    /// backspace for each character it no longer has, then what it adds. A
+    /// hardware key that deletes is bound and sends its bytes; a software
+    /// keyboard edits the text, for its Delete and for a letter it changes
+    /// (iOS types 한 as ㅎ, 하, 한, without a composition).
     fn rewrite(&mut self, text: &str) -> String {
         if !self.clearing.is_empty() {
             self.land(text);
         }
-        let shared = self
-            .sent
-            .chars()
-            .zip(text.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let sent = self.sent.chars().count();
-        let keep = shared.max(self.composed_from.min(sent));
-        let mut out: String = std::iter::repeat_n(BACKSPACE, sent - keep).collect();
-        let from = text
-            .char_indices()
-            .nth(keep)
-            .map_or(text.len(), |(at, _)| at);
-        out.push_str(&text[from..]);
-        text.clone_into(&mut self.sent);
+        // Mostly one of them starts with the other.
+        let (sent, now) = (self.sent.as_bytes(), text.as_bytes());
+        let shorter = sent.len().min(now.len());
+        let same = if sent[..shorter] == now[..shorter] {
+            shorter
+        } else {
+            sent.iter().zip(now).take_while(|(a, b)| a == b).count()
+        };
+        let shared = text.floor_char_boundary(same);
+        let mut gone = self.sent[shared..].chars();
+        let mut new = text[shared..].chars();
+        if self.composed_from > 0 {
+            for _ in self.sent[..shared].chars().count()..self.composed_from {
+                if gone.next().is_some() {
+                    new.next();
+                }
+            }
+        }
+        let gone = gone.count();
+        let mut out = String::with_capacity(gone + new.as_str().len());
+        for _ in 0..gone {
+            out.push(BACKSPACE);
+        }
+        out.push_str(new.as_str());
+        self.sent.truncate(shared);
+        self.sent.push_str(&text[shared..]);
         out
     }
 
@@ -402,39 +412,11 @@ impl SinkText {
         if composing {
             return String::new();
         }
+        self.composed_from = 0;
         match self.pending.take() {
-            Some(text) => self.commit(&text),
+            Some(text) => self.rewrite(&text),
             None => String::new(),
         }
-    }
-
-    /// The input's committed text is `text`: what the program does not
-    /// have yet. A hardware key that deletes is bound and sends its bytes;
-    /// a software keyboard's Delete edits the text, a backspace for each
-    /// character taken off its end. Any other text that does not start
-    /// with what was sent (the platform's own reset) sends what follows
-    /// the part they share.
-    fn commit(&mut self, text: &str) -> String {
-        if !self.clearing.is_empty() {
-            self.land(text);
-        }
-        // A software keyboard's Delete edits the text natively: one
-        // backspace for each character it took off the end.
-        if text.len() < self.sent.len() && self.sent.starts_with(text) {
-            let removed = self.sent[text.len()..].chars().count();
-            text.clone_into(&mut self.sent);
-            return std::iter::repeat_n(BACKSPACE, removed).collect();
-        }
-        let shared: usize = self
-            .sent
-            .chars()
-            .zip(text.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum();
-        let typed = text[shared..].to_owned();
-        text.clone_into(&mut self.sent);
-        typed
     }
 }
 
@@ -1600,14 +1582,27 @@ mod tests {
             sent(&[Change("l"), Change("ls"), Change("ls ")]),
             ["l", "s", " "]
         );
-        // The input emptied, then typed into again.
-        assert_eq!(sent(&[Change("ab"), Change("c")]), ["ab", "c"]);
         // A software keyboard's Delete edits the text natively: a
         // backspace for each character it took off.
         assert_eq!(
             sent(&[Change("ab"), Change("a"), Change("ac"), Change("")]),
             ["ab", "\u{7f}", "c", "\u{7f}\u{7f}"]
         );
+    }
+
+    #[test]
+    fn a_letter_the_keyboard_changes_is_erased_first() {
+        // iOS composes 하나 in place, and 한 loses its ㄴ to the next syllable.
+        let keys = ["l", "lㅎ", "l하", "l한", "l하나"].map(Change);
+        let changes = ["l", "ㅎ", "\u{7f}하", "\u{7f}한", "\u{7f}하나"];
+        assert_eq!(sent(&keys), changes);
+        // The first letter of a line, before the last one is gone.
+        let mut field = Field::default();
+        field.type_in("ls\nㅎ");
+        field.change_last("하");
+        field.land();
+        field.change_last("한");
+        assert_eq!(field.got, "ls\nㅎ\u{7f}하\u{7f}한");
     }
 
     #[test]
@@ -1682,6 +1677,12 @@ mod tests {
                     }
                 }
             }
+        }
+        /// The keyboard puts `to` in place of the last character.
+        fn change_last(&mut self, to: &str) {
+            self.text.pop();
+            self.text.push_str(to);
+            self.report();
         }
         /// The next emptying lands: a change, if there is any text. A field
         /// that composes refuses it.

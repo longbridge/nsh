@@ -247,6 +247,8 @@ impl Charsets {
 struct Saved {
     x: usize,
     y: usize,
+    /// [`State::wrap_pending`], as DECSC saves it.
+    wrap_pending: bool,
     style: TerminalStyle,
     charsets: Charsets,
 }
@@ -439,6 +441,7 @@ fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
     TerminalLine::new(out)
 }
 
+#[inline(always)]
 fn push_scrollback_row(
     scrollback: &mut VecDeque<Row>,
     max_scrollback: usize,
@@ -562,6 +565,7 @@ impl State {
 
     /// Keeps the departing row and returns a spare one for the screen.
     /// While history is growing there is no spare yet.
+    #[inline(always)]
     fn push_scrollback(&mut self, row: Row) -> Row {
         if self.primary.is_some() {
             return row;
@@ -576,6 +580,7 @@ impl State {
 
     /// A line feed at the lower margin. Only a region starting at the
     /// top of the primary screen can add a line to history.
+    #[inline(always)]
     fn scroll_up(&mut self) {
         self.screen[self.top..=self.bottom].rotate_left(1);
         if self.top == 0 {
@@ -726,6 +731,8 @@ impl State {
         let cursor = Saved {
             x: self.x,
             y: self.y,
+            // Cleared below, on either screen.
+            wrap_pending: false,
             style: self.style,
             charsets: self.charsets,
         };
@@ -1009,7 +1016,7 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
-            ([], 'S') => self.scroll_up_no_scrollback(n),
+            ([], 'S') => self.scroll_up_lines(n),
             ([], 'T') => self.scroll_down(n),
             ([], 'r') => {
                 let top = arg(params, 0, 1) - 1;
@@ -1091,6 +1098,36 @@ impl Perform for State {
 }
 
 impl State {
+    /// Scrolls the region up `n` lines (`CSI S`). From the top of the primary
+    /// screen they are history, as those line feeds scroll off.
+    #[inline(never)]
+    fn scroll_up_lines(&mut self, n: usize) {
+        if self.top > 0 || self.primary.is_some() {
+            return self.scroll_up_no_scrollback(n);
+        }
+        let n = n.min(self.bottom + 1);
+        if self.max_scrollback == 0 {
+            self.dropped.add(n);
+            return self.scroll_up_no_scrollback(n);
+        }
+        self.screen[..=self.bottom].rotate_left(n);
+        for row in &mut self.screen[self.bottom + 1 - n..=self.bottom] {
+            let departing = std::mem::take(row);
+            *row = push_scrollback_row(
+                &mut self.scrollback,
+                self.max_scrollback,
+                &self.dropped,
+                departing,
+            );
+            if row.len() == self.cols {
+                row.fill(blank_cell(self.style));
+            } else {
+                // A row from before a resize may be much wider than the screen.
+                *row = blank(self.cols, self.style);
+            }
+        }
+    }
+
     /// Lines that leave the region by deleting are gone, not scrollback.
     fn scroll_up_no_scrollback(&mut self, n: usize) {
         let region = &mut self.screen[self.top..=self.bottom];
@@ -1106,6 +1143,7 @@ impl State {
         self.saved = Saved {
             x: self.x,
             y: self.y,
+            wrap_pending: self.wrap_pending,
             style: self.style,
             charsets: self.charsets,
         };
@@ -1114,6 +1152,8 @@ impl State {
     fn restore(&mut self) {
         let saved = self.saved;
         self.goto(saved.x, saved.y);
+        // In the last column only: a resize may have moved that.
+        self.wrap_pending = saved.wrap_pending && saved.x + 1 == self.cols;
         self.style = saved.style;
         self.charsets = saved.charsets;
     }
@@ -1162,6 +1202,14 @@ mod tests {
         assert_eq!((dropped.get(), t.line(0).text()), (2, "C".into()));
         t.feed(b"\x1b[3J");
         assert_eq!((dropped.get(), t.line(0).text()), (3, "D".into()));
+        // `CSI S` drops what does not fit, as line feeds do.
+        t.resize(TerminalSize::new(4, 2));
+        t.feed(b"\x1b[H1\r\n2\x1b[2S");
+        assert_eq!((dropped.get(), t.line(0).text()), (4, "2".into()));
+        let mut t = VtEmulator::new(TerminalSize::new(4, 2), 0);
+        let dropped = t.dropped_lines();
+        t.feed(b"A\r\nB\x1b[S");
+        assert_eq!((dropped.get(), t.line(0).text()), (1, "B".into()));
     }
 
     #[test]
@@ -1285,6 +1333,50 @@ mod tests {
         let mut t = term(8, 1);
         t.feed(b"\x1b[5b");
         assert_eq!(screen(&t), [""]);
+    }
+
+    #[test]
+    fn lines_scrolled_off_the_top_go_to_the_scrollback() {
+        // How Ratatui puts lines above an inline view: the rows over it
+        // are a region scrolled by `CSI S`.
+        let mut t = term(4, 4);
+        t.feed(b"a\r\nb\r\nc\r\nview\x1b[1;3r\x1b[2S\x1b[r");
+        assert_eq!(screen(&t), ["c", "", "", "view"]);
+        assert_eq!(t.line_count(), 6);
+        assert_eq!([t.line(0).text(), t.line(1).text()], ["a", "b"]);
+        // The region's rows at most, and they are blank in the style of now.
+        t.feed(b"\x1b[44m\x1b[1;2r\x1b[99S\x1b[r\x1b[0m");
+        assert_eq!(screen(&t), ["    ", "    ", "", "view"]);
+        assert_eq!(t.line_count(), 8);
+        assert_eq!(t.line(2).text(), "c");
+        // Not from a region below the top, nor by deleting lines, nor from
+        // the alternate screen.
+        t.feed(b"\x1b[2;4r\x1b[S\x1b[r\x1b[H\x1b[2M\x1b[?1049hx\x1b[S\x1b[?1049l");
+        assert_eq!(t.line_count(), 8);
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_pending_wrap() {
+        // A status line redrawn on the last row, as `apt` does, while a line
+        // of output has just filled its row.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b7\x1b[3;1Hbar\x1b8ef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[s\x1b[3;1Hbar\x1b[uef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        // Saved without one, it drops the one of now.
+        let mut t = term(4, 2);
+        t.feed(b"abc\x1b7d\x1b8ef");
+        assert_eq!(screen(&t), ["abce", "f"]);
+        // In another width the cell it waited after is not the last.
+        for cols in [3, 6] {
+            let mut t = term(4, 2);
+            t.feed(b"abcd\x1b7");
+            t.resize(TerminalSize::new(cols, 2));
+            t.feed(b"\x1b8X");
+            assert_eq!(screen(&t)[1], "", "{cols} columns");
+        }
     }
 
     #[test]
