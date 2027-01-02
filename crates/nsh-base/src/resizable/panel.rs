@@ -17,8 +17,8 @@ use nsh_core::{
 
 use super::{
     resize_handle::{
-        Drag, HANDLE_PADDING, HANDLE_SIZE, ResizeHandleContext, ResizeHandleState, band,
-        handle_thumb, straddle, terminal_cell,
+        Drag, HANDLE_PADDING, HANDLE_SIZE, HandleEdge, ResizeHandleContext, ResizeHandleState,
+        band, handle_thumb, straddle, terminal_cell,
     },
     state::{PANEL_MAX_SIZE, PANEL_MIN_SIZE, ResizableState, normalize_range},
 };
@@ -152,7 +152,7 @@ pub fn ResizablePanelGroup(
     // points) beside each other, a row (24 points, the least a terminal
     // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
-    let desktop_keys = is_desktop() && os() != Os::MacOs && !terminal;
+    let desktop_keys = has_divider_keys(terminal);
     let (column, row) = match (shows_handles, terminal) {
         (false, _) => (px(0.0), px(0.0)),
         (true, false) => (HANDLE_SIZE, HANDLE_SIZE),
@@ -235,37 +235,7 @@ pub fn ResizablePanelGroup(
                     }
                 })
                 .when(desktop_keys, |band| {
-                    let focused = signal(false);
-                    let handle_ref = element_ref();
-                    let keys = match axis {
-                        Axis::Horizontal => HORIZONTAL_KEYS,
-                        Axis::Vertical => VERTICAL_KEYS,
-                    };
-                    effect(move || {
-                        if props.disabled.get() {
-                            untracked(|| {
-                                if focused.get_untracked() {
-                                    focused.set(false);
-                                    handle_ref.blur();
-                                }
-                            });
-                        }
-                    });
-                    crate::keys::bind_while(
-                        move || focused.get() && !props.disabled.get() && !state.get().is_active(),
-                        keys,
-                        step.clone(),
-                    );
-                    band.element_ref(&handle_ref)
-                        .focusable(move || !props.disabled.get())
-                        .on_focus(move || {
-                            if props.disabled.get_untracked() {
-                                handle_ref.blur();
-                                return;
-                            }
-                            focused.set(true);
-                        })
-                        .on_blur(move || focused.set(false))
+                    divider_keys(band, axis, None, state, props.disabled, step.clone())
                 })
                 .optional_label(props.handle_accessibility_label)
                 // Screen readers adjust it a step at a time, and read the
@@ -274,24 +244,7 @@ pub fn ResizablePanelGroup(
                     read.tick.get();
                     read.model.borrow().handle_value(index)
                 })
-                .accessibility_actions(vec![
-                    AccessibilityActionDef {
-                        name: "increment".into(),
-                        label: None,
-                    },
-                    AccessibilityActionDef {
-                        name: "decrement".into(),
-                        label: None,
-                    },
-                ])
-                .on_accessibility_action(move |action: &str| {
-                    let by = match action {
-                        "increment" => px(RESIZE_STEP),
-                        "decrement" => px(-RESIZE_STEP),
-                        _ => return,
-                    };
-                    step(by);
-                })
+                .map(|band| screen_reader_steps(band, step))
                 .absolute()
                 .style_with(move |s| {
                     // The spot is where a band of `HANDLE_PADDING` either
@@ -1105,6 +1058,66 @@ impl Model {
             report,
         })
     }
+}
+
+pub(crate) fn has_divider_keys(terminal: bool) -> bool {
+    is_desktop() && os() != Os::MacOs && !terminal
+}
+
+pub(crate) fn divider_keys(
+    band: View,
+    axis: Axis,
+    edge: Option<HandleEdge>,
+    state: Signal<ResizeHandleState>,
+    disabled: Prop<bool>,
+    step: impl Fn(Points) + 'static,
+) -> View {
+    let focused = signal(false);
+    let handle_ref = element_ref();
+    let keys = match axis {
+        Axis::Horizontal => HORIZONTAL_KEYS,
+        Axis::Vertical => VERTICAL_KEYS,
+    };
+    effect(move || {
+        if disabled.get() && focused.get_untracked() {
+            focused.set(false);
+            handle_ref.blur();
+        }
+    });
+    let active = move || focused.get() && !disabled.get() && !state.get().is_active();
+    if edge.is_some() && axis == Axis::Horizontal {
+        crate::keys::bind_while_directed_in(active, handle_ref.layout_rtl(), keys, step);
+    } else {
+        crate::keys::bind_while(active, keys, step);
+    }
+    band.element_ref(&handle_ref)
+        .focusable(move || !disabled.get())
+        .on_focus(move || {
+            if disabled.get_untracked() {
+                handle_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
+        .on_blur(move || focused.set(false))
+}
+
+pub(crate) fn screen_reader_steps(band: View, step: impl Fn(Points) + 'static) -> View {
+    band.accessibility_actions(vec![
+        AccessibilityActionDef {
+            name: "increment".into(),
+            label: None,
+        },
+        AccessibilityActionDef {
+            name: "decrement".into(),
+            label: None,
+        },
+    ])
+    .on_accessibility_action(move |action: &str| match action {
+        "increment" => step(px(RESIZE_STEP)),
+        "decrement" => step(px(-RESIZE_STEP)),
+        _ => {}
+    })
 }
 
 /// How far a keyboard or screen reader step moves a handle.

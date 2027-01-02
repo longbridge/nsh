@@ -264,6 +264,25 @@ build to the same file) and takes `nsh.js` from the crate.
   bytecode ships in a browser package. An app with a Rust crate of
   its own gets a runtime of its own ("Apps with Rust components"). `--run` serves the directory with `nsh_dev::SiteServer` (the cache headers a CDN should send) and
   prints its address.
+- **Translations** ship apart from the bundle where that spares a visit enough (`web::translations_apart`: 512 KB of
+  text besides the largest language's; for fewer the extra request of an app that chooses its language as it starts costs
+  more than it saves): `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
+  languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
+  writes a file per language: its texts, and under their own languages those it falls back to for what it lacks, so
+  that showing the app in a language takes one file. `start.js` fetches the one the app's first texts are in along
+  with the runtime, and starts the app once it is there: the one `t` finds for the browser's languages, English where
+  the app has none of them. `setLocale` lasts while the app runs, so no other visit starts in the language it chose;
+  that one is remembered (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) and its file
+  fetched at the same time, for an app that saved the choice and makes it again as it starts. One
+  the address names (its first directory below `web.base`, `/de/`, or `?lang=de` or `?locale=de`) comes before it. Without either, a tag that means another (`zh-CN` is
+  `zh-Hans`) has that one's fetched, as many an app chooses it. The app does not wait for either to start.
+  While the file of the language `setLocale` chose last is on its way as the app starts, `#app` is transparent, for 3
+  seconds at most in all, so the browser's language does not show first; a file only `t(key, { locale })` asks for does
+  not hide it. `browser/i18n.js` asks for
+  another file when `t` or `setLocale` first needs it and shows the texts on screen until it is there; one that fails to
+  load is asked for again after 3 seconds, while its texts are still needed. What the app adds (`addTranslations`) stays
+  over the files' texts, whichever comes first. `nsh run` and `nsh build` keep the translations in the bundle, and a
+  Rust app has them in its runtime.
 - **The development host** is a page the dev server serves (`DevServer::serve_web`: the page at `/`, `nsh.js`, its
   `browser/` modules and `nsh.wasm` next to it, with a wasm-bindgen glue and its snippets when the runtime has one,
   all `no-cache`), from
@@ -307,12 +326,13 @@ has what the side modules import from it. A side module can call a JS import or 
 function in the main module: wasm-bindgen can change the import's signature without changing the one the
 side calls. Descriptors, generic import shims and references to their table slots stay in the main module.
 
-A GPU view's first canvas (`op_gpu`) loads `nsh_feature_gpu` on browsers with WebGPU. The app registers
+A GPU view's first canvas (`op_gpu`) loads `nsh_feature_gpu` on browsers with WebGPU or WebGL 2. The app registers
 its renderers as usual; props, size and visibility can change while the WebGPU device and drawing code
 load. When the device is ready it attaches only the views still mounted, with their current state.
 A failed download reports `onError` once to each waiting renderer. A new renderer can retry the download.
-If WebGPU is absent or the device request fails, the runtime also reports the failure to later renderers
-without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
+When WebGPU is absent or gives no device, the page loads `nsh_feature_gpu_webgl`, which draws with WebGL 2
+([GPU views](gpu-views.md#the-web-without-webgpu)); without WebGL 2 either, the runtime also reports the failure to
+later renderers without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
 `gpuView` alone.
 
 A Rust app's runtime, with wasm-bindgen or without, splits off the gates

@@ -392,7 +392,12 @@
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
   while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
   element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
-  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit. The count must never
+  be less than what usvg lays out. `references.rs` adds up what is at most drawn, with the most that a rule of a
+  stylesheet may name for each element, and if that is too much for the elements with a class, an id, a tag or an
+  attribute that the rule asks for. Where that is over a limit or cannot be told, `svg/exact.rs` counts again with
+  the values and rules of each element, which takes as long as the first count did, or longer. Both read attributes, stylesheets and ids as usvg 0.51 does: compare them with it when usvg is upgraded
+  (nsh-docs has how to check that with random documents).
   usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
