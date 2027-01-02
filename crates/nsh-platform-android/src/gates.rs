@@ -2,11 +2,13 @@
 //!
 //! The prebuilt release library reaches each part of `nsh/base` but the core,
 //! the standard modules `zlib` and `crypto`, shaders, the WebSocket client,
-//! highlighted code, formulas and the updater only through an external symbol the linker resolves: this crate's
-//! [`build.rs`](../build.rs) points every gate at its part, and `nsh package`
-//! links the same objects again with the gates of what an app does not use
-//! pointed at an empty function. The linker then drops that code, as if the
-//! library were compiled without it.
+//! highlighted code, formulas and the updater only through an external symbol
+//! the linker resolves: this crate's [`build.rs`](../build.rs) points every
+//! gate at its part, and `nsh package` links the same objects again with the
+//! gates of what an app does not use pointed at an empty function. The linker
+//! then drops that code, as if the library were compiled without it. The
+//! updater's gate is a table, not a function, and nsh-core has both
+//! (`runtime::updater`).
 
 /// Turns on the modules and features this link has, before anything asks for
 /// them (`JNI_OnLoad`).
@@ -30,8 +32,6 @@ mod feature_gates {
         fn nsh_feature_highlight();
         #[cfg(feature = "math")]
         fn nsh_feature_math();
-        #[cfg(feature = "updater")]
-        fn nsh_feature_updater();
     }
 
     #[cfg(feature = "shader")]
@@ -59,12 +59,6 @@ mod feature_gates {
         nsh_base::gates::enable_math();
     }
 
-    #[cfg(feature = "updater")]
-    #[unsafe(no_mangle)]
-    fn nsh_have_feature_updater() {
-        nsh_core::runtime::install_native_updater();
-    }
-
     pub(crate) fn install() {
         // SAFETY: the linker resolves each gate to `nsh_have_feature_*` or
         // `nsh_feature_none`, both `fn()`.
@@ -83,10 +77,6 @@ mod feature_gates {
         #[cfg(feature = "math")]
         unsafe {
             nsh_feature_math();
-        }
-        #[cfg(feature = "updater")]
-        unsafe {
-            nsh_feature_updater();
         }
     }
 }

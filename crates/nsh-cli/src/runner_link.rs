@@ -358,7 +358,7 @@ fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>,
                 && source == &format!("_nsh_have_feature_{feature}")
                 && !kept(&format!("nsh_feature_{feature}"))
             {
-                args[i + 1] = "_nsh_feature_none".to_owned();
+                args[i + 1] = format!("_{}", feature_none(feature));
                 left_out.push(feature.to_owned());
             }
         }
@@ -388,6 +388,16 @@ fn system_library_dirs() -> Vec<String> {
     .collect()
 }
 
+/// What the gate of `feature` resolves to in an app without it: an empty
+/// function, for the updater the table of what stands in for it
+/// (`runtime::updater` of nsh-core).
+fn feature_none(feature: &str) -> &'static str {
+    match feature {
+        "updater" => "nsh_feature_none_updater",
+        _ => "nsh_feature_none",
+    }
+}
+
 /// The gate (`(gate_name, short_name, have_symbol, none_symbol)`) that the
 /// argument resolves on Windows (`alternatename:<gate>=<have>`) or Linux
 /// (`--defsym=<gate>=<have>`), covering both `nsh_part_<part>` and
@@ -413,7 +423,7 @@ fn gate_of_arg(arg: &str) -> Option<(&str, &str, &str, &'static str)> {
             gate,
             feature,
             have,
-            "nsh_feature_none",
+            feature_none(feature),
         ));
     }
     None
@@ -799,6 +809,35 @@ mod tests {
             ]
         );
         assert_eq!(left, ["shader"]);
+    }
+
+    #[test]
+    fn the_updaters_gate_resolves_to_a_table_of_its_own() {
+        for (template, have, none) in [
+            (
+                "\"-alias\"\n\"_nsh_have_feature_updater\"\n\"_nsh_feature_updater\"\n",
+                "_nsh_have_feature_updater",
+                "_nsh_feature_none_updater",
+            ),
+            (
+                "\"--defsym=nsh_feature_updater=nsh_have_feature_updater\"\n",
+                "--defsym=nsh_feature_updater=nsh_have_feature_updater",
+                "--defsym=nsh_feature_updater=nsh_feature_none_updater",
+            ),
+            (
+                "\"-Xlink=-alternatename:nsh_feature_updater=nsh_have_feature_updater\"\n",
+                "-Xlink=-alternatename:nsh_feature_updater=nsh_have_feature_updater",
+                "-Xlink=-alternatename:nsh_feature_updater=nsh_feature_none_updater",
+            ),
+        ] {
+            let (a, left) = args(template, "/kit", &[], "/out/app");
+            assert!(a.iter().any(|a| a == none), "{a:?}");
+            assert_eq!(left, ["updater"]);
+            let keep = ["nsh_feature_updater".to_owned()];
+            let (a, left) = args(template, "/kit", &keep, "/out/app");
+            assert!(a.iter().any(|a| a == have), "{a:?}");
+            assert!(left.is_empty());
+        }
     }
 
     #[test]

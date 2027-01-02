@@ -49,13 +49,6 @@ pub use extensions::requests as extension_requests;
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
 pub use runtime_info::{JsEngine, RuntimeInfo, runtime_info};
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "updater",
-    feature = "updater-gate"
-))]
-#[doc(hidden)]
-pub use updater::install_native_updater;
 pub use updater::{
     AndroidInstallOutcome, AndroidUpdater, PackageVersion, UpdatePrompt, UpdatePromptOptions,
     UpdaterHost, UpdaterSink, UpdaterTransport, prompt_for_update, set_android_updater,

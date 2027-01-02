@@ -686,7 +686,7 @@ use abort::AbortSignal;
 pub use prompt::{UpdatePrompt, UpdatePromptOptions, prompt_for_update, set_update_presenter};
 
 /// An error with the code of what this run cannot do. One function for all of
-/// them: a runner that keeps the updater links these beside it.
+/// them.
 #[cold]
 #[inline(never)]
 fn refused(why: &str) -> JsError {
@@ -728,28 +728,21 @@ use native as ops;
 #[cfg(any(target_arch = "wasm32", not(feature = "updater")))]
 use off as ops;
 
-/// [`native`] behind the Link Kit gate `nsh_feature_updater`: nothing but
-/// [`install_native_updater`] reaches it, so the runner of an app that does not
-/// import `nsh/updater` links [`off`] alone.
+/// [`native`] or [`off`], as the Link Kit gate `nsh_feature_updater` says: a
+/// static table the linker resolves to one of the two below, so a runner holds
+/// the updater or what stands in for it, never both.
 #[cfg(all(
     not(target_arch = "wasm32"),
     feature = "updater",
     feature = "updater-gate"
 ))]
 mod gate {
-    use std::{future::Future, pin::Pin, sync::OnceLock};
+    use std::{future::Future, pin::Pin};
 
     pub(super) use super::native::Pending;
     use super::*;
 
     type Work<T> = Pin<Box<dyn Future<Output = T>>>;
-
-    /// Boxes what [`off`] answers: one copy per type, not one per function.
-    #[cold]
-    #[inline(never)]
-    fn boxed<T>(work: impl Future<Output = T> + 'static) -> Work<T> {
-        Box::pin(work)
-    }
 
     macro_rules! gated {
         ($(async fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
@@ -759,28 +752,42 @@ mod gate {
                 $($name: fn($($ty),*) -> Work<$out>,)*
             }
 
-            static NATIVE: Ops = Ops {
+            /// The updater: what the runners' build scripts resolve the gate to.
+            #[unsafe(no_mangle)]
+            static nsh_have_feature_updater: Ops = Ops {
                 found: native::found,
                 updating: native::updating,
                 $($name: |$($arg),*| Box::pin(native::$name($($arg),*)),)*
             };
 
-            static OPS: OnceLock<&'static Ops> = OnceLock::new();
-
-            /// Turns the updater on, before the app runs.
-            #[doc(hidden)]
-            pub fn install_native_updater() {
-                // Opaque, or the optimizer calls `native` directly.
-                let _ = OPS.set(std::hint::black_box(&NATIVE));
-            }
+            /// What `nsh package` resolves it to for an app without the updater.
+            #[unsafe(no_mangle)]
+            static nsh_feature_none_updater: Ops = Ops {
+                found: off::found,
+                updating: off::updating,
+                $($name: |$($arg),*| Box::pin(off::$name($($arg),*)),)*
+            };
 
             $(pub(super) fn $name($($arg: $ty),*) -> Work<$out> {
-                match OPS.get() {
-                    Some(ops) => (ops.$name)($($arg),*),
-                    None => boxed(off::$name($($arg),*)),
-                }
+                (ops().$name)($($arg),*)
             })*
         };
+    }
+
+    #[cfg(not(test))]
+    fn ops() -> &'static Ops {
+        unsafe extern "Rust" {
+            static nsh_feature_updater: Ops;
+        }
+        // SAFETY: the linker resolves the gate to one of the two tables above,
+        // both an `Ops` that nothing writes to.
+        unsafe { &nsh_feature_updater }
+    }
+
+    /// A test program has no build script to resolve the gate.
+    #[cfg(test)]
+    fn ops() -> &'static Ops {
+        &nsh_have_feature_updater
     }
 
     gated! {
@@ -822,26 +829,13 @@ mod gate {
     }
 
     pub(super) fn found(sys: &System) -> Option<Rc<Pending>> {
-        match OPS.get() {
-            Some(ops) => (ops.found)(sys),
-            None => off::found(sys),
-        }
+        (ops().found)(sys)
     }
 
     pub(super) fn updating(sys: &System) -> bool {
-        match OPS.get() {
-            Some(ops) => (ops.updating)(sys),
-            None => off::updating(sys),
-        }
+        (ops().updating)(sys)
     }
 }
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "updater",
-    feature = "updater-gate"
-))]
-#[doc(hidden)]
-pub use gate::install_native_updater;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
 mod native {
@@ -4231,8 +4225,6 @@ mod native {
 
         /// `promptForUpdate`, as the VM of `sys` calls it.
         async fn prompt_in(sys: System, options: UpdatePromptOptions) {
-            #[cfg(feature = "updater-gate")]
-            crate::runtime::install_native_updater();
             let prompts = sys.locals.get();
             prompt::run(sys, prompts, options).await;
         }

@@ -142,9 +142,10 @@ webview-no-downloads = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]
-# Route the native updater through `runtime::install_native_updater` so Link
+# Reach the updater through a table the linker picks (`runtime::updater`), so Link
 # Kits can dead-strip it, nsh-updater's archive code (zip, tar) with it, when
-# `nsh_feature_updater` is aliased to a no-op.
+# `nsh_feature_updater` is aliased to the table without it. Whoever turns this on
+# has to resolve that symbol, as the runners' build scripts do.
 updater-gate = []
 
 # Native socket/file implementations. Browser WebSockets and files use

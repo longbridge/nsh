@@ -102,8 +102,6 @@ mod feature_gates {
         fn nsh_feature_highlight();
         #[cfg(feature = "math")]
         fn nsh_feature_math();
-        #[cfg(feature = "updater")]
-        fn nsh_feature_updater();
     }
 
     #[cfg(feature = "shader")]
@@ -131,12 +129,6 @@ mod feature_gates {
         nsh_base::gates::enable_math();
     }
 
-    #[cfg(feature = "updater")]
-    #[unsafe(no_mangle)]
-    fn nsh_have_feature_updater() {
-        nsh_core::runtime::install_native_updater();
-    }
-
     pub(crate) fn install() {
         // SAFETY: the linker resolves each gate to `nsh_have_feature_*` or
         // `nsh_feature_none`, both `fn()`.
@@ -155,10 +147,6 @@ mod feature_gates {
         #[cfg(feature = "math")]
         unsafe {
             nsh_feature_math();
-        }
-        #[cfg(feature = "updater")]
-        unsafe {
-            nsh_feature_updater();
         }
     }
 }
