@@ -7357,11 +7357,14 @@ pub(super) fn composed_transaction(
         {
             // Back as it was before the composition.
         } else if put.is_empty() {
-            // What is composed next keeps the marks turned on for it.
             let to = from + gone;
             let marks = state.doc().resolve(to).ok()?.marks();
             tr.delete(from, to).ok()?;
-            tr.ensure_marks(marks);
+            // What is composed next there keeps the marks. A caret further on
+            // has those of the text it is in.
+            if tr.selection().head() == from {
+                tr.ensure_marks(marks);
+            }
         } else {
             insert_over(&mut tr, text, from, before, after);
         }

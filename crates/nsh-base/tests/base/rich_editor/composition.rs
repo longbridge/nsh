@@ -252,6 +252,35 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
     }
 }
 
+/// A composition that takes a bold word out: what is typed next is bold where
+/// the word was, not where the caret stands further on.
+#[test]
+fn a_composition_that_removes_a_word_leaves_its_marks_there() {
+    for (content, caret, left, typed) in [
+        (
+            json!([plain("x "), bold("teh")]),
+            6,
+            "x ",
+            r#"doc(paragraph("x ", bold("s")))"#,
+        ),
+        (
+            json!([plain("x "), bold("teh"), plain(" now")]),
+            10,
+            "x  now",
+            r#"doc(paragraph("x  nows"))"#,
+        ),
+    ] {
+        for os in [Os::Ios, Os::Android] {
+            let (mut app, _editor) = composing_in(os, text_doc(content.clone()), caret);
+            compose(&mut app, true, "teh");
+            sink_text(&mut app, left);
+            compose(&mut app, false, "");
+            sink_text(&mut app, &format!("{left}s"));
+            see(&mut app, &format!("Tree {typed}"));
+        }
+    }
+}
+
 /// Whether the editor's sink was told to end its input method's
 /// composition.
 fn commit_sent(app: &Headless) -> bool {
