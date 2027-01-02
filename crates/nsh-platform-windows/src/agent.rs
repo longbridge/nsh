@@ -765,9 +765,7 @@ fn activate(surface: &Surface, window: NodeId) {
             None => return,
         }
     };
-    if !crate::window_state::top_level(hwnd)
-        || crate::window::shell(hwnd).is_some_and(|s| !s.attrs().focusable)
-    {
+    if !crate::window_state::top_level(hwnd) || !crate::window::takes_keyboard(hwnd) {
         return;
     }
     crate::window::set_foreground(hwnd);

@@ -321,7 +321,8 @@ compared side by side with the others. Its layout and colors' meanings are the g
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
   press and returns `Handled::Ignored`. Unused keys and pastes are ignored. `set_focused` lets an embedder remove
-  keyboard focus and cancel a pending press.
+  keyboard focus and cancel a pending press; the control focused in the surface stays so, with no `Blur`, as in a
+  desktop's inactive window, and typing goes on in it once the surface has the focus again.
 - **Scheduling is passive.** The wake callback only schedules a render on the embedding thread. Wakeups coalesce
   until rendering begins. `next_frame_deadline` is immediate for pending messages, timed for an engine display
   frame request or native animation, and `None` while idle. Error and appearance callbacks run during render on the embedding thread.
