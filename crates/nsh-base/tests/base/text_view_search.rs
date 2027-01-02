@@ -597,3 +597,119 @@ fn a_custom_node_the_app_shows_comes_to_it_without_the_matches() {
     wait(&mut app, "start", &[Some(0.25)]);
     app.wait_for(node).unwrap();
 }
+
+fn numbered_list() -> String {
+    (1..=96)
+        .map(|i| format!("{i}. Entry {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[component]
+fn FindInList() -> impl IntoElement {
+    let markdown = numbered_list();
+    let ranges = ranges_of(&markdown, "Entry");
+    let (target, earlier) = (ranges[79], ranges[65]);
+    let span = TextViewRange::new(ranges[30].start, target.end);
+    let current = signal(None);
+    let view_ref = component_ref::<TextView>();
+    view()
+        .child(
+            scroll().test_id("list").h(px(120.0)).child(
+                text_view()
+                    .component_ref(&view_ref)
+                    .markdown(markdown)
+                    .search_matches(ranges)
+                    .current_search_match(move || current.get()),
+            ),
+        )
+        .child(button("Reveal", move || {
+            current.set(Some(79));
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(target)
+        }))
+        .child(button("Earlier", move || {
+            current.set(Some(65));
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(earlier)
+        }))
+        .child(button("Span", move || {
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(span)
+        }))
+}
+
+#[test]
+fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<FindInList>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Entry 1").unwrap();
+    // The deferred item's text still includes its marker.
+    assert!(app.shows("80. Entry 80"));
+    let reveal = |app: &mut Headless, button: &str, item: &str| {
+        let visible = |screen: &nsh_testing::Screen| {
+            screen.layout(item).unwrap().is_some_and(|row| !row.clipped)
+        };
+        assert!(!visible(app.screen()));
+        app.press(button).unwrap();
+        app.wait_until(
+            "the full row for the match in view",
+            std::time::Duration::from_secs(5),
+            visible,
+        )
+        .unwrap();
+    };
+    reveal(&mut app, "text:Reveal", "text:Entry 80");
+    // The full row replaces the deferred text and becomes the target.
+    app.scroll("id:list", px(-400.0)).unwrap();
+    reveal(&mut app, "text:Reveal", "text:Entry 80");
+    // The opposite end of the same run now has its own target too.
+    reveal(&mut app, "text:Earlier", "text:Entry 66");
+    // Of a range over several matches the first counts, also while it waits
+    // and a later one has its own target.
+    reveal(&mut app, "text:Span", "text:Entry 31");
+}
+
+#[test]
+fn starting_a_search_and_revealing_a_list_item_together_keeps_it_in_view() {
+    #[component]
+    fn FirstSearch() -> impl IntoElement {
+        let list = numbered_list();
+        let markdown = format!("{list}\n\n# More\n\n{}", list.replace("Entry", "Other"));
+        let target = ranges_of(&markdown, "Entry 70")[0];
+        let other = ranges_of(&markdown, "Other 70")[0];
+        let ranges = signal(Vec::<TextViewRange>::new());
+        let view_ref = component_ref::<TextView>();
+        view()
+            .child(
+                scroll().h(px(120.0)).child(
+                    text_view()
+                        .component_ref(&view_ref)
+                        .markdown(markdown)
+                        .search_matches(move || ranges.get()),
+                ),
+            )
+            .child(button("Find", move || {
+                ranges.set(vec![target]);
+                view_ref.api::<TextViewApi>().unwrap().reveal_range(target);
+            }))
+            .child(button("Change search", move || {
+                ranges.set(vec![other]);
+                view_ref.api::<TextViewApi>().unwrap().reveal_range(other);
+            }))
+    }
+
+    let config = EngineConfig::new(nsh_testing::windowed_root::<FirstSearch>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Find").unwrap();
+    assert!(app.shows("70. Entry 70"));
+    app.press("text:Find").unwrap();
+    // Measuring the runs above the match must not undo the scroll.
+    assert!(app.settle());
+    let row = app.screen().layout("text:Entry 70").unwrap().unwrap();
+    assert!(!row.clipped, "{row:?}");
+
+    // Reuse the same match index in another list while the old row is shown.
+    assert!(app.shows("70. Other 70"));
+    app.press("text:Change search").unwrap();
+    assert!(app.settle());
+    let row = app.screen().layout("text:Other 70").unwrap().unwrap();
+    assert!(!row.clipped, "{row:?}");
+}

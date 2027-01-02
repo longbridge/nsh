@@ -142,6 +142,28 @@ function Pinyin() {
   );
 }
 
+/** Sends its draft on return and empties it; "Mark" adds a mark to it. */
+function Message() {
+  const draft = signal("");
+  const sent = signal<string[]>([]);
+  return (
+    <View>
+      <Input
+        testID="message"
+        submitBehavior="submit"
+        value={draft()}
+        onChange={({ value }) => draft.set(value)}
+        onSubmit={({ text }) => {
+          sent.set([...sent(), text]);
+          draft.set("");
+        }}
+      />
+      <Button onPress={() => draft.set(`${draft()}[m]`)}>Mark</Button>
+      <Text>{`sent: ${sent().join("|")}`}</Text>
+    </View>
+  );
+}
+
 mount(() => (
   <View>
     <Digits />
@@ -155,5 +177,6 @@ mount(() => (
     <Wrapped />
     <Note />
     <Pinyin />
+    <Message />
   </View>
 ));

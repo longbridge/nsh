@@ -3,7 +3,7 @@
 // that view's does not come as well.
 import { expect, open, test } from "nsh/test";
 
-for (const id of ["view", "text"]) {
+for (const id of ["view", "text", "clipped"]) {
   test(`a long press inside is not one of the view around it (${id})`, async () => {
     const app = await open("./NestedLongPress.tsx");
     await app.longPress(`id:${id}`);

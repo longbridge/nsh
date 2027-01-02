@@ -283,7 +283,7 @@ view()
 |---|---|---|
 | `quote.get()` | `posts()` | 最新的值：第一次加载结束之前为空，重新加载期间和失败之后保留。 |
 | `quote.loading()` | `posts.loading()` | 是否有加载正在进行。 |
-| `quote.error()` | `posts.error()` | 上一次加载的错误，一旦某次加载得到值就清空。 |
+| `quote.error()` | `posts.error()` | 上一次加载的错误，一旦某次加载得到值，或 source 未设置，就清空。 |
 | `quote.state()` | `posts.state()` | `Unresolved` / `"unresolved"`（没有要加载的内容）、`Pending`（第一次加载）、`Ready`、`Refreshing`（重新加载中，保留原值）、`Errored`。 |
 | `quote.refetch()` | `posts.refetch()` | 用同一个 source 重新加载：重试、下拉刷新。 |
 | `quote.mutate(value)` | `posts.mutate(value)` | 不经加载直接设置值（乐观更新），并清除错误。 |
