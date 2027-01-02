@@ -12,8 +12,8 @@ use nsh_core::{
     element::Root,
     geometry::px,
     media_session::{
-        MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand as M,
-        MediaSessionPlaybackState,
+        MediaMetadata, MediaPositionState, MediaSessionAction, MediaSessionActionDetails,
+        MediaSessionActions, MediaSessionCommand as M, MediaSessionPlaybackState,
     },
     prelude::*,
 };
@@ -40,7 +40,7 @@ function App() {
     }
   };
   bad(() => { (MediaSession as any).playbackState = "stopped"; });
-  bad(() => { (MediaSession as any).setActionHandler("seekto", () => {}); });
+  bad(() => { (MediaSession as any).setActionHandler("skipad", () => {}); });
   bad(() => { (MediaSession as any).setActionHandler("play", undefined); });
   bad(() => { (MediaSession as any).metadata = { artist: "NoTitle" }; });
   bad(() => { (MediaSession as any).metadata = { title: "T", artwork: [] }; });
@@ -96,8 +96,10 @@ function App() {
   for (const fn of [
     () => { MediaSession.metadata = { title: "Blocked" }; },
     () => { MediaSession.playbackState = "playing"; },
+    () => { MediaSession.setPositionState({ duration: 10, playbackRate: 1, position: 0 }); },
     () => { MediaSession.setActionHandler("play", () => {}); },
     () => { MediaSession.setActionHandler("nexttrack", () => {}); },
+    () => { MediaSession.setActionHandler("seekto", () => {}); },
   ]) {
     try {
       fn();
@@ -304,6 +306,122 @@ fn the_platform_receives_state_and_drives_handlers() {
 }
 
 #[test]
+fn position_state_validates_deduplicates_and_seek_handlers_receive_details() {
+    let mut cfg = config(bundle(
+        r#"
+import { MediaSession, mount, signal, Text } from "nsh";
+function App() {
+  const log = signal("init");
+  const append = (s: string) => log.set(`${log()} ${s}`);
+  for (const badState of [
+    { duration: -1 },
+    { duration: 10, playbackRate: 0 },
+    { duration: 10, position: 11 },
+    { duration: NaN },
+  ]) {
+    try {
+      MediaSession.setPositionState(badState);
+      append("unexpected-ok");
+    } catch (e) {
+      append((e as Error).name);
+    }
+  }
+  MediaSession.setPositionState({ duration: 120 });
+  MediaSession.setPositionState({ duration: 120, playbackRate: 1, position: 0 });
+  MediaSession.setActionHandler("seekto", (d) => {
+    append(`seekto:${d.seekTime}:${d.fastSeek}`);
+    MediaSession.setPositionState({ duration: 120, playbackRate: 1.5, position: d.seekTime ?? 0 });
+  });
+  MediaSession.setActionHandler("seekbackward", (d) => append(`back:${d.seekOffset}`));
+  MediaSession.setActionHandler("seekforward", (d) => {
+    append(`fwd:${d.seekOffset}`);
+    MediaSession.setPositionState(null);
+  });
+  return <Text>{log()}</Text>;
+}
+mount(App);
+"#,
+        "position-seek",
+    ));
+    cfg.environment.media_session = true;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let control = engine.control();
+
+    let mut mask = MediaSessionActions::default();
+    mask.set(MediaSessionAction::SeekTo, true);
+    mask.set(MediaSessionAction::SeekBackward, true);
+    mask.set(MediaSessionAction::SeekForward, true);
+
+    let mut text = String::new();
+    let mut commands = Vec::new();
+    wait_until(
+        &rx,
+        &mut text,
+        &mut commands,
+        &mut None,
+        |t, cmds| {
+            t.contains("TypeError TypeError TypeError TypeError")
+                && cmds.contains(&M::SetActions(mask))
+                && cmds.contains(&M::SetPositionState(Some(MediaPositionState::new(120.0))))
+        },
+        "initial position state + seek actions",
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| **c == M::SetPositionState(Some(MediaPositionState::new(120.0))))
+            .count(),
+        1,
+        "equivalent default position state must be deduplicated: {commands:?}"
+    );
+
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::MediaSession,
+        MediaSessionAction::SeekTo
+            .payload_with(&MediaSessionActionDetails::seek_to(42.5).fast_seek(true)),
+    );
+    wait_until(
+        &rx,
+        &mut text,
+        &mut commands,
+        &mut None,
+        |t, cmds| {
+            t.contains("seekto:42.5:true")
+                && cmds.contains(&M::SetPositionState(Some(
+                    MediaPositionState::try_new(120.0, 1.5, 42.5).unwrap(),
+                )))
+        },
+        "seekto updates position state",
+    );
+
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::MediaSession,
+        MediaSessionAction::SeekBackward
+            .payload_with(&MediaSessionActionDetails::seek_offset(10.0)),
+    );
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::MediaSession,
+        MediaSessionAction::SeekForward.payload_with(&MediaSessionActionDetails::seek_offset(15.0)),
+    );
+    wait_until(
+        &rx,
+        &mut text,
+        &mut commands,
+        &mut None,
+        |t, cmds| {
+            t.contains("back:10")
+                && t.contains("fwd:15")
+                && cmds.contains(&M::SetPositionState(None))
+        },
+        "seekbackward/seekforward clear position state",
+    );
+}
+
+#[test]
 fn track_handlers_replace_and_clear_independently_at_queue_boundaries() {
     let mut cfg = config(bundle(
         r#"
@@ -505,7 +623,7 @@ fn the_capability_refuses() {
         &mut button,
         |t, _| {
             t.contains(
-                "read:true/none ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession",
+                "read:true/none ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession ERR_ACCESS_DENIED/mediaSession",
             )
         },
         "denied errors",
@@ -518,15 +636,28 @@ fn RustMediaApp() -> impl IntoElement {
     let log = signal(String::from("rust-init"));
     set_media_metadata(Some(MediaMetadata::new("Rust Track").artist("Ferris")));
     set_media_playback_state(MediaSessionPlaybackState::Paused);
+    set_media_position_state(Some(MediaPositionState::try_new(90.0, 1.0, 12.0).unwrap()));
     let initial_title = media_metadata().map(|m| m.title).unwrap_or_default();
     let initial_state = media_playback_state().as_str();
-    log.set(format!("rust:{initial_title}/{initial_state}"));
+    let initial_dur = media_position_state().map(|p| p.duration).unwrap_or(-1.0);
+    log.set(format!(
+        "rust:{initial_title}/{initial_state}/{initial_dur}"
+    ));
 
     set_media_action_handler(MediaSessionAction::Play, {
         move || {
             set_media_playback_state(MediaSessionPlaybackState::Playing);
             clear_media_action_handler(MediaSessionAction::Play);
             log.set(format!("rust-played:{}", media_playback_state().as_str()));
+        }
+    });
+    set_media_action_handler_with(MediaSessionAction::SeekTo, {
+        move |details| {
+            let target = details.seek_time.unwrap_or(0.0);
+            set_media_position_state(Some(
+                MediaPositionState::try_new(90.0, 1.0, target).unwrap(),
+            ));
+            log.set(format!("rust-seek:{target}"));
         }
     });
 
@@ -551,13 +682,15 @@ fn rust_root_drives_and_receives_media_session() {
     let mut text = String::new();
     let mut commands = Vec::new();
     let mut button = None;
+    let mut initial_actions = MediaSessionActions::new(true, false, false);
+    initial_actions.set(MediaSessionAction::SeekTo, true);
     wait_until(
         &rx,
         &mut text,
         &mut commands,
         &mut button,
-        |t, cmds| t.contains("rust:Rust Track/paused") && cmds.len() >= 3,
-        "rust:Rust Track/paused",
+        |t, cmds| t.contains("rust:Rust Track/paused/90") && cmds.len() >= 4,
+        "rust:Rust Track/paused/90",
     );
     assert!(
         commands.contains(&M::SetMetadata(Some(
@@ -570,7 +703,13 @@ fn rust_root_drives_and_receives_media_session() {
         "{commands:?}"
     );
     assert!(
-        commands.contains(&M::SetActions(MediaSessionActions::new(true, false, false))),
+        commands.contains(&M::SetPositionState(Some(
+            MediaPositionState::try_new(90.0, 1.0, 12.0).unwrap()
+        ))),
+        "{commands:?}"
+    );
+    assert!(
+        commands.contains(&M::SetActions(initial_actions)),
         "{commands:?}"
     );
 
@@ -579,17 +718,33 @@ fn rust_root_drives_and_receives_media_session() {
         EventKind::MediaSession,
         MediaSessionAction::Play.payload(),
     );
+    let mut after_play = MediaSessionActions::new(false, false, false);
+    after_play.set(MediaSessionAction::SeekTo, true);
+    wait_until(
+        &rx,
+        &mut text,
+        &mut commands,
+        &mut button,
+        |t, cmds| t.contains("rust-played:playing") && cmds.contains(&M::SetActions(after_play)),
+        "rust-played:playing",
+    );
+
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::MediaSession,
+        MediaSessionAction::SeekTo.payload_with(&MediaSessionActionDetails::seek_to(35.0)),
+    );
     wait_until(
         &rx,
         &mut text,
         &mut commands,
         &mut button,
         |t, cmds| {
-            t.contains("rust-played:playing")
-                && cmds.contains(&M::SetActions(MediaSessionActions::new(
-                    false, false, false,
+            t.contains("rust-seek:35")
+                && cmds.contains(&M::SetPositionState(Some(
+                    MediaPositionState::try_new(90.0, 1.0, 35.0).unwrap(),
                 )))
         },
-        "rust-played:playing",
+        "rust-seek:35",
     );
 }

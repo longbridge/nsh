@@ -43,11 +43,32 @@ export function MediaSessionDemo() {
     };
   };
 
+  const publishPosition = (position?: number) => {
+    const duration = player?.duration ?? 0;
+    if (duration > 0) {
+      const clamped = Math.max(0, Math.min(duration, position ?? player?.currentTime ?? 0));
+      MediaSession.setPositionState({ duration, playbackRate: player?.rate ?? 1, position: clamped });
+    } else {
+      MediaSession.setPositionState(null);
+    }
+  };
+
+  const seekTo = (target: number, source: string) => {
+    if (!player || !(player.duration > 0)) return;
+    const clamped = Math.max(0, Math.min(player.duration, target));
+    void player.seek(clamped);
+    publishPosition(clamped);
+    lastAction.set(source);
+  };
+
+  player?.on("load", () => publishPosition());
+
   const applyState = (next: MediaSessionPlaybackState, source: string) => {
     state.set(next);
     if (next === "none") {
       MediaSession.metadata = null;
       MediaSession.playbackState = "none";
+      MediaSession.setPositionState(null);
       player?.pause();
       void player?.seek(0);
     } else {
@@ -58,6 +79,7 @@ export function MediaSessionDemo() {
       } else {
         player?.pause();
       }
+      publishPosition();
     }
     lastAction.set(source);
   };
@@ -88,12 +110,35 @@ export function MediaSessionDemo() {
     MediaSession.setActionHandler("play", on ? () => applyState("playing", "System sent play") : null);
     MediaSession.setActionHandler("pause", on ? () => applyState("paused", "System sent pause") : null);
     MediaSession.setActionHandler("stop", on ? () => applyState("none", "System sent stop") : null);
+    MediaSession.setActionHandler(
+      "seekto",
+      on ? (details) => seekTo(details.seekTime ?? 0, `System seeked to ${(details.seekTime ?? 0).toFixed(1)}s`) : null,
+    );
+    MediaSession.setActionHandler(
+      "seekbackward",
+      on
+        ? (details) => {
+            const offset = details.seekOffset ?? 10;
+            seekTo((player?.currentTime ?? 0) - offset, `System skipped back ${offset}s`);
+          }
+        : null,
+    );
+    MediaSession.setActionHandler(
+      "seekforward",
+      on
+        ? (details) => {
+            const offset = details.seekOffset ?? 10;
+            seekTo((player?.currentTime ?? 0) + offset, `System skipped forward ${offset}s`);
+          }
+        : null,
+    );
   };
 
   syncHandlers(true);
 
   cleanup(() => {
     syncHandlers(false);
+    MediaSession.setPositionState(null);
     MediaSession.playbackState = "none";
     MediaSession.metadata = null;
     player?.dispose();

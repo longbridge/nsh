@@ -1584,6 +1584,47 @@ pub fn set_media_playback_state(state: crate::media_session::MediaSessionPlaybac
     ));
 }
 
+/// The timeline position state currently set on the media session, or `None`
+/// when cleared.
+pub fn media_position_state() -> Option<crate::media_session::MediaPositionState> {
+    with_data(|d| {
+        d.ambient
+            .media_session
+            .as_ref()
+            .and_then(crate::media_session::MediaSessionCell::position_state)
+    })
+}
+
+/// Sets or clears (`None`) the media session's timeline position state (TS:
+/// `MediaSession.setPositionState(...)`). Invalid states (non-finite, negative
+/// duration, zero playback rate, or position outside `[0, duration]`) are
+/// ignored and logged. Ignored when the app's capabilities do not grant
+/// `mediaSession`.
+pub fn set_media_position_state(
+    state: impl Into<Option<crate::media_session::MediaPositionState>>,
+) {
+    let state = match state.into() {
+        Some(raw) => match raw.validate() {
+            Ok(valid) => Some(valid),
+            Err(message) => {
+                log::warn!("set_media_position_state ignored invalid state: {message}");
+                return;
+            }
+        },
+        None => None,
+    };
+    if access().is_none_or(|a| a.allows_media_session()) {
+        with_data(|d| {
+            if let Some(cell) = &d.ambient.media_session {
+                cell.set_position_state(state);
+            }
+        });
+    }
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPositionState(state),
+    ));
+}
+
 /// Sets the handler for system transport `action` while the current owner
 /// lives, replacing any handler set for `action` before it (TS:
 /// `MediaSession.setActionHandler(action, handler)`). Ignored when the app's
@@ -1592,10 +1633,23 @@ pub fn set_media_action_handler(
     action: crate::media_session::MediaSessionAction,
     handler: impl Fn() + 'static,
 ) {
+    set_media_action_handler_with(action, move |_| handler());
+}
+
+/// Sets the handler for system transport or seek `action` receiving
+/// [`MediaSessionActionDetails`](crate::media_session::MediaSessionActionDetails)
+/// while the current owner lives, replacing any handler set for `action`
+/// before it (TS: `MediaSession.setActionHandler(action, handler)`). Ignored
+/// when the app's capabilities do not grant `mediaSession`.
+pub fn set_media_action_handler_with(
+    action: crate::media_session::MediaSessionAction,
+    handler: impl Fn(&crate::media_session::MediaSessionActionDetails) + 'static,
+) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let owner = Owner::current();
-    let handler: Rc<dyn Fn()> = Rc::new(move || owner.run(&handler));
+    let handler: crate::media_session::MediaActionHandler =
+        Rc::new(move |details| owner.run(|| handler(details)));
     cleanup(move || {
         act_if_running(Action::MediaSession(
             super::MediaSessionRequest::ClearActionIf { action, id },
@@ -1636,9 +1690,17 @@ pub(crate) fn set_media_playback_state_from_js(
     ));
 }
 
+pub(crate) fn set_media_position_state_from_js(
+    state: Option<crate::media_session::MediaPositionState>,
+) {
+    act(Action::MediaSession(
+        super::MediaSessionRequest::SetPositionState(state),
+    ));
+}
+
 pub(crate) fn set_media_action_from_js(
     action: crate::media_session::MediaSessionAction,
-    handler: Option<Rc<dyn Fn()>>,
+    handler: Option<crate::media_session::MediaActionHandler>,
 ) {
     act(Action::MediaSession(
         super::MediaSessionRequest::SetAction {

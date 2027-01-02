@@ -2561,8 +2561,9 @@ MediaSession.setActionHandler("stop", () => {
 ```
 
 Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
-`set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
-`MediaSessionPlaybackState` and `MediaSessionAction`).
+`media_position_state`, `set_media_position_state`, `set_media_action_handler`, `set_media_action_handler_with`
+and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`, `MediaPositionState`,
+`MediaSessionPlaybackState`, `MediaSessionAction` and `MediaSessionActionDetails`).
 
 An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
 ([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
@@ -2589,11 +2590,21 @@ the published track metadata.
 `MediaSession.playbackState` is `"playing"`, `"paused"` or `"none"` (`"none"` at start). Set it alongside your audio or
 video player so system transport controls show the matching play or pause button and route toggle keys accurately.
 
+### MediaSession.setPositionState
+
+`MediaSession.setPositionState(state)` publishes the timeline position (`{ duration, playbackRate?, position? }`, all
+in seconds) or clears it when passed `null` or omitted. `playbackRate` defaults to `1` and `position` defaults to `0`.
+Values must be finite, with `duration >= 0`, `playbackRate !== 0`, and `0 <= position <= duration`; invalid input throws
+`TypeError`. Publish updates on track load, play/pause, rate change, and seek — the OS extrapolates elapsed time from
+`(position, playbackRate)` without requiring high-frequency timer updates.
+
 ### MediaSession.setActionHandler
 
 `MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
-`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
-one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+`"stop"`, `"nexttrack"`, `"previoustrack"`, `"seekto"`, `"seekbackward"` or `"seekforward"`. Seek handlers receive a
+`MediaSessionActionDetails` object (`{ seekTime?, seekOffset?, fastSeek? }`). Registering another handler for the same
+action replaces the previous one. Clearing every handler alongside `metadata = null`, `playbackState = "none"`, and
+`setPositionState(null)` releases the platform media session.
 
 The app decides what “previous” does and when each track control is available. Update both handlers when
 the queue or current track changes. For example, pass `null` for next at the end of the queue.
@@ -2601,11 +2612,15 @@ the queue or current track changes. For example, pass `null` for next at the end
 ```tsx
 MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
 MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+MediaSession.setActionHandler("seekto", (details) => {
+  if (details.seekTime != null) void player.seek(details.seekTime);
+});
 ```
 
-Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+Rust uses `MediaSessionAction::NextTrack` / `MediaSessionAction::PreviousTrack` with `set_media_action_handler`, and
+`MediaSessionAction::SeekTo` / `SeekBackward` / `SeekForward` with `set_media_action_handler_with`.
 On Android, the compact notification shows previous, play or pause, and next when all three are available.
-Stop remains available in the expanded notification if registered.
+Stop remains available in the expanded notification if registered; seek actions do not crowd the compact buttons.
 
 ## UrlScheme
 

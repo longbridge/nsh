@@ -9,10 +9,13 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     element::{
-        Arg, CallCx, Callback, ClassDef, JsError, JsIn, JsKind, Local, PropError, System, TsTypes,
-        module,
+        Arg, CallCx, Callback, CallbackArgs, ClassDef, JsError, JsIn, JsKind, JsObject, JsOwned,
+        Local, PropError, Ret, System, TsTypes, module,
     },
-    media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState},
+    media_session::{
+        MediaMetadata, MediaPositionState as CorePositionState, MediaSessionAction,
+        MediaSessionActionDetails, MediaSessionPlaybackState,
+    },
 };
 
 fn granted(sys: &System) -> Result<(), JsError> {
@@ -24,6 +27,21 @@ fn granted(sys: &System) -> Result<(), JsError> {
         "mediaSession",
         "",
     ))
+}
+
+/// Where playback stands on the timeline (`MediaSession.setPositionState`).
+/// Times are in seconds.
+#[derive(Debug, Clone, Copy, JsObject)]
+#[prop(exact)]
+pub(crate) struct MediaPositionState {
+    /// Total duration in seconds (`>= 0`, finite).
+    duration: f64,
+    /// Playback speed multiplier (finite, non-zero; defaults to `1`).
+    #[prop(rename = "playbackRate", skip_none)]
+    playback_rate: Option<f64>,
+    /// Elapsed position in seconds (`0 <= position <= duration`, finite; defaults to `0`).
+    #[prop(skip_none)]
+    position: Option<f64>,
 }
 
 /// System media controls: Now Playing / Control Center, the notification
@@ -77,11 +95,42 @@ impl MediaSession {
         Ok(())
     }
 
-    /// Sets or clears (`null`) the handler for transport `action` (`"play"`,
-    /// `"pause"`, `"stop"`, `"nexttrack"` or `"previoustrack"`).
-    /// Calling it again for the same action replaces
-    /// the previous handler. Throws `ERR_ACCESS_DENIED` when the
-    /// `mediaSession` capability is not granted.
+    /// Sets or clears (`null` / omitted) the timeline position state (`duration`,
+    /// optional `playbackRate` defaulting to `1`, optional `position` defaulting
+    /// to `0`, all in seconds). Throws `ERR_ACCESS_DENIED` when the
+    /// `mediaSession` capability is not granted, and `TypeError` for non-finite
+    /// values, negative `duration`, zero `playbackRate`, or `position` outside
+    /// `[0, duration]`.
+    pub(crate) fn set_position_state(
+        state: Option<MediaPositionState>,
+        sys: System,
+        cx: CallCx<'_>,
+    ) -> Result<(), JsError> {
+        granted(&sys)?;
+        let validated = match state {
+            Some(input) => Some(
+                CorePositionState::try_new(
+                    input.duration,
+                    input.playback_rate.unwrap_or(1.0),
+                    input.position.unwrap_or(0.0),
+                )
+                .map_err(|msg| JsError::Type(format!("MediaSession.setPositionState: {msg}")))?,
+            ),
+            None => None,
+        };
+        sys.media_session.set_position_state(validated);
+        cx.start(async move {
+            crate::element::set_media_position_state_from_js(validated);
+        });
+        Ok(())
+    }
+
+    /// Sets or clears (`null`) the handler for transport or seek `action`
+    /// (`"play"`, `"pause"`, `"stop"`, `"nexttrack"`, `"previoustrack"`,
+    /// `"seekto"`, `"seekbackward"` or `"seekforward"`). Seek handlers receive
+    /// a `MediaSessionActionDetails` object. Calling it again for the same
+    /// action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when
+    /// the `mediaSession` capability is not granted.
     pub(crate) fn set_action_handler(
         action: MediaSessionAction,
         handler: ActionHandler,
@@ -93,12 +142,17 @@ impl MediaSession {
         let enabled = handler.0.is_some();
         *handlers.slot(action).borrow_mut() = handler.0;
         let weak = Rc::downgrade(&handlers);
-        let forward = enabled.then(|| -> Rc<dyn Fn()> {
-            Rc::new(move || {
+        let forward = enabled.then(|| -> crate::media_session::MediaActionHandler {
+            Rc::new(move |details| {
                 if let Some(handlers) = weak.upgrade()
                     && let Some(callback) = handlers.slot(action).borrow().clone()
                 {
-                    callback.post(());
+                    let arg = if action.is_seek() || !details.is_empty() {
+                        Some(*details)
+                    } else {
+                        None
+                    };
+                    callback.post(HandlerArg(arg));
                 }
             })
         });
@@ -109,13 +163,48 @@ impl MediaSession {
     }
 }
 
-/// Required `(() => void) | null` parameter of `MediaSession.setActionHandler`:
-/// accepts a function or `null` (rejecting omitted / `undefined` arguments).
-pub(crate) struct ActionHandler(Option<Callback<()>>);
+/// Optional `MediaSessionActionDetails` argument: passes zero arguments to JS
+/// transport handlers (`play`, `pause`, `stop`, `nexttrack`, `previoustrack`)
+/// and one details object to seek handlers (`seekto`, `seekbackward`,
+/// `seekforward`).
+struct HandlerArg(Option<MediaSessionActionDetails>);
+
+impl CallbackArgs for HandlerArg {
+    const ARITY: usize = 1;
+
+    fn ts_params(types: &mut TsTypes, names: &[&str]) -> String {
+        format!(
+            "{}: {}",
+            names.first().copied().unwrap_or("details"),
+            <MediaSessionActionDetails as Ret>::ts_type(types)
+        )
+    }
+
+    fn into_js_args<'a>(
+        self,
+        host: &'a dyn crate::element::JsHost,
+    ) -> Result<Vec<JsOwned<'a>>, PropError> {
+        match self.0 {
+            Some(details) => Ok(vec![<MediaSessionActionDetails as Ret>::into_js(
+                details, host,
+            )?]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn classes(out: &mut Vec<&'static ClassDef>) {
+        <MediaSessionActionDetails as Ret>::classes(out);
+    }
+}
+
+/// Required `((details: MediaSessionActionDetails) => void) | null` parameter
+/// of `MediaSession.setActionHandler`: accepts a function or `null` (rejecting
+/// omitted / `undefined` arguments).
+pub(crate) struct ActionHandler(Option<Callback<HandlerArg>>);
 
 impl Arg for ActionHandler {
     fn ts_type(types: &mut TsTypes) -> String {
-        <Option<Callback<()>> as Arg>::ts_type(types)
+        <Option<Callback<HandlerArg>> as Arg>::ts_type(types)
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
@@ -133,10 +222,10 @@ impl Arg for ActionHandler {
 /// One VM's `MediaSession.setActionHandler` callbacks, cleared when the VM
 /// closes so QuickJS references do not outlive their runtime.
 #[derive(Default)]
-struct Handlers([RefCell<Option<Callback<()>>>; MediaSessionAction::ALL.len()]);
+struct Handlers([RefCell<Option<Callback<HandlerArg>>>; MediaSessionAction::ALL.len()]);
 
 impl Handlers {
-    fn slot(&self, action: MediaSessionAction) -> &RefCell<Option<Callback<()>>> {
+    fn slot(&self, action: MediaSessionAction) -> &RefCell<Option<Callback<HandlerArg>>> {
         &self.0[action.index()]
     }
 }

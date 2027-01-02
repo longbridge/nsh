@@ -2557,6 +2557,22 @@ pub(crate) fn encode_media_session(
                 .str(state.as_str())
                 .end();
         }
+        M::SetPositionState(None) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionPositionState")
+                .raw("null")
+                .end();
+        }
+        M::SetPositionState(Some(pos)) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionPositionState")
+                .num(pos.duration)
+                .num(pos.playback_rate)
+                .num(pos.position)
+                .end();
+        }
         M::SetActions(actions) => {
             out.item("cmd")
                 .num(id)
@@ -2566,6 +2582,9 @@ pub(crate) fn encode_media_session(
                 .bool(actions.stop)
                 .bool(actions.next_track)
                 .bool(actions.previous_track)
+                .bool(actions.seek_to)
+                .bool(actions.seek_backward)
+                .bool(actions.seek_forward)
                 .end();
         }
         _ => {}

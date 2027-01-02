@@ -7,15 +7,17 @@ use std::cell::RefCell;
 use nsh_core::{
     EventKind, ROOT_ID,
     media_session::{
-        MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
-        MediaSessionPlaybackState,
+        MediaMetadata, MediaPositionState, MediaSessionAction, MediaSessionActionDetails,
+        MediaSessionActions, MediaSessionCommand, MediaSessionPlaybackState,
     },
 };
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TimeSpan, TypedEventHandler},
     Media::{
-        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+        SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        SystemMediaTransportControlsButtonPressedEventArgs,
+        SystemMediaTransportControlsTimelineProperties,
     },
     Win32::{
         Foundation::HWND,
@@ -31,10 +33,16 @@ use crate::surface::Surface;
 #[derive(Default)]
 pub(crate) struct Session(RefCell<State>);
 
+/// Default skip offset (seconds) advertised for SMTC rewind / fast-forward.
+const DEFAULT_SEEK_OFFSET: f64 = 10.0;
+/// 100-nanosecond ticks per second (`windows::Foundation::TimeSpan`).
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
 #[derive(Default)]
 struct State {
     metadata: Option<MediaMetadata>,
     playback: MediaSessionPlaybackState,
+    position: Option<MediaPositionState>,
     actions: MediaSessionActions,
     controls: Option<Attached>,
 }
@@ -43,11 +51,15 @@ struct Attached {
     hwnd: HWND,
     smtc: SystemMediaTransportControls,
     token: i64,
+    seek_token: i64,
 }
 
 impl Drop for Attached {
     fn drop(&mut self) {
         let _ = self.smtc.RemoveButtonPressed(self.token);
+        let _ = self
+            .smtc
+            .RemovePlaybackPositionChangeRequested(self.seek_token);
         reset_controls(&self.smtc);
     }
 }
@@ -63,6 +75,8 @@ fn reset_controls(smtc: &SystemMediaTransportControls) {
     let _ = smtc.SetIsStopEnabled(false);
     let _ = smtc.SetIsNextEnabled(false);
     let _ = smtc.SetIsPreviousEnabled(false);
+    let _ = smtc.SetIsFastForwardEnabled(false);
+    let _ = smtc.SetIsRewindEnabled(false);
     let _ = smtc.SetIsEnabled(false);
 }
 
@@ -72,6 +86,7 @@ impl Session {
         let mut state = self.0.borrow_mut();
         state.metadata = None;
         state.playback = MediaSessionPlaybackState::None;
+        state.position = None;
         state.actions = MediaSessionActions::default();
         state.controls = None;
     }
@@ -86,6 +101,9 @@ pub(crate) fn command(surface: &Surface, command: &MediaSessionCommand) {
         }
         MediaSessionCommand::SetPlaybackState(playback) => {
             state.playback = *playback;
+        }
+        MediaSessionCommand::SetPositionState(position) => {
+            state.position = *position;
         }
         MediaSessionCommand::SetActions(actions) => {
             state.actions = *actions;
@@ -119,9 +137,27 @@ fn map_button(button: SystemMediaTransportControlsButton) -> Option<MediaSession
         Some(MediaSessionAction::NextTrack)
     } else if button == SystemMediaTransportControlsButton::Previous {
         Some(MediaSessionAction::PreviousTrack)
+    } else if button == SystemMediaTransportControlsButton::FastForward {
+        Some(MediaSessionAction::SeekForward)
+    } else if button == SystemMediaTransportControlsButton::Rewind {
+        Some(MediaSessionAction::SeekBackward)
     } else {
         None
     }
+}
+
+fn seconds_to_timespan(seconds: f64) -> TimeSpan {
+    let ticks = (seconds.max(0.0) * TICKS_PER_SECOND).round();
+    TimeSpan {
+        Duration: ticks.clamp(0.0, i64::MAX as f64) as i64,
+    }
+}
+
+fn timespan_to_seconds(span: TimeSpan) -> Option<f64> {
+    if span.Duration < 0 {
+        return None;
+    }
+    Some(span.Duration as f64 / TICKS_PER_SECOND)
 }
 
 fn map_status(playback: MediaSessionPlaybackState, has_metadata: bool) -> MediaPlaybackStatus {
@@ -155,9 +191,14 @@ fn attach(surface: &Surface, hwnd: HWND) -> Result<Attached> {
             let Some(action) = map_button(args.Button()?) else {
                 return Ok(());
             };
+            let payload = match action {
+                MediaSessionAction::SeekBackward | MediaSessionAction::SeekForward => action
+                    .payload_with(&MediaSessionActionDetails::seek_offset(DEFAULT_SEEK_OFFSET)),
+                _ => action.payload(),
+            };
             let deliver = move || {
                 if let Some(surface) = Surface::by_key(key) {
-                    surface.event(ROOT_ID, EventKind::MediaSession, action.payload());
+                    surface.event(ROOT_ID, EventKind::MediaSession, payload);
                 }
             };
             if ui.is_current() {
@@ -169,12 +210,48 @@ fn attach(surface: &Surface, hwnd: HWND) -> Result<Attached> {
         },
     );
     let token = smtc.ButtonPressed(&handler)?;
-    Ok(Attached { hwnd, smtc, token })
+    let seek_ui = surface.ui_thread();
+    let seek_key = surface.key();
+    let seek_handler = TypedEventHandler::<
+        SystemMediaTransportControls,
+        PlaybackPositionChangeRequestedEventArgs,
+    >::new(
+        move |_sender: Ref<SystemMediaTransportControls>,
+              args: Ref<PlaybackPositionChangeRequestedEventArgs>| {
+            let Some(args) = args.as_ref() else {
+                return Ok(());
+            };
+            let Some(secs) = timespan_to_seconds(args.RequestedPlaybackPosition()?) else {
+                return Ok(());
+            };
+            let payload =
+                MediaSessionAction::SeekTo.payload_with(&MediaSessionActionDetails::seek_to(secs));
+            let deliver = move || {
+                if let Some(surface) = Surface::by_key(seek_key) {
+                    surface.event(ROOT_ID, EventKind::MediaSession, payload);
+                }
+            };
+            if seek_ui.is_current() {
+                deliver();
+            } else {
+                seek_ui.invoke(deliver);
+            }
+            Ok(())
+        },
+    );
+    let seek_token = smtc.PlaybackPositionChangeRequested(&seek_handler)?;
+    Ok(Attached {
+        hwnd,
+        smtc,
+        token,
+        seek_token,
+    })
 }
 
 fn sync(surface: &Surface, state: &mut State) -> Result<()> {
     let active = state.metadata.is_some()
         || state.playback != MediaSessionPlaybackState::None
+        || state.position.is_some()
         || state.actions.any();
     if !active {
         state.controls = None;
@@ -193,7 +270,28 @@ fn sync(surface: &Surface, state: &mut State) -> Result<()> {
     smtc.SetIsStopEnabled(state.actions.stop)?;
     smtc.SetIsNextEnabled(state.actions.next_track)?;
     smtc.SetIsPreviousEnabled(state.actions.previous_track)?;
+    smtc.SetIsFastForwardEnabled(state.actions.seek_forward)?;
+    smtc.SetIsRewindEnabled(state.actions.seek_backward)?;
     smtc.SetPlaybackStatus(map_status(state.playback, state.metadata.is_some()))?;
+
+    let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
+    let zero = TimeSpan { Duration: 0 };
+    if let Some(pos) = state.position {
+        let end = seconds_to_timespan(pos.duration);
+        let current = seconds_to_timespan(pos.position);
+        timeline.SetStartTime(zero)?;
+        timeline.SetEndTime(end)?;
+        timeline.SetMinSeekTime(zero)?;
+        timeline.SetMaxSeekTime(end)?;
+        timeline.SetPosition(current)?;
+    } else {
+        timeline.SetStartTime(zero)?;
+        timeline.SetEndTime(zero)?;
+        timeline.SetMinSeekTime(zero)?;
+        timeline.SetMaxSeekTime(zero)?;
+        timeline.SetPosition(zero)?;
+    }
+    let _ = smtc.UpdateTimelineProperties(&timeline);
 
     let updater = smtc.DisplayUpdater()?;
     match &state.metadata {
@@ -244,8 +342,24 @@ mod tests {
         );
         assert_eq!(
             map_button(SystemMediaTransportControlsButton::FastForward),
+            Some(MediaSessionAction::SeekForward)
+        );
+        assert_eq!(
+            map_button(SystemMediaTransportControlsButton::Rewind),
+            Some(MediaSessionAction::SeekBackward)
+        );
+        assert_eq!(
+            map_button(SystemMediaTransportControlsButton::ChannelUp),
             None
         );
+        assert_eq!(seconds_to_timespan(12.5).Duration, 125_000_000);
+        assert_eq!(
+            timespan_to_seconds(TimeSpan {
+                Duration: 42_500_000
+            }),
+            Some(4.25)
+        );
+        assert_eq!(timespan_to_seconds(TimeSpan { Duration: -1 }), None);
 
         assert_eq!(
             map_status(MediaSessionPlaybackState::Playing, false),
@@ -309,7 +423,15 @@ mod tests {
         );
         let mut actions = MediaSessionActions::new(true, true, false);
         actions.set(MediaSessionAction::NextTrack, true);
+        actions.set(MediaSessionAction::SeekForward, true);
+        actions.set(MediaSessionAction::SeekBackward, true);
         command(surface, &MediaSessionCommand::SetActions(actions));
+        command(
+            surface,
+            &MediaSessionCommand::SetPositionState(Some(
+                MediaPositionState::try_new(240.0, 1.0, 30.0).unwrap(),
+            )),
+        );
 
         {
             let state = surface.media_session.0.borrow();
@@ -320,6 +442,8 @@ mod tests {
             assert!(!smtc.IsStopEnabled().unwrap());
             assert!(smtc.IsNextEnabled().unwrap());
             assert!(!smtc.IsPreviousEnabled().unwrap());
+            assert!(smtc.IsFastForwardEnabled().unwrap());
+            assert!(smtc.IsRewindEnabled().unwrap());
             assert_eq!(smtc.PlaybackStatus().unwrap(), MediaPlaybackStatus::Playing);
             let music = smtc.DisplayUpdater().unwrap().MusicProperties().unwrap();
             assert_eq!(music.Title().unwrap(), "Nightfall");
@@ -333,6 +457,7 @@ mod tests {
             surface,
             &MediaSessionCommand::SetPlaybackState(MediaSessionPlaybackState::None),
         );
+        command(surface, &MediaSessionCommand::SetPositionState(None));
         command(
             surface,
             &MediaSessionCommand::SetActions(MediaSessionActions::default()),

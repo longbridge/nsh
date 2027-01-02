@@ -24,6 +24,13 @@ final class MediaSessionModel {
     boolean canStop;
     boolean canSkipNext;
     boolean canSkipPrevious;
+    boolean canSeekTo;
+    boolean canSeekBackward;
+    boolean canSeekForward;
+    boolean hasPosition;
+    double durationSec;
+    double playbackRate = 1.0;
+    double positionSec;
 
     /**
      * Reads one sub-command after opcode 71 ({@code encode.rs} {@code Command::MediaSession}) and returns whether the
@@ -65,13 +72,45 @@ final class MediaSessionModel {
                 boolean nextStop = b.getInt() != 0;
                 boolean nextSkipNext = b.getInt() != 0;
                 boolean nextSkipPrevious = b.getInt() != 0;
+                boolean nextSeekTo = b.getInt() != 0;
+                boolean nextSeekBackward = b.getInt() != 0;
+                boolean nextSeekForward = b.getInt() != 0;
                 if (canPlay == nextPlay && canPause == nextPause && canStop == nextStop
-                        && canSkipNext == nextSkipNext && canSkipPrevious == nextSkipPrevious) return false;
+                        && canSkipNext == nextSkipNext && canSkipPrevious == nextSkipPrevious
+                        && canSeekTo == nextSeekTo && canSeekBackward == nextSeekBackward
+                        && canSeekForward == nextSeekForward) return false;
                 canPlay = nextPlay;
                 canPause = nextPause;
                 canStop = nextStop;
                 canSkipNext = nextSkipNext;
                 canSkipPrevious = nextSkipPrevious;
+                canSeekTo = nextSeekTo;
+                canSeekBackward = nextSeekBackward;
+                canSeekForward = nextSeekForward;
+                return true;
+            }
+            case 4: {
+                if (!hasPosition) return false;
+                hasPosition = false;
+                durationSec = 0.0;
+                playbackRate = 1.0;
+                positionSec = 0.0;
+                return true;
+            }
+            case 5: {
+                double nextDuration = b.getDouble();
+                double nextRate = b.getDouble();
+                double nextPosition = b.getDouble();
+                if (hasPosition
+                        && Double.doubleToLongBits(durationSec) == Double.doubleToLongBits(nextDuration)
+                        && Double.doubleToLongBits(playbackRate) == Double.doubleToLongBits(nextRate)
+                        && Double.doubleToLongBits(positionSec) == Double.doubleToLongBits(nextPosition)) {
+                    return false;
+                }
+                hasPosition = true;
+                durationSec = nextDuration;
+                playbackRate = nextRate;
+                positionSec = nextPosition;
                 return true;
             }
             default:
@@ -94,12 +133,20 @@ final class MediaSessionModel {
         canStop = false;
         canSkipNext = false;
         canSkipPrevious = false;
+        canSeekTo = false;
+        canSeekBackward = false;
+        canSeekForward = false;
+        hasPosition = false;
+        durationSec = 0.0;
+        playbackRate = 1.0;
+        positionSec = 0.0;
     }
 
     /** Whether the app currently claims an OS {@code MediaSession}. */
     boolean active() {
-        return title != null || playbackState != STATE_NONE || canPlay || canPause || canStop
-                || canSkipNext || canSkipPrevious;
+        return title != null || playbackState != STATE_NONE || hasPosition || canPlay || canPause
+                || canStop || canSkipNext || canSkipPrevious || canSeekTo || canSeekBackward
+                || canSeekForward;
     }
 
     /**
@@ -117,7 +164,26 @@ final class MediaSessionModel {
         if ("stop".equals(action)) return canStop;
         if ("nexttrack".equals(action)) return canSkipNext;
         if ("previoustrack".equals(action)) return canSkipPrevious;
+        if ("seekto".equals(action)) return canSeekTo;
+        if ("seekbackward".equals(action)) return canSeekBackward;
+        if ("seekforward".equals(action)) return canSeekForward;
         return false;
+    }
+
+    /** Duration in milliseconds when position state is set, or {@code -1} when absent. */
+    long durationMs() {
+        return hasPosition ? Math.round(durationSec * 1000.0) : -1L;
+    }
+
+    /** Position in milliseconds when position state is set, or {@code -1} ({@code PLAYBACK_POSITION_UNKNOWN}). */
+    long positionMs() {
+        return hasPosition ? Math.round(positionSec * 1000.0) : -1L;
+    }
+
+    /** Playback speed for {@code PlaybackState.Builder.setState}. */
+    float playbackSpeed(boolean playing) {
+        if (!playing) return 0.0f;
+        return hasPosition ? (float) playbackRate : 1.0f;
     }
 
     /** The notification's secondary line ({@code artist}, {@code album}, or {@code artist · album}), or {@code ""}. */

@@ -16,8 +16,8 @@ use block2::RcBlock;
 use nsh_core::{
     EventKind, ROOT_ID,
     media_session::{
-        MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
-        MediaSessionPlaybackState,
+        MediaMetadata, MediaPositionState, MediaSessionAction, MediaSessionActionDetails,
+        MediaSessionActions, MediaSessionCommand, MediaSessionPlaybackState,
     },
 };
 use nsh_engine::EngineControl;
@@ -42,6 +42,10 @@ const MP_STATE_PLAYING: usize = 1;
 const MP_STATE_PAUSED: usize = 2;
 #[cfg(any(target_os = "macos", test))]
 const MP_STATE_STOPPED: usize = 3;
+
+/// Default skip interval (seconds) advertised for `skipBackwardCommand` /
+/// `skipForwardCommand`.
+const DEFAULT_SKIP_INTERVAL: f64 = 10.0;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -70,6 +74,7 @@ impl Default for Session {
             id,
             metadata: None,
             playback: MediaSessionPlaybackState::None,
+            position: None,
             actions: MediaSessionActions::default(),
             #[cfg(target_os = "ios")]
             activated_playback_category: false,
@@ -94,6 +99,7 @@ struct State {
     id: u64,
     metadata: Option<MediaMetadata>,
     playback: MediaSessionPlaybackState,
+    position: Option<MediaPositionState>,
     actions: MediaSessionActions,
     #[cfg(target_os = "ios")]
     activated_playback_category: bool,
@@ -109,6 +115,7 @@ impl Session {
             let mut state = self.0.borrow_mut();
             state.metadata = None;
             state.playback = MediaSessionPlaybackState::None;
+            state.position = None;
             state.actions = MediaSessionActions::default();
             #[cfg(target_os = "ios")]
             deactivate_ios_session(&mut state);
@@ -150,6 +157,9 @@ pub fn command(session: &Session, control: &EngineControl, command: &MediaSessio
             MediaSessionCommand::SetPlaybackState(playback) => {
                 state.playback = *playback;
             }
+            MediaSessionCommand::SetPositionState(position) => {
+                state.position = *position;
+            }
             MediaSessionCommand::SetActions(actions) => {
                 state.actions = *actions;
             }
@@ -160,13 +170,14 @@ pub fn command(session: &Session, control: &EngineControl, command: &MediaSessio
 }
 
 fn sync(session: &Session, control: &EngineControl) {
-    let (id, active, metadata, playback, actions) = {
+    let (id, active, metadata, playback, position, actions) = {
         #[cfg(target_os = "ios")]
         let mut state = session.0.borrow_mut();
         #[cfg(not(target_os = "ios"))]
         let state = session.0.borrow();
         let active = state.metadata.is_some()
             || state.playback != MediaSessionPlaybackState::None
+            || state.position.is_some()
             || state.actions.any();
         #[cfg(target_os = "ios")]
         if !active {
@@ -182,6 +193,7 @@ fn sync(session: &Session, control: &EngineControl) {
             active,
             state.metadata.clone(),
             state.playback,
+            state.position,
             state.actions,
         )
     };
@@ -201,10 +213,14 @@ fn sync(session: &Session, control: &EngineControl) {
         }
     });
     update_command_enabled(actions);
-    apply_now_playing(metadata.as_ref(), playback);
+    apply_now_playing(metadata.as_ref(), playback, position);
 }
 
-fn apply_now_playing(metadata: Option<&MediaMetadata>, playback: MediaSessionPlaybackState) {
+fn apply_now_playing(
+    metadata: Option<&MediaMetadata>,
+    playback: MediaSessionPlaybackState,
+    position: Option<MediaPositionState>,
+) {
     let Some(cls) = AnyClass::get(c"MPNowPlayingInfoCenter") else {
         return;
     };
@@ -214,8 +230,8 @@ fn apply_now_playing(metadata: Option<&MediaMetadata>, playback: MediaSessionPla
         let Some(center): Option<Retained<AnyObject>> = msg_send![cls, defaultCenter] else {
             return;
         };
-        if metadata.is_some() || playback != MediaSessionPlaybackState::None {
-            let dict = build_now_playing_dictionary(metadata, playback);
+        if metadata.is_some() || playback != MediaSessionPlaybackState::None || position.is_some() {
+            let dict = build_now_playing_dictionary(metadata, playback, position);
             let _: () = msg_send![&*center, setNowPlayingInfo: Some(&*dict)];
         } else {
             let none: Option<&NSDictionary<NSString, AnyObject>> = None;
@@ -258,9 +274,10 @@ fn clear_now_playing() {
 fn build_now_playing_dictionary(
     metadata: Option<&MediaMetadata>,
     playback: MediaSessionPlaybackState,
+    position: Option<MediaPositionState>,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
-    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(4);
-    let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(4);
+    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(8);
+    let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(8);
     if let Some(meta) = metadata {
         keys.push(symbol_key(c"MPMediaItemPropertyTitle", "title"));
         values.push(into_any(NSString::from_str(&meta.title)));
@@ -273,8 +290,25 @@ fn build_now_playing_dictionary(
             values.push(into_any(NSString::from_str(album)));
         }
     }
+    if let Some(pos) = position {
+        keys.push(symbol_key(
+            c"MPMediaItemPropertyPlaybackDuration",
+            "playbackDuration",
+        ));
+        values.push(into_any(NSNumber::new_f64(pos.duration)));
+        keys.push(symbol_key(
+            c"MPNowPlayingInfoPropertyElapsedPlaybackTime",
+            "MPNowPlayingInfoPropertyElapsedPlaybackTime",
+        ));
+        values.push(into_any(NSNumber::new_f64(pos.position)));
+        keys.push(symbol_key(
+            c"MPNowPlayingInfoPropertyDefaultPlaybackRate",
+            "MPNowPlayingInfoPropertyDefaultPlaybackRate",
+        ));
+        values.push(into_any(NSNumber::new_f64(1.0)));
+    }
     let rate = if playback == MediaSessionPlaybackState::Playing {
-        1.0
+        position.map_or(1.0, |p| p.playback_rate)
     } else {
         0.0
     };
@@ -386,6 +420,109 @@ fn install_targets(
                 });
             }
         }
+
+        let seek_to: Option<Retained<AnyObject>> =
+            msg_send![&*center, changePlaybackPositionCommand];
+        if let Some(cmd) = seek_to {
+            let weak = Rc::downgrade(shared);
+            let control = control.clone();
+            let block = RcBlock::new(move |event: *mut AnyObject| -> isize {
+                if !ACTIVE_CENTER.with(|c| c.borrow().owner == id) {
+                    return STATUS_FAILED;
+                }
+                let enabled = weak.upgrade().is_some_and(|s| s.borrow().actions.seek_to);
+                if !enabled || event.is_null() {
+                    return STATUS_FAILED;
+                }
+                let responds: Bool =
+                    msg_send![event, respondsToSelector: objc2::sel!(positionTime)];
+                if !responds.as_bool() {
+                    return STATUS_FAILED;
+                }
+                let position_time: f64 = msg_send![event, positionTime];
+                if !position_time.is_finite() {
+                    return STATUS_FAILED;
+                }
+                let details = MediaSessionActionDetails::seek_to(position_time.max(0.0));
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::MediaSession,
+                    MediaSessionAction::SeekTo.payload_with(&details),
+                );
+                STATUS_SUCCESS
+            });
+            let target: Option<Retained<AnyObject>> =
+                msg_send![&*cmd, addTargetWithHandler: &*block];
+            if let Some(target) = target {
+                out.push(CommandTarget {
+                    command: cmd,
+                    target,
+                });
+            }
+        }
+
+        let skip_back: Option<Retained<AnyObject>> = msg_send![&*center, skipBackwardCommand];
+        let skip_fwd: Option<Retained<AnyObject>> = msg_send![&*center, skipForwardCommand];
+        for (cmd, action) in [
+            (skip_back, MediaSessionAction::SeekBackward),
+            (skip_fwd, MediaSessionAction::SeekForward),
+        ] {
+            let Some(cmd) = cmd else { continue };
+            let responds_pref: Bool =
+                msg_send![&*cmd, respondsToSelector: objc2::sel!(setPreferredIntervals:)];
+            if responds_pref.as_bool()
+                && let Some(array_cls) = AnyClass::get(c"NSArray")
+            {
+                let interval = NSNumber::new_f64(DEFAULT_SKIP_INTERVAL);
+                let intervals: Retained<AnyObject> =
+                    msg_send![array_cls, arrayWithObject: &*interval];
+                let _: () = msg_send![&*cmd, setPreferredIntervals: &*intervals];
+            }
+            let weak = Rc::downgrade(shared);
+            let control = control.clone();
+            let block = RcBlock::new(move |event: *mut AnyObject| -> isize {
+                if !ACTIVE_CENTER.with(|c| c.borrow().owner == id) {
+                    return STATUS_FAILED;
+                }
+                let enabled = weak
+                    .upgrade()
+                    .is_some_and(|s| s.borrow().actions.get(action));
+                if !enabled {
+                    return STATUS_FAILED;
+                }
+                let offset = if !event.is_null() {
+                    let responds: Bool =
+                        msg_send![event, respondsToSelector: objc2::sel!(interval)];
+                    if responds.as_bool() {
+                        let raw: f64 = msg_send![event, interval];
+                        if raw.is_finite() && raw >= 0.0 {
+                            raw
+                        } else {
+                            DEFAULT_SKIP_INTERVAL
+                        }
+                    } else {
+                        DEFAULT_SKIP_INTERVAL
+                    }
+                } else {
+                    DEFAULT_SKIP_INTERVAL
+                };
+                let details = MediaSessionActionDetails::seek_offset(offset);
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::MediaSession,
+                    action.payload_with(&details),
+                );
+                STATUS_SUCCESS
+            });
+            let target: Option<Retained<AnyObject>> =
+                msg_send![&*cmd, addTargetWithHandler: &*block];
+            if let Some(target) = target {
+                out.push(CommandTarget {
+                    command: cmd,
+                    target,
+                });
+            }
+        }
     }
 }
 
@@ -404,6 +541,10 @@ fn update_command_enabled(actions: MediaSessionActions) {
         let next: Option<Retained<AnyObject>> = msg_send![&*center, nextTrackCommand];
         let previous: Option<Retained<AnyObject>> = msg_send![&*center, previousTrackCommand];
         let toggle: Option<Retained<AnyObject>> = msg_send![&*center, togglePlayPauseCommand];
+        let seek_to: Option<Retained<AnyObject>> =
+            msg_send![&*center, changePlaybackPositionCommand];
+        let skip_back: Option<Retained<AnyObject>> = msg_send![&*center, skipBackwardCommand];
+        let skip_fwd: Option<Retained<AnyObject>> = msg_send![&*center, skipForwardCommand];
         for (cmd, enabled) in [
             (play, actions.play),
             (pause, actions.pause),
@@ -411,6 +552,9 @@ fn update_command_enabled(actions: MediaSessionActions) {
             (next, actions.next_track),
             (previous, actions.previous_track),
             (toggle, actions.play || actions.pause),
+            (seek_to, actions.seek_to),
+            (skip_back, actions.seek_backward),
+            (skip_fwd, actions.seek_forward),
         ] {
             if let Some(cmd) = cmd {
                 let _: () = msg_send![&*cmd, setEnabled: Bool::new(enabled)];
@@ -579,8 +723,14 @@ mod tests {
         assert_eq!(stop_only.toggle(MediaSessionPlaybackState::Playing), None);
     }
 
+    /// Serializes tests that mutate the process-wide `MPRemoteCommandCenter`.
+    static COMMAND_CENTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn track_commands_follow_the_enabled_actions() {
+        let _guard = COMMAND_CENTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_ne!(framework_handle(), 0);
         let cls = AnyClass::get(c"MPRemoteCommandCenter").unwrap();
         // SAFETY: the same MediaPlayer command properties as update_command_enabled.
@@ -621,15 +771,63 @@ mod tests {
     }
 
     #[test]
+    fn seek_commands_follow_the_enabled_actions() {
+        let _guard = COMMAND_CENTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_ne!(framework_handle(), 0);
+        let cls = AnyClass::get(c"MPRemoteCommandCenter").unwrap();
+        // SAFETY: the same MediaPlayer command properties as update_command_enabled.
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, sharedCommandCenter];
+            let seek_to: Retained<AnyObject> = msg_send![&*center, changePlaybackPositionCommand];
+            let skip_back: Retained<AnyObject> = msg_send![&*center, skipBackwardCommand];
+            let skip_fwd: Retained<AnyObject> = msg_send![&*center, skipForwardCommand];
+            for (can_seek, can_back, can_fwd) in [
+                (true, false, false),
+                (false, true, true),
+                (false, false, false),
+            ] {
+                let mut actions = MediaSessionActions::default();
+                actions.set(MediaSessionAction::SeekTo, can_seek);
+                actions.set(MediaSessionAction::SeekBackward, can_back);
+                actions.set(MediaSessionAction::SeekForward, can_fwd);
+                update_command_enabled(actions);
+                let s: Bool = msg_send![&*seek_to, isEnabled];
+                let b: Bool = msg_send![&*skip_back, isEnabled];
+                let f: Bool = msg_send![&*skip_fwd, isEnabled];
+                assert_eq!(
+                    (s.as_bool(), b.as_bool(), f.as_bool()),
+                    (can_seek, can_back, can_fwd)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn now_playing_dictionary_populates_media_player_keys_and_rate() {
         assert_ne!(framework_handle(), 0, "MediaPlayer.framework loads");
         let meta = MediaMetadata::new("Dawn").artist("Helios");
-        let dict = build_now_playing_dictionary(Some(&meta), MediaSessionPlaybackState::Playing);
-        assert_eq!(dict.count(), 3);
+        let pos = MediaPositionState::try_new(240.0, 1.5, 42.5).unwrap();
+        let dict = build_now_playing_dictionary(
+            Some(&meta),
+            MediaSessionPlaybackState::Playing,
+            Some(pos),
+        );
+        assert_eq!(dict.count(), 6);
 
         let title_key = symbol_key(c"MPMediaItemPropertyTitle", "title");
         let artist_key = symbol_key(c"MPMediaItemPropertyArtist", "artist");
         let album_key = symbol_key(c"MPMediaItemPropertyAlbumTitle", "albumTitle");
+        let duration_key = symbol_key(c"MPMediaItemPropertyPlaybackDuration", "playbackDuration");
+        let elapsed_key = symbol_key(
+            c"MPNowPlayingInfoPropertyElapsedPlaybackTime",
+            "MPNowPlayingInfoPropertyElapsedPlaybackTime",
+        );
+        let default_rate_key = symbol_key(
+            c"MPNowPlayingInfoPropertyDefaultPlaybackRate",
+            "MPNowPlayingInfoPropertyDefaultPlaybackRate",
+        );
         let rate_key = symbol_key(
             c"MPNowPlayingInfoPropertyPlaybackRate",
             "MPNowPlayingInfoPropertyPlaybackRate",
@@ -643,6 +841,18 @@ mod tests {
             .objectForKey(&artist_key)
             .and_then(|v| v.downcast::<NSString>().ok())
             .map(|s| s.to_string());
+        let duration = dict
+            .objectForKey(&duration_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .map(|n| n.as_f64());
+        let elapsed = dict
+            .objectForKey(&elapsed_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .map(|n| n.as_f64());
+        let default_rate = dict
+            .objectForKey(&default_rate_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .map(|n| n.as_f64());
         let rate = dict
             .objectForKey(&rate_key)
             .and_then(|v| v.downcast::<NSNumber>().ok())
@@ -650,6 +860,17 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Dawn"));
         assert_eq!(artist.as_deref(), Some("Helios"));
         assert!(dict.objectForKey(&album_key).is_none());
-        assert_eq!(rate, Some(1.0));
+        assert_eq!(duration, Some(240.0));
+        assert_eq!(elapsed, Some(42.5));
+        assert_eq!(default_rate, Some(1.0));
+        assert_eq!(rate, Some(1.5));
+
+        let paused =
+            build_now_playing_dictionary(Some(&meta), MediaSessionPlaybackState::Paused, Some(pos));
+        let paused_rate = paused
+            .objectForKey(&rate_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .map(|n| n.as_f64());
+        assert_eq!(paused_rate, Some(0.0));
     }
 }

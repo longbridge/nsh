@@ -1327,7 +1327,7 @@ struct Notifications {
 }
 
 /// One registered [`crate::media_session::MediaSessionAction`] handler and its generation id.
-type MediaActionSlot = (u64, Rc<dyn Fn()>);
+type MediaActionSlot = (u64, crate::media_session::MediaActionHandler);
 
 /// The app's system media session ([`crate::media_session`]).
 #[derive(Default)]
@@ -1339,6 +1339,7 @@ struct MediaSessionState {
     /// What was last sent to the platform backend.
     sent_metadata: Option<crate::media_session::MediaMetadata>,
     sent_state: crate::media_session::MediaSessionPlaybackState,
+    sent_position: Option<crate::media_session::MediaPositionState>,
     sent_actions: crate::media_session::MediaSessionActions,
 }
 
@@ -9677,6 +9678,9 @@ impl<M: TextEngine> Core<M> {
             MediaSessionRequest::SetPlaybackState(playback) => {
                 state.cell.set_playback_state(playback);
             }
+            MediaSessionRequest::SetPositionState(position) => {
+                state.cell.set_position_state(position);
+            }
             MediaSessionRequest::SetAction {
                 action,
                 id,
@@ -9716,6 +9720,11 @@ impl<M: TextEngine> Core<M> {
                 state.sent_state = playback;
                 commands.push(MediaSessionCommand::SetPlaybackState(playback));
             }
+            let position = state.cell.position_state();
+            if position != state.sent_position {
+                state.sent_position = position;
+                commands.push(MediaSessionCommand::SetPositionState(position));
+            }
             let actions = state.actions();
             if actions != state.sent_actions {
                 state.sent_actions = actions;
@@ -9751,6 +9760,9 @@ impl<M: TextEngine> Core<M> {
                 commands.push(MediaSessionCommand::SetPlaybackState(
                     MediaSessionPlaybackState::None,
                 ));
+            }
+            if state.sent_position.take().is_some() {
+                commands.push(MediaSessionCommand::SetPositionState(None));
             }
             if state.sent_metadata.take().is_some() {
                 commands.push(MediaSessionCommand::SetMetadata(None));
@@ -11658,7 +11670,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::MediaSession if id == crate::ROOT_ID => {
-                let Some(action) = crate::media_session::MediaSessionAction::from_payload(payload)
+                let Some((action, details)) =
+                    crate::media_session::MediaSessionAction::from_payload_with(payload)
                 else {
                     return false;
                 };
@@ -11669,7 +11682,7 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .map(|(_, h)| h.clone());
                 if let Some(handler) = handler {
-                    let result = caught(|| handler());
+                    let result = caught(|| handler(&details));
                     self.apply_actions();
                     if let Err(message) = result {
                         log::error!(

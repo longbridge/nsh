@@ -2432,7 +2432,7 @@ MediaSession.setActionHandler("stop", () => {
 });
 ```
 
-Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`set_media_action_handler` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaSessionPlaybackState` 和 `MediaSessionAction`）。
+Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`media_position_state`、`set_media_position_state`、`set_media_action_handler`、`set_media_action_handler_with` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaPositionState`、`MediaSessionPlaybackState`、`MediaSessionAction` 和 `MediaSessionActionDetails`）。
 
 在 `nsh.json` 中声明了 `"capabilities"` 的应用需要授予 `"mediaSession": true`（见[沙箱与能力](../docs/sandbox-and-capabilities.md#mediasession)）。嵌入视图（`AppView`、`NshAppView`、`NshView`、嵌入模式的 `createPlayer`）不会占用宿主应用的媒体会话，仅独立应用与顶层网页会向系统发布。在 Web 上，未导入 `MediaSession` 的应用发布时会将对应绑定与编码器从主 Wasm 模块中拆分出去。
 
@@ -2453,19 +2453,26 @@ Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata
 
 `MediaSession.playbackState` 为 `"playing"`、`"paused"` 或 `"none"`（初始为 `"none"`）。与音频或视频播放器同步更新它，以便系统媒体控件显示对应的播放或暂停按钮并准确派发播放/暂停切换键。
 
+### MediaSession.setPositionState
+
+`MediaSession.setPositionState(state)` 发布播放时间线位置（`{ duration, playbackRate?, position? }`，单位均为秒），传入 `null` 或省略参数时清除。`playbackRate` 默认为 `1`，`position` 默认为 `0`。所有数值必须有限，且满足 `duration >= 0`、`playbackRate !== 0`、`0 <= position <= duration`；非法值会抛出 `TypeError`。只需在加载曲目、播放/暂停、倍速变更和跳转时更新即可，系统会根据 `(position, playbackRate)` 自动外推当前进度。
+
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"`、`"stop"`、`"nexttrack"` 或 `"previoustrack"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"`、`"stop"`、`"nexttrack"`、`"previoustrack"`、`"seekto"`、`"seekbackward"` 或 `"seekforward"` 注册或清除（传 `null`）处理函数。跳转类动作会收到 `MediaSessionActionDetails` 对象（`{ seekTime?, seekOffset?, fastSeek? }`）。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"`、`setPositionState(null)` 后会释放系统媒体会话。
 
 应用决定“上一首”的具体行为，以及何时提供切歌按钮。播放队列或当前曲目变化时，更新这两个处理函数。例如，播放到最后一首时，为下一首传入 `null`。
 
 ```tsx
 MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
 MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+MediaSession.setActionHandler("seekto", (details) => {
+  if (details.seekTime != null) void player.seek(details.seekTime);
+});
 ```
 
-Rust 使用同一组处理函数，动作分别为 `MediaSessionAction::NextTrack` 和 `MediaSessionAction::PreviousTrack`。
-在 Android 上，三个按钮都可用时，紧凑通知依次显示上一首、播放或暂停、下一首。若还注册了停止动作，展开通知即可看到停止按钮。
+Rust 为 `NextTrack` / `PreviousTrack` 使用 `set_media_action_handler`，为 `SeekTo` / `SeekBackward` / `SeekForward` 使用 `set_media_action_handler_with`。
+在 Android 上，三个按钮都可用时，紧凑通知依次显示上一首、播放或暂停、下一首。若还注册了停止动作，展开通知即可看到停止按钮；跳转动作不会挤占紧凑按钮。
 
 ## UrlScheme
 

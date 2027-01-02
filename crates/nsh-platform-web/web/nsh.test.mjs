@@ -15777,9 +15777,13 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
   const savedMediaMetadata = globalThis.MediaMetadata;
   try {
     const handlers = new Map();
+    const positionStates = [];
     const session = {
       metadata: null,
       playbackState: "none",
+      setPositionState(state) {
+        positionStates.push(state ?? null);
+      },
       setActionHandler(action, fn) {
         if (action === "stop" && session.throwOnStop) {
           throw new TypeError("unsupported action");
@@ -15839,27 +15843,42 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
       [1, "onMediaSession", { action: "pause" }],
     ]);
 
-    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, true, false]);
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, true, false, false, false, false]);
     assert.equal(handlers.has("previoustrack"), false);
     handlers.get("nexttrack")();
-    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, false, true]);
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, false, true, true, true, true]);
     assert.equal(handlers.has("nexttrack"), false);
     handlers.get("previoustrack")();
+    handlers.get("seekto")({ seekTime: 42.5, fastSeek: true });
+    handlers.get("seekbackward")({ seekOffset: 10 });
+    handlers.get("seekforward")({ seekOffset: 15 });
     assert.deepEqual(events.slice(2), [
       [1, "onMediaSession", { action: "nexttrack" }],
       [1, "onMediaSession", { action: "previoustrack" }],
+      [1, "onMediaSession", { action: "seekto", seekTime: 42.5, fastSeek: true }],
+      [1, "onMediaSession", { action: "seekbackward", seekOffset: 10 }],
+      [1, "onMediaSession", { action: "seekforward", seekOffset: 15 }],
     ]);
 
-    // Reset clears metadata, playbackState, and installed action handlers, and fences stale callbacks.
+    player.op_cmd(["cmd", 1, "mediaSessionPositionState", 240.5, 1.5, 42.25]);
+    player.op_cmd(["cmd", 1, "mediaSessionPositionState", null]);
+    assert.deepEqual(positionStates, [
+      { duration: 240.5, playbackRate: 1.5, position: 42.25 },
+      null,
+    ]);
+
+    // Reset clears metadata, playbackState, positionState, and installed action handlers, and fences stale callbacks.
     const stalePlay = handlers.get("play");
     session.throwOnStop = false;
     player.reset();
     assert.equal(session.metadata, null);
     assert.equal(session.playbackState, "none");
+    assert.equal(positionStates.at(-1), null);
+    assert.equal(positionStates.length, 3);
     assert.equal(handlers.size, 0);
 
     stalePlay();
-    assert.equal(events.length, 4, "stale callback from a replaced app must not fire");
+    assert.equal(events.length, 7, "stale callback from a replaced app must not fire");
 
     // Embedded / disabled player never touches the host page's navigator.mediaSession.
     session.metadata = { title: "Host Audio" };
@@ -15867,9 +15886,11 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     player.mediaSession = false;
     player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Embedded", null, null]);
     player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "paused"]);
+    player.op_cmd(["cmd", 1, "mediaSessionPositionState", 10, 1, 2]);
     player.reset();
     assert.deepEqual(session.metadata, { title: "Host Audio" });
     assert.equal(session.playbackState, "playing");
+    assert.equal(positionStates.length, 3);
   } finally {
     if (savedNavigator) Object.defineProperty(globalThis, "navigator", savedNavigator);
     else delete globalThis.navigator;

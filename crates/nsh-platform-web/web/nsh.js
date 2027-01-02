@@ -14551,7 +14551,8 @@ class Player {
         break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
-      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
+      case "mediaSessionPositionState": this.setMediaSessionPositionState(args[0], args[1], args[2]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -15248,18 +15249,49 @@ class Player {
     }
   }
 
-  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack) {
+  setMediaSessionPositionState(duration, playbackRate, position) {
+    if (!this.mediaSession || !navigator?.mediaSession) return;
+    if (typeof navigator.mediaSession.setPositionState !== "function") return;
+    this.mediaSessionDirty = true;
+    try {
+      if (duration == null) {
+        navigator.mediaSession.setPositionState();
+      } else {
+        navigator.mediaSession.setPositionState({ duration, playbackRate, position });
+      }
+    } catch (err) {
+      console.warn(`[nsh] mediaSession: ${err}`);
+    }
+  }
+
+  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack, seekTo, seekBackward, seekForward) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     const app = this.app;
     for (const [action, enabled] of [
       ["play", play], ["pause", pause], ["stop", stop],
       ["nexttrack", nextTrack], ["previoustrack", previousTrack],
+      ["seekto", seekTo], ["seekbackward", seekBackward], ["seekforward", seekForward],
     ]) {
       try {
         navigator.mediaSession.setActionHandler(
           action,
-          enabled ? () => { if (app === this.app) this.event(ROOT_ID, "onMediaSession", { action }); } : null,
+          enabled
+            ? (details) => {
+                if (app !== this.app) return;
+                const payload = { action };
+                if (details?.seekTime != null && Number.isFinite(details.seekTime)) {
+                  payload.seekTime = details.seekTime;
+                }
+                if (details?.seekOffset != null && Number.isFinite(details.seekOffset)) {
+                  payload.seekOffset = details.seekOffset;
+                }
+                if (typeof details?.fastSeek === "boolean") {
+                  payload.fastSeek = details.fastSeek;
+                }
+                this.event(ROOT_ID, "onMediaSession", payload);
+              }
+            : null,
         );
       } catch {
         // Browsers throw TypeError for an action they do not support.
@@ -15273,7 +15305,11 @@ class Player {
     if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
     try { navigator.mediaSession.metadata = null; } catch {}
     try { navigator.mediaSession.playbackState = "none"; } catch {}
-    for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"]) {
+    try { navigator.mediaSession.setPositionState?.(); } catch {}
+    for (const action of [
+      "play", "pause", "stop", "nexttrack", "previoustrack",
+      "seekto", "seekbackward", "seekforward",
+    ]) {
       try { navigator.mediaSession.setActionHandler(action, null); } catch {}
     }
   }

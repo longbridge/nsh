@@ -209,8 +209,28 @@ export interface MediaMetadata {
   album?: string | null;
 }
 
+/** Where playback stands on the timeline (`MediaSession.setPositionState`). Times are in seconds. */
+export interface MediaPositionState {
+  /** Total duration in seconds (`>= 0`, finite). */
+  duration: number;
+  /** Playback speed multiplier (finite, non-zero; defaults to `1`). */
+  playbackRate?: number | null;
+  /** Elapsed position in seconds (`0 <= position <= duration`, finite; defaults to `0`). */
+  position?: number | null;
+}
+
+/** Optional parameters delivered with a `MediaSessionAction` (`nsh`'s `MediaSession.setActionHandler`, `set_media_action_handler_with`(crate::prelude::set_media_action_handler_with)). */
+export interface MediaSessionActionDetails {
+  /** Target playback time in seconds (set for `"seekto"`). */
+  seekTime?: number | null;
+  /** Relative skip distance in seconds (set for `"seekbackward"` and `"seekforward"`). */
+  seekOffset?: number | null;
+  /** Whether the user is still scrubbing rather than committing a final seek. */
+  fastSeek?: boolean | null;
+}
+
 /** A transport control the user pressed in the system's media controls (`nsh`'s `MediaSession.setActionHandler`, `set_media_action_handler`(crate::prelude::set_media_action_handler)). */
-export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack";
+export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack" | "seekto" | "seekbackward" | "seekforward";
 
 /** How the app's playback stands (`nsh`'s `MediaSession.playbackState`, `set_media_playback_state`(crate::prelude::set_media_playback_state)). */
 export type MediaSessionPlaybackState = "none" | "playing" | "paused";
@@ -454,8 +474,10 @@ export interface MediaSessionModule {
   metadata: MediaMetadata | null;
   /** How playback stands: `"playing"`, `"paused"` or `"none"`. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
   playbackState: MediaSessionPlaybackState;
-  /** Sets or clears (`null`) the handler for transport `action` (`"play"`, `"pause"`, `"stop"`, `"nexttrack"` or `"previoustrack"`). Calling it again for the same action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
-  setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;
+  /** Sets or clears (`null` / omitted) the timeline position state (`duration`, optional `playbackRate` defaulting to `1`, optional `position` defaulting to `0`, all in seconds). Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted, and `TypeError` for non-finite values, negative `duration`, zero `playbackRate`, or `position` outside `[0, duration]`. */
+  setPositionState(state?: MediaPositionState | null): void;
+  /** Sets or clears (`null`) the handler for transport or seek `action` (`"play"`, `"pause"`, `"stop"`, `"nexttrack"`, `"previoustrack"`, `"seekto"`, `"seekbackward"` or `"seekforward"`). Seek handlers receive a `MediaSessionActionDetails` object. Calling it again for the same action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  setActionHandler(action: MediaSessionAction, handler: ((details: MediaSessionActionDetails) => void) | null): void;
 }
 
 /** System media controls: Now Playing / Control Center, the notification shade, SMTC, MPRIS, `navigator.mediaSession` and headset transport keys. */

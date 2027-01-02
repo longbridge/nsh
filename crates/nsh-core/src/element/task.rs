@@ -405,11 +405,13 @@ pub(crate) enum MediaSessionRequest {
     SetMetadata(Option<crate::media_session::MediaMetadata>),
     /// Sets the playback state.
     SetPlaybackState(crate::media_session::MediaSessionPlaybackState),
+    /// Sets or clears the timeline position state.
+    SetPositionState(Option<crate::media_session::MediaPositionState>),
     /// Sets or clears a transport action handler.
     SetAction {
         action: crate::media_session::MediaSessionAction,
         id: u64,
-        handler: Option<Rc<dyn Fn()>>,
+        handler: Option<crate::media_session::MediaActionHandler>,
     },
     /// Clears `action` only when its current registration id is `id`.
     ClearActionIf {

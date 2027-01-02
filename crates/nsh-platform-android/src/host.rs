@@ -2722,6 +2722,9 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "truncated" => "truncated",
         "buffering" => "buffering",
         "action" => "action",
+        "seekTime" => "seekTime",
+        "seekOffset" => "seekOffset",
+        "fastSeek" => "fastSeek",
         "target" => "target",
         "value" => "value",
         // `SelectableView.report`'s ends, under the keys the core
@@ -4428,6 +4431,9 @@ mod app_json_tests {
         assert_eq!(intern_event_key("text"), Some("text"));
         assert_eq!(intern_event_key("dragging"), Some("dragging"));
         assert_eq!(intern_event_key("anchorNode"), Some("anchorNode"));
+        assert_eq!(intern_event_key("seekTime"), Some("seekTime"));
+        assert_eq!(intern_event_key("seekOffset"), Some("seekOffset"));
+        assert_eq!(intern_event_key("fastSeek"), Some("fastSeek"));
         assert_eq!(intern_event_key("unknownKey"), None);
     }
 }

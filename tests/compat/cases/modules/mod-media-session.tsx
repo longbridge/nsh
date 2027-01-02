@@ -1,9 +1,10 @@
 // A case of the API's test suite (docs/dev/compatibility.md):
 // `MediaSession` on the headless runtime: `metadata` starts `null` and round-
 // trips `{ title, artist?, album? }` and `null`, `playbackState` starts
-// `"none"` and round-trips `"playing"`, `"paused"` and `"none"`, and
-// `setActionHandler` registers and clears all five transport actions.
-// Invalid states, actions, handlers and metadata throw a `TypeError`.
+// `"none"` and round-trips `"playing"`, `"paused"` and `"none"`,
+// `setPositionState` accepts valid states and `null`, and `setActionHandler`
+// registers and clears all eight transport and seek actions. Invalid states,
+// position bounds, actions, handlers and metadata throw a `TypeError`.
 import { MediaSession, Text, View, signal } from "nsh";
 
 function describeMeta() {
@@ -32,10 +33,23 @@ function App() {
           MediaSession.playbackState = "paused";
           const second = `${describeMeta()} ${MediaSession.playbackState}`;
 
-          for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"] as const) {
+          for (const action of [
+            "play",
+            "pause",
+            "stop",
+            "nexttrack",
+            "previoustrack",
+            "seekto",
+            "seekbackward",
+            "seekforward",
+          ] as const) {
             MediaSession.setActionHandler(action, () => {});
             MediaSession.setActionHandler(action, null);
           }
+
+          MediaSession.setPositionState({ duration: 180, playbackRate: 1, position: 42 });
+          MediaSession.setPositionState({ duration: 180 });
+          MediaSession.setPositionState(null);
 
           MediaSession.metadata = null;
           MediaSession.playbackState = "none";
@@ -56,9 +70,12 @@ function App() {
           });
           bad(() => {
             (MediaSession as unknown as { setActionHandler(a: string, h: unknown): void }).setActionHandler(
-              "seekto",
+              "skipad",
               () => {},
             );
+          });
+          bad(() => {
+            MediaSession.setPositionState({ duration: 10, position: 20 });
           });
           bad(() => {
             (MediaSession as unknown as { setActionHandler(a: string, h: unknown): void }).setActionHandler(

@@ -114,6 +114,11 @@ impl Encoded {
     }
 
     #[inline]
+    fn double(&mut self, v: f64) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
     fn bool(&mut self, v: bool) {
         self.int(v as i32);
     }
@@ -1109,6 +1114,16 @@ pub(crate) fn encode(
                                 e.bool(actions.stop);
                                 e.bool(actions.next_track);
                                 e.bool(actions.previous_track);
+                                e.bool(actions.seek_to);
+                                e.bool(actions.seek_backward);
+                                e.bool(actions.seek_forward);
+                            }
+                            M::SetPositionState(None) => e.int(4),
+                            M::SetPositionState(Some(pos)) => {
+                                e.int(5);
+                                e.double(pos.duration);
+                                e.double(pos.playback_rate);
+                                e.double(pos.position);
                             }
                             _ => e.int(-1),
                         }

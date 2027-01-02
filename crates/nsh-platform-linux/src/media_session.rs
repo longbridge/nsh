@@ -13,8 +13,8 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, ROOT_ID,
     media_session::{
-        MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
-        MediaSessionPlaybackState,
+        MediaMetadata, MediaPositionState, MediaSessionAction, MediaSessionActionDetails,
+        MediaSessionActions, MediaSessionCommand, MediaSessionPlaybackState,
     },
 };
 use nsh_engine::EngineControl;
@@ -82,6 +82,7 @@ struct State {
     control: Option<EngineControl>,
     metadata: Option<MediaMetadata>,
     playback: MediaSessionPlaybackState,
+    position: Option<MediaPositionState>,
     actions: MediaSessionActions,
     published: Option<Published>,
 }
@@ -97,6 +98,7 @@ pub(crate) fn command(
     command: &MediaSessionCommand,
 ) {
     let mut changed: HashMap<&'static str, glib::Variant> = HashMap::new();
+    let mut seeked_us: Option<i64> = None;
     let active = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let another_owner = s
@@ -108,38 +110,65 @@ pub(crate) fn command(
             command,
             MediaSessionCommand::SetMetadata(None)
                 | MediaSessionCommand::SetPlaybackState(MediaSessionPlaybackState::None)
+                | MediaSessionCommand::SetPositionState(None)
         ) || matches!(command, MediaSessionCommand::SetActions(a) if !a.any());
         if another_owner && is_clearing {
             // A non-owning surface clearing its session leaves the active
             // surface's MPRIS publication intact.
             return s.metadata.is_some()
                 || s.playback != MediaSessionPlaybackState::None
+                || s.position.is_some()
                 || s.actions.any();
         }
         if another_owner {
             s.metadata = None;
             s.playback = MediaSessionPlaybackState::None;
+            s.position = None;
             s.actions = MediaSessionActions::default();
-            changed.insert("Metadata", metadata_variant(None));
+            changed.insert("Metadata", metadata_variant(None, None));
             changed.insert(
                 "PlaybackStatus",
                 playback_status(MediaSessionPlaybackState::None).to_variant(),
             );
+            changed.insert("Rate", 1.0f64.to_variant());
+            changed.insert("Position", 0i64.to_variant());
             changed.insert("CanPlay", false.to_variant());
             changed.insert("CanPause", false.to_variant());
             changed.insert("CanGoNext", false.to_variant());
             changed.insert("CanGoPrevious", false.to_variant());
+            changed.insert("CanSeek", false.to_variant());
         }
         s.surface = Some(Rc::downgrade(surface));
         s.control = Some(control.clone());
         match command {
             MediaSessionCommand::SetMetadata(metadata) => {
                 s.metadata = metadata.clone();
-                changed.insert("Metadata", metadata_variant(s.metadata.as_ref()));
+                changed.insert(
+                    "Metadata",
+                    metadata_variant(s.metadata.as_ref(), s.position.as_ref()),
+                );
             }
             MediaSessionCommand::SetPlaybackState(playback) => {
                 s.playback = *playback;
                 changed.insert("PlaybackStatus", playback_status(s.playback).to_variant());
+            }
+            MediaSessionCommand::SetPositionState(position) => {
+                let prev = s.position;
+                s.position = *position;
+                changed.insert(
+                    "Metadata",
+                    metadata_variant(s.metadata.as_ref(), s.position.as_ref()),
+                );
+                let rate = position_rate(s.position.as_ref());
+                changed.insert("Rate", rate.to_variant());
+                let pos_us = s
+                    .position
+                    .as_ref()
+                    .map_or(0i64, |p| seconds_to_micros(p.position));
+                changed.insert("Position", pos_us.to_variant());
+                if s.position.is_some() && prev != s.position && can_seek(&s.actions) {
+                    seeked_us = Some(pos_us);
+                }
             }
             MediaSessionCommand::SetActions(actions) => {
                 s.actions = *actions;
@@ -147,10 +176,14 @@ pub(crate) fn command(
                 changed.insert("CanPause", s.actions.pause.to_variant());
                 changed.insert("CanGoNext", s.actions.next_track.to_variant());
                 changed.insert("CanGoPrevious", s.actions.previous_track.to_variant());
+                changed.insert("CanSeek", can_seek(&s.actions).to_variant());
             }
             _ => {}
         }
-        s.metadata.is_some() || s.playback != MediaSessionPlaybackState::None || s.actions.any()
+        s.metadata.is_some()
+            || s.playback != MediaSessionPlaybackState::None
+            || s.position.is_some()
+            || s.actions.any()
     });
 
     if !active {
@@ -171,17 +204,28 @@ pub(crate) fn command(
         if let Some(published) = publish(&bus, &app_id) {
             STATE.with(|s| s.borrow_mut().published = Some(published));
         }
-    } else if !changed.is_empty() {
+    } else if !changed.is_empty() || seeked_us.is_some() {
         let bus = STATE.with(|s| s.borrow().published.as_ref().map(|p| p.bus.clone()));
         if let Some(bus) = bus {
-            let args = properties_changed_args(changed);
-            let _ = bus.emit_signal(
-                None,
-                MPRIS_PATH,
-                PROPERTIES_INTERFACE,
-                "PropertiesChanged",
-                Some(&args),
-            );
+            if !changed.is_empty() {
+                let args = properties_changed_args(changed);
+                let _ = bus.emit_signal(
+                    None,
+                    MPRIS_PATH,
+                    PROPERTIES_INTERFACE,
+                    "PropertiesChanged",
+                    Some(&args),
+                );
+            }
+            if let Some(pos_us) = seeked_us {
+                let _ = bus.emit_signal(
+                    None,
+                    MPRIS_PATH,
+                    PLAYER_INTERFACE,
+                    "Seeked",
+                    Some(&(pos_us,).to_variant()),
+                );
+            }
         }
     }
 }
@@ -203,6 +247,7 @@ pub(crate) fn clear(surface: &Surface) {
             s.control = None;
             s.metadata = None;
             s.playback = MediaSessionPlaybackState::None;
+            s.position = None;
             s.actions = MediaSessionActions::default();
         });
         unpublish();
@@ -230,10 +275,10 @@ fn publish(bus: &gio::DBusConnection, app_id: &str) -> Option<Published> {
         let interface = info.lookup_interface(interface_name)?;
         let registration = bus
             .register_object(MPRIS_PATH, &interface)
-            .method_call(|_, _, _, interface, method, _params, invocation| {
+            .method_call(|_, _, _, interface, method, params, invocation| {
                 match interface {
                     Some(ROOT_INTERFACE) => root_call(method),
-                    Some(PLAYER_INTERFACE) => player_call(method),
+                    Some(PLAYER_INTERFACE) => player_call(method, &params),
                     _ => {}
                 }
                 invocation.return_value(None);
@@ -287,24 +332,74 @@ fn root_call(method: &str) {
     }
 }
 
-fn player_call(method: &str) {
+fn player_call(method: &str, params: &glib::Variant) {
     let dispatch = STATE.with(|s| {
         let s = s.borrow();
         let control = s.control.clone()?;
-        let action = match method {
-            "Play" if s.actions.play => MediaSessionAction::Play,
-            "Pause" if s.actions.pause => MediaSessionAction::Pause,
-            "Stop" if s.actions.stop => MediaSessionAction::Stop,
-            "Next" if s.actions.next_track => MediaSessionAction::NextTrack,
-            "Previous" if s.actions.previous_track => MediaSessionAction::PreviousTrack,
-            "PlayPause" => s.actions.toggle(s.playback)?,
+        let (action, details) = match method {
+            "Play" if s.actions.play => (MediaSessionAction::Play, None),
+            "Pause" if s.actions.pause => (MediaSessionAction::Pause, None),
+            "Stop" if s.actions.stop => (MediaSessionAction::Stop, None),
+            "Next" if s.actions.next_track => (MediaSessionAction::NextTrack, None),
+            "Previous" if s.actions.previous_track => (MediaSessionAction::PreviousTrack, None),
+            "PlayPause" => (s.actions.toggle(s.playback)?, None),
+            "SetPosition" if s.actions.seek_to => {
+                let (track_id, pos_us) = params.get::<(glib::variant::ObjectPath, i64)>()?;
+                if track_id.as_str() != CURRENT_TRACK || pos_us < 0 {
+                    return None;
+                }
+                (
+                    MediaSessionAction::SeekTo,
+                    Some(MediaSessionActionDetails::seek_to(
+                        pos_us as f64 / 1_000_000.0,
+                    )),
+                )
+            }
+            "Seek" => {
+                let (offset_us,) = params.get::<(i64,)>()?;
+                if offset_us >= 0 && s.actions.seek_forward {
+                    (
+                        MediaSessionAction::SeekForward,
+                        Some(MediaSessionActionDetails::seek_offset(
+                            offset_us as f64 / 1_000_000.0,
+                        )),
+                    )
+                } else if offset_us < 0 && s.actions.seek_backward {
+                    (
+                        MediaSessionAction::SeekBackward,
+                        Some(MediaSessionActionDetails::seek_offset(
+                            (-offset_us) as f64 / 1_000_000.0,
+                        )),
+                    )
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         };
-        Some((control, action))
+        Some((control, action, details))
     });
-    if let Some((control, action)) = dispatch {
-        control.dispatch_event(ROOT_ID, EventKind::MediaSession, action.payload());
+    if let Some((control, action, details)) = dispatch {
+        let payload = match details {
+            Some(details) => action.payload_with(&details),
+            None => action.payload(),
+        };
+        control.dispatch_event(ROOT_ID, EventKind::MediaSession, payload);
     }
+}
+
+const fn can_seek(actions: &MediaSessionActions) -> bool {
+    actions.seek_to || actions.seek_backward || actions.seek_forward
+}
+
+fn position_rate(position: Option<&MediaPositionState>) -> f64 {
+    position.map_or(1.0, |p| p.playback_rate)
+}
+
+fn seconds_to_micros(seconds: f64) -> i64 {
+    (seconds.max(0.0) * 1_000_000.0)
+        .round()
+        .clamp(0.0, i64::MAX as f64) as i64
 }
 
 fn root_property(property: &str) -> glib::Variant {
@@ -334,14 +429,22 @@ fn root_property(property: &str) -> glib::Variant {
 fn player_property(property: &str) -> glib::Variant {
     STATE.with(|s| {
         let s = s.borrow();
+        let rate = position_rate(s.position.as_ref());
         match property {
             "PlaybackStatus" => playback_status(s.playback).to_variant(),
-            "Rate" | "MinimumRate" | "MaximumRate" | "Volume" => 1.0f64.to_variant(),
-            "Metadata" => metadata_variant(s.metadata.as_ref()),
-            "Position" => 0i64.to_variant(),
+            "Rate" => rate.to_variant(),
+            "MinimumRate" => rate.min(1.0).to_variant(),
+            "MaximumRate" => rate.max(1.0).to_variant(),
+            "Volume" => 1.0f64.to_variant(),
+            "Metadata" => metadata_variant(s.metadata.as_ref(), s.position.as_ref()),
+            "Position" => s
+                .position
+                .as_ref()
+                .map_or(0i64, |p| seconds_to_micros(p.position))
+                .to_variant(),
             "CanGoNext" => s.actions.next_track.to_variant(),
             "CanGoPrevious" => s.actions.previous_track.to_variant(),
-            "CanSeek" => false.to_variant(),
+            "CanSeek" => can_seek(&s.actions).to_variant(),
             "CanPlay" => s.actions.play.to_variant(),
             "CanPause" => s.actions.pause.to_variant(),
             "CanControl" => true.to_variant(),
@@ -359,8 +462,11 @@ const fn playback_status(playback: MediaSessionPlaybackState) -> &'static str {
     }
 }
 
-fn metadata_variant(metadata: Option<&MediaMetadata>) -> glib::Variant {
-    let mut map: HashMap<&'static str, glib::Variant> = HashMap::with_capacity(4);
+fn metadata_variant(
+    metadata: Option<&MediaMetadata>,
+    position: Option<&MediaPositionState>,
+) -> glib::Variant {
+    let mut map: HashMap<&'static str, glib::Variant> = HashMap::with_capacity(5);
     let track_path = if metadata.is_some() {
         CURRENT_TRACK
     } else {
@@ -376,6 +482,9 @@ fn metadata_variant(metadata: Option<&MediaMetadata>) -> glib::Variant {
         }
         if let Some(album) = &meta.album {
             map.insert("xesam:album", album.as_str().to_variant());
+        }
+        if let Some(pos) = position {
+            map.insert("mpris:length", seconds_to_micros(pos.duration).to_variant());
         }
     }
     map.to_variant()
@@ -422,7 +531,7 @@ mod tests {
 
     #[test]
     fn metadata_follows_mpris_variant_types() {
-        let empty = metadata_variant(None);
+        let empty = metadata_variant(None, None);
         assert_eq!(empty.type_().as_str(), "a{sv}");
         let empty_map = empty
             .get::<HashMap<String, glib::Variant>>()
@@ -433,7 +542,8 @@ mod tests {
         let meta = MediaMetadata::new("Solstice")
             .artist("North")
             .album("Polar");
-        let variant = metadata_variant(Some(&meta));
+        let pos = MediaPositionState::try_new(240.5, 1.5, 42.25).unwrap();
+        let variant = metadata_variant(Some(&meta), Some(&pos));
         assert_eq!(variant.type_().as_str(), "a{sv}");
         let map = variant
             .get::<HashMap<String, glib::Variant>>()
@@ -449,6 +559,7 @@ mod tests {
             Some(vec!["North".to_owned()])
         );
         assert_eq!(map["xesam:album"].get::<String>().as_deref(), Some("Polar"));
+        assert_eq!(map["mpris:length"].get::<i64>(), Some(240_500_000));
     }
 
     #[test]
@@ -479,18 +590,36 @@ mod tests {
 
     #[test]
     fn track_properties_follow_registered_handlers() {
-        for (next, previous) in [(true, false), (false, true), (false, false)] {
+        for (next, previous, seek) in [
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 s.actions.set(MediaSessionAction::NextTrack, next);
                 s.actions.set(MediaSessionAction::PreviousTrack, previous);
+                s.actions.set(MediaSessionAction::SeekTo, seek);
+                s.position = if seek {
+                    MediaPositionState::try_new(180.0, 1.25, 30.0).ok()
+                } else {
+                    None
+                };
             });
             assert_eq!(player_property("CanGoNext").get::<bool>(), Some(next));
             assert_eq!(
                 player_property("CanGoPrevious").get::<bool>(),
                 Some(previous)
             );
-            assert_eq!(player_property("CanSeek").get::<bool>(), Some(false));
+            assert_eq!(player_property("CanSeek").get::<bool>(), Some(seek));
+            assert_eq!(
+                player_property("Position").get::<i64>(),
+                Some(if seek { 30_000_000 } else { 0 })
+            );
+            assert_eq!(
+                player_property("Rate").get::<f64>(),
+                Some(if seek { 1.25 } else { 1.0 })
+            );
         }
     }
 

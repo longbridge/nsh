@@ -1574,12 +1574,16 @@ declare const text: "export default ignored";
             "playbackState must be a read-write property (not readonly): {index}"
         );
         assert!(
-            index.contains(r#"export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack";"#),
+            index.contains(r#"export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack" | "seekto" | "seekbackward" | "seekforward";"#),
+            "{index}"
+        );
+        assert!(
+            index.contains("setPositionState(state?: MediaPositionState | null): void;"),
             "{index}"
         );
         assert!(
             index.contains(
-                "setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;"
+                "setActionHandler(action: MediaSessionAction, handler: ((details: MediaSessionActionDetails) => void) | null): void;"
             ),
             "{index}"
         );

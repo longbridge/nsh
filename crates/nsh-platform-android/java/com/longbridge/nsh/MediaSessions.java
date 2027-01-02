@@ -91,6 +91,15 @@ final class MediaSessions {
         mounter.eventMap(1, Native.MEDIA_SESSION, new String[] {"action"}, new Object[] {action});
     }
 
+    private void dispatchSeek(String action, String key, double value) {
+        if (released || !model.accepts(action) || mounter.handle() == 0) return;
+        mounter.eventMap(
+                1,
+                Native.MEDIA_SESSION,
+                new String[] {"action", key},
+                new Object[] {action, Double.valueOf(value)});
+    }
+
     private void sync() {
         if (!model.active()) {
             teardown();
@@ -104,6 +113,7 @@ final class MediaSessions {
                     .putString(MediaMetadata.METADATA_KEY_TITLE, model.title);
             if (model.artist != null) meta.putString(MediaMetadata.METADATA_KEY_ARTIST, model.artist);
             if (model.album != null) meta.putString(MediaMetadata.METADATA_KEY_ALBUM, model.album);
+            if (model.hasPosition) meta.putLong(MediaMetadata.METADATA_KEY_DURATION, model.durationMs());
             current.setMetadata(meta.build());
         } else {
             current.setMetadata(null);
@@ -115,23 +125,25 @@ final class MediaSessions {
         if (model.canStop) actions |= PlaybackState.ACTION_STOP;
         if (model.canSkipNext) actions |= PlaybackState.ACTION_SKIP_TO_NEXT;
         if (model.canSkipPrevious) actions |= PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+        if (model.canSeekTo) actions |= PlaybackState.ACTION_SEEK_TO;
+        if (model.canSeekBackward) actions |= PlaybackState.ACTION_REWIND;
+        if (model.canSeekForward) actions |= PlaybackState.ACTION_FAST_FORWARD;
         if (model.canPlay && model.canPause) actions |= PlaybackState.ACTION_PLAY_PAUSE;
 
         int state;
-        float speed;
-        if (model.playbackState == MediaSessionModel.STATE_PLAYING) {
+        boolean playing = model.playbackState == MediaSessionModel.STATE_PLAYING;
+        if (playing) {
             state = PlaybackState.STATE_PLAYING;
-            speed = 1.0f;
         } else if (model.playbackState == MediaSessionModel.STATE_PAUSED) {
             state = PlaybackState.STATE_PAUSED;
-            speed = 0.0f;
         } else {
             state = PlaybackState.STATE_NONE;
-            speed = 0.0f;
         }
+        long positionMs = model.hasPosition ? model.positionMs() : PlaybackState.PLAYBACK_POSITION_UNKNOWN;
+        float speed = model.playbackSpeed(playing);
         current.setPlaybackState(new PlaybackState.Builder()
                 .setActions(actions)
-                .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, speed)
+                .setState(state, positionMs, speed)
                 .build());
         if (!current.isActive()) current.setActive(true);
 
@@ -170,6 +182,21 @@ final class MediaSessions {
                 @Override
                 public void onSkipToPrevious() {
                     dispatch("previoustrack");
+                }
+
+                @Override
+                public void onSeekTo(long pos) {
+                    if (pos >= 0) dispatchSeek("seekto", "seekTime", pos / 1000.0);
+                }
+
+                @Override
+                public void onRewind() {
+                    dispatchSeek("seekbackward", "seekOffset", 10.0);
+                }
+
+                @Override
+                public void onFastForward() {
+                    dispatchSeek("seekforward", "seekOffset", 10.0);
                 }
             }, new Handler(Looper.getMainLooper()));
             PendingIntent launch = launchIntent();
