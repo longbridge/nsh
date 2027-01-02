@@ -28,6 +28,10 @@ use crate::{
     selector::{Matcher, Selector, TextMatch},
 };
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
 
@@ -1170,8 +1174,9 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && *count >= input.count
+                    && *count & EDITS >= input.count & EDITS
                 {
+                    input.count = *count;
                     // A new value puts the caret at its end.
                     if input.text != *text {
                         input.selection = None;

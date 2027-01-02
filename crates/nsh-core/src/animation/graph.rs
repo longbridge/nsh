@@ -340,7 +340,8 @@ struct Program {
 
 #[derive(Debug, Clone)]
 struct ProgramSlot {
-    program: Option<Program>,
+    /// Boxed: each step takes it out and puts it back.
+    program: Option<Box<Program>>,
     prev: u32,
     next: u32,
 }
@@ -415,7 +416,7 @@ impl ProgramTable {
         for &node in &program.nodes {
             self.by_node.entry(node).or_default().push(idx);
         }
-        self.slots[idx as usize].program = Some(program);
+        self.slots[idx as usize].program = Some(Box::new(program));
         self.len += 1;
         idx
     }
@@ -433,11 +434,11 @@ impl ProgramTable {
             .map(|p| p.seq)
     }
 
-    fn take_program(&mut self, idx: u32) -> Option<Program> {
+    fn take_program(&mut self, idx: u32) -> Option<Box<Program>> {
         self.slots.get_mut(idx as usize)?.program.take()
     }
 
-    fn put_program(&mut self, idx: u32, program: Program) {
+    fn put_program(&mut self, idx: u32, program: Box<Program>) {
         self.slots[idx as usize].program = Some(program);
     }
 
@@ -742,8 +743,14 @@ impl Step {
                                 }
                             }
                             **current = Step::new(template);
-                            at = end;
-                            *start = Some(end);
+                            let missed = now - end >= end - at && end > at;
+                            let skipped = if missed {
+                                missed_runs(template, now - end, end - at, runs, *iterations)
+                            } else {
+                                0.0
+                            };
+                            at = end + skipped;
+                            *start = Some(at);
                         }
                     }
                 }
@@ -1260,6 +1267,43 @@ fn composite_targets_node(spec: &Composite, target: NodeId) -> bool {
     }
 }
 
+/// How long the whole runs of a loop of `template` take that went by without
+/// a frame (a hidden window draws none), counted in `runs`: the loop goes on
+/// in the run due `late` after the last one's end, or in its last, which ends
+/// it. Out of line: frames within a run do not pay for it.
+#[cold]
+#[inline(never)]
+fn missed_runs(
+    template: &Composite,
+    late: f64,
+    period: f64,
+    runs: &mut u32,
+    iterations: Option<u32>,
+) -> f64 {
+    if !lasts_the_same(template) {
+        return 0.0;
+    }
+    let mut missed = (late / period).floor();
+    if let Some(n) = iterations {
+        missed = missed.min(f64::from(n - *runs - 1));
+        *runs += missed as u32;
+    }
+    missed * period
+}
+
+/// Whether every run of `spec` takes the same time. One with a spring or a
+/// decay does not: those end at the frame that finds them at rest.
+fn lasts_the_same(spec: &Composite) -> bool {
+    match spec {
+        Composite::Run { driver, .. } => matches!(driver, Driver::Timing { .. }),
+        Composite::Sequence(children) | Composite::Parallel { children, .. } => {
+            children.iter().all(lasts_the_same)
+        }
+        Composite::Delay(_) => true,
+        Composite::Loop { child, .. } => lasts_the_same(child),
+    }
+}
+
 fn composite_has_run(spec: &Composite) -> bool {
     match spec {
         Composite::Run { .. } => true,
@@ -1363,10 +1407,10 @@ impl Graph {
                             stop_together: *stop_together,
                             at: *at,
                         },
-                        ..*p
+                        ..**p
                     }
                 }
-                _ => p.clone(),
+                _ => (**p).clone(),
             });
         }
         // What was read stays read: a clamp read again rounds again.
@@ -4201,6 +4245,108 @@ mod tests {
         g.set(1, 7.0, &mut f);
         g.apply(AnimationOp::ResetComposite { key: 2 }, &mut f);
         assert_eq!(g.value(1), Some(10.0));
+    }
+
+    /// A loop that gets no frames for a while (a hidden window) goes on
+    /// where it would be by then, without playing the runs it missed.
+    #[test]
+    fn a_loop_goes_on_at_its_phase_after_time_without_frames() {
+        let up_and_down = |node| {
+            Composite::Sequence(
+                [1.0, 0.0]
+                    .map(|to| Composite::Run {
+                        node,
+                        driver: timing(to, 500.0),
+                    })
+                    .into(),
+            )
+        };
+        let repeat = |child, iterations| Composite::Loop {
+            child: Box::new(child),
+            iterations,
+            reset: false,
+        };
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2, 3]);
+        for (animation, spec) in [
+            (
+                1,
+                Composite::Parallel {
+                    children: vec![
+                        repeat(up_and_down(1), None),
+                        repeat(repeat(up_and_down(2), Some(3)), None),
+                    ],
+                    stop_together: true,
+                },
+            ),
+            (2, repeat(up_and_down(3), Some(3602))),
+        ] {
+            g.apply(
+                AnimationOp::StartComposite {
+                    animation,
+                    key: animation,
+                    spec,
+                },
+                &mut f,
+            );
+        }
+        g.tick(0.0, &mut f);
+        g.tick(0.016, &mut f);
+        for (now, value) in [(3600.25, 0.5), (3601.75, 0.5), (3601.9, 0.2)] {
+            g.tick(now, &mut f);
+            for node in 1..=3 {
+                let v = g.value(node).unwrap();
+                assert!((v - value).abs() < 0.01, "value {node} at {now}: {v}");
+            }
+            assert!(f.is_empty(), "{f:?} at {now}");
+        }
+        // The runs missed count: the last one ends the loop on time.
+        g.tick(3602.25, &mut f);
+        assert_eq!(
+            f,
+            vec![Finished {
+                animation: 2,
+                finished: true,
+                value: None,
+            }]
+        );
+    }
+
+    /// A spring ends at the frame that finds it at rest, so a loop around
+    /// one has missed nothing: it starts over from that frame.
+    #[test]
+    fn a_loop_around_a_spring_starts_over_after_time_without_frames() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1]);
+        g.apply(
+            AnimationOp::StartComposite {
+                animation: 1,
+                key: 1,
+                spec: Composite::Loop {
+                    child: Box::new(Composite::Sequence(vec![
+                        Composite::Run {
+                            node: 1,
+                            driver: spring(1.0),
+                        },
+                        Composite::Run {
+                            node: 1,
+                            driver: timing(0.0, 1000.0),
+                        },
+                    ])),
+                    iterations: None,
+                    reset: false,
+                },
+            },
+            &mut f,
+        );
+        // At rest at 1 after about 1.5 s: hidden on its way back.
+        run(&mut g, &mut f, 0.0, 2.0);
+        g.tick(3599.25, &mut f);
+        assert_eq!(g.value(1), Some(1.0));
+        g.tick(3599.5, &mut f);
+        assert_eq!(g.value(1), Some(0.75));
     }
 
     #[test]

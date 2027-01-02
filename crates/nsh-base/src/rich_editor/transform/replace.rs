@@ -9,7 +9,7 @@ use super::{
     transform::Transform,
 };
 use crate::rich_editor::model::{
-    Attrs, ContentMatch, Fragment, Mark, Node, NodeType, ResolvedPos, Slice,
+    Attrs, ContentMatch, Fragment, Mark, Node, NodeType, ResolvedPos, Slice, replace_resolved,
 };
 
 // Small helpers the other transform files share.
@@ -670,8 +670,8 @@ fn max_open(fragment: &Fragment, end: bool) -> usize {
 /// [`Transform::replace_range`].
 pub(crate) fn replace_range(
     tr: &mut Transform,
-    mut from: usize,
-    mut to: usize,
+    from: usize,
+    to: usize,
     slice: &Slice,
 ) -> Result<(), StepError> {
     if slice.size() == 0 {
@@ -679,12 +679,29 @@ pub(crate) fn replace_range(
     }
     let rf = resolve(&tr.doc, from)?;
     let rt = resolve(&tr.doc, to)?;
-    if fits_trivially(&rf, &rt, slice) {
-        tr.step(Box::new(ReplaceStep::new(from, to, slice.clone(), false)))?;
+    replace_range_between(tr, &rf, &rt, slice)
+}
+
+/// [`Transform::replace_range`] between positions resolved in the document.
+pub(crate) fn replace_range_between(
+    tr: &mut Transform,
+    rf: &ResolvedPos,
+    rt: &ResolvedPos,
+    slice: &Slice,
+) -> Result<(), StepError> {
+    let (mut from, mut to) = (rf.pos, rt.pos);
+    if fits_trivially(rf, rt, slice) {
+        if from > to {
+            return Err(StepError::Apply("inverted range".into()));
+        }
+        // Applied here: the step would resolve both ends again.
+        let doc = replace_resolved(rf, rt, slice).map_err(|e| StepError::Apply(e.to_string()))?;
+        let step = ReplaceStep::new(from, to, slice.clone(), false);
+        tr.add_step(Box::new(step), doc);
         return Ok(());
     }
 
-    let mut target_depths: Vec<isize> = covered_depths(&rf, &rt)
+    let mut target_depths: Vec<isize> = covered_depths(rf, rt)
         .into_iter()
         .map(|d| d as isize)
         .collect();
@@ -765,8 +782,8 @@ pub(crate) fn replace_range(
             if parent.can_replace_with(index, index, insert.ty(), Some(insert.marks())) {
                 let content = close_fragment(&slice.content, 0, slice.open_start, open_depth, None);
                 tr.replace(
-                    rp_before(&rf, target),
-                    if expand { rp_after(&rt, target) } else { to },
+                    rp_before(rf, target),
+                    if expand { rp_after(rt, target) } else { to },
                     Slice {
                         content,
                         open_start: open_depth,
@@ -788,8 +805,8 @@ pub(crate) fn replace_range(
         if depth < 0 {
             continue;
         }
-        from = rp_before(&rf, depth as usize);
-        to = rp_after(&rt, depth as usize);
+        from = rp_before(rf, depth as usize);
+        to = rp_after(rt, depth as usize);
     }
     Ok(())
 }

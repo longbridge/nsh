@@ -28,7 +28,7 @@ use crate::reactive::{self as r, DISPOSED, Equals, Kind, NONE, UNOWNED};
 
 /// A value in the graph (`None`: none yet, an effect's).
 type Value = Option<Rc<dyn Any>>;
-type Func = Rc<dyn Compute>;
+pub(crate) type Func = Rc<dyn Compute>;
 type Compare = fn(&dyn Any, &dyn Any) -> bool;
 
 /// A computation of the graph. One method rather than `dyn Fn`, whose

@@ -137,7 +137,9 @@ struct LayoutNode<C> {
     /// large.
     context: Option<Box<C>>,
     /// The core's node it lays out ([`LayoutTree::set_tag`]).
-    tag: Option<u32>,
+    tag: Tag,
+    /// The widths of a text it is laid out for, as a view in its line.
+    fitted: Fitted,
     /// What its parent's last full layout gave it and what it gave back:
     /// what a boundary is laid out again with, and compared to, and what
     /// its cache answers that layout with while it stands
@@ -262,7 +264,8 @@ impl<C> LayoutNode<C> {
             stale: true,
             detailed: DetailedLayoutInfo::None,
             context: context.map(Box::new),
-            tag: None,
+            tag: Tag::NONE,
+            fitted: Fitted::NEVER,
             last: None,
             flags: 0,
             holder: false,
@@ -380,6 +383,79 @@ impl Link {
 
     fn get(self) -> Option<NodeId> {
         (self != Link::NONE).then(|| NodeId::from(self.0 as usize))
+    }
+}
+
+/// A node of the core or none in four bytes, as [`Link`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Tag(u32);
+
+impl Tag {
+    const NONE: Tag = Tag(u32::MAX);
+
+    fn to(key: u32) -> Self {
+        debug_assert!(key != u32::MAX, "no node of the core");
+        Tag(key)
+    }
+
+    fn get(self) -> Option<u32> {
+        (self != Tag::NONE).then_some(self.0)
+    }
+}
+
+/// The content widths of a text that a view in its line is laid out for, in
+/// four bytes, as every node has one:
+///
+/// - below zero, `-0.0` too: all widths from that number on, without its sign
+/// - [`Self::ANY`]: all widths
+/// - else only that width, `NAN` for a text that has none yet. The last bit says
+///   whether it cuts the view, which else has a share of it.
+#[derive(Clone, Copy)]
+pub(crate) struct Fitted(f32);
+
+impl Fitted {
+    /// It is laid out for something else than a text.
+    pub(crate) const NEVER: Fitted = Fitted(f32::NEG_INFINITY);
+
+    /// It is the same in any width, so none makes it fit.
+    pub(crate) const ANY: Fitted = Fitted(f32::from_bits(0xffc0_0000));
+
+    /// Of a view laid out in `width`, whose content takes `needs` of any that
+    /// is no less, or infinitely much: `cut` there, or given a share.
+    pub(crate) fn new(width: Option<f32>, needs: f32, cut: bool) -> Self {
+        Fitted(if needs.is_finite() {
+            -needs.max(0.0)
+        } else {
+            f32::from_bits(Self::even(width) | cut as u32)
+        })
+    }
+
+    /// `width` without its last bit, less than any layout tells apart.
+    fn even(width: Option<f32>) -> u32 {
+        width.unwrap_or(f32::NAN).to_bits() & !1
+    }
+
+    /// What the view takes of a text's `width` where it is laid out for that,
+    /// infinitely much if it is for no other.
+    pub(crate) fn needs_in(self, width: Option<f32>) -> Option<f32> {
+        if self.0.is_sign_negative() {
+            let needs = -self.0;
+            if needs.is_nan() {
+                return Some(f32::INFINITY);
+            }
+            return (needs.is_finite() && width.is_none_or(|w| needs <= w)).then_some(needs);
+        }
+        (self.0.to_bits() & !1 == Self::even(width)).then_some(f32::INFINITY)
+    }
+
+    /// Whether the one width it is laid out for gives it a share.
+    pub(crate) fn is_share(self) -> bool {
+        self.0.is_sign_positive() && self.0.to_bits() & 1 == 0
+    }
+
+    /// Whether the one width it is laid out for cuts it.
+    pub(crate) fn cut(self) -> bool {
+        self.0.is_sign_positive() && self.0.to_bits() & 1 == 1
     }
 }
 
@@ -839,6 +915,23 @@ impl<C> LayoutTree<C> {
         true
     }
 
+    /// The widths of a text that `node` is laid out for, none while it is
+    /// [`Self::dirty`].
+    #[inline]
+    pub(crate) fn fitted(&self, node: NodeId) -> Option<Fitted> {
+        let n = &self.nodes[key(node)];
+        (!n.cache.is_empty()).then_some(n.fitted)
+    }
+
+    /// Notes them for `node` once it is laid out, and returns its
+    /// [`Self::unrounded_layout`].
+    #[inline]
+    pub(crate) fn set_fitted(&mut self, node: NodeId, fitted: Fitted) -> &Layout {
+        let n = &mut self.nodes[key(node)];
+        n.fitted = fitted;
+        &n.unrounded
+    }
+
     /// `node` is about to be taken out of `parent`: notes what it leaves, if it
     /// or a node in it may have been laid out there.
     fn note_taken_out(&mut self, node: NodeId, parent: NodeId) {
@@ -925,7 +1018,7 @@ impl<C> LayoutTree<C> {
 
     /// Records that `node` lays out the core's node `tag`.
     pub(crate) fn set_tag(&mut self, node: NodeId, tag: u32) {
-        self.nodes[key(node)].tag = Some(tag);
+        self.nodes[key(node)].tag = Tag::to(tag);
     }
 
     /// Frees `node`, detaching it from its parent; its children are left
@@ -1907,7 +2000,7 @@ impl<C> LayoutTree<C> {
                         .scrollable_overflow_rect = after.scrollable_overflow_rect;
                     view.tree.mark_stale(node);
                 }
-                relaid.extend(view.tree.nodes[key(node)].tag);
+                relaid.extend(view.tree.nodes[key(node)].tag.get());
             } else if let Some(parent) = parent {
                 let waiting = view.tree.dirty_boundaries.len();
                 view.tree.mark_dirty(parent);
@@ -2339,6 +2432,7 @@ impl<C> LayoutTree<C> {
 
     /// Whether the maximum width of the box of `node` is a percentage that
     /// keeps it in the width around it.
+    #[inline]
     pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(self.laid_out(node))];
         let max = n.style.max_size.width.into_raw();
