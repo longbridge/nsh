@@ -231,6 +231,15 @@ fn accent(mark: char, language: &str) -> u32 {
     }
 }
 
+/// Some letters that NFD and [`fold`] leave as they are, in ranges quick to
+/// test: Cyrillic but for `й`, Arabic, kana of the rows without voiced
+/// forms, and Han.
+fn is_plain(c: char) -> bool {
+    matches!(c, 'а'..='и' | 'к'..='я' | '\u{627}'..='\u{64A}'
+        | 'ぁ'..='お' | 'な'..='の' | 'ま'..='ん' | 'ァ'..='オ' | 'ナ'..='ノ' | 'マ'..='ン'
+        | '\u{4E00}'..='\u{9FFF}')
+}
+
 /// A combining mark: an accent of the letter before it.
 fn is_mark(c: char) -> bool {
     matches!(c as u32,
@@ -272,6 +281,102 @@ impl Key {
     }
 }
 
+/// The language's own letter `c` and its secondary: its place among the
+/// letters of the same rank.
+#[inline]
+fn tailored(tailoring: &'static [Tailored], c: char) -> Option<(&'static Tailored, u32)> {
+    let t = tailoring.iter().find(|t| t.0 == c)?;
+    let variant = tailoring
+        .iter()
+        .take_while(|o| o.0 != c)
+        .filter(|o| o.1 == t.1 && o.2 == t.2)
+        .count() as u32;
+    Some((t, variant))
+}
+
+/// The language's letter that `base` with `mark` is. Out of line: few
+/// strings have such marks, and [`key`] runs for each.
+#[inline(never)]
+fn marked(
+    tailoring: &'static [Tailored],
+    base: char,
+    mark: char,
+) -> Option<(&'static Tailored, u32)> {
+    tailored(
+        tailoring,
+        CanonicalCompositionBorrowed::new().compose(base, mark)?,
+    )
+}
+
+#[inline]
+fn tailored_primary(t: &Tailored) -> u32 {
+    // An anchor that is itself tailored (Turkish `i` after `ı`).
+    let base = match fold(t.1) {
+        Some((s, _)) if s.len() == 1 => s.chars().next().unwrap(),
+        _ => t.1,
+    };
+    letter(base) + t.2
+}
+
+/// Adds the letter `one`, taken apart, in a language with letters of its
+/// own. Apart from [`key`], whose loop stays short for the other languages.
+#[inline(never)]
+fn own_language(
+    key: &mut Key,
+    one: &str,
+    upper: bool,
+    language: &str,
+    tailoring: &'static [Tailored],
+    options: &Options,
+) {
+    // In a language with letters of its own, the letter the marks are on,
+    // and the combining class of the last.
+    let (mut base, mut class) = (None, 0);
+    for d in DecomposingNormalizerBorrowed::new_nfd()
+        .normalize(one)
+        .chars()
+    {
+        if is_mark(d) {
+            // One of several marks can make it the language's letter
+            // (Vietnamese `ệ` is `ê` with a tone). Not one stacked on
+            // another: `ấ` is no Icelandic `á`.
+            let below = std::mem::replace(
+                &mut class,
+                CanonicalCombiningClassMapBorrowed::new().get_u8(d),
+            );
+            match base
+                .filter(|_| below < class)
+                .and_then(|base| marked(tailoring, base, d))
+            {
+                Some((t, variant)) => {
+                    key.becomes(tailored_primary(t));
+                    key.accent(variant);
+                }
+                None => key.accent(accent(d, language)),
+            }
+        } else if let Some((base, mark)) = fold(d) {
+            for b in base.chars() {
+                key.push(letter(b), upper);
+            }
+            key.accent(mark);
+        } else if d.is_alphabetic() {
+            // A letter whose base is tailored (`Ç` in Turkish is `ç`).
+            match tailored(tailoring, d) {
+                Some((t, variant)) => {
+                    key.push(tailored_primary(t), upper);
+                    key.accent(variant);
+                }
+                None => key.push(letter(d), upper),
+            }
+            base = Some(d);
+        } else if d.is_numeric() {
+            key.push(DIGIT + 0x20000 + d as u32, false);
+        } else if !options.ignore_punctuation {
+            key.push(PUNCT + d as u32, false);
+        }
+    }
+}
+
 fn key(text: &str, language: &str, options: &Options) -> Key {
     let tailoring = tailoring(language);
     let turkic = matches!(language, "tr" | "az");
@@ -281,30 +386,7 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
         'İ' if turkic => 'i',
         _ => c.to_lowercase().next().unwrap_or(c),
     };
-    // The letter and its secondary: its place among the letters of the
-    // same rank.
-    let tailored = |c: char| {
-        let t = tailoring.iter().find(|t| t.0 == c)?;
-        let variant = tailoring
-            .iter()
-            .take_while(|o| o.0 != c)
-            .filter(|o| o.1 == t.1 && o.2 == t.2)
-            .count() as u32;
-        Some((t, variant))
-    };
-    let tailored_primary = |t: &Tailored| -> u32 {
-        // An anchor that is itself tailored (Turkish `i` after `ı`).
-        let base = match fold(t.1) {
-            Some((s, _)) if s.len() == 1 => s.chars().next().unwrap(),
-            _ => t.1,
-        };
-        letter(base) + t.2
-    };
-    // The language's letter that `base` with `mark` is.
-    let marked = |base: Option<char>, mark: char| {
-        tailored(CanonicalCompositionBorrowed::new().compose(base?, mark)?)
-    };
-    let classes = CanonicalCombiningClassMapBorrowed::new();
+    let tailored = |c: char| tailored(tailoring, c);
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
     let mut key = Key::default();
     // Composed first, so that a letter typed as base and mark (`a\u{308}`)
@@ -322,7 +404,8 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
             continue;
         }
         // Digits: by value, as a number when `numeric`.
-        if let Some(d) = c.to_digit(10).filter(|_| c.is_ascii_digit()) {
+        if c.is_ascii_digit() {
+            let d = c as u32 - '0' as u32;
             if options.numeric {
                 let mut digits = vec![d];
                 while let Some(&n) = chars.peek() {
@@ -347,38 +430,34 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
             }
             continue;
         }
+        // Nothing to take apart, and no accent of its own.
+        if lower.is_ascii() {
+            if lower.is_ascii_alphabetic() {
+                key.push(letter(lower), upper);
+            } else if !options.ignore_punctuation {
+                key.push(PUNCT + lower as u32, false);
+            }
+            continue;
+        }
+        if is_plain(lower) {
+            key.push(letter(lower), upper);
+            continue;
+        }
         let one = lower.encode_utf8(&mut buf);
-        // In a language with letters of its own, the letter the marks are on,
-        // and the combining class of the last.
-        let (mut base, mut class) = (None, 0);
+        if !tailoring.is_empty() {
+            own_language(&mut key, one, upper, language, tailoring, options);
+            continue;
+        }
         for d in nfd.normalize(one).chars() {
             if is_mark(d) {
-                // One of several marks can make it the language's letter
-                // (Vietnamese `ệ` is `ê` with a tone). Not one stacked on
-                // another: `ấ` is no Icelandic `á`.
-                let below = std::mem::replace(&mut class, classes.get_u8(d));
-                match marked(base.filter(|_| below < class), d) {
-                    Some((t, variant)) => {
-                        key.becomes(tailored_primary(t));
-                        key.accent(variant);
-                    }
-                    None => key.accent(accent(d, language)),
-                }
+                key.accent(d as u32);
             } else if let Some((base, mark)) = fold(d) {
                 for b in base.chars() {
                     key.push(letter(b), upper);
                 }
                 key.accent(mark);
             } else if d.is_alphabetic() {
-                // A letter whose base is tailored (`Ç` in Turkish is `ç`).
-                match tailored(d) {
-                    Some((t, variant)) => {
-                        key.push(tailored_primary(t), upper);
-                        key.accent(variant);
-                    }
-                    None => key.push(letter(d), upper),
-                }
-                base = (!tailoring.is_empty()).then_some(d);
+                key.push(letter(d), upper);
             } else if d.is_numeric() {
                 key.push(DIGIT + 0x20000 + d as u32, false);
             } else if !options.ignore_punctuation {
@@ -521,6 +600,18 @@ mod tests {
         assert_eq!(compare("ộ", "o", "vi", &base), Ordering::Greater);
         // Another language's letters keep their own accents.
         assert_eq!(compare("ấ", "áb", "is", &o), Ordering::Less);
+    }
+
+    /// What [`key`] takes as it is has nothing to take apart.
+    #[test]
+    fn plain_letters_have_no_parts() {
+        let nfd = DecomposingNormalizerBorrowed::new_nfd();
+        let mut buf = [0u8; 4];
+        for c in ('\0'..='\u{FFFF}').filter(|&c| is_plain(c) || c.is_ascii_alphabetic()) {
+            let one: &str = c.encode_utf8(&mut buf);
+            assert_eq!(nfd.normalize(one), one);
+            assert!(c.is_alphabetic() && !is_mark(c) && fold(c).is_none(), "{c}");
+        }
     }
 
     #[test]
