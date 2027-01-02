@@ -238,11 +238,12 @@ millisecond more. So the engine thread parses only what is cheap:
   later (`highlight::HighlightedLater`), into the same frame. Its lines are in texts of 40 each, one under the other
   (`highlight::CodeChunks`), so that an update lays out and draws the last of them and not the block. A text only grows
   and its lines never move to another, so a selection that ends in it stays; the texts share the view's selection as
-  blocks do, and a copy breaks the line between two. Each leaves out its last line break, and none ends in a blank line,
-  which the text engines measure differently. The spans of a text are in runs made again on their own: its lines in
-  whole 16s, then the rest. A text or a run is kept while it and every line before it read the same: its tokens are
-  then the same. An `each` in a scroll view makes rows past its first 32 as they come near, where a copy would miss
-  their lines, so the texts after the first are in views of 32.
+  blocks do, a copy breaks the line between two, and a triple click selects them all (`Cx::part_of_code`). Each leaves
+  out its last line break. None ends in a blank line, which the text engines measure differently, or starts with one,
+  whose break a copy on the web would lose: a text with a blank line there goes on past it. The spans of a text are in
+  runs made again on their own: its lines in whole 16s, then the rest. A text or a run is kept while it and every line
+  before it read the same: its tokens are then the same. An `each` in a scroll view makes rows past its first 32 as they
+  come near, where a copy would miss their lines, so the texts after the first are in views of 32.
 - A top-level block in no language highlighted is made whole on each change, in the same texts
   (`Cx::streamed_plain_code`): matched in place, only the last of them is a change.
 - Up to 40 lines a block is the one text in the scroll view that a whole one is. With more, the scroll view, which lays

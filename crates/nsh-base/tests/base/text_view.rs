@@ -4056,7 +4056,7 @@ mod narrow_updates {
 
     use std::{
         cell::Cell,
-        sync::Mutex,
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -4208,18 +4208,23 @@ mod narrow_updates {
         assert_eq!(same, "true", "selectedText differs from {selected:?}");
     }
 
-    /// The code [`StreamedCode`] has before its first press, one line more
-    /// with each.
+    /// The code [`StreamedCode`] has when it is `count` lines long. Line 41
+    /// is blank, which the 40 a text holds end before.
     fn streamed_lines(count: usize) -> String {
-        (0..count).map(|n| format!("line {n} of it\n")).collect()
+        (0..count)
+            .map(|n| match n {
+                40 => "\n".to_owned(),
+                _ => format!("line {n} of it\n"),
+            })
+            .collect()
     }
 
     /// What is selected in [`StreamedCode`], and the lock of the tests that
     /// read it.
     static HELD: Mutex<String> = Mutex::new(String::new());
     static HELD_TEST: Mutex<()> = Mutex::new(());
-    /// The lines it has at first.
-    static START: Mutex<usize> = Mutex::new(0);
+    /// The lines it has at first, and its language.
+    static START: Mutex<(usize, &str)> = Mutex::new((0, ""));
 
     fn held() -> String {
         HELD.lock().unwrap().clone()
@@ -4228,7 +4233,8 @@ mod narrow_updates {
     /// A selectable code block being streamed.
     #[component]
     fn StreamedCode() -> impl IntoElement {
-        let lines = signal(*START.lock().unwrap());
+        let (start, language) = *START.lock().unwrap();
+        let lines = signal(start);
         let streaming = signal(true);
         scroll()
             .items_start()
@@ -4238,10 +4244,11 @@ mod narrow_updates {
                 text_view()
                     .selectable(true)
                     .markdown(move || {
-                        Some(SharedString::from(format!(
-                            "```\n{}",
-                            streamed_lines(lines.get())
-                        )))
+                        let code = match lines.get() {
+                            0 => String::new(),
+                            n => format!("```{language}\n{}", streamed_lines(n)),
+                        };
+                        Some(SharedString::from(code))
                     })
                     .options(move || nsh_base::MarkdownOptions {
                         streaming: streaming.get(),
@@ -4257,8 +4264,14 @@ mod narrow_updates {
     /// across them is the code as written, and it stays while lines come.
     #[test]
     fn a_selection_runs_across_the_texts_of_streamed_code() {
+        for language in ["", "rust"] {
+            selects_across_streamed_code(language);
+        }
+    }
+
+    fn selects_across_streamed_code(language: &'static str) {
         let _serial = HELD_TEST.lock().unwrap();
-        *START.lock().unwrap() = 95;
+        *START.lock().unwrap() = (95, language);
         let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamedCode>());
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
@@ -4286,8 +4299,8 @@ mod narrow_updates {
         let code = streamed_lines(95);
         assert!(code.contains(&selected), "not as written: {selected:?}");
         assert!(
-            selected.contains("line 39 of it\nline 40 of it\n")
-                && selected.contains("line 79 of it\nline 80 of it\n"),
+            selected.contains("line 39 of it\n\nline 41 of it\nline 42 of it\n")
+                && selected.contains("line 81 of it\nline 82 of it\n"),
             "{selected:?}"
         );
         // The text it ends in grows, and ones after it come.
@@ -4311,17 +4324,91 @@ mod narrow_updates {
         assert_eq!(held(), selected);
     }
 
+    /// The texts of an area as a platform lists them.
+    struct Listed(Vec<(String, Bounds<Points>, Option<u32>)>);
+
+    impl nsh_core::selection::SelectionTexts for Listed {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn content(&self, i: usize) -> &str {
+            &self.0[i].0
+        }
+
+        fn frame(&self, i: usize) -> Bounds<Points> {
+            self.0[i].1
+        }
+
+        fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
+            0
+        }
+
+        fn document_line(&self, i: usize) -> Option<u32> {
+            self.0[i].2
+        }
+    }
+
+    /// A triple click on streamed code selects all of it, whichever of its
+    /// texts it is on.
+    #[test]
+    fn a_triple_click_selects_all_of_the_streamed_code() {
+        let _serial = HELD_TEST.lock().unwrap();
+        for language in ["", "rust"] {
+            *START.lock().unwrap() = (0, language);
+            let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamedCode>());
+            config.viewport = Size::new(px(800.0), px(4000.0));
+            let lines = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let named = lines.clone();
+            let mut app = Headless::start(config).unwrap();
+            app.observe(move |_, batch| {
+                for item in &batch.items {
+                    if let MountItem::ViewProps { id, props } = item {
+                        named.lock().unwrap().insert(*id, props.document_line);
+                    }
+                }
+            });
+            app.wait_for("Grow").unwrap();
+            for _ in 0..10 {
+                app.press("Grow").unwrap();
+            }
+            let screen = app.screen();
+            let nodes = screen.layout_nodes().into_iter();
+            let texts = Listed(
+                nodes
+                    .filter_map(|node| {
+                        let shown = node.text?;
+                        let text = shown.text.text.to_string();
+                        let line = lines.lock().unwrap().get(&node.id).copied().flatten();
+                        text.starts_with("line ")
+                            .then_some((text, shown.content, line))
+                    })
+                    .collect(),
+            );
+            assert_eq!(texts.0.len(), 3, "{language}");
+            for (_, frame, _) in &texts.0 {
+                let mut model = nsh_core::selection::SelectionModel::new();
+                model.press(&texts, frame.center(), 3, false);
+                assert_eq!(
+                    model.text(&texts).trim_end(),
+                    streamed_lines(100).trim_end(),
+                    "{language}"
+                );
+            }
+        }
+    }
+
     /// Every line of a code block far past what shows is there to copy.
     #[test]
     fn all_of_a_long_streamed_code_block_is_selected() {
         let _serial = HELD_TEST.lock().unwrap();
-        *START.lock().unwrap() = 3000;
+        *START.lock().unwrap() = (3000, "");
         let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamedCode>());
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).unwrap();
         app.wait_for("Grow").unwrap();
-        let first = streamed_lines(40);
+        let first = streamed_lines(42);
         app.drag(
             first.trim_end(),
             point(px(0.0), px(60.0)),

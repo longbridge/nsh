@@ -1306,6 +1306,9 @@ pub trait Element: IntoElement + Sized {
 
     /// The line of its selectable view's document
     /// ([`Self::__selection_document`]) the text shows, by its id there.
+    /// Without a document, texts one right under the other that name the
+    /// same line are one text to a triple click
+    /// ([`crate::selection::SelectionTexts::document_line`]).
     /// Internal: not part of the public API.
     #[doc(hidden)]
     fn __document_line(mut self, line: u32) -> Self {

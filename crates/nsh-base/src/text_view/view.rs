@@ -2201,6 +2201,7 @@ impl Cx {
     /// matched in place on each change, so only the last one's is a change.
     fn streamed_plain_code(&self, code: &CodeBlock, key: &str, tail: bool) -> AnyElement {
         let mut chunks = super::highlight::chunks(&code.code).peekable();
+        let index = key.parse().unwrap_or_default();
         let mut above = false;
         let mut texts = std::iter::from_fn(|| {
             let chunk = chunks.next()?;
@@ -2208,7 +2209,7 @@ impl Cx {
             let code_text = if above || below {
                 let style = self.styles.get(Part::CodeBlockCode);
                 let style = joined(style.unwrap_or(&Style::default()), above, below);
-                self.code_text(text(chunk.to_owned()), code.wrap)
+                self.part_of_code(self.code_text(text(chunk.to_owned()), code.wrap), index)
                     .inline_style(style)
             } else {
                 self.code_text(text(code.code.clone()), code.wrap)
@@ -2265,7 +2266,8 @@ impl Cx {
             })),
             wrap,
         );
-        let key = row.with_untracked(|r| r.index.to_string());
+        let index = row.with_untracked(|r| r.index);
+        let key = index.to_string();
         let block = move || {
             row.with_untracked(|r| match &*r.block {
                 Block::CodeBlock(block) => block.clone(),
@@ -2291,6 +2293,7 @@ impl Cx {
         });
         // Read from the groups, which most updates leave as they are.
         let below = computed(move || groups.with(|groups| !groups.is_empty()));
+        let first = self.part_of_code(first, index);
         let first = caret_in_last(first, caret, move || !below.get()).inline_style({
             let style = style.clone();
             move || joined(&style, false, below.get())
@@ -2314,7 +2317,8 @@ impl Cx {
                                 dynamic(move || part.with(CodePart::spans))
                             }));
                             let style = style.clone();
-                            caret_in_last(cx.code_text(code, wrap), caret, move || last.get())
+                            let code = cx.part_of_code(cx.code_text(code, wrap), index);
+                            caret_in_last(code, caret, move || last.get())
                                 .inline_style(move || joined(&style, true, !last.get()))
                         },
                     ))
@@ -2340,7 +2344,16 @@ impl Cx {
                     let class = class.strip_prefix("dark:").unwrap_or(class);
                     // An important one is over the paddings left out.
                     !class.ends_with('!')
-                        && !matches!(class, "text-ellipsis" | "text-clip")
+                        && !matches!(
+                            class,
+                            // Each text is as wide as its own longest line.
+                            "text-ellipsis"
+                                | "text-clip"
+                                | "text-center"
+                                | "text-right"
+                                | "text-end"
+                                | "text-justify"
+                        )
                         && class.split_once('-').is_some_and(|(name, _)| {
                             matches!(
                                 name,
@@ -2384,6 +2397,16 @@ impl Cx {
                         )
                     })
             })
+    }
+
+    /// `text`, one of those that show the code of block `index`: they name
+    /// the same line, so that a triple click selects all the code. No line
+    /// of a document has that name, where the view is in a diff's
+    /// annotation.
+    fn part_of_code(&self, text: Text, index: usize) -> Text {
+        text.when(self.selectable, |t| {
+            t.__document_line((i32::MAX as u32).saturating_sub(index as u32))
+        })
     }
 
     /// `body`, a text of a code block's code, with the code's font and

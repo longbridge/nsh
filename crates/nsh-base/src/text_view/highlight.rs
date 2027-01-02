@@ -112,19 +112,22 @@ const CHUNK_LINES: usize = 40;
 const PART_LINES: [usize; 2] = [256, 16];
 
 /// Where the text of a streamed code block that starts at byte `start` of
-/// `code` ends, before a line break; `None` for the last, which the stream
-/// goes on in. A text only grows and its lines never move to another, which
-/// keeps a selection that ends in it while the stream goes on. Code with
-/// carriage returns is in one: a text would end in one.
+/// `code` ends, before a line break and with no blank line on either side of
+/// it; `None` for the last, which the stream goes on in. A text only grows
+/// and its lines never move to another, which keeps a selection that ends in
+/// it while the stream goes on. Code with carriage returns is in one: a text
+/// would end in one.
 fn chunk_end(code: &str, start: usize) -> Option<usize> {
     let mut from = start;
     for (line, (at, _)) in code[start..].match_indices('\n').enumerate() {
         let next = start + at + 1;
         // Not after a blank line: whether a break at a text's end leaves
-        // room for a line differs between the text engines.
+        // room for a line differs between the text engines. Nor before one:
+        // the web gives an empty line's break to the line above it in its
+        // text, and a copy would lose that of a text's first.
         let lines = &code[from..next];
         if line + 1 >= CHUNK_LINES
-            && next < code.len()
+            && code[next..].starts_with(|c| !matches!(c, '\n' | '\r'))
             && !lines.ends_with("\r\n")
             && !lines.trim().is_empty()
         {
@@ -1613,6 +1616,12 @@ mod part_tests {
         let chunks = chunks_of(&code);
         assert_eq!(lines(&chunks), [43, 40, 9]);
         assert_eq!(shown(&chunks), code);
+        // Nor does one start with a blank line.
+        let code = format!("{}\n\n{}", program(40), program(50));
+        assert_eq!(lines(&chunks_of(&code)), [43, 40, 9]);
+        assert_eq!(shown(&chunks_of(&code)), code);
+        assert_eq!(chunks_of(&format!("{}\n", program(40))).len(), 1);
+        assert_eq!(chunks_of(&format!("{}\r\nx", program(40))).len(), 1);
         assert_eq!(chunks_of(&program(50).replace('\n', "\r\n")).len(), 1);
         let blank = "\n".repeat(200);
         assert_eq!(chunks_of(&blank).len(), 1);

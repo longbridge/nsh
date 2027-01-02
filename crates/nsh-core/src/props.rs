@@ -635,7 +635,9 @@ pub struct ViewProps {
     #[doc(hidden)]
     pub selection_document: Option<crate::selection::SelectionDocument>,
     /// The line of its area's `selection_document` the text shows
-    /// ([`crate::selection::DocumentLine::id`]).
+    /// ([`crate::selection::DocumentLine::id`]). Without one, what the
+    /// texts that show one text between them all name
+    /// ([`crate::selection::SelectionTexts::document_line`]).
     #[doc(hidden)]
     pub document_line: Option<u32>,
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats
