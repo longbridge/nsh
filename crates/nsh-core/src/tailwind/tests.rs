@@ -3819,17 +3819,24 @@ fn a_text_size_brings_its_line_height_over_a_components() {
     assert_eq!(lines(&merged, false), lines(&over, false));
     // A size without a line height, and one that does not apply, leave it.
     let (_, own, multiple) = lines(&base, false);
-    for (classes, size) in [("text-[30px]", 30.0), ("dark:text-3xl", 15.0)] {
+    for (classes, size) in [
+        ("text-[30px]", 30.0),
+        ("text-[30px] dark:text-3xl", 30.0),
+        ("dark:text-3xl", 15.0),
+    ] {
         let merged = base.merged(&parse(&theme, classes));
         let expected = (Some(px(size)), own, multiple);
         assert_eq!(lines(&merged, false), expected, "{classes}");
     }
     // A size that applies only in the dark goes over a plain one there, also
-    // the component's over the app's, with the line height of its own list.
+    // the component's over the app's, with the line height of its own list,
+    // also where it has none itself.
     for (own, over, app_in_dark) in [
         ("dark:text-3xl hover:leading-6", "text-sm", false),
         ("leading-6 dark:text-3xl", "text-sm", false),
+        ("leading-6 dark:text-[30px]", "text-sm", false),
         ("dark:text-sm dark:leading-6", "dark:text-3xl", true),
+        ("leading-6", "text-sm dark:text-[30px]", true),
     ] {
         let (own, over) = (parse(&theme, own), parse(&theme, over));
         let merged = own.merged(&over);

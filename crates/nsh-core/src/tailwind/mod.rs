@@ -1020,27 +1020,39 @@ impl ClassList {
 }
 
 impl ClassList {
-    /// The line height of lists put over each other: that of the text size
-    /// which applies (`text-lg`), unless a rule after it sets one, or a
-    /// `leading-*` of its own list or of one over it does, wherever it is.
+    /// The line height of lists put over each other, where a size of one goes
+    /// over what a list under it sets: that of the text size which applies
+    /// (`text-lg`), or of another size of its list where it has none
+    /// (`text-sm dark:text-[30px]`). A rule after that size that sets one goes
+    /// over it, and so does a `leading-*` of its own list or of one over it,
+    /// wherever it is. `None`: as the rules have it, one after the other.
     fn line_height(&self, cx: &Context<'_>, data: Data<'_>) -> Option<&PropertyValue> {
-        let mut size: Option<(&PropertyValue, u8)> = None;
+        // The list of the size that applies, the line height its sizes bring,
+        // and whether one that is set gives way to that.
+        let (mut layer, mut size, mut over) = (None, None, false);
         for rule in self.rules.iter().rev() {
-            let under = size.is_some_and(|(_, layer)| rule.layer < layer);
-            if under || rule.cond.pseudo() || !rule.cond.matches(cx, data) {
-                continue;
-            }
+            let applies = || !rule.cond.pseudo() && rule.cond.matches(cx, data);
             for decl in rule.decls.iter().rev() {
                 match decl {
-                    Decl::Set(StyleKey::LineHeight, value) => return Some(value),
-                    Decl::Default(StyleKey::LineHeight, value) => {
-                        size = size.or(Some((value, rule.layer)));
+                    Decl::Set(StyleKey::LineHeight, value) if applies() => {
+                        if size.is_none() || Some(rule.layer) >= layer {
+                            return Some(value);
+                        }
+                        over = true;
+                    }
+                    Decl::Set(StyleKey::FontSize, _) if applies() => {
+                        layer.get_or_insert(rule.layer);
+                    }
+                    Decl::Default(StyleKey::LineHeight, value) if applies() => {
+                        if *layer.get_or_insert(rule.layer) == rule.layer {
+                            size = size.or(Some(value));
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        size.map(|(value, _)| value)
+        size.filter(|_| over)
     }
 
     /// CSS's `currentColor` of a node with these classes in `cx`: the text
