@@ -109,8 +109,9 @@ nsh-gpu.workspace = true
 env_logger.workspace = true
 # The UI set `nshs_run` registers beside `nsh-base` (`examples/extra`).
 nsh-extra = { path = "../nsh-extra", features = ["share", "speech", "location"] }
-# Text inserted as an input method does (`src/text_input.rs`'s tests).
-windows = { workspace = true, features = ["Win32_UI_TextServices"] }
+# Text inserted as an input method does (`src/text_input.rs`'s tests), and
+# the memory the process commits (`src/compose_bench.rs`).
+windows = { workspace = true, features = ["Win32_System_ProcessStatus", "Win32_UI_TextServices"] }
 
 # A TypeScript app on nshs: `--no-default-features --features nshs,...`.
 [[example]]

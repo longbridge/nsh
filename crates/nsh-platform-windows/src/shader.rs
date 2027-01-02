@@ -1509,6 +1509,19 @@ fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     backdrop_area_for(view, (w, h), shader_overflow, filter_outset)
 }
 
+/// The pixels of a target of `size` a backdrop is read from: no more than
+/// the window's, `within` ([`crate::render::DrawCx::window_pixels`]), as a
+/// layer's texture may be larger.
+fn window_of(size: D2D_SIZE_U, within: Option<(u32, u32)>) -> D2D_SIZE_U {
+    match within {
+        Some((width, height)) => D2D_SIZE_U {
+            width: size.width.min(width),
+            height: size.height.min(height),
+        },
+        None => size,
+    }
+}
+
 /// Window-space pixel region and resampling transform for capturing a shader's
 /// backdrop under an affine world transform `t`.
 ///
@@ -1703,6 +1716,7 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
     if is_pure_translation(&t) {
         backdrop.copy = None;
         let (x, y) = (t.M31 - o, t.M32 - o);
+        let within = cx.window_pixels();
         // Layers pushed reach the target when they pop: it is read while they
         // are closed.
         let read = cx.flatten(|dc| {
@@ -1713,7 +1727,7 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
                 dc.GetTarget().ok()?.cast::<ID2D1Bitmap1>().ok()?
             };
             // SAFETY: a COM call on a live bitmap.
-            let window = unsafe { target.GetPixelSize() };
+            let window = window_of(unsafe { target.GetPixelSize() }, within);
             let (x, y) = ((x * scale).round() as i64, (y * scale).round() as i64);
             let left = x.clamp(0, window.width as i64);
             let top = y.clamp(0, window.height as i64);
@@ -1756,6 +1770,7 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
         // region out of `target` (`CANNOT_DRAW`) and resample it through the
         // inverse world transform into the view's local picture so
         // `sample_backdrop(uv)` matches what lies visually behind `uv`.
+        let within = cx.window_pixels();
         let copied = cx.flatten(|dc| {
             // SAFETY: COM calls on the live context and its target; the
             // pending drawing is flushed first.
@@ -1766,6 +1781,7 @@ pub(crate) fn take_backdrop(cx: &mut DrawCx<'_>, view: &NshView) {
             // SAFETY: COM calls on a live bitmap.
             let (window, pixel_format) =
                 unsafe { (target.GetPixelSize(), target.GetPixelFormat()) };
+            let window = window_of(window, within);
             let capture = backdrop_capture(t, frame, o, scale, px, (window.width, window.height))?;
             let Some(src_rect) = capture.source else {
                 return Some(None);

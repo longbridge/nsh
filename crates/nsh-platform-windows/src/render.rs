@@ -264,6 +264,8 @@ pub(crate) struct Composed {
 /// The layers a window's pass draws into ([`DrawCx::realize`]).
 pub(crate) struct Split<'a> {
     composition: &'a Composition,
+    /// The pass's own target (the window's back buffer).
+    target: ID2D1Bitmap1,
     /// The window's size in pixels.
     size: (u32, u32),
     /// For each layer started, how many composed items are below it.
@@ -615,17 +617,13 @@ impl<'a> DrawCx<'a> {
         }
         split.pending = false;
         let index = split.layers.len();
-        let target = split
-            .composition
-            .layer_target(self.gfx, index, split.size, self.scale);
-        let target = match target {
-            Ok(t) => t,
-            Err(err) => {
-                // Drawn on below the web view instead.
-                log::warn!("compose: no layer above the web view: {err}");
-                return;
-            }
-        };
+        let composition = split.composition;
+        if let Err(err) = composition.prepare_layer(self.gfx, index, split.size) {
+            // Drawn on below the web view instead.
+            log::warn!("compose: no layer above the web view: {err}");
+            return;
+        }
+        let own = split.target.clone();
         split.layers.push(self.composed.len());
         // Composition layers above a WebView are premultiplied transparent
         // surfaces, so any open opaque clip layers must switch to preserving
@@ -639,17 +637,36 @@ impl<'a> DrawCx<'a> {
                 self.translucent_layers += 1;
             }
         }
+        let (gfx, scale) = (self.gfx, self.scale);
         let ended = self.flatten(|dc| {
             // SAFETY: COM calls on the live context between its pushes:
-            // the draw into the previous target ends, one into the layer
-            // begins.
+            // the draw into the previous target ends (and into the layer's
+            // surface it was, after it), one into the layer begins.
             unsafe {
+                // A layer drawn so far: its clip is the one pushed left.
+                if composition.layer_clip().is_some() {
+                    dc.PopAxisAlignedClip();
+                }
                 let ended = dc.EndDraw(None, None);
+                // A layer that cannot be drawn into fails the frame: what
+                // follows goes into the pass's own target meanwhile, which
+                // a failed frame does not present.
+                let (target, begun) = match composition.begin_layer(gfx, index, scale) {
+                    Ok(target) => (target, Ok(())),
+                    Err(err) => (own, Err(err)),
+                };
                 dc.SetTarget(&target);
                 dc.BeginDraw();
                 dc.SetTransform(&Matrix3x2::identity());
+                // In a texture larger than the layer, its pixels alone,
+                // `Clear` too: under all `flatten` pushes again.
+                if begun.is_ok()
+                    && let Some(size) = composition.layer_clip()
+                {
+                    push_layer_clip(dc, size, scale);
+                }
                 dc.Clear(Some(&color_f(Color::TRANSPARENT)));
-                ended
+                ended.and(begun)
             }
         });
         if let (Err(err), Some(split)) = (ended, &mut self.split) {
@@ -858,6 +875,14 @@ impl<'a> DrawCx<'a> {
             std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
         }
+    }
+
+    /// The size in pixels of the window a pass with layers draws: its
+    /// targets may be larger (a layer's surface in a larger texture,
+    /// [`crate::compose`]), and what lies beyond the window there is none of
+    /// it.
+    pub(crate) fn window_pixels(&self) -> Option<(u32, u32)> {
+        self.split.as_ref().map(|split| split.size)
     }
 
     /// The context's current transform.
@@ -2744,24 +2769,37 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = &composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                drop(swap);
-                if is_device_lost(&err) {
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
-                }
-                surface.invalidate_damage();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
-            }
+            // The layers show with the `Commit` that arranges the tree
+            // (`composed_placed`), the window's own part with its `Present`.
+            // A frame with layers commits first: the `Commit` submits the
+            // device's work, the swap chain's drawing with the layers', and
+            // the `Present` after it has none left to submit. One without
+            // (the last layers going) presents first, so the window's own
+            // part comes back before the layers go.
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let layered = !drawn.layers.is_empty();
+            let mut unplaced = Some((drawn.items, drawn.composed));
+            let mut place = || {
+                if let Some((items, composed)) = unplaced.take() {
+                    surface.items_placed(items, redraw.as_deref());
+                    surface.composed_placed(composition.as_deref(), composed, &drawn.layers);
+                }
+            };
+            if layered {
+                // The items are told with the swap chain not borrowed, as
+                // after a `Present`.
+                drop(swap);
+                place();
+                swap = surface.swap.borrow_mut();
+            }
+            let Some(chain) = swap.as_mut() else {
+                // Released while the items were told: what was drawn is not
+                // shown, and the next frame draws the whole window.
+                drop(swap);
+                surface.invalidate_damage();
+                return FrameResult::Retry;
+            };
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -2787,8 +2825,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 );
             }
             drop(swap);
-            surface.items_placed(drawn.items, redraw.as_deref());
-            surface.composed_placed(composition.as_deref(), drawn.composed, &drawn.layers);
+            place();
             if let Some(base) = surface.base.borrow().as_deref() {
                 base.backdrops_placed(&drawn.backdrops);
             }
@@ -3112,7 +3149,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         hwnd,
         base,
         composition,
-        swap,
+        swap: slot,
         target_scale,
         size,
         scale,
@@ -3138,7 +3175,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if size.0 == 0 || size.1 == 0 {
         return FrameResult::Done;
     }
-    let mut swap = swap.borrow_mut();
+    let mut swap = slot.borrow_mut();
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -3289,25 +3326,33 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     };
     match drawn {
         Ok(drawn) => {
-            if let Some(c) = composition
-                && let Err(err) = c.present(drawn.layers.len())
-            {
-                log::warn!("present failed: {err}");
-                if is_device_lost(&err) {
-                    *swap = None;
-                    drop(swap);
-                    device_lost(surface, Some(hwnd));
-                    return FrameResult::Retry;
-                }
-                damage.whole();
-                return if is_transient_recoverable(&err) {
-                    FrameResult::Retry
-                } else {
-                    FrameResult::Failed
-                };
-            }
+            // As the main window's ([`frame`]).
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let layered = !drawn.layers.is_empty();
+            let mut unplaced = Some((drawn.items, drawn.composed));
+            let mut place = || {
+                if let Some((items, now)) = unplaced.take() {
+                    crate::surface::items_placed(hwnd, placed, items, redraw.as_deref());
+                    crate::surface::composed_placed(
+                        hwnd,
+                        composed,
+                        composition,
+                        now,
+                        &drawn.layers,
+                    );
+                }
+            };
+            if layered {
+                drop(swap);
+                place();
+                swap = slot.borrow_mut();
+            }
+            let Some(chain) = swap.as_mut() else {
+                drop(swap);
+                damage.whole();
+                return FrameResult::Retry;
+            };
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -3332,14 +3377,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 );
             }
             drop(swap);
-            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
-            crate::surface::composed_placed(
-                hwnd,
-                composed,
-                composition,
-                drawn.composed,
-                &drawn.layers,
-            );
+            place();
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
@@ -3431,6 +3469,17 @@ fn copy_prepainted(
     }
 }
 
+/// Clips what is drawn to the first `size` pixels of a target, at `scale`
+/// pixels per point and under no transform: a layer drawn into a larger
+/// texture ([`Composition::layer_clip`]). Aliased, the clip falls on pixel
+/// edges, so it holds exactly the layer's pixels at any scale.
+fn push_layer_clip(dc: &ID2D1DeviceContext, size: (u32, u32), scale: f32) {
+    let rect = rect_f(0.0, 0.0, size.0 as f32 / scale, size.1 as f32 / scale);
+    // SAFETY: a COM call between `BeginDraw` and `EndDraw` on the live
+    // context; popped before its `EndDraw`.
+    unsafe { dc.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED) };
+}
+
 /// RAII guard for a Direct2D `SetTarget` + `BeginDraw` session: ensures
 /// `EndDraw` and `SetTarget(None)` always run on early error returns so the
 /// swap chain's back buffer is never left pinned to `gfx.dc`.
@@ -3438,6 +3487,9 @@ struct DrawSession<'a> {
     dc: &'a ID2D1DeviceContext,
     gfx: &'a Gfx,
     active: bool,
+    /// The composition whose layer the pass may draw into last: its draw
+    /// ends after the pass's.
+    layers: Option<&'a Composition>,
 }
 
 impl<'a> DrawSession<'a> {
@@ -3467,6 +3519,7 @@ impl<'a> DrawSession<'a> {
                 dc,
                 gfx,
                 active: true,
+                layers: None,
             },
             opaque,
         )
@@ -3474,13 +3527,20 @@ impl<'a> DrawSession<'a> {
 
     fn finish(mut self) -> windows::core::Result<()> {
         self.active = false;
-        // SAFETY: closes the `BeginDraw` from `begin` and unsets the target so
-        // swap chains can be resized later.
-        let result = unsafe { self.dc.EndDraw(None, None) };
+        // SAFETY: closes the `BeginDraw` from `begin` (or from the last
+        // layer's, with its clip) and unsets the target so swap chains can be
+        // resized later.
+        let result = unsafe {
+            if self.layers.is_some_and(|c| c.layer_clip().is_some()) {
+                self.dc.PopAxisAlignedClip();
+            }
+            self.dc.EndDraw(None, None)
+        };
         crate::shader::signal_drawn(self.gfx);
         // SAFETY: as above.
         unsafe { self.dc.SetTarget(None) };
-        result
+        let layer = self.layers.take().map_or(Ok(()), |c| c.end_layer(self.gfx));
+        result.and(layer)
     }
 }
 
@@ -3492,8 +3552,14 @@ impl Drop for DrawSession<'_> {
             // early returns so `gfx.dc` is not left mid-draw or pinning a back
             // buffer.
             unsafe {
+                if self.layers.is_some_and(|c| c.layer_clip().is_some()) {
+                    self.dc.PopAxisAlignedClip();
+                }
                 let _ = self.dc.EndDraw(None, None);
                 self.dc.SetTarget(None);
+            }
+            if let Some(c) = self.layers.take() {
+                let _ = c.end_layer(self.gfx);
             }
         }
     }
@@ -3719,13 +3785,14 @@ pub(crate) fn draw_into(
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
         None => surface.hwnd(),
     };
-    let (session, opaque_target) = DrawSession::begin(
+    let (mut session, opaque_target) = DrawSession::begin(
         gfx,
         target,
         scale,
         hwnd,
         areas.is_none().then_some(&background),
     );
+    session.layers = composition;
     let mut cx = DrawCx::new(gfx, scale, crate::shell::dark(surface, hwnd), surface.now())?;
     cx.offscreen = offscreen;
     cx.owner = hwnd;
@@ -3752,6 +3819,7 @@ pub(crate) fn draw_into(
     cx.window = Some(rect_f(0.0, 0.0, w, h));
     cx.split = composition.map(|composition| Split {
         composition,
+        target: target.clone(),
         size: pixels,
         layers: Vec::new(),
         pending: false,
@@ -9972,22 +10040,163 @@ mod tests {
         });
 
         let back = target(&gfx, size);
-        let drawn = draw_into(
-            &surface,
-            &gfx,
-            &back,
-            1.0,
-            false,
-            Some(&composition),
+        // Drawn into its surface's own texture, and into the bitmap copied
+        // into a part of a larger one: the same.
+        for copied in [false, true] {
+            composition.read_layers_for_test(copied);
+            let drawn = draw_into(
+                &surface,
+                &gfx,
+                &back,
+                1.0,
+                false,
+                Some(&composition),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(drawn.layers.len(), 1);
+            let (pixels, width) = composition.layer_pixels_for_test(0).unwrap();
+            let red = |x: usize, y: usize| pixels[(y * width as usize + x) * 4 + 2];
+            assert_eq!((red(102, 70), red(2, 20)), (255, 0), "copied: {copied}");
+        }
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// DirectComposition gives a window-size layer's surface a texture of
+    /// its own at its origin, its size rounded up (1904 × 1041 in 1920 ×
+    /// 1056): the pass draws into it directly, to the layer's last pixel at
+    /// whole and fractional scales. The clip it draws under then, on a
+    /// bitmap of that larger size: `Clear` and drawing change the layer's
+    /// pixels, and none beyond them.
+    #[test]
+    fn a_layer_in_a_larger_texture_changes_nothing_beyond_it() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else { return };
+        let app = crate::app::AppView::new(
             None,
-            None,
+            crate::app::AppOptions {
+                size: (200, 120),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert_eq!(drawn.layers.len(), 1);
-        let layer = composition.layer_target(&gfx, 0, size, 1.0).unwrap();
-        let pixels = read(&gfx, &layer, size);
-        let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
-        assert_eq!((red(102, 70), red(2, 20)), (255, 0));
+        let composition = app.surface().base.borrow().clone().unwrap();
+        // Not whole tiles: the texture comes larger.
+        let size = (1904, 1041);
+        let texture = (1920, 1056);
+        let back = target(&gfx, size);
+        let red = |p: [u8; 4]| p[2] >= 250 && p[1] <= 5 && p[0] <= 5 && p[3] >= 250;
+        let green = [0, 255, 0, 255];
+        for scale in [1.0, 1.25, 1.5] {
+            // The real surface.
+            let surface = Surface::new(Default::default());
+            surface.resized(size, scale);
+            let (w, h) = (size.0 as f32 / scale, size.1 as f32 / scale);
+            surface.root.state_mut().frame = rect(0.0, 0.0, w, h);
+            let host = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Native,
+                rect(0.0, 0.0, 20.0, 20.0),
+            );
+            host.state_mut().natives.push(crate::view::Native {
+                item: Rc::new(Item),
+                rect: rect(0.0, 0.0, 20.0, 20.0),
+            });
+            // Above the item, all of the window: all of the layer.
+            let cover = view(Some(&surface.root), 3, ViewKind::View, rect(0.0, 0.0, w, h));
+            cover.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+            composition.read_layers_for_test(false);
+            let drawn = draw_into(
+                &surface,
+                &gfx,
+                &back,
+                scale,
+                false,
+                Some(&composition),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(drawn.layers.len(), 1);
+            let given = composition.last_texture_for_test().unwrap();
+            println!("scale {scale}: {given:?}");
+            assert!(given.own && given.at == (0, 0), "scale {scale}: {given:?}");
+            let (pixels, width) = composition.layer_pixels_for_test(0).unwrap();
+            let at = |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            let last = (size.0 - 1, size.1 - 1);
+            assert!(red(at(0, 0)), "scale {scale}: {:?}", at(0, 0));
+            assert!(
+                red(at(last.0, last.1)),
+                "scale {scale}: the layer's last pixel {:?}",
+                at(last.0, last.1)
+            );
+
+            // The clip on a bitmap of the texture's size, green all over
+            // first: cleared, and red from its middle to past its end.
+            let bitmap = target(&gfx, texture);
+            // SAFETY: COM calls on the live context and a bitmap of its
+            // own, between `BeginDraw` and `EndDraw`, the clip popped before.
+            unsafe {
+                gfx.dc.SetTarget(&bitmap);
+                gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+                gfx.dc.BeginDraw();
+                gfx.dc.SetTransform(&Matrix3x2::identity());
+                gfx.dc.Clear(Some(&color_f(Color::rgba(0, 255, 0, 255))));
+                push_layer_clip(&gfx.dc, size, scale);
+                gfx.dc.Clear(Some(&color_f(Color::TRANSPARENT)));
+                let brush = gfx
+                    .dc
+                    .CreateSolidColorBrush(&color_f(Color::rgba(255, 0, 0, 255)), None)
+                    .unwrap();
+                gfx.dc
+                    .FillRectangle(&rect_f(w / 2.0, h / 2.0, w + 20.0, h + 20.0), &brush);
+                gfx.dc.PopAxisAlignedClip();
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
+            }
+            let pixels = read(&gfx, &bitmap, texture);
+            let at = |x: u32, y: u32| {
+                let i = ((y * texture.0 + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            assert_eq!(at(0, 0), [0, 0, 0, 0], "scale {scale}: cleared");
+            assert!(
+                red(at(last.0, last.1)),
+                "scale {scale}: the red's last pixel {:?}",
+                at(last.0, last.1)
+            );
+            for (x, y) in [
+                (size.0, 0),
+                (size.0, last.1),
+                (texture.0 - 1, last.1),
+                (0, size.1),
+                (last.0, size.1),
+                (last.0, texture.1 - 1),
+                (texture.0 - 1, texture.1 - 1),
+            ] {
+                assert_eq!(
+                    at(x, y),
+                    green,
+                    "scale {scale}: ({x}, {y}) beyond the layer"
+                );
+            }
+        }
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };

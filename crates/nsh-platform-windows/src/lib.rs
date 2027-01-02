@@ -35,6 +35,8 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
+#[cfg(test)]
+mod compose_bench;
 mod cursor;
 mod cxx_guard;
 mod decor;

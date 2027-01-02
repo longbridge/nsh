@@ -82,8 +82,30 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   exception: its window keeps input and accessibility while its tree stacks in the host's composition.
 - **Window composition for web views** (`compose.rs`). A window without web views or composed components has one
   swap chain. The first web view makes a DirectComposition target on the window that layers each web view's visual
-  between swap-chain layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay
-  draw above web views, for any number of them. Windows without web views or composed components pay nothing for it;
+  between layers of what NSH paints before and after it, so later siblings, dialogs and the dev overlay draw above web
+  views, for any number of them. The layers are DirectComposition surfaces made by a surface factory on the Direct2D
+  device (the composition device has no rendering device, so it, its tree and the web views' visuals survive a device
+  loss; the factory and surfaces are made again). The pass draws a layer into the texture `BeginDraw` gives when the
+  layer starts at its origin (a window-size surface gets a texture of its own, its size rounded up to whole tiles), under
+  an aliased axis-aligned clip of the layer's size pushed below everything else when the texture is larger, so `Clear`
+  and drawing change nothing beyond it; when the layer lies elsewhere in a shared texture, into one scratch bitmap copied
+  there at the offset, so the renderer keeps drawing in window pixels. Backdrop reads clamp to the window's pixels, not
+  the texture's. What a frame draws into the layers shows with the `Commit` that arranges
+  the tree, and the window's own swap chain presents the frame right after it when the frame has layers (the `Commit`
+  submits the device's work, the swap chain's drawing too, so the `Present` has none left) and right before it when it
+  has none (the last going: the swap chain's picture comes back before the layer goes), so a frame that changes the
+  number of layers (also the first coming or the last going, when part of the swap chain's picture moves into them or
+  out of them) or moves content between them reaches DWM whole for one composition (`compose_bench.rs` measures these
+  frames; `layer_changes_on_screen` and `first_and_last_layer_on_screen` read them off the screen). A layer a frame
+  does not draw into keeps its texture: from the second frame without it, before that frame's `Commit`,
+  `Composition::suspend_idle` begins an update of its whole surface and suspends it (`SuspendDraw`), and the next
+  frame that draws into the layer resumes it (`ResumeDraw`) rather than wait for a new texture (a surface no update
+  holds gives its texture back after a couple of `Commit`s, and its pages are touched again as it is cleared). Not in
+  the first frame: until DWM composes the `Commit` that takes the layer out its texture may still be on screen, and an
+  update begun then is given another, one more of the window's size. One update is drawn into at a time on a device,
+  so a suspended one is ended (`ResumeDraw`, `EndDraw`) only while none is open: by a frame's first layer for the
+  surfaces of another size or device generation, which go then, by `release_surfaces` and `device_lost` after the draw
+  left open, and when the composition drops. Windows without web views or composed components pay nothing for it;
   the composition lives as long as a web view or a composed component holds it (`Surface::compose`). A registered
   native component may bring a visual of its own the same way (`NativeComponent::composed` / `visual`, `native.rs`):
   content another device draws, such as a swap chain of the app's own. The first frame that draws its view in a

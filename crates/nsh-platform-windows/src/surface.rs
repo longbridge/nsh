@@ -3067,7 +3067,9 @@ pub(crate) fn composed_placed(
         &mut *last.borrow_mut(),
         composed.iter().map(|c| c.item.clone()).collect(),
     );
-    if old.is_empty() && composed.is_empty() {
+    // With nothing composed before or now, the tree is arranged still while
+    // it holds something, so that none of it stays.
+    if old.is_empty() && composed.is_empty() && !composition.is_some_and(|c| c.holds_arranged()) {
         return;
     }
     for item in &old {
@@ -4973,7 +4975,7 @@ mod tests {
         let initial_layer_swap = composition
             .layer_state_for_test(0)
             .and_then(|(_, swap)| swap)
-            .expect("initial overlay layer swap");
+            .expect("initial overlay layer surface");
 
         let initial_capture = capture_latched_frame(hwnd, Some(&composition));
         if let Some((ref rgba, cw, ch)) = initial_capture {
@@ -5007,7 +5009,7 @@ mod tests {
         assert_eq!(
             composition.layer_state_for_test(0),
             Some((false, None)),
-            "single release must drop BOTH overlay layer target and swap chain"
+            "single release must drop the overlay layer surface"
         );
 
         // 3. Single restore through the real Win32 message loop (no manual paint).
@@ -5027,10 +5029,10 @@ mod tests {
         let restored_layer_swap = composition
             .layer_state_for_test(0)
             .and_then(|(_, swap)| swap)
-            .expect("restored overlay layer swap");
+            .expect("restored overlay layer surface");
         assert_ne!(
             restored_layer_swap, initial_layer_swap,
-            "restore must allocate and attach a fresh overlay swap chain"
+            "restore must allocate and attach a fresh overlay surface"
         );
 
         if let Some((initial_rgba, iw, ih)) = initial_capture {
@@ -5060,7 +5062,7 @@ mod tests {
             }
 
             // 4. Negative control: detaching the overlay visual while keeping
-            // its swap chain populated must make the center pixel drop back to
+            // its surface populated must make the center pixel drop back to
             // the blue underlay in the captured composited output, proving this
             // test detects detached DirectComposition visuals.
             composition.detach_layer_visual_for_test(0);
@@ -5074,6 +5076,130 @@ mod tests {
                 "detaching overlay visual must expose blue underlay at center, got RGB {detached_center:?}"
             );
         }
+    }
+
+    /// A layer whose surface DirectComposition puts in a part of a larger
+    /// texture is drawn into a bitmap and copied there, at its offset: the
+    /// window shows it where it is drawn, as a layer drawn into a texture of
+    /// its own. Here it is drawn so whatever texture the surface is in.
+    #[test]
+    fn a_layer_copied_into_its_texture_shows_where_it_is_drawn() {
+        use nsh_core::{Color, Point, ViewKind};
+        use windows::Win32::{
+            Graphics::DirectComposition::IDCompositionVisual2,
+            UI::WindowsAndMessaging::{
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                ShowWindow,
+            },
+        };
+
+        struct Composed(IDCompositionVisual2);
+
+        impl Hosted for Composed {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn composed(&self) -> bool {
+                true
+            }
+
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.0.clone())
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH copied layer", (240, 160), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        // SAFETY: positions the test window on-screen without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                80,
+                80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        pump();
+        let composition = surface.compose().expect("window composition");
+        composition.read_layers_for_test(true);
+        // SAFETY: creates a visual on the live DirectComposition device.
+        let visual = unsafe { composition.device().CreateVisual() }.expect("composed visual");
+        let (w, h) = surface.size();
+        let whole = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(w), Points(h)),
+        );
+        // Blue below the composed item, a red box in the layer above it.
+        let underlay = NshView::new(2, ViewKind::View);
+        underlay.insert_before(&surface.root, None);
+        {
+            let mut s = underlay.state_mut();
+            s.frame = whole;
+            s.style.background_color = Color::rgba(20, 40, 230, 255);
+        }
+        let host = NshView::new(3, ViewKind::View);
+        host.insert_before(&surface.root, None);
+        {
+            let mut s = host.state_mut();
+            s.frame = whole;
+            s.natives.push(crate::view::Native {
+                item: Rc::new(Composed(visual)),
+                rect: whole,
+            });
+        }
+        let overlay = NshView::new(4, ViewKind::View);
+        overlay.insert_before(&surface.root, None);
+        {
+            let mut s = overlay.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(w * 0.25), Points(h * 0.25)),
+                Size::new(Points(w * 0.5), Points(h * 0.5)),
+            );
+            s.style.background_color = Color::rgba(235, 30, 30, 255);
+        }
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(
+            pump_until(std::time::Duration::from_secs(2), || {
+                composition.layer_pixels_for_test(0).is_some()
+            }),
+            "the layer was not drawn"
+        );
+        println!(
+            "a layer surface's texture (its own, offset): {:?}",
+            composition.last_texture_for_test()
+        );
+        // The window waits for its first layer to show, then presents.
+        let shown = pump_until(std::time::Duration::from_secs(2), || {
+            capture_latched_frame(hwnd, Some(&composition)).is_none_or(|(rgba, cw, ch)| {
+                is_red(sample_rgb(&rgba, cw, cw / 2, ch / 2))
+                    && is_blue(sample_rgb(&rgba, cw, cw / 10, ch / 10))
+            })
+        });
+        let Some((rgba, cw, ch)) = capture_latched_frame(hwnd, Some(&composition)) else {
+            return;
+        };
+        let (corner, center) = (
+            sample_rgb(&rgba, cw, cw / 10, ch / 10),
+            sample_rgb(&rgba, cw, cw / 2, ch / 2),
+        );
+        assert!(
+            shown && is_blue(corner) && is_red(center),
+            "blue around the red box: corner {corner:?}, center {center:?}"
+        );
+        // Just outside the box: blue, not a copy of it off its place.
+        let outside = sample_rgb(&rgba, cw, cw / 5, ch / 2);
+        assert!(is_blue(outside), "left of the box: {outside:?}");
     }
 
     /// A composition installed by `compose` for a hosted item is
