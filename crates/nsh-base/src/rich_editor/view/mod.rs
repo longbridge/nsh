@@ -21,6 +21,7 @@ mod controller;
 mod geometry;
 mod geometry_handle;
 mod keys;
+mod moved;
 mod node_view;
 mod parts;
 mod render;

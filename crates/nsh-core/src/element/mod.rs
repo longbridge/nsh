@@ -184,7 +184,10 @@ pub use self::{
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
-    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, loading, when},
+    flow::{
+        __each_on, Each, If, IntoElements, Reset, RowShelf, catch_error, dynamic, each, loading,
+        when,
+    },
     host::{
         CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
         IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,

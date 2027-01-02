@@ -131,6 +131,10 @@
   With reduced motion the core plays neither kind, except on `LayoutCurve::Keyboard`: the system still slides its
   keyboard in, and what makes room for it moves along (`Core::layout_animates`). A commit's animation then goes out
   without its phases, as the browser runtime ends `configureNext` (`onEnd`) with the batch it comes in.
+  A view that goes from one `each` to another (a RichEditor's line that becomes a list's) starts from where it showed,
+  though its frame is relative to another parent now: its frame goes out twice, first that place in the new parent and
+  at once, then the new one under the animation (`core/row_moves.rs`). One still on its way goes on from where it is
+  (`MountItem::FrameFrom`).
   Insertions and removals are not scoped (their animations are decided per batch on iOS, Android and the web).
   A list's rows under a turn's layout animation (`core/list_motion.rs`): the core's `ScrollBy` that keeps what shows
   in place (an inverted list's distance from the end, the visible rows) applies at once on the platforms, and a

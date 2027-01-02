@@ -21,6 +21,7 @@ mod layout_hits;
 mod link_clicks;
 mod long_documents;
 mod marks_clipboard_history;
+mod moved_lines;
 mod node_view_presses;
 mod outer_scroll;
 mod position_scrolls;

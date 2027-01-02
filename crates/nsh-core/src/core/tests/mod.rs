@@ -4113,6 +4113,8 @@ mod ref_listeners;
 
 mod renewed_views;
 
+mod row_moves;
+
 mod component_host;
 
 mod host_children;

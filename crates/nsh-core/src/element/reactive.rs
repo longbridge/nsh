@@ -1148,6 +1148,13 @@ pub fn computed<T: PartialEq + 'static>(f: impl Fn() -> T + 'static) -> Memo<T> 
     }
 }
 
+impl<T> ReadSignal<T> {
+    /// The owner it was made under, if that is still there.
+    pub(crate) fn owner(&self) -> Option<Owner> {
+        Owner(Some(self.handle)).parent()
+    }
+}
+
 #[inline(never)]
 fn make_memo(func: Func, compare: Compare) -> Handle {
     let id = r::memo(Rust, func, None, Equals::Custom(compare), false);
@@ -1319,6 +1326,16 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
     let func: Func = Rc::new(move |_| {
         f();
         None
+    });
+    make_effect(Kind::Effect, func, None);
+}
+
+/// A [`render_effect`] of `of`, which [`Owner::maker`] gives for a root made
+/// in its runs.
+pub(crate) fn render_effect_of(of: Option<Rc<dyn Any>>, f: impl Fn() + 'static) {
+    let func: Func = Rc::new(move |_| {
+        f();
+        of.clone()
     });
     make_effect(Kind::Effect, func, None);
 }
@@ -1676,6 +1693,23 @@ impl Owner {
         let graph = graph();
         let parent = Self::of(graph, graph.parent(h.id));
         parent.0.map(|_| parent)
+    }
+
+    /// What the effect is of that made this root, or adopted it last
+    /// ([`render_effect_of`]).
+    pub(crate) fn maker<T: 'static>(&self) -> Option<Rc<T>> {
+        let effect = self.parent()?.0?;
+        graph().value(effect.id).clone()?.downcast().ok()
+    }
+
+    /// Puts this root under the current owner, as if it was made there. It
+    /// keeps its context.
+    pub(crate) fn adopt(&self) {
+        if let Some(h) = self.0
+            && h.live()
+        {
+            graph().adopt(h.id);
+        }
     }
 
     /// Names the context this owner sees: two live owners have the same mark

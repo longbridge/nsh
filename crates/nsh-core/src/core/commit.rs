@@ -180,7 +180,9 @@ impl<M: TextEngine> Core<M> {
                 self.pair_replaced_inputs();
             }
         }
+        self.report_row_moves();
         self.split_scoped_frames();
+        self.start_row_moves();
         self.mark_shader_inputs();
         if !self.transition_values.is_empty() {
             self.start_transitions();

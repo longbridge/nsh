@@ -6429,6 +6429,7 @@ impl<M: TextEngine> Core<M> {
                         old[at].take()
                     }) {
                         Some(e) => out.push(e),
+                        None if let Some(e) = self.take_lifted_row(host, &key) => out.push(e),
                         None => {
                             #[cfg(test)]
                             self.components

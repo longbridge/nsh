@@ -729,6 +729,22 @@ impl<H: Host> Graph<H> {
         id
     }
 
+    /// Puts root `id` under the current owner, as if it was made there. What
+    /// is in it keeps the context it was made with.
+    pub(crate) fn adopt(&mut self, id: u32) {
+        let parent = self.owner;
+        let Some(generation) = (self.slot(parent))
+            .filter(|n| n.is_live())
+            .map(|n| n.generation)
+        else {
+            return;
+        };
+        if let Some(n) = self.slot_mut(id) {
+            debug_assert!(n.kind == Kind::Root);
+            (n.owner, n.owner_generation) = (parent, generation);
+        }
+    }
+
     /// Queued computations made under the current owner settle `memo` first.
     /// The list's memo lives outside its cells; nested lists inherit the
     /// outer cell's prerequisite before installing their own.
