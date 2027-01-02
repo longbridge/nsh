@@ -49,7 +49,7 @@ const MAX_LINKS: usize = 1 << 19;
 const MAX_NESTED: u64 = super::MAX_DEPTH as u64 + 2;
 
 /// The deepest `doc` may nest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Nesting {
     /// The levels.
     pub(super) levels: u64,
@@ -58,16 +58,15 @@ pub(super) struct Nesting {
     pub(super) cyclic: bool,
     /// Whether a `<use>` copies an element, of which usvg may make any number.
     pub(super) uses: bool,
+    /// Whether an element may have the paint of what is around (`context-fill`).
+    pub(super) context: bool,
 }
 
 impl Nesting {
-    /// None for a document with more references than [`MAX_LINKS`]. `has_sheets` is
-    /// false for one that is known to have no stylesheet.
-    pub(super) fn of(doc: &Document<'_>, has_sheets: bool) -> Option<Self> {
-        let sheets = match has_sheets {
-            true => Sheets::of(doc),
-            false => Sheets::default(),
-        };
+    /// None for a document with more references than [`MAX_LINKS`]. It has no more than
+    /// `sheets` stylesheets, and is not looked through for others.
+    pub(super) fn of(doc: &Document<'_>, sheets: usize) -> Option<Self> {
+        let sheets = Sheets::first(doc, sheets);
         let nesting = Self::within(doc, &sheets, None)?;
         let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
@@ -221,11 +220,14 @@ pub(super) struct Sheets<'a> {
 
 impl<'a> Sheets<'a> {
     pub(super) fn of(doc: &'a Document<'_>) -> Self {
+        Self::first(doc, usize::MAX)
+    }
+
+    /// The first `count` of them.
+    fn first(doc: &'a Document<'_>, count: usize) -> Self {
         let mut sheets = Self::default();
-        for style in doc.descendants() {
-            if style.tag_name().name() != "style" {
-                continue;
-            }
+        let is_style = |node: &Node<'_, '_>| node.tag_name().name() == "style";
+        for style in doc.descendants().filter(is_style).take(count) {
             let text = style_text(style);
             sheets.levels = sheets.levels.max(selector_levels(&text));
             sheets.texts.push(text);
@@ -354,6 +356,11 @@ struct Graph<'a> {
     copied: HashMap<&'a str, usize, Random>,
     /// The element that has a reference, and the way from it.
     references: Vec<(NodeId, Edge)>,
+    /// The elements with an id, in document order: how many, the first of them, and the
+    /// others. Most documents have few, and need no list.
+    id_count: usize,
+    first_ids: [usize; 4],
+    more_ids: Vec<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
     /// See [`Nesting::uses`].
@@ -373,6 +380,9 @@ impl Default for Graph<'_> {
             keys: HashMap::with_hasher(Random::NONE),
             copied: HashMap::with_hasher(Random::NONE),
             references: Vec::new(),
+            id_count: 0,
+            first_ids: [0; 4],
+            more_ids: Vec::new(),
             context: false,
             uses: false,
             links: 0,
@@ -393,6 +403,15 @@ impl<'a> Graph<'a> {
     fn link(&mut self) -> Option<()> {
         self.links += 1;
         (self.links <= MAX_LINKS).then_some(())
+    }
+
+    /// Adds the element `at` to those with an id. It may have several, of other namespaces.
+    fn add_id(&mut self, at: usize) {
+        match self.first_ids.get_mut(self.id_count) {
+            Some(first) => *first = at,
+            None => self.more_ids.push(at),
+        }
+        self.id_count += 1;
     }
 
     fn add_vertex(&mut self, vertex: Vertex) -> Option<usize> {
@@ -565,12 +584,23 @@ impl<'a> Graph<'a> {
                 Some(())
             };
             for attribute in node.attributes() {
-                let value = attribute.value();
-                // A digit, or a list of numbers that may be long.
-                if value.len() < 2 || matches!(attribute.name(), "d" | "points") {
+                let (name, value) = (attribute.name(), attribute.value());
+                // A number, or a color: a `url(#a)`, an `inherit` and a paint of what is
+                // around are all longer. Most are, so this is asked first.
+                if value.len() < "url(#)".len() && !matches!(name, "id" | "href") {
                     continue;
                 }
-                if attribute.name() == "style" {
+                match name {
+                    // Of any namespace: which one usvg takes depends on their order.
+                    "id" => {
+                        self.add_id(node.id().get_usize());
+                        continue;
+                    }
+                    // A list of numbers that may be long. A class refers to nothing.
+                    "d" | "points" | "class" => continue,
+                    _ => {}
+                }
+                if name == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
                         // Read as usvg does, with the same crate.
@@ -580,9 +610,9 @@ impl<'a> Graph<'a> {
                     }
                 } else {
                     self.context |= !value.starts_with('#')
-                        && matches!(attribute.name(), "fill" | "stroke")
+                        && matches!(name, "fill" | "stroke")
                         && is_context(value);
-                    refer(self, attribute.name(), value)?;
+                    refer(self, name, value)?;
                 }
             }
             if classes.is_empty() {
@@ -627,22 +657,34 @@ impl<'a> Graph<'a> {
             root.levels = u64::from(limits::deepest(doc)) + 1;
             return Some(());
         }
-        // By XML node: its level, and the vertex of the element it is in.
-        let mut nodes: Vec<(u64, usize)> = Vec::with_capacity(doc.descendants().len());
+        // By XML node: its level, and the vertex of the element it is in. A document has
+        // fewer bytes than a `u32` counts, and up to one of these for each of its nodes.
+        let mut nodes = vec![(0u32, 0u32); doc.descendants().len()];
         self.edges
             .reserve(self.references.len() + 2 * self.vertices.len());
+        // The next element with an id, or 0, which is the document.
+        let first = self.first_ids;
+        let more = std::mem::take(&mut self.more_ids);
+        let few = self.id_count.min(first.len());
+        let mut with_id = first[..few].iter().chain(&more).copied();
+        let mut next = with_id.next().unwrap_or_default();
         // Parents come before what is in them.
         for node in doc.descendants() {
+            let at = node.id().get_usize();
             let (level, parent) = match node.parent() {
                 Some(parent) => {
                     let (level, vertex) = nodes[parent.id().get_usize()];
-                    (level + 1, vertex)
+                    (u64::from(level) + 1, vertex as usize)
                 }
                 None => (0, 0),
             };
             let mut vertex = parent;
-            if !(self.keys.is_empty() && self.copied.is_empty()) {
-                // Of any namespace: which one usvg takes depends on their order.
+            // Most nodes have no id.
+            let has_id = at == next && at > 0;
+            if has_id {
+                next = with_id.find(|&id| id > at).unwrap_or_default();
+            }
+            if has_id && !(self.keys.is_empty() && self.copied.is_empty()) {
                 let ids = node.attributes().filter(|a| a.name() == "id");
                 let mut keys = ids
                     .enumerate()
@@ -680,16 +722,18 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            nodes.push((level, vertex));
+            nodes[at] = (level as u32, vertex as u32);
         }
         for (node, mut edge) in std::mem::take(&mut self.references) {
             let (level, vertex) = nodes[node.get_usize()];
-            edge.levels += level - self.vertices[vertex].levels;
+            let vertex = vertex as usize;
+            edge.levels += u64::from(level) - self.vertices[vertex].levels;
             add_edge(&mut self.vertices, &mut self.edges, vertex, edge);
         }
         let mut deepest = vec![0; self.vertices.len()];
         for &(level, vertex) in &nodes {
-            deepest[vertex] = level.max(deepest[vertex]);
+            let deepest = &mut deepest[vertex as usize];
+            *deepest = u64::from(level).max(*deepest);
         }
         for (vertex, deepest) in self.vertices.iter_mut().zip(deepest) {
             vertex.levels = deepest.saturating_sub(vertex.levels) + 1;
@@ -755,6 +799,7 @@ impl<'a> Graph<'a> {
                 levels: root.levels,
                 cyclic: false,
                 uses: self.uses,
+                context: self.context,
             };
         }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
@@ -801,6 +846,7 @@ impl<'a> Graph<'a> {
             levels,
             cyclic,
             uses: self.uses,
+            context: self.context,
         }
     }
 

@@ -8,13 +8,19 @@
 //! only what is drawn, when it is drawn: a document can define much that it
 //! never uses.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range};
+use std::{
+    borrow::Cow,
+    cell::{Cell, OnceCell},
+    collections::HashMap,
+    ops::Range,
+};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, SVG_NS, XLINK_NS,
     arcs::{Arcs, Curves, MAX_RADIUS},
+    exact::STOPS,
     href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
@@ -162,6 +168,7 @@ pub(super) struct Link {
 }
 
 /// What the stylesheets of a document may name.
+#[derive(Clone, Copy)]
 pub(super) enum Styled {
     /// No resource.
     Nothing,
@@ -187,16 +194,29 @@ pub(super) struct SheetName {
     pub(super) matched: Matched,
 }
 
+/// What [`References::named_around`] keeps of the elements before.
+#[derive(Default)]
+struct Paints<'a> {
+    /// Up to where the elements are that one with a pattern holds, and one with a marker.
+    painted: usize,
+    marked: usize,
+    /// The last of each, with what it names. Many in a row often have the same.
+    class: (&'a str, u8),
+    paint: (&'a str, u8),
+}
+
 /// The rules of the stylesheets that name a resource.
 pub(super) struct Rules<'t> {
-    names: Vec<SheetName>,
+    pub(super) names: Vec<SheetName>,
     /// By the number of a rule, its selectors if they are looked at.
     selectors: Vec<Option<&'t str>>,
     /// How many resources those name that no later rule takes the place of.
     pub(super) left: u64,
+    /// What [`Self::classes`] found.
+    classes: OnceCell<Vec<(&'t str, u8)>>,
 }
 
-impl Rules<'_> {
+impl<'t> Rules<'t> {
     /// Whether their selectors take little to read once more.
     pub(super) fn are_few(&self) -> bool {
         const MAX_LENGTH: usize = 1024;
@@ -209,6 +229,72 @@ impl Rules<'_> {
     pub(super) fn are_for_classes(&self) -> bool {
         let mut selectors = self.selectors[1..].iter();
         selectors.all(|selectors| selectors.is_some_and(|it| all_have_class(it.as_bytes())))
+    }
+
+    /// Whether one may be for an element by what is around it too.
+    fn are_by_around(&self) -> bool {
+        let is_around = |byte| byte == b'>' || matches!(SELECTOR[usize::from(byte)], Sign::Space);
+        let mut all = self.selectors[1..].iter().flatten();
+        all.any(|it| {
+            it.split(',')
+                .any(|it| it.trim_ascii().bytes().any(is_around))
+        })
+    }
+
+    /// The classes in the selectors, with the [`kind_bit`]s of the `resources` that the rules
+    /// name, if all [are for classes](Self::are_for_classes).
+    fn classes(&self, resources: &[Resource<'_, '_>]) -> &[(&'t str, u8)] {
+        let is_end = |it: char| !it.is_ascii() || !matches!(SELECTOR[it as usize], Sign::Name);
+        self.classes.get_or_init(|| {
+            let mut classes: Vec<(&str, u8)> = Vec::new();
+            for names in self.names.chunk_by(|one, next| one.rule == next.rule) {
+                let kinds = names.iter().map(|it| resources[it.resource as usize].kind);
+                let bits = kinds.fold(0, |all, kind| all | kind_bit(kind));
+                let selectors = self.selectors[names[0].rule as usize].unwrap_or_default();
+                let parts = selectors.split('.').skip(1);
+                classes.extend(parts.filter_map(|it| Some((it.split(is_end).next()?, bits))));
+            }
+            classes.sort_unstable();
+            classes.dedup_by(|next, one| {
+                let is_same = next.0 == one.0;
+                one.1 |= if is_same { next.1 } else { 0 };
+                is_same
+            });
+            classes
+        })
+    }
+}
+
+/// The [`kind_bit`]s of the patterns and markers that rules name for a `class`.
+struct ClassKinds<'r, 'a> {
+    /// See [`Rules::classes`].
+    classes: &'r [(&'r str, u8)],
+    /// The latest that were looked up. Most are one of a few.
+    latest: [Cell<(&'a str, u8)>; 16],
+}
+
+impl<'a> ClassKinds<'_, 'a> {
+    #[inline(always)]
+    fn of(&self, value: &'a str) -> u8 {
+        let last = value.as_bytes().last().copied().unwrap_or_default();
+        let place = (value.len() + usize::from(last)) % self.latest.len();
+        let (latest, bits) = self.latest[place].get();
+        if is_same(value, latest) {
+            bits
+        } else {
+            self.look_up(value, place)
+        }
+    }
+
+    #[inline(never)]
+    fn look_up(&self, value: &'a str, place: usize) -> u8 {
+        let bits = value.split_ascii_whitespace().filter_map(|class| {
+            let place = self.classes.binary_search_by_key(&class, |it| it.0);
+            Some(self.classes[place.ok()?].1)
+        });
+        let bits = bits.fold(0, |all, bits| all | bits) & (PATTERN | MARKER);
+        self.latest[place].set((value, bits));
+        bits
     }
 }
 
@@ -291,9 +377,6 @@ impl Radii {
     /// Reads those of `node` that are not small, for the most of all. One that is not
     /// more than `any` changes nothing.
     fn read(&mut self, node: Node<'_, '_>) {
-        if !is_round(node.tag_name().name()) {
-            return;
-        }
         let mut is_small = true;
         for attribute in node.attributes() {
             let (name, value) = (attribute.name().as_bytes(), attribute.value());
@@ -477,6 +560,33 @@ impl Span {
     }
 }
 
+/// How much was read of what tells where a pattern is around an element: the lengths of
+/// [`References::value_links`], `classes`, `classed` and `copied`.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Seen {
+    values: u32,
+    classes: u32,
+    classed: u32,
+    copied: u32,
+}
+
+/// An element that has a class or names a pattern or a marker, and may pass that on: others
+/// in it name a resource, have a class or are a `<use>`, or it is one itself.
+struct Holder {
+    /// The [`kind_bit`]s of what it names itself.
+    linked: u8,
+    /// Whether `before` and `all` are known. What is in it may have been read at another time.
+    is_seen: bool,
+    /// The place of its class in [`References::classes`], or [`NO_CLASS`].
+    class: u32,
+    /// What was read before it, and with all that is in it.
+    before: Seen,
+    all: Seen,
+}
+
+/// No place in [`References::classes`]: a document has fewer bytes.
+const NO_CLASS: u32 = u32::MAX;
+
 pub(super) struct References<'a, 'input> {
     doc: &'a Document<'input>,
     ids: Vec<Id<'a>>,
@@ -489,6 +599,21 @@ pub(super) struct References<'a, 'input> {
     /// the others in `classed`. An element may be there twice.
     classes: Vec<(&'a str, NodeId, u32)>,
     classed: Vec<NodeId>,
+    /// Whether elements may have a copy of the paint around them.
+    pub(super) has_context: bool,
+    /// Whether an element that was read may have both a pattern and a marker, may pass one on
+    /// to what is not known, or has several classes that are not told apart, if `has_context`.
+    passes_paint: bool,
+    /// For those that name one of these only and have a class, the place of that in
+    /// `classes`, and the bits.
+    linked_classes: Vec<(u32, u8)>,
+    /// Those with others in them that may pass a pattern or a marker on, if `has_context`.
+    holders: Vec<Holder>,
+    /// What each `<use>` that was read copies, if `has_context`, or [`u32::MAX`] for nothing.
+    copied: Vec<u32>,
+    /// How many names of resources the stylesheets have, if that is not how many are
+    /// [`named`](Resource::named) any more.
+    sheet_count: Option<usize>,
     has_styles: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
@@ -506,6 +631,8 @@ pub(super) struct References<'a, 'input> {
     /// Whether a marker is drawn at middle vertices, as far as that is known. Only
     /// then the radii matter.
     pub(super) has_middle: bool,
+    /// At how many of the two ends of a shape rules may name a marker.
+    pub(super) ends: u64,
     /// The most [`whole_digits`] of a radius, 0 if there is none. [`UNKNOWN`] if one is
     /// no plain number, or was read before there was such a marker.
     digits: u32,
@@ -514,7 +641,7 @@ pub(super) struct References<'a, 'input> {
     /// Whether it is a clip path, a mask or a filter.
     inherits_group: bool,
     /// Whether there is a `<use>`, once it was read.
-    has_uses: bool,
+    pub(super) has_uses: bool,
     /// Whether there is a `<tref>`, once it was read.
     pub(super) has_trefs: bool,
     /// Whether there is an `<feImage>` of an element, once it was read.
@@ -566,6 +693,12 @@ impl<'a, 'input> References<'a, 'input> {
             missed: false,
             classes: Vec::new(),
             classed: Vec::new(),
+            has_context: false,
+            passes_paint: false,
+            linked_classes: Vec::new(),
+            holders: Vec::new(),
+            copied: Vec::new(),
+            sheet_count: None,
             has_styles: false,
             resources: Vec::new(),
             has_markers: false,
@@ -575,6 +708,7 @@ impl<'a, 'input> References<'a, 'input> {
             marks_round: false,
             svgs: 0,
             has_middle: false,
+            ends: 2,
             digits: 0,
             inherits: false,
             inherits_group: false,
@@ -761,12 +895,18 @@ impl<'a, 'input> References<'a, 'input> {
     pub(super) fn styled(&mut self, styles: &[Node<'_, '_>]) -> Styled {
         let mut count = 0;
         let mut inherits = false;
+        let (mut at_start, mut at_end) = (false, false);
         for &style in styles {
             let text = style_text(style);
             let is_read = self.sheet_names(&text, |of, at| {
                 count += u64::from(of.named == 0);
                 of.named += 1;
-                of.is_middle |= of.kind == ResourceKind::Marker && !is_at_end(&text, at);
+                if of.kind == ResourceKind::Marker {
+                    let end = marker_end(&text, at);
+                    of.is_middle |= end.is_none();
+                    at_start |= end != Some(MarkerEnd::End);
+                    at_end |= end != Some(MarkerEnd::Start);
+                }
             });
             if !is_read {
                 return Styled::Unknown;
@@ -776,12 +916,15 @@ impl<'a, 'input> References<'a, 'input> {
         if self.unsure {
             return Styled::Unknown;
         }
+        self.ends = u64::from(at_start) + u64::from(at_end);
         if inherits {
+            self.ends = 2;
             // What an element inherits may be named anywhere, one that a resource
             // holds too. A value can name several filters.
             if (self.resources.iter()).any(|of| of.kind == ResourceKind::Filter) {
                 return Styled::Unknown;
             }
+            self.count_names();
             for of in &mut self.resources {
                 (of.named, of.is_middle) = (1, true);
             }
@@ -793,13 +936,19 @@ impl<'a, 'input> References<'a, 'input> {
         Styled::Drawn { count, inherits }
     }
 
+    /// How many names of resources the stylesheets have, which is known once.
+    fn count_names(&mut self) -> usize {
+        let count = || self.resources.iter().map(|of| of.named as usize).sum();
+        *self.sheet_count.get_or_insert_with(count)
+    }
+
     /// The names in the rules of the stylesheets `texts`, in their order. One that a
     /// rule has several times in a row is there once, but for a filter: a value may
     /// apply that again. Those that a later rule takes the place of are no longer
     /// [`named`](Resource::named).
     pub(super) fn rules<'t>(&mut self, texts: &'t [Cow<'_, str>]) -> Rules<'t> {
         // Most of what is named may be in no rule, so this takes no room for it.
-        let mut left: usize = self.resources.iter().map(|of| of.named as usize).sum();
+        let mut left = self.count_names();
         let blocks = texts.iter().map(|text| count(text, |byte| byte == b'{'));
         let most = left.min(blocks.sum::<u64>() as usize);
         let mut names: Vec<SheetName> = Vec::with_capacity(most);
@@ -883,7 +1032,349 @@ impl<'a, 'input> References<'a, 'input> {
             names,
             selectors: rules,
             left,
+            classes: OnceCell::new(),
         }
+    }
+
+    /// How many nodes the document has.
+    pub(super) fn nodes(&self) -> usize {
+        self.doc.descendants().len()
+    }
+
+    /// How many elements take as much as a copy of any gradient.
+    pub(super) fn gradient_copy(&self) -> u32 {
+        self.most_stops().div_ceil(STOPS)
+    }
+
+    /// The stops of the gradient that has the most, of those with an id.
+    pub(super) fn most_stops(&self) -> u32 {
+        let ids = self.ids.iter().filter(|id| id.main && id.resource == 0);
+        let gradients = ids.filter_map(|id| {
+            let node = self.doc.get_node(id.node)?;
+            let tag = node.tag_name().name();
+            matches!(tag, "linearGradient" | "radialGradient").then_some(node)
+        });
+        let is_stop = |it: &Node<'_, '_>| it.tag_name().name() == "stop";
+        let stops = gradients.map(|node| node.children().filter(is_stop).count() as u32);
+        stops.max().unwrap_or_default()
+    }
+
+    /// Whether a resource has an element that `is_sought`. A resource in another is not
+    /// looked through again.
+    pub(super) fn any_in_resources(&self, is_sought: impl Fn(Node<'_, '_>) -> bool) -> bool {
+        let mut end = 0;
+        self.resources.iter().any(|of| {
+            let start = of.node.id().get_usize();
+            let within = start < end;
+            end = end.max(start + of.node.descendants().len());
+            !within && of.node.descendants().any(&is_sought)
+        })
+    }
+
+    /// Whether a pattern may be the paint around an element: that of a `<use>` or of a shape
+    /// with a marker, which may inherit it. `rules` are those that name a resource.
+    pub(super) fn may_pattern_be_around(&mut self, rules: Option<&Rules<'_>>) -> bool {
+        if let Some(rules) = rules
+            && !rules.are_for_classes()
+        {
+            return self.is_pattern_around_by(rules) != Some(false);
+        }
+        let classes = rules.map_or(&[][..], |rules| rules.classes(&self.resources));
+        // The bits of what rules name for an element with the class `value`.
+        let kinds = ClassKinds {
+            classes,
+            latest: [const { Cell::new(("", 0)) }; 16],
+        };
+        let named = |value: &'a str| kinds.of(value);
+        let by_around = rules.is_some_and(Rules::are_by_around);
+        let are_apart = self.are_paints_apart(named, by_around);
+        are_apart.map_or_else(|| self.is_pattern_around(named), |are_apart| !are_apart)
+    }
+
+    /// Whether no element that was read has both a pattern and a marker, if none of those
+    /// that have one pass it on to one with the other, or to a `<use>`. This takes little, and
+    /// is known for most drawings. `named` has the [`kind_bit`]s of what rules name for a class,
+    /// which may be one that is only around the element, if they are `by_around`.
+    fn are_paints_apart(&self, named: impl Fn(&'a str) -> u8, by_around: bool) -> Option<bool> {
+        if self.has_images || self.inherits || self.passes_paint {
+            return None;
+        }
+        // Each is asked for more than once below.
+        let kinds: Vec<u8> = (self.classes.iter().map(|(class, ..)| named(class))).collect();
+        // Several in a row are often of the same class.
+        for &(place, linked) in &self.linked_classes {
+            let all = linked | kinds.get(place as usize)?;
+            if all & PATTERN != 0 && all & MARKER != 0 {
+                return Some(false);
+            }
+        }
+        if kinds.contains(&(PATTERN | MARKER)) || !self.are_held_apart(&kinds) {
+            return None;
+        }
+        // What is around a resource may not have been read, nor what is around an element
+        // that a `<use>` copies. That passes nothing on to it, but a rule may be for both.
+        let copied = if by_around { &self.copied[..] } else { &[] };
+        let copied = copied.iter().filter(|&&target| target != u32::MAX);
+        let copied = copied.filter_map(|&target| self.target(target));
+        let mut last = None;
+        let mut left = self.doc.descendants().len() + 64;
+        let mut nodes = self.resources.iter().map(|of| of.node).chain(copied);
+        let are_apart = nodes.all(|node| {
+            let parent = node.parent();
+            if std::mem::replace(&mut last, parent) == parent {
+                return true;
+            }
+            parent.is_none_or(|parent| {
+                parent.ancestors().all(|node| {
+                    left = left.saturating_sub(1);
+                    left > 0
+                        && node.attributes().all(|it| {
+                            // Many may be in one with a long value.
+                            left = left.saturating_sub(1 + it.value().len() / 8);
+                            match it.name() {
+                                "class" => named(it.value()) == 0,
+                                "fill" | "stroke" | "style" => !it.value().contains('('),
+                                name => !name.starts_with("marker-"),
+                            }
+                        })
+                })
+            })
+        });
+        are_apart.then_some(true)
+    }
+
+    /// Whether none of the [`holders`](Self::holders) has a pattern or a marker while it, or
+    /// what was read in it, has the other. `kinds` are the [`kind_bit`]s of what rules name
+    /// for each of `classes`.
+    fn are_held_apart(&self, kinds: &[u8]) -> bool {
+        // By the bits that were looked for: from where on there are none. The last that was
+        // read is around those before, or after them.
+        let mut without = [None; 1 + (PATTERN | MARKER) as usize];
+        for holder in self.holders.iter().rev() {
+            let by_class = kinds.get(holder.class as usize).copied();
+            let has = holder.linked | by_class.unwrap_or_default();
+            if has == 0 {
+                continue;
+            }
+            let (before, all) = (holder.before, holder.all);
+            if !holder.is_seen || has == PATTERN | MARKER || before.copied != all.copied {
+                return false;
+            }
+            let other = has ^ (PATTERN | MARKER);
+            let without = &mut without[usize::from(other)];
+            if without.is_some_and(|from: Seen| from.is_up_to(before)) {
+                continue;
+            }
+            *without = Some(before);
+            let values = &self.value_links[before.values as usize..all.values as usize];
+            let mut links = values.iter().flat_map(|links| &self.links[links.range()]);
+            if links.any(|link| self.kind_bit_of(link) & other != 0) {
+                return false;
+            }
+            // Its own class is the first of them, and does not name the other. Without one, the
+            // first may have the class of the one before.
+            let mut first = holder.class as usize;
+            if holder.class == NO_CLASS {
+                first = before.classes as usize;
+                let next = self.classes.get(first).map_or(all.classed, |next| next.2);
+                first -= usize::from(before.classed < next.min(all.classed));
+            }
+            if kinds[first..all.classes as usize]
+                .iter()
+                .any(|has| has & other != 0)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The [`kind_bit`] of the resource that `link` names.
+    fn kind_bit_of(&self, link: &Link) -> u8 {
+        kind_bit(self.resources[link.resource as usize].kind)
+    }
+
+    /// Looks at all elements for what [`Self::may_pattern_be_around`] asks.
+    fn is_pattern_around(&mut self, named: impl Fn(&'a str) -> u8) -> bool {
+        let mut paints = Paints::default();
+        let doc = self.doc;
+        for node in doc.descendants().filter(Node::is_element) {
+            let has = self.named_around(node, &mut paints, &named);
+            // What a copy draws has what is around the copy too.
+            let is_copy = || matches!(node.tag_name().name(), "use" | "feImage");
+            if has == PATTERN | MARKER || has != 0 && is_copy() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What [`Self::is_pattern_around`] asks, if `rules` may be for elements without a class.
+    /// Only an element that may have both, by what it names itself and what any rule names,
+    /// is compared with the selectors. `None` if there are too many of these, or if an
+    /// element may draw a copy of what is written elsewhere.
+    fn is_pattern_around_by(&mut self, rules: &Rules<'_>) -> Option<bool> {
+        if self.has_uses || self.has_images {
+            return None;
+        }
+        let names = rules.names.iter().filter(|name| name.reach != Reach::None);
+        let by_rule = names.fold(0, |all, name| {
+            all | kind_bit(self.resources[name.resource as usize].kind)
+        });
+        let mut within = Within::of(rules, false)?;
+        let mut paints = Paints::default();
+        // What rules name for the last one that was compared, by what they ask for.
+        let mut last = (None, 0);
+        let doc = self.doc;
+        for node in doc.descendants().filter(Node::is_element) {
+            let mut has = self.named_around(node, &mut paints, |_| 0);
+            if (has | by_rule) & (PATTERN | MARKER) != PATTERN | MARKER {
+                continue;
+            }
+            if has != PATTERN | MARKER {
+                let mut names = node
+                    .attributes()
+                    .filter(|it| matches!(it.name(), "id" | "class"));
+                let class = names.next().map(|it| (it.name(), it.value()));
+                let asked = (
+                    node.parent().map(|it| it.id()),
+                    node.tag_name().name(),
+                    class,
+                );
+                let is_one = names.next().is_none();
+                if last.0 != Some(asked) || !is_one {
+                    // One value may name millions of filters, which are all gone through.
+                    within.left = within.left.checked_sub(rules.names.len() / 8)?;
+                    within.clear();
+                    for around in node.ancestors().skip(1) {
+                        within.add(around, Place::Around)?;
+                    }
+                    within.add(node, Place::Drawn)?;
+                    let mut named = 0;
+                    self.each_within(rules, &mut within, |resource| {
+                        named |= kind_bit(self.resources[resource].kind);
+                    })?;
+                    last = (is_one.then_some(asked), named);
+                }
+                has |= last.1;
+            }
+            if has & (PATTERN | MARKER) == PATTERN | MARKER {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// The [`kind_bit`]s of the patterns and markers that `node`, or one around it, names, and
+    /// of those that are `named` for its class. `paints` is that of all elements before it.
+    #[inline(always)]
+    fn named_around(
+        &mut self,
+        node: Node<'a, 'input>,
+        paints: &mut Paints<'a>,
+        named: impl Fn(&'a str) -> u8,
+    ) -> u8 {
+        let Paints {
+            painted,
+            marked,
+            class,
+            paint,
+        } = paints;
+        let mut has = 0;
+        for attribute in node.attributes() {
+            let (name, value) = (attribute.name(), attribute.value());
+            // Most are a part of a shape or a color: these are too short to name one.
+            if name.len() < "fill".len() || value.len() < "url(#)".len() && name != "class" {
+                continue;
+            }
+            match name {
+                "class" => {
+                    if class.0 != value {
+                        *class = (value, named(value));
+                    }
+                    has |= class.1;
+                }
+                "style" if may_refer(value) => {
+                    for it in simplecss::DeclarationTokenizer::from(value) {
+                        // It is for all three.
+                        let name = if it.name == "marker" {
+                            "marker-end"
+                        } else {
+                            it.name
+                        };
+                        has |= self.named_by(name, it.value);
+                    }
+                }
+                name @ ("fill" | "stroke") => {
+                    if paint.0 != value {
+                        *paint = (value, self.named_by(name, value));
+                    }
+                    has |= paint.1;
+                }
+                name => has |= self.named_by(name, value),
+            }
+        }
+        let at = node.id().get_usize();
+        if has != 0 && node.has_children() {
+            let end = at + node.descendants().len();
+            if has & PATTERN != 0 {
+                *painted = end.max(*painted);
+            }
+            if has & MARKER != 0 {
+                *marked = end.max(*marked);
+            }
+        }
+        has |= if at < *painted { PATTERN } else { 0 };
+        has | if at < *marked { MARKER } else { 0 }
+    }
+
+    /// The [`kind_bit`] of the pattern or marker that `value` names for a property.
+    fn named_by(&mut self, property: &str, value: &str) -> u8 {
+        let kind = Property::of(property).map(Property::kind);
+        let Some(kind @ (ResourceKind::Pattern | ResourceKind::Marker)) = kind else {
+            return 0;
+        };
+        match func_iri(value).and_then(|id| self.resource(id, kind)) {
+            Some(_) => kind_bit(kind),
+            None => 0,
+        }
+    }
+
+    /// Whether one of `rules` may be for an element that is a pattern, in one or around one.
+    pub(super) fn may_rules_reach_pattern(&self, rules: &Rules<'_>) -> bool {
+        if !rules.are_for_classes() {
+            return true;
+        }
+        let (mut end, mut last) = (0, None);
+        // As in `is_outside`.
+        let mut left = 4 * self.doc.descendants().len() + 64;
+        let asked = rules.classes(&self.resources);
+        let mut may_have_class = |node: Node<'_, '_>| {
+            left = left.saturating_sub(1 + node.attributes().len());
+            node.attributes()
+                .filter(|it| it.name() == "class")
+                .any(|it| {
+                    // Many may be in one with a long list.
+                    left = left.saturating_sub(it.value().len() / 8);
+                    left == 0
+                        || it
+                            .value()
+                            .split_ascii_whitespace()
+                            .any(|it| asked.binary_search_by_key(&it, |it| it.0).is_ok())
+                })
+                || left == 0
+        };
+        let mut patterns = (self.resources.iter()).filter(|it| it.kind == ResourceKind::Pattern);
+        patterns.any(|of| {
+            let parent = of.node.parent();
+            let is_same = std::mem::replace(&mut last, parent) == parent;
+            let start = of.node.id().get_usize();
+            let within = start < end;
+            end = end.max(start + of.node.descendants().len());
+            !within && of.node.descendants().any(&mut may_have_class)
+                || !is_same
+                    && parent.is_some_and(|parent| parent.ancestors().any(&mut may_have_class))
+        })
     }
 
     /// Whether no element with a class is a resource, in one or around one. Then no rule
@@ -924,20 +1415,20 @@ impl<'a, 'input> References<'a, 'input> {
             && !sheets.uses.iter().any(|node| is_inside(&node.id()))
     }
 
-    /// The names of `rules`, with what these may be for. It is told by the names in
+    /// Tells what the names of `rules` may be for. It is told by the names in
     /// the selectors, not where these are combined, so it may be more than is so. This
     /// is for resources whose content is counted already: others are not drawn.
     /// `sheets` are those of the document, and `drawn` is how many elements it draws.
-    /// Returns also how many resources are named for what a resource draws, or for
+    /// Returns how many resources are named for what a resource draws, or for
     /// one, and whether these rules are for nothing outside of a resource.
     pub(super) fn reach(
         &mut self,
-        rules: Rules<'_>,
+        rules: &mut Rules<'_>,
         sheets: &Sheets<'a, 'input>,
         drawn: u32,
-    ) -> (Vec<SheetName>, u64, bool) {
+    ) -> (u64, bool) {
         let Rules {
-            mut names,
+            names,
             selectors: rules,
             ..
         } = rules;
@@ -997,7 +1488,7 @@ impl<'a, 'input> References<'a, 'input> {
         // Of the rule that was looked at last.
         let mut last = (0, None);
         let mut told = (Reached::ALL, Matched::ANY);
-        for name in &mut names {
+        for name in names {
             if name.reach == Reach::None {
                 continue;
             }
@@ -1017,7 +1508,103 @@ impl<'a, 'input> References<'a, 'input> {
                 is_inside &= told.0.0 & Place::Outside.bit() == 0;
             }
         }
-        (names, nested, is_inside)
+        (nested, is_inside)
+    }
+
+    /// Whether [`Self::takes`] tells all that rules name for what resources draw: each
+    /// draws only what is written in it, and no element takes what the one around it has
+    /// for its clip path, mask or filters.
+    pub(super) fn may_tell_within(&self, sheets: &Sheets<'_, '_>) -> bool {
+        if self.inherits_group || self.has_images {
+            return false;
+        }
+        if sheets.uses.is_empty() {
+            return true;
+        }
+        // Most of these are beside each other. Others may each be deep in the same elements.
+        let mut left = self.doc.descendants().len() + 64;
+        let mut last = None;
+        let mut may_be_inside = |node: Node<'_, '_>| {
+            let parent = node.parent();
+            let id = parent.map(|it| it.id());
+            let is_same = std::mem::replace(&mut last, id) == id;
+            // The one before was in no resource.
+            let around = parent.filter(|_| !is_same);
+            let mut all =
+                std::iter::once(node).chain(around.into_iter().flat_map(|it| it.ancestors()));
+            all.any(|node| {
+                left = left.saturating_sub(1);
+                left == 0 || ResourceKind::of(node.tag_name().name()).is_some()
+            })
+        };
+        // A resource may draw a copy of what is written elsewhere, or an element a copy of
+        // what is written in one.
+        let is_drawn = |id: &&Id<'_>| {
+            let known = [Expanded::Drawn, Expanded::InText];
+            known.iter().any(|&how| id.known[how as usize] > 0)
+        };
+        let mut targets = self.ids.iter().filter(is_drawn);
+        !sheets.uses.iter().any(|&node| may_be_inside(node))
+            && !targets.any(|id| self.doc.get_node(id.node).is_none_or(&mut may_be_inside))
+    }
+
+    /// The `bits` of the resources that `rules` may name for the one at `index` or for what
+    /// it draws, told as [`Self::reach`] does for all of them, but by the names in this one
+    /// and around it. `None` if it has too many to look at, for all with the same `within`.
+    pub(super) fn takes(
+        &self,
+        index: usize,
+        rules: &Rules<'_>,
+        bits: &[u64],
+        within: &mut Within<'a>,
+    ) -> Option<u64> {
+        let node = self.resources[index].node;
+        // What is gone through without being looked at, each of which takes less.
+        let others = rules.names.len() + node.descendants().len();
+        within.left = within.left.checked_sub(others / 8)?;
+        within.clear();
+        for around in node.ancestors().skip(1) {
+            within.add(around, Place::Around)?;
+        }
+        within.add(node, Place::Resource)?;
+        for inside in node.descendants().skip(1) {
+            within.add(inside, Place::Drawn)?;
+        }
+        let mut takes = 0;
+        self.each_within(rules, within, |resource| takes |= bits[resource])?;
+        Some(takes)
+    }
+
+    /// Calls `f` with each resource that `rules` may name for what is drawn `within`.
+    #[inline(always)]
+    fn each_within(
+        &self,
+        rules: &Rules<'_>,
+        within: &mut Within<'a>,
+        mut f: impl FnMut(usize),
+    ) -> Option<()> {
+        // Of the rule before: one may name many.
+        let mut last = (u32::MAX, Reached::default());
+        for name in rules.names.iter().filter(|it| it.reach != Reach::None) {
+            if last.0 != name.rule {
+                let selectors = rules.selectors[name.rule as usize];
+                within.left = within.left.checked_sub(selectors.map_or(0, str::len))?;
+                let told =
+                    selectors.and_then(|it| reach_of(it.as_bytes(), |s, n| within.key(s, n)));
+                last = (name.rule, told.map_or(Reached::ALL, |told| told.0));
+            }
+            let kind = self.resources[name.resource as usize].kind;
+            if last.1.of(kind) >= Reach::Drawn {
+                f(name.resource as usize);
+            }
+        }
+        Some(())
+    }
+
+    /// Whether an element that was read names a resource that `is_sought`, by its index.
+    pub(super) fn any_linked(&self, is_sought: impl Fn(usize) -> bool) -> bool {
+        let mut links = self.links.iter();
+        links.any(|link| is_sought(link.resource as usize))
     }
 
     /// The [`class_bit`] of each class that [`Self::find`] looks at: of what was read,
@@ -1160,6 +1747,39 @@ impl<'a, 'input> References<'a, 'input> {
         };
         // Most are shapes, which are alike but for how long they are.
         let is_plain = is_passed_on && !self.has_uses && !has_entities;
+        // Whether all there is to tell of `node` is that it is one more shape: see `add_shapes`.
+        let is_one = |node: Node<'_, '_>, near: &(Range<usize>, bool)| {
+            let is_shape = || {
+                let may_be_resource = near.1 || has_empty;
+                !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
+            };
+            let is_near = near.0.contains(&node.id().get_usize());
+            (is_plain || !is_passed_on) && is_near && !node.has_children() && is_shape()
+        };
+        // What `look` tells of so many shapes, which are written in so many bytes.
+        let add_shapes = |all: &mut Key, count: u32, bytes: usize| {
+            if count == 0 {
+                return;
+            }
+            all.matched.add(match is_passed_on {
+                true => Matched {
+                    elements: count,
+                    around: count,
+                    vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
+                },
+                false => Matched {
+                    elements: count,
+                    ..Matched::ANY
+                },
+            });
+        };
+        let places_near = |near: &(Range<usize>, bool)| match near.1 {
+            true => Place::Drawn.bit(),
+            false => Place::Outside.bit(),
+        } | match is_passed_on {
+            true => 0,
+            false => Place::Around.bit(),
+        };
         // This tells most others before `add` is called.
         let lasts = found.lasts;
         let class_end = found.class_end;
@@ -1189,28 +1809,15 @@ impl<'a, 'input> References<'a, 'input> {
                 let Some(node) = self.doc.get_node(id) else {
                     continue;
                 };
-                let is_shape = || {
-                    let may_be_resource = near.1 || has_empty;
-                    !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
-                };
-                let is_near = near.0.contains(&id.get_usize());
-                if is_plain && is_near && !node.has_children() && is_shape() {
-                    all.places |= match near.1 {
-                        true => Place::Drawn.bit(),
-                        false => Place::Outside.bit(),
-                    };
+                if is_one(node, &near) {
+                    all.places |= places_near(&near);
                     shapes += 1;
                     bytes += node.range().len();
                 } else {
                     all.add(look(node, &mut near));
                 }
             }
-            // As `drawn_with` has it for each.
-            all.matched.add(Matched {
-                elements: shapes,
-                around: shapes,
-                vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
-            });
+            add_shapes(&mut all, shapes, bytes);
             if asked == 1 {
                 found.keys[key].add(all);
                 continue;
@@ -1220,6 +1827,39 @@ impl<'a, 'input> References<'a, 'input> {
                     found.keys[place].add(all);
                 }
             });
+        }
+        if signs & sign_bit(0) != 0 {
+            // Most have the tag of the last one that is asked for.
+            let mut row: (&str, Option<usize>) = ("", None);
+            let (mut all, mut shapes, mut bytes) = (Key::default(), 0, 0);
+            for node in self.doc.descendants().filter(Node::is_element) {
+                let tag = node.tag_name().name();
+                if lasts & class_bit(tag.as_bytes()) == 0 {
+                    continue;
+                }
+                if row.0 != tag {
+                    if let Some(place) = row.1 {
+                        add_shapes(&mut all, shapes, bytes);
+                        found.keys[place].add(all);
+                    }
+                    row = (tag, found.place(0, tag.as_bytes()));
+                    (all, shapes, bytes) = Default::default();
+                }
+                if row.1.is_none() {
+                    continue;
+                }
+                if is_one(node, &near) {
+                    all.places |= places_near(&near);
+                    shapes += 1;
+                    bytes += node.range().len();
+                } else {
+                    all.add(look(node, &mut near));
+                }
+            }
+            if let Some(place) = row.1 {
+                add_shapes(&mut all, shapes, bytes);
+                found.keys[place].add(all);
+            }
         }
         // What was found of the last element: most that have one name asked for
         // have the others too.
@@ -1261,14 +1901,6 @@ impl<'a, 'input> References<'a, 'input> {
             for id in &self.ids {
                 if let Some(node) = self.doc.get_node(id.node) {
                     add(node, b'#', id.id.as_bytes());
-                }
-            }
-        }
-        if signs & sign_bit(0) != 0 {
-            for node in self.doc.descendants().filter(Node::is_element) {
-                let name = node.tag_name().name().as_bytes();
-                if lasts & class_bit(name) != 0 {
-                    add(node, 0, name);
                 }
             }
         }
@@ -1688,7 +2320,8 @@ impl<'a, 'input> References<'a, 'input> {
     fn read(&mut self, node: Node<'a, 'input>, tag: &str, refers: bool) -> Element {
         let mut element = Element::default();
         if refers && let Some(id) = href(node, tag) {
-            self.has_uses |= tag == "use";
+            let is_use = tag == "use";
+            self.has_uses |= is_use;
             let named = self.named(id);
             let place = match tag {
                 "feImage" => {
@@ -1703,6 +2336,13 @@ impl<'a, 'input> References<'a, 'input> {
                 Some(place) => Target::Id(self.ids[place as usize].first),
                 None => Target::Missing,
             };
+            if is_use && self.has_context {
+                let target = match element.target {
+                    Target::Id(target) => target,
+                    _ => u32::MAX,
+                };
+                self.copied.push(target);
+            }
         }
         if self.resources.is_empty() {
             return element;
@@ -1737,11 +2377,8 @@ impl<'a, 'input> References<'a, 'input> {
 
     #[inline(always)]
     fn read_class(&mut self, node: NodeId, class: &'a str) {
-        // Most that differ do so in the last byte.
-        let end = |class: &str| class.as_bytes().last().copied();
         if let Some((last, ..)) = self.classes.last()
-            && end(last) == end(class)
-            && *last == class
+            && is_same(last, class)
         {
             self.classed.push(node);
             return;
@@ -1806,8 +2443,12 @@ impl<'a, 'input> References<'a, 'input> {
                 _ => None,
             };
             if let Some(property) = property {
-                // Most are a color, which names nothing.
-                let is_color = attribute.value().starts_with('#') && property != Property::Filter;
+                // Most are a color or a word, which names nothing: see `func_iri`. An `inherit`
+                // is no such word.
+                let first = attribute.value().as_bytes().first();
+                let is_color = first.is_some_and(|it| it.is_ascii_graphic())
+                    && !matches!(first, Some(b'u' | b'i'))
+                    && property != Property::Filter;
                 if is_color && kept.is_none() || !is_read(&attribute) {
                     continue;
                 }
@@ -1894,6 +2535,183 @@ impl<'a, 'input> References<'a, 'input> {
         value
     }
 
+    /// Whether `leaf`, which was read last, says more of [`Self::may_pattern_be_around`]
+    /// with so many `values` than that it has one of the two: it may have both, or a class.
+    #[inline(always)]
+    pub(super) fn says_more(&self, leaf: NodeId, values: usize) -> bool {
+        let is_last = || {
+            let first = self.classes.last().map(|last| last.1);
+            first == Some(leaf) || self.classed.last() == Some(&leaf)
+        };
+        self.has_context && (values > 1 || is_last())
+    }
+
+    /// Keeps what `leaf`, which was read last, as `element`, says of
+    /// [`Self::may_pattern_be_around`] by the resources that it names. It passes none on.
+    #[inline(never)]
+    pub(super) fn add_linked(&mut self, element: Element, leaf: NodeId) {
+        let linked = self.linked_kinds(element);
+        if linked == 0 {
+            return;
+        }
+        self.passes_paint |= linked == PATTERN | MARKER;
+        let [before @ .., (_, first, others)] = &self.classes[..] else {
+            return;
+        };
+        // Its class is the last one that was read, if it has one.
+        let (earlier, same) = self.classed.split_at(*others as usize);
+        if *same.last().unwrap_or(first) != leaf {
+            return;
+        }
+        // With one in another namespace too, it is not known which of them counts.
+        let has_second = before.last().is_some_and(|(_, first, others)| {
+            let same = &earlier[*others as usize..];
+            *same.last().unwrap_or(first) == leaf
+        });
+        self.passes_paint |= has_second;
+        let linked = (before.len() as u32, linked);
+        if self.linked_classes.last() != Some(&linked) {
+            self.linked_classes.push(linked);
+        }
+    }
+
+    /// The [`kind_bit`]s of the patterns and markers that `element` names.
+    fn linked_kinds(&self, element: Element) -> u8 {
+        let values = &self.value_links[element.values.range()];
+        let links = values.iter().flat_map(|links| &self.links[links.range()]);
+        links.fold(0, |all, link| all | self.kind_bit_of(link)) & (PATTERN | MARKER)
+    }
+
+    /// Keeps what `node`, which was read last, as `element`, says of
+    /// [`Self::may_pattern_be_around`]. It is a `<text>`, a `<tref>`, a `<use>` or a resource:
+    /// what is in these, or copied by them, is not looked at.
+    #[inline(never)]
+    pub(super) fn add_around(&mut self, node: Node<'_, '_>, element: Element) {
+        let has_class = self.classes.last().is_some_and(|(_, first, others)| {
+            let last = self.classed[*others as usize..].last();
+            *last.unwrap_or(first) == node.id()
+        });
+        let names_any = !element.values.range().is_empty();
+        if !names_any && !has_class {
+            return;
+        }
+        // What a `<use>` copies inherits from that, not from what is around it itself.
+        let is_use = node.tag_name().name() == "use";
+        if !is_use && !node.children().any(|it| it.is_element()) {
+            if names_any {
+                self.add_linked(element, node.id());
+            }
+            return;
+        }
+        self.passes_paint |= names_any && self.linked_kinds(element) != 0;
+        if has_class {
+            let classes = node.attributes().filter(|it| it.name() == "class");
+            self.passes_paint |= classes.count() > 1;
+            let class = self.classes.len() as u32 - 1;
+            // It may be drawn many times and be the last that was read each time.
+            let is_last = |last: &Holder| last.class == class && !last.is_seen;
+            if !self.holders.last().is_some_and(is_last) {
+                self.holders.push(Holder {
+                    linked: 0,
+                    is_seen: false,
+                    class,
+                    before: Seen::default(),
+                    all: Seen::default(),
+                });
+            }
+        }
+    }
+
+    /// How much was read, before an element that may have others in it.
+    #[inline(always)]
+    pub(super) fn seen(&self) -> Seen {
+        Seen {
+            values: self.value_links.len() as u32,
+            classes: self.classes.len() as u32,
+            classed: self.classed.len() as u32,
+            copied: self.copied.len() as u32,
+        }
+    }
+
+    /// Keeps what `node`, read as `element`, says of [`Self::may_pattern_be_around`], after
+    /// all that is in it was read too. `before` is what was [`seen`](Self::seen) before it, and
+    /// `own` after its own attributes.
+    /// `repeats` is as for [`Self::element`]: what is in it may have been read before then.
+    #[inline(always)]
+    pub(super) fn add_holder(
+        &mut self,
+        node: Node<'_, '_>,
+        element: Element,
+        before: Seen,
+        own: Seen,
+        repeats: bool,
+    ) {
+        let values = element.values.range().len() as u32;
+        let classes = self.classes.len() + self.classed.len();
+        let classes = classes as u32 - before.classes - before.classed;
+        // Most have one of these at most, and hold nothing that has.
+        if repeats
+            || values + classes > 1
+            || self.value_links.len() as u32 != before.values + values
+            || self.copied.len() as u32 != before.copied
+        {
+            self.add_read(node, element, before, own, repeats);
+        }
+    }
+
+    /// As [`Self::add_holder`].
+    #[inline(never)]
+    fn add_read(
+        &mut self,
+        node: Node<'_, '_>,
+        element: Element,
+        before: Seen,
+        own: Seen,
+        repeats: bool,
+    ) {
+        let all = self.seen();
+        // With a class in another namespace too, it is not known which of them counts. One that
+        // is around it may be read for an `inherit`, and then none of this is asked for.
+        let class = match own.classes + own.classed - before.classes - before.classed {
+            0 => NO_CLASS,
+            count => {
+                self.passes_paint |= count > 1;
+                own.classes - 1
+            }
+        };
+        let values = element.values.range().len();
+        let is_alone = match repeats {
+            true => !node.children().any(|it| it.is_element()),
+            false => own == all,
+        };
+        if is_alone {
+            // It is as one with nothing in it.
+            if self.says_more(node.id(), values) {
+                self.add_linked(element, node.id());
+            }
+            return;
+        }
+        let linked = match values {
+            0 => 0,
+            _ => self.linked_kinds(element),
+        };
+        if class == NO_CLASS && linked == 0 {
+            return;
+        }
+        // If it only has a class, it is not added each time that it is drawn.
+        if repeats && linked != 0 {
+            self.passes_paint = true;
+            return;
+        }
+        self.holders.push(Holder {
+            linked,
+            is_seen: !repeats,
+            class,
+            before,
+            all,
+        });
+    }
+
     fn link(&mut self, id: &str, property: Property) {
         self.has_middle |= property == Property::MarkerMid;
         if let Some(resource) = self.resource(id, property.kind()) {
@@ -1959,6 +2777,44 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 }
+
+impl Seen {
+    /// Whether nothing was read after `other` and before this.
+    fn is_up_to(self, other: Self) -> bool {
+        self.values <= other.values
+            && self.classes <= other.classes
+            && self.classed <= other.classed
+    }
+}
+
+/// Whether two names are the same. Most are too short for a call.
+#[inline(always)]
+fn is_same(one: &str, other: &str) -> bool {
+    let (one, other) = (one.as_bytes(), other.as_bytes());
+    // Both ends, which meet in the middle.
+    one.len() == other.len()
+        && match one.len() {
+            0 => true,
+            1 => one[0] == other[0],
+            2..4 => {
+                one.first_chunk::<2>() == other.first_chunk()
+                    && one.last_chunk::<2>() == other.last_chunk()
+            }
+            4..=8 => {
+                one.first_chunk::<4>() == other.first_chunk()
+                    && one.last_chunk::<4>() == other.last_chunk()
+            }
+            _ => one == other,
+        }
+}
+
+/// For a set of kinds.
+const fn kind_bit(kind: ResourceKind) -> u8 {
+    1 << kind as u8
+}
+
+const PATTERN: u8 = kind_bit(ResourceKind::Pattern);
+const MARKER: u8 = kind_bit(ResourceKind::Marker);
 
 /// Whether usvg reads `attribute`, which it does not in a foreign namespace.
 pub(super) fn is_read(attribute: &Attribute<'_, '_>) -> bool {
@@ -2433,13 +3289,24 @@ fn mention(text: &str, at: usize) -> Mention<'_> {
     }
 }
 
-/// Whether the `#` before `at` is in the value of `marker-start` or `marker-end`,
-/// written as most are: any other may be for `marker-mid`.
-fn is_at_end(text: &str, at: usize) -> bool {
-    let value = text.as_bytes()[..at - 1].strip_suffix(b"url(");
-    value.map(<[u8]>::trim_ascii_end).is_some_and(|before| {
-        before.ends_with(b"marker-end:") || before.ends_with(b"marker-start:")
-    })
+/// An end of a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerEnd {
+    Start,
+    End,
+}
+
+/// Which marker the `#` before `at` names, in the value of `marker-start` or
+/// `marker-end` written as most are: any other may be for all vertices.
+fn marker_end(text: &str, at: usize) -> Option<MarkerEnd> {
+    let value = text.as_bytes()[..at - 1].strip_suffix(b"url(")?;
+    let before = value.trim_ascii_end();
+    if before.ends_with(b"marker-end:") {
+        Some(MarkerEnd::End)
+    } else {
+        let is_start = before.ends_with(b"marker-start:");
+        is_start.then_some(MarkerEnd::Start)
+    }
 }
 
 /// Calls `f` with where the selectors and the declarations of each rule are in a
@@ -2854,6 +3721,145 @@ fn all_have_class(selectors: &[u8]) -> bool {
         }
         true
     })
+}
+
+/// The tags, classes and ids in a resource and around it.
+pub(super) struct Within<'a> {
+    /// Each with its sign, as for [`sign_bit`], and a bit for each [`Place`] it is in.
+    names: Vec<(u8, &'a str, u8)>,
+    /// The [`class_bit`] of each that the selectors ask for. Others are left out.
+    asked: u64,
+    /// The tag and the classes of the last element, which most have as the next one.
+    last: (&'a str, &'a str, u8),
+    /// A bit for a fill and for a stroke that are `context-fill` or `context-stroke`.
+    paints: u8,
+    /// How much more of the values of these is read, if any are. `None` if they are too long.
+    paints_left: Option<usize>,
+    /// How much more is looked at.
+    left: usize,
+}
+
+impl<'a> Within<'a> {
+    /// For the names that `rules` ask for, and for `context-fill` and `context-stroke` if
+    /// `has_context`. `None` if these names are too long.
+    pub(super) fn of(rules: &Rules<'_>, has_context: bool) -> Option<Self> {
+        let mut left = 1usize << 14;
+        let is_sign = |byte: &u8| !matches!(SELECTOR[usize::from(*byte)], Sign::Name);
+        let mut asked = 0;
+        let mut last = "";
+        for selectors in rules.selectors.iter().flatten() {
+            if std::mem::replace(&mut last, selectors) != *selectors {
+                left = left.checked_sub(selectors.len() / 8)?;
+                let names = selectors.as_bytes().split(is_sign);
+                asked |= names.fold(0, |all, name| all | class_bit(name));
+            }
+        }
+        Some(Self {
+            names: Vec::new(),
+            asked,
+            last: ("", "", 0),
+            paints: 0,
+            paints_left: has_context.then_some(1 << 14),
+            left,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+        self.last = ("", "", 0);
+        self.paints = 0;
+    }
+
+    /// Of a fill and a stroke, how many an element of the resource that was read last, or
+    /// one around it, has as `context-fill` or `context-stroke`. Rules are not read. `None`
+    /// if the values are too long.
+    pub(super) fn paints(&self) -> Option<u64> {
+        self.paints_left?;
+        Some(self.paints.count_ones().into())
+    }
+
+    /// Reads the `value` of a fill, a stroke or a style, which `paint` has the bits of.
+    fn add_paint(&mut self, value: &str, paint: u8) {
+        let Some(left) = self.paints_left else {
+            return;
+        };
+        self.paints_left = left.checked_sub(value.len() / 8);
+        if value.contains("context-") {
+            self.paints |= paint;
+        }
+    }
+
+    /// Adds what `node` has. `None` if there is too much.
+    fn add(&mut self, node: Node<'a, '_>, place: Place) -> Option<()> {
+        if !node.is_element() {
+            return Some(());
+        }
+        let attributes = node.attributes();
+        self.left = self.left.checked_sub(1 + attributes.len())?;
+        let place = place.bit();
+        let tag = node.tag_name().name();
+        let is_there = self.last.2 == place;
+        if !is_there || !is_same(self.last.0, tag) {
+            self.add_name(0, tag, place)?;
+        }
+        let mut classes = "";
+        for attribute in attributes {
+            let paint = match attribute.name() {
+                "id" => {
+                    self.add_name(b'#', attribute.value(), place)?;
+                    continue;
+                }
+                "class" => {
+                    classes = attribute.value();
+                    if is_there && is_same(self.last.1, classes) {
+                        continue;
+                    }
+                    self.left = self.left.checked_sub(classes.len() / 8)?;
+                    for class in classes.split_ascii_whitespace() {
+                        self.add_name(b'.', class, place)?;
+                    }
+                    continue;
+                }
+                "fill" => 1,
+                "stroke" => 2,
+                "style" => 3,
+                _ => continue,
+            };
+            // Most are a color.
+            if attribute.value().len() >= "context-fill".len() {
+                self.add_paint(attribute.value(), paint);
+            }
+        }
+        self.last = (tag, classes, place);
+        Some(())
+    }
+
+    fn add_name(&mut self, sign: u8, name: &'a str, place: u8) -> Option<()> {
+        if self.asked & class_bit(name.as_bytes()) == 0 {
+            return Some(());
+        }
+        // Names of the same length are compared.
+        let takes = self.names.len() + name.len() / 8;
+        self.left = self.left.checked_sub(takes)?;
+        let mut names = self.names.iter_mut();
+        match names.find(|it| it.0 == sign && is_same(it.1, name)) {
+            Some(it) => it.2 |= place,
+            None => self.names.push((sign, name, place)),
+        }
+        Some(())
+    }
+
+    fn key(&self, sign: u8, name: &[u8]) -> Key {
+        if !matches!(sign, 0 | b'.' | b'#') {
+            return Key::ANY;
+        }
+        let mut names = self.names.iter();
+        let found = names.find(|it| it.0 == sign && it.1.as_bytes() == name);
+        Key {
+            places: found.map_or(0, |it| it.2),
+            ..Key::default()
+        }
+    }
 }
 
 /// Calls `ask` with each of the `selectors` and returns how many there are, if all
@@ -3315,19 +4321,42 @@ mod tests {
     }
 
     #[test]
+    fn svg_references_look_at_so_much_in_a_resource() {
+        let is_told = |selectors: &str, class: &str, id: &str| {
+            let text = format!(r#"<svg><g id="{id}" class="{class}"/></svg>"#);
+            let doc = Document::parse(&text).unwrap();
+            let rules = Rules {
+                names: Vec::new(),
+                selectors: vec![Some(selectors)],
+                left: 1,
+                classes: OnceCell::new(),
+            };
+            let node = doc.root_element().first_child().unwrap();
+            Within::of(&rules, false).is_some_and(|mut it| it.add(node, Place::Around).is_some())
+        };
+        let long = "a ".repeat(1 << 18);
+        // One that has the same `class_bit` as a `b`.
+        let name = "b".repeat((1 << 18) + 1);
+        assert!(is_told(".b", "a b", "c"));
+        assert!(!is_told(".b", &long, "c"));
+        assert!(!is_told(&format!(".{name}"), "a", "c"));
+        assert!(!is_told(".b", "a", &name));
+    }
+
+    #[test]
     fn svg_references_tell_a_marker_at_an_end() {
         for (sheet, expected) in [
-            ("a{marker-end:url(#a)}", true),
-            ("a{marker-start: url(#a)}", true),
-            ("a{marker-mid:url(#a)}", false),
-            ("a{marker:url(#a)}", false),
-            ("a{marker-mid:/*marker-end:*/url(#a)}", false),
+            ("a{marker-end:url(#a)}", Some(MarkerEnd::End)),
+            ("a{marker-start: url(#a)}", Some(MarkerEnd::Start)),
+            ("a{marker-mid:url(#a)}", None),
+            ("a{marker:url(#a)}", None),
+            ("a{marker-mid:/*marker-end:*/url(#a)}", None),
             // Any that is not read counts for each vertex.
-            ("a{marker-end:url('#a')}", false),
-            ("a{marker-end :url(#a)}", false),
+            ("a{marker-end:url('#a')}", None),
+            ("a{marker-end :url(#a)}", None),
         ] {
             let at = sheet.find('#').unwrap() + 1;
-            assert_eq!(is_at_end(sheet, at), expected, "{sheet}");
+            assert_eq!(marker_end(sheet, at), expected, "{sheet}");
         }
     }
 
@@ -3374,18 +4403,39 @@ mod tests {
                 return None;
             }
             let texts: Vec<_> = styles.iter().map(|&style| style_text(style)).collect();
-            let rules = references.rules(&texts);
+            let mut rules = references.rules(&texts);
             let mut sheets = Sheets::default();
             let elements = references.doc.descendants().filter(Node::is_element);
             elements.for_each(|node| sheets.add(node));
-            let names = references.reach(rules, &sheets, 1).0;
-            let named = names.iter().filter(|name| name.reach != Reach::None);
+            references.reach(&mut rules, &sheets, 1);
+            let named = rules.names.iter().filter(|name| name.reach != Reach::None);
             let names = named.map(|name| {
                 let node = references.resources[name.resource as usize].node;
                 format!("{} {:?}", node.attribute("id").unwrap(), name.reach)
             });
             Some(names.collect::<Vec<_>>().join(", "))
         })
+    }
+
+    /// The names that a later rule takes the place of are still in the text.
+    #[test]
+    fn svg_references_read_all_rules_again() {
+        let sheet = ".a{fill:url(#p)}.a{fill:url(#q)}path{fill:url(#q)}";
+        let body = format!("<style>{sheet}</style><pattern id='p'/><pattern id='q'/>");
+        read(&body, |references| {
+            let style = references
+                .doc
+                .descendants()
+                .find(|it| it.tag_name().name() == "style");
+            let styles = [style.unwrap()];
+            references.styled(&styles);
+            let texts = styles.map(style_text);
+            for _ in 0..3 {
+                let rules = references.rules(&texts);
+                assert_eq!((rules.names.len(), rules.left), (3, 1));
+                assert!(!rules.are_for_classes());
+            }
+        });
     }
 
     #[test]
@@ -3866,7 +4916,7 @@ mod tests {
                 "</g>".repeat(500)
             );
             assert_eq!(
-                check_text(&xml(&doc).unwrap(), None),
+                check_text(&xml(&doc).unwrap(), None, false),
                 Err(Error::TooManyNodes),
                 "{}",
                 &content[..20]
@@ -3880,7 +4930,7 @@ mod tests {
             images.replace("feImage", "tref"),
         );
         assert_eq!(
-            check_text(&xml(&doc).unwrap(), None),
+            check_text(&xml(&doc).unwrap(), None, false),
             Err(Error::TooManyNodes)
         );
     }

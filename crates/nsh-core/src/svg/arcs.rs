@@ -1302,7 +1302,7 @@ mod tests {
     /// Converts all of it, as to draw it.
     fn read(body: &str) -> Result<(), Error> {
         guarded(document(body).as_bytes(), |checked, text| {
-            parse_drawing(text, checked.css).map(drop)
+            parse_drawing(text, checked.css, checked.nesting).map(drop)
         })
     }
 
