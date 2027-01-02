@@ -582,6 +582,7 @@ fn FindInList() -> impl IntoElement {
     let markdown = numbered_list();
     let ranges = ranges_of(&markdown, "Entry");
     let (target, earlier) = (ranges[79], ranges[65]);
+    let span = TextViewRange::new(ranges[30].start, target.end);
     let current = signal(None);
     let view_ref = component_ref::<TextView>();
     view()
@@ -601,6 +602,9 @@ fn FindInList() -> impl IntoElement {
         .child(button("Earlier", move || {
             current.set(Some(65));
             view_ref.api::<TextViewApi>().unwrap().reveal_range(earlier)
+        }))
+        .child(button("Span", move || {
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(span)
         }))
 }
 
@@ -630,6 +634,9 @@ fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
     reveal(&mut app, "text:Reveal", "text:Entry 80");
     // The opposite end of the same run now has its own target too.
     reveal(&mut app, "text:Earlier", "text:Entry 66");
+    // Of a range over several matches the first counts, also while it waits
+    // and a later one has its own target.
+    reveal(&mut app, "text:Span", "text:Entry 31");
 }
 
 #[test]

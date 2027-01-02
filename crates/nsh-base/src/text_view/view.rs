@@ -390,13 +390,15 @@ impl TextViewApi {
                     && m.start < range.end.max(range.start.saturating_add(1))
                     && m.end > range.start
             };
-            let held = matches.with_untracked(|matches| {
+            let met: Vec<u32> = matches.with_untracked(|matches| {
                 matches
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| meets(m))
-                    .find_map(|(i, _)| blocks.target_of(i).map(|target| (i, target)))
+                    .map(|(i, _)| i as u32)
+                    .collect()
             });
+            let held = blocks.first_of(&met);
             let options = RevealOptions::default().vertical(ScrollAlignment::Center);
             match held {
                 Some((_, RevealTarget::Text(text))) => text.reveal(options),
@@ -454,26 +456,45 @@ impl RowsShown {
         self.found.borrow().get(index).copied().flatten()
     }
 
-    fn target_of(&self, index: usize) -> Option<RevealTarget> {
-        if let Some(text) = self.text_of(index) {
-            return Some(RevealTarget::Text(text));
-        }
+    /// The first of the matches `met` (their places, in order) that a text
+    /// or a waiting run holds. The lists are walked once, however many
+    /// matches there are, and only for those before the first with a text.
+    fn first_of(&self, met: &[u32]) -> Option<(usize, RevealTarget)> {
+        let text = met
+            .iter()
+            .enumerate()
+            .find_map(|(n, &i)| Some((n, self.text_of(i as usize)?)));
+        // The place in `met` of the first match found so far.
+        let mut first = text.map_or(met.len(), |(n, _)| n);
+        let mut run = None;
         let mut held = Vec::new();
-        self.lists.borrow().values().find_map(|(block, shown)| {
+        'lists: for (block, shown) in self.lists.borrow().values() {
             let Block::List { items, .. } = &**block else {
-                return None;
+                continue;
             };
-            let item = items.iter().position(|item| {
+            for (at, item) in items.iter().enumerate().skip(1) {
+                if first == 0 {
+                    break 'lists;
+                }
                 let [Block::Paragraph { content, .. }] = &item.children[..] else {
-                    return false;
+                    continue;
                 };
                 held.clear();
                 Cx::match_indices(content, &mut held);
-                held.contains(&(index as u32))
-            })?;
-            let from = (item.checked_sub(1)? / RUN) * RUN + 1;
-            Some(RevealTarget::Run(shown.runs.borrow().get(&from).copied()?))
-        })
+                for i in &held {
+                    if let Ok(n) = met[..first].binary_search(i)
+                        && let Some(show) = shown.runs.borrow().get(&((at - 1) / RUN * RUN + 1))
+                    {
+                        (first, run) = (n, Some(*show));
+                    }
+                }
+            }
+        }
+        let target = match run {
+            Some(show) => RevealTarget::Run(show),
+            None => RevealTarget::Text(text?.1),
+        };
+        Some((met[first] as usize, target))
     }
 }
 
