@@ -135,11 +135,13 @@ pub(crate) fn selected(
         .count();
     let omit_images = content && atoms.iter().any(|(kind, _)| *kind == Atom::Image);
     // Try the reported position before scanning for other occurrences.
-    // Without an ASCII offset, rule out a miss before walking the prefix.
+    // Plain TeX participates in the first search just like ordinary text.
+    let marked = unmarked != text;
     let exact = |text: &str| {
         let trimmed = text.trim();
         if !content
-            || !atoms.is_empty()
+            || omit_images
+            || (marked && has_math)
             || trimmed.is_empty()
             || trimmed.contains([ATOM, '\u{FFFC}'])
             || (ascii.is_none() && !plain.contains(trimmed))
@@ -149,66 +151,100 @@ pub(crate) fn selected(
         let Some(Hint::Byte(at)) = *start else {
             return None;
         };
-        plain[at..]
-            .starts_with(trimmed)
-            .then_some((at, at + trimmed.len()))
-    };
-    let find = |text: &str| {
-        let has_dollar = text.contains('$');
-        let search = |hay: &[Hay]| locate(&plain, hay.iter().copied(), text, || *start);
-        // A copy omits image alt text but can include a formula as plain
-        // TeX. Keep each synthetic index only for its own search.
-        let first = if omit_images {
-            search(&hay_for(&plain, &atoms, Some(0), Some(0), false))
+        if !plain[at..].starts_with(trimmed) {
+            return None;
+        }
+        let to = at + trimmed.len();
+        Some(if has_math {
+            widen(&masked, text, at, to)
         } else {
-            locate(&plain, shown(&plain), text, || *start)
-        };
-        first
-            .or_else(|| {
-                (has_math && has_dollar)
-                    .then(|| search(&hay_for(&plain, &atoms, Some(1), Some(2), false)))?
-            })
-            .or_else(|| {
-                (!atoms.is_empty()).then(|| locate(&plain, shown(&masked), text, || *start))?
-            })
-            .or_else(|| {
-                (math_count >= 2 && has_dollar)
-                    .then(|| search(&hay_for_typeset(&plain, &atoms, text)?))
-                    .flatten()
-            })
-            .or_else(|| {
-                (has_both_math && has_dollar)
-                    .then(|| search(&hay_for(&plain, &atoms, Some(1), None, false)))?
-            })
-            .or_else(|| {
-                (has_both_math && has_dollar)
-                    .then(|| search(&hay_for(&plain, &atoms, Some(1), Some(0), false)))?
-            })
-            .or_else(|| {
-                (has_both_math && has_dollar)
-                    .then(|| search(&hay_for(&plain, &atoms, Some(0), Some(2), false)))?
-            })
-            .map(|(from, to)| widen(&masked, text, from, to))
+            (at, to)
+        })
     };
-    // A paragraph may start with a literal marker (`2. place`, #3284).
-    // Keep that match unless the item without its marker is right at
-    // the reported position and the literal text is somewhere else.
-    let marked = unmarked != text;
+    let find = || {
+        // Only formula delimiters can be supplied by a copy without
+        // appearing in the document. Check the first and last required
+        // character before decoding the whole document for a miss.
+        let possible = |text: &str| {
+            let mut required = text
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}' && *c != '$');
+            required.next().is_none_or(|c| plain.contains(c))
+                && required.next_back().is_none_or(|c| plain.contains(c))
+        };
+        if !possible(&unmarked) {
+            return None;
+        }
+        let max = plain.len().saturating_add(math_count.saturating_mul(4));
+        let mut search = Search {
+            plain: &plain,
+            start: || *start,
+            literal: if !marked || possible(text) {
+                Matcher::new(text, max)
+            } else {
+                None
+            },
+            item: if marked {
+                Matcher::new(&unmarked, max)
+            } else {
+                None
+            },
+        };
+        // Preserve the copy representations' order for each reading.
+        // Stop trying new forms as soon as both searches have an answer.
+        if omit_images {
+            search.scan(hay_for(&plain, &atoms, Some(0), Some(0), false).into_iter());
+        } else {
+            search.scan(shown(&plain));
+        }
+        let dollars = has_math && text.contains('$');
+        if dollars && search.pending() {
+            search.scan(hay_for(&plain, &atoms, Some(1), Some(2), false).into_iter());
+        }
+        if !atoms.is_empty() && search.pending() {
+            search.scan(shown(&masked));
+        }
+        if dollars && math_count >= 2 {
+            // The typesetter prunes its work using the particular needle.
+            for query in [&mut search.literal, &mut search.item]
+                .into_iter()
+                .flatten()
+            {
+                if query.best.is_none()
+                    && let Some(hay) = hay_for_typeset(&plain, &atoms, query.text)
+                {
+                    query.scan(&plain, hay.into_iter(), &search.start);
+                }
+            }
+        }
+        if dollars && has_both_math {
+            for (inline, block) in [(Some(1), None), (Some(1), Some(0)), (Some(0), Some(2))] {
+                if !search.pending() {
+                    break;
+                }
+                search.scan(hay_for(&plain, &atoms, inline, block, false).into_iter());
+            }
+        }
+
+        // A paragraph may start with a literal marker (`2. place`, #3284).
+        // Prefer it unless the item alone is at the reported position.
+        let literal = search.literal.as_ref().and_then(|m| m.result(&masked));
+        let item = search.item.as_ref().and_then(|m| m.result(&masked));
+        match (literal, item) {
+            (None, _) => item,
+            (Some((from, _)), Some((pos, _)))
+                if content
+                    && from != pos
+                    && matches!(*start, Some(Hint::Byte(at)) if pos == at) =>
+            {
+                item
+            }
+            _ => literal,
+        }
+    };
     let found = exact(text)
         .or_else(|| if marked { exact(&unmarked) } else { None })
-        .or_else(|| match find(text) {
-            None if marked => find(&unmarked),
-            literal @ Some((from, _)) if marked && content => {
-                let Some(Hint::Byte(at)) = *start else {
-                    return literal;
-                };
-                if from == at {
-                    return literal;
-                }
-                find(&unmarked).filter(|&(pos, _)| pos == at).or(literal)
-            }
-            literal => literal,
-        });
+        .or_else(find);
     let Some((from, to)) = found else {
         // Not found (text the document does not have, such as custom
         // rendered content or a marker made selectable by the app): the
@@ -343,7 +379,8 @@ fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Opti
     walk(doc, &mut out, None);
     debug_assert_eq!(out.text, doc.plain_text());
     let ascii = out.ascii.filter(|&at| {
-        out.atoms.is_empty() && out.text.as_bytes().get(..at).is_some_and(<[u8]>::is_ascii)
+        !out.atoms.iter().any(|(kind, _)| *kind == Atom::Image)
+            && out.text.as_bytes().get(..at).is_some_and(<[u8]>::is_ascii)
     });
     (out.text, out.atoms, ascii.map(Hint::Byte))
 }
@@ -777,7 +814,7 @@ fn hay_for_typeset(
 
 /// The characters of `text` (the document's plain text) that a copy is
 /// compared by, with their byte ranges: all but whitespace and masked atoms.
-fn shown(text: &str) -> impl Iterator<Item = Hay> + Clone {
+fn shown(text: &str) -> impl Iterator<Item = Hay> {
     text.char_indices()
         .filter(|(_, c)| !c.is_whitespace() && *c != ATOM)
         .map(|(at, ch)| Hay {
@@ -792,13 +829,11 @@ fn shown(text: &str) -> impl Iterator<Item = Hay> + Clone {
 /// reaches past its first or last line there: an atom alone in its line (a
 /// formula block) leaves only that line break in the copy.
 fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, usize) {
-    let breaks = |s: &str| {
-        s.chars()
-            .take_while(|c| c.is_whitespace())
-            .any(|c| c == '\n')
-    };
+    fn breaks(chars: impl Iterator<Item = char>) -> bool {
+        chars.take_while(|c| c.is_whitespace()).any(|c| c == '\n')
+    }
     let atom_or_space = |c: char| c.is_whitespace() || c == ATOM;
-    if breaks(text) {
+    if breaks(text.chars()) {
         let before = &masked[..from];
         let kept = before.trim_end_matches(atom_or_space);
         if before[kept.len()..].contains(ATOM) {
@@ -806,7 +841,7 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
                 kept.len() + (before[kept.len()..].len() - before[kept.len()..].trim_start().len());
         }
     }
-    if breaks(&text.chars().rev().collect::<String>()) {
+    if breaks(text.chars().rev()) {
         let after = &masked[to..];
         let kept = after.trim_start_matches(atom_or_space);
         let gap = &after[..after.len() - kept.len()];
@@ -817,89 +852,164 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
     (from, to)
 }
 
-/// The byte range of `text` in `plain`, compared without whitespace and
-/// masked atoms by `hay` (`plain`'s characters as a copy may give them,
-/// with their byte ranges: [`shown`], [`hay_for`]): of the matches, the
-/// one starting nearest to `start`.
-/// Atoms inside the range are in it.
-fn locate(
-    plain: &str,
-    hay: impl Iterator<Item = Hay> + Clone,
-    text: &str,
-    start: impl Fn() -> Option<Hint>,
-) -> Option<(usize, usize)> {
-    let needle: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
-        .collect();
-    if needle.is_empty() || hay.size_hint().1.is_some_and(|max| needle.len() > max) {
-        return None;
-    }
-    // KMP keeps the matching prefix after a mismatch or a full match:
-    // overlapping occurrences can be closest to the reported selection.
-    let mut prefix = vec![0; needle.len()];
-    for i in 1..needle.len() {
-        let mut n = prefix[i - 1];
-        while n > 0 && needle[n] != needle[i] {
-            n = prefix[n - 1];
+type Match = (usize, usize);
+
+/// KMP keeps the matching prefix after a mismatch or a full match. A ring
+/// of the same length as the needle gives each match's start, including
+/// across whitespace, omitted images and synthetic formula delimiters.
+struct Matcher<'a> {
+    text: &'a str,
+    needle: Vec<char>,
+    prefix: Vec<usize>,
+    positions: Vec<usize>,
+    next: usize,
+    matched: usize,
+    byte: usize,
+    utf16: usize,
+    best: Option<(usize, Match)>,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(text: &'a str, max: usize) -> Option<Self> {
+        let needle: Vec<char> = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
+            .collect();
+        if needle.is_empty() || needle.len() > max {
+            return None;
         }
-        prefix[i] = n + usize::from(needle[n] == needle[i]);
+        let mut prefix = vec![0; needle.len()];
+        for i in 1..needle.len() {
+            let mut n = prefix[i - 1];
+            while n > 0 && needle[n] != needle[i] {
+                n = prefix[n - 1];
+            }
+            prefix[i] = n + usize::from(needle[n] == needle[i]);
+        }
+        Some(Self {
+            text,
+            positions: vec![0; needle.len()],
+            needle,
+            prefix,
+            next: 0,
+            matched: 0,
+            byte: 0,
+            utf16: 0,
+            best: None,
+        })
     }
 
-    // Keep a second iterator for the start of each match. Both advance
-    // monotonically, so even overlapping matches need no document index.
-    let mut starts = hay.clone().enumerate();
-    let (mut byte, mut utf16) = (0, 0usize);
-    let mut best: Option<(usize, usize, usize)> = None;
-    let mut matched = 0;
-    for (i, h) in hay.enumerate() {
-        while matched > 0 && needle[matched] != h.ch {
-            matched = prefix[matched - 1];
+    /// Returns true once no later match can be nearer the selection.
+    #[inline]
+    fn feed(&mut self, plain: &str, h: Hay, start: &impl Fn() -> Option<Hint>) -> bool {
+        while self.matched > 0 && self.needle[self.matched] != h.ch {
+            self.matched = self.prefix[self.matched - 1];
         }
-        matched += usize::from(needle[matched] == h.ch);
-        if matched != needle.len() {
-            continue;
+        if self.needle[self.matched] != h.ch {
+            return false;
         }
-        matched = prefix[matched - 1];
-        let first = i + 1 - needle.len();
-        let (_, head) = starts.find(|&(j, _)| j == first)?;
-        let from = head.start;
-        let to = h.end;
-        // Reject half-split block `$$` delimiters so inline `$tex$` never
-        // matches inside a `$$…$$` block.
-        if head.delim == 2 || h.delim == 1 {
-            continue;
+        // A mismatch retains a suffix of the positions already written.
+        // A full match always fills the ring, even after a restart.
+        // The second $ of a block delimiter cannot start a match.
+        self.positions[self.next] = if h.delim == 2 { usize::MAX } else { h.start };
+        self.next += 1;
+        if self.next == self.needle.len() {
+            self.next = 0;
         }
-        // A synthetic delimiter alone covers no document text.
-        if from == to {
-            continue;
+        self.matched += 1;
+        if self.matched < self.needle.len() {
+            return false;
         }
-        let start = start();
-        let want = match start {
-            None => 0,
-            Some(Hint::Byte(at)) => at,
-            Some(Hint::Utf16(at)) => at as usize,
-        };
-        if want == 0 {
-            return Some((from, to));
+        self.matched = self.prefix[self.matched - 1];
+        let from = self.positions[self.next];
+        // Reject a synthetic delimiter alone and either half of a block delimiter.
+        if from >= h.end || h.delim == 1 {
+            return false;
         }
-        let at = if matches!(start, Some(Hint::Byte(_))) {
-            from
-        } else {
-            // Starts only advance. Count each intervening UTF-16 unit once.
-            utf16 += plain[byte..from].encode_utf16().count();
-            byte = from;
-            utf16
+        let (at, want) = match start() {
+            None | Some(Hint::Utf16(0)) => (from, 0),
+            Some(Hint::Byte(want)) => (from, want),
+            Some(Hint::Utf16(want)) => {
+                // Starts only advance. Count each intervening UTF-16 unit once.
+                self.utf16 += plain[self.byte..from].encode_utf16().count();
+                self.byte = from;
+                (self.utf16, want as usize)
+            }
         };
         let distance = at.abs_diff(want);
-        if best.is_none_or(|(d, _, _)| distance < d) {
-            best = Some((distance, from, to));
+        if self.best.is_none_or(|(d, _)| distance < d) {
+            self.best = Some((distance, (from, h.end)));
         }
-        if at >= want {
-            break;
+        at >= want
+    }
+
+    fn range(&self) -> Option<Match> {
+        self.best.map(|(_, range)| range)
+    }
+
+    fn result(&self, masked: &str) -> Option<Match> {
+        self.range()
+            .map(|(from, to)| widen(masked, self.text, from, to))
+    }
+
+    fn scan(
+        &mut self,
+        plain: &str,
+        mut hay: impl Iterator<Item = Hay>,
+        start: &impl Fn() -> Option<Hint>,
+    ) {
+        self.matched = 0;
+        hay.any(|h| self.feed(plain, h, start));
+    }
+}
+
+/// The same reported text can have a literal or generated marker.
+/// Each reading keeps its first successful representation.
+struct Search<'a, F> {
+    plain: &'a str,
+    start: F,
+    literal: Option<Matcher<'a>>,
+    item: Option<Matcher<'a>>,
+}
+
+impl<F: Fn() -> Option<Hint>> Search<'_, F> {
+    fn pending(&self) -> bool {
+        self.literal.as_ref().is_some_and(|m| m.best.is_none())
+            || self.item.as_ref().is_some_and(|m| m.best.is_none())
+    }
+
+    fn scan(&mut self, hay: impl Iterator<Item = Hay>) {
+        let literal = self.literal.as_mut().filter(|m| m.best.is_none());
+        let item = self.item.as_mut().filter(|m| m.best.is_none());
+        match (literal, item) {
+            (Some(a), Some(b)) => {
+                a.matched = 0;
+                b.matched = 0;
+                let (mut done, mut item_done) = (false, false);
+                for h in hay {
+                    done = done || a.feed(self.plain, h, &self.start);
+                    item_done = item_done || b.feed(self.plain, h, &self.start);
+                    if done && item_done {
+                        break;
+                    }
+                }
+            }
+            (Some(m), None) | (None, Some(m)) => m.scan(self.plain, hay, &self.start),
+            (None, None) => {}
         }
     }
-    best.map(|(_, from, to)| (from, to))
+}
+
+#[cfg(test)]
+fn locate(
+    plain: &str,
+    hay: impl Iterator<Item = Hay>,
+    text: &str,
+    start: impl Fn() -> Option<Hint>,
+) -> Option<Match> {
+    let mut m = Matcher::new(text, hay.size_hint().1.unwrap_or(usize::MAX))?;
+    m.scan(plain, hay, &start);
+    m.range()
 }
 
 // --- Cutting ----------------------------------------------------------------
@@ -2416,7 +2526,6 @@ mod tests {
     #[test]
     fn overlapping_matches_use_utf16_distance_and_keep_the_earlier_tie() {
         let plain = "😀  a a a a";
-        let hay = shown(plain);
         // The overlapping matches start at UTF-16 positions 4, 6 and 8.
         for (start, expected) in [
             (None, (6, 9)),
@@ -2426,7 +2535,7 @@ mod tests {
             (Some(u32::MAX), (10, 13)),
         ] {
             assert_eq!(
-                locate(plain, hay.clone(), "a a", || start.map(Hint::Utf16)),
+                locate(plain, shown(plain), "a a", || start.map(Hint::Utf16)),
                 Some(expected)
             );
         }
@@ -2465,6 +2574,40 @@ mod tests {
         assert_eq!(
             locate(&plain, shown(&plain), "same", || Some(Hint::Utf16(0))),
             Some((0, 4))
+        );
+    }
+
+    #[test]
+    fn marker_readings_keep_independent_overlapping_matches() {
+        let plain = "x\nx\nx\n• x";
+        let text = "x\n• x";
+        let bare = without_list_markers(text);
+        for (pos, expected) in [(0, (0, 3)), (2, (2, 5))] {
+            let mut seen = 0;
+            let hay = shown(plain).inspect(|_| seen += 1);
+            let mut search = Search {
+                plain,
+                start: || Some(Hint::Byte(pos)),
+                literal: Matcher::new(text, plain.len()),
+                item: Matcher::new(&bare, plain.len()),
+            };
+            search.scan(hay);
+            assert_eq!(search.literal.unwrap().range(), Some((4, 11)));
+            assert_eq!(search.item.unwrap().range(), Some(expected));
+            assert_eq!(seen, 5);
+        }
+    }
+
+    #[test]
+    fn an_exact_match_in_text_with_math_keeps_the_selected_line_break() {
+        let d = doc("one\n\n$$\nx^2\n$$\n\ntwo");
+        let reported = Reported {
+            text: "one\n".into(),
+            start: Some(Start::Content(0)),
+        };
+        assert_eq!(
+            selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+            "one\n\n$$\nx^2\n$$"
         );
     }
 
