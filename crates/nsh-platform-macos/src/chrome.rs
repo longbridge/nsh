@@ -2216,8 +2216,9 @@ pub(crate) fn icon_image(icon: &crate::image::MenuIcon, side: Points) -> Retaine
 /// What [`build_menu`] made besides the menu.
 #[derive(Default)]
 struct Made {
-    /// The items of the menu's and its submenus' actions, in order.
-    actions: Vec<Retained<NSMenuItem>>,
+    /// The items of the menu's and its submenus' actions, in order; `None`
+    /// for a menu that is always made again.
+    actions: Option<Vec<Retained<NSMenuItem>>>,
     /// The loads of the icons, which their owner gives up with the menu.
     loads: Vec<crate::image::Load>,
 }
@@ -2225,7 +2226,7 @@ struct Made {
 /// What a menu bar or the tray's menu shows: its items as they were made,
 /// and the AppKit items of its actions, in order.
 pub(crate) struct MenuShown {
-    items: Vec<MenuItem>,
+    items: Arc<[MenuItem]>,
     actions: Vec<Retained<NSMenuItem>>,
 }
 
@@ -2236,7 +2237,7 @@ impl MenuShown {
     /// Otherwise changes nothing and returns false. AppKit looks up the
     /// system's shortcuts for each item made, so an app that checks one of
     /// many items would wait for all of them.
-    pub(crate) fn update(&mut self, surface: &Surface, items: &[MenuItem]) -> bool {
+    pub(crate) fn update(&mut self, surface: &Surface, items: &Arc<[MenuItem]>) -> bool {
         if !same_menu(&self.items, items) {
             return false;
         }
@@ -2272,7 +2273,7 @@ impl MenuShown {
                 ns.setState(new.checked.unwrap_or(false).into());
             }
         }
-        self.items = items.to_vec();
+        self.items = items.clone();
         true
     }
 }
@@ -2383,15 +2384,18 @@ pub(crate) fn menu(
 pub(crate) fn menu_shown(
     surface: &Surface,
     title: &str,
-    items: &[MenuItem],
+    items: &Arc<[MenuItem]>,
     loads: &mut Vec<crate::image::Load>,
 ) -> (Retained<NSMenu>, MenuShown) {
-    let mut made = Made::default();
+    let mut made = Made {
+        actions: Some(Vec::new()),
+        ..Made::default()
+    };
     let menu = build_menu(surface, title, items, &mut made, MenuDispatch::Surface);
     loads.append(&mut made.loads);
     let shown = MenuShown {
-        items: items.to_vec(),
-        actions: made.actions,
+        items: items.clone(),
+        actions: made.actions.unwrap_or_default(),
     };
     (menu, shown)
 }
@@ -2496,7 +2500,9 @@ fn build_menu(
                     &mut made.loads,
                 );
                 menu.addItem(&ns);
-                made.actions.push(ns);
+                if let Some(actions) = &mut made.actions {
+                    actions.push(ns);
+                }
                 last_separator = false;
             }
             MenuItem::Submenu {
@@ -2610,18 +2616,18 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
 
 /// The app's menus (`items`), completed with the standard app, Edit and
 /// Window menus the app left out, titled and with their roles' shortcuts.
-fn full_menus(surface: &Surface, items: &[MenuItem]) -> Vec<MenuItem> {
+fn full_menus(surface: &Surface, items: &[MenuItem]) -> Arc<[MenuItem]> {
     let mut menus = nsh_core::desktop::menu_bar(items, true);
     surface.chrome.labels.borrow().title_menus(&mut menus);
     with_role_shortcuts(&mut menus);
-    menus
+    menus.into()
 }
 
 /// The app's menu bar of `menus` ([`full_menus`]), its Window menu, and the
 /// loads of their icons.
 fn menu_bar(
     surface: &Surface,
-    menus: Vec<MenuItem>,
+    menus: Arc<[MenuItem]>,
 ) -> (
     Retained<NSMenu>,
     Option<Retained<NSMenu>>,
@@ -2629,7 +2635,10 @@ fn menu_bar(
 ) {
     let items = &menus;
     let bar = NSMenu::new(surface.mtm);
-    let mut made = Made::default();
+    let mut made = Made {
+        actions: Some(Vec::new()),
+        ..Made::default()
+    };
     let window_menu = MenuItem::window_menu(items);
     let mut windows_menu = None;
     for (index, item) in items.iter().enumerate() {
@@ -2664,7 +2673,7 @@ fn menu_bar(
     add_services(surface.mtm, &bar);
     *surface.chrome.menu_shown.borrow_mut() = Some(MenuShown {
         items: menus,
-        actions: made.actions,
+        actions: made.actions.unwrap_or_default(),
     });
     (bar, windows_menu, made.loads)
 }
