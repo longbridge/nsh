@@ -290,7 +290,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 // (`Mounter.touchUp`), a scroll keeps it.
                 view.removeCallbacks(longPress);
                 if (!text.linkWantsAt(e.getX(), e.getY(), Native.LONG_PRESS)
-                        && !text.tapsLinkMenu()) {
+                        && !mounter.inLinkMenu(text)) {
                     view.postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout());
                 }
                 break;

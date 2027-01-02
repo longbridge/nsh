@@ -122,7 +122,7 @@ fn start_app(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
     )
 }
 
-fn touch(
+pub(crate) fn touch(
     phase: TouchPhase,
     target: NodeId,
     x: f32,

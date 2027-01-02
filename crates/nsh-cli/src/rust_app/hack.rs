@@ -355,11 +355,13 @@ impl RustApp {
     /// Writes `<ws>/hack` with no dependencies, unless it is there under
     /// its current name: the name follows the app's crates ([`bin_name`]),
     /// and one left from before they changed is no package the other
-    /// members' `workspace-hack` dependency finds.
+    /// members' `workspace-hack` dependency finds. One worked out with
+    /// another nsh goes too: it asks for that nsh's crates and the versions
+    /// of its lock, which this nsh's may not go with.
     pub(super) fn write_hack_placeholder(&self, ws: &Path) -> anyhow::Result<()> {
         let current = fs::read_to_string(ws.join("hack/Cargo.toml")).unwrap_or_default();
         let name = format!("\nname = {:?}\n", self.bin("hack"));
-        if current.contains(&name) {
+        if current.contains(&name) && !self.lock_is_another_nshs(ws) {
             return Ok(());
         }
         self.write_hack(ws, "", "")
