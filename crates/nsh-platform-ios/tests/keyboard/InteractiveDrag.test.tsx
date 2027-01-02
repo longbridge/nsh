@@ -35,3 +35,22 @@ test("a bar above the keyboard moves down with an interactive drag", async () =>
   await app.wait(600);
   expect(app.layout("id:bar")!.y).toBeGreaterThan(up + before * 0.8);
 });
+
+test("the bar comes back up with a keyboard that is let go early", async () => {
+  const app = await open("./InteractiveDrag.tsx");
+  await app.drag("id:field", { x: 0, y: 0 });
+  await app.waitFor("text:keyboard:up");
+  await app.wait(1000);
+  const up = app.layout("id:bar")!.y;
+  const before = height(app);
+  const list = app.layout("id:list")!;
+  const bar = app.layout("id:bar")!;
+  const down = bar.y + bar.height + 60 - (list.y + list.height / 2);
+  await app.dragAndHold("id:list", { x: 0, y: down });
+  await app.wait(200);
+  expect(app.layout("id:bar")!.y).toBeGreaterThan(up + 20);
+  await app.drop();
+  await app.wait(600);
+  expect(app.layout("id:bar")!.y).toBe(up);
+  expect(height(app)).toBe(before);
+});

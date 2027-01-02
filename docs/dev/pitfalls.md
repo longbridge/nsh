@@ -1333,7 +1333,12 @@ Things that were found the hard way. Read the section of the area you change bef
   finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes
   it back at any time (`onCancelled`), after which the controller must not be used. It reports the keyboard's inset as 0 from
   the moment it hands it over, which would drop a bar above the keyboard behind it: `KeyboardDrag.layoutHeight` keeps the
-  height for the app's layout until the release sends the keyboard away (as on iOS, which reports nothing during the drag).
+  height for the app's layout until the release sends the keyboard away.
+- **iOS, `keyboardDismissMode="interactive"`** (`RootView::follow_keyboard`, iOS 26+): UIKit moves the keyboard layout
+  guide with the finger, without a notification and without laying out the view that owns the guide. A hidden view pinned
+  to the guide has it laid out, and the layout publishes the new inset. A keyboard let go to come back up moves for about
+  60 ms, while the notification that follows says 383: its motion is taken from the layout, inside UIKit's animation.
+  Before iOS 26 what makes room for the keyboard moves once the finger lifts.
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without
   consuming it. The root's `TouchTracker` feeds style-only views through `Pressable`; `Box` and leaf views take
   clicks for their press handlers or text spans. Feedback is cancelled when scrolling, panning, pinching or rotation
