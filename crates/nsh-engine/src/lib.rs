@@ -8651,8 +8651,11 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// after something was applied at once is still the one before. A view
 /// focused in between keeps what was last set before its focus too: a
 /// platform may refuse a focus to a view without an area, or one that takes
-/// no focus yet, and nothing asks again once the later item places it. Once
-/// per turn, with `seen` the reused buffers.
+/// no focus yet, and nothing asks again once the later item places it. A
+/// scroll view scrolled in between keeps the frame it had by then: every
+/// platform ends a `ScrollTo` where the content ends in that frame, the web
+/// a `ScrollBy` too, and in an older, larger one that is too early. Once per
+/// turn, with `seen` the reused buffers.
 fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
     use nsh_core::{Command, LayoutAnimation, MountItem};
     let SetsSeen { last, replaced } = seen;
@@ -8687,6 +8690,16 @@ fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
             for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
                 last.remove(&key);
             }
+        } else if let MountItem::ScrollBy { id, .. }
+        | MountItem::Command {
+            id,
+            command: Command::ScrollTo { .. },
+        } = *item
+        {
+            // The frame it scrolls in: what its end depends on.
+            let around = interrupted.unwrap_or(run);
+            last.remove(&(0, id, run.0));
+            last.remove(&(0, id, around.0));
         }
     }
     if replaced.is_empty() {
@@ -9394,6 +9407,79 @@ mod tests {
         frame.extend(set(4, 2.0));
         let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
         assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
+    }
+
+    #[test]
+    fn a_scrolled_view_keeps_the_frame_it_scrolls_in() {
+        use nsh_core::{Bounds, Command, Point};
+        let tall = |id, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(Point::default(), Size::new(Points(10.0), Points(height))),
+        };
+        let to = |id| MountItem::Command {
+            id,
+            command: Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(90.0),
+                animated: false,
+            },
+        };
+        let by = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(20.0),
+        };
+        // Each item as its view and, of a frame, its height.
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.size.height.0),
+                    MountItem::Command { id, .. } | MountItem::ScrollBy { id, .. } => {
+                        ('s', *id, 0.0)
+                    }
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // A list shrinks twice, and each scroll to its end is against the
+        // height it has by then. View 6 does not scroll.
+        for scroll in [to, by] {
+            let frame = vec![
+                tall(4, 90.0),
+                tall(4, 80.0),
+                tall(6, 80.0),
+                scroll(4),
+                tall(4, 70.0),
+                tall(4, 60.0),
+                tall(6, 60.0),
+            ];
+            assert_eq!(
+                kept(frame),
+                [
+                    ('f', 4, 80.0),
+                    ('s', 4, 0.0),
+                    ('f', 4, 60.0),
+                    ('f', 6, 60.0),
+                ]
+            );
+        }
+        // Also what an animation set that goes on after the scroll.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let frames: Vec<_> = kept(vec![
+            MountItem::LayoutAnimation(eased),
+            tall(4, 80.0),
+            MountItem::LayoutAnimation(at_once),
+            to(4),
+            MountItem::LayoutAnimation(eased),
+            tall(4, 60.0),
+        ])
+        .into_iter()
+        .filter(|m| m.0 == 'f')
+        .collect();
+        assert_eq!(frames, [('f', 4, 80.0), ('f', 4, 60.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
