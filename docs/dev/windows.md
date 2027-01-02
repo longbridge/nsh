@@ -618,8 +618,9 @@ an axis-aligned clip matches the rounded geometry layer byte-for-byte without pu
 For Chinese and Japanese, `words.rs` installs the system ICU word iterator through `nsh_core::words`.
 `RichEditor`, selectable views and individual selectable texts use it. The first press in text containing
 an ideograph or kana starts a worker that looks up a word to load the dictionary. Checking the text
-avoids a second hit test. Only the short run around the press is segmented. While the dictionary loads
-or without ICU, each caller keeps its own selection rules.
+avoids a second hit test. Only the short run around the press or the caret is segmented. While the dictionary loads
+or without ICU, each caller keeps its own selection rules. RichEditor's word keys use it too: the first one in such text
+starts the worker if no press has, and moves by the Unicode rules.
 
 Drag-selection updates stay local to the changed lines and avoid repeated subtree walks (`selectable_view.rs`,
 `text.rs`, `mount.rs`). `Texts::of` collects text frames in one top-down `O(N)` pass accumulating `to_area: Mat4`

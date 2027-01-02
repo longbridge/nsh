@@ -262,7 +262,7 @@ Windows 输入工具可以通过 `WM_UNICHAR` 向当前聚焦的输入框或监�
 | F11、Alt+F4 | 让有键盘焦点的窗口全屏（该窗口可调整大小并可最大化时）、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R、F5 | 重新加载最新的构建（`nsh run`） |
 
-在可选文本和 `RichEditor` 中，双击中文或日文时，Windows 会用系统词典选中整个词。例如，在「选择这一句话」中双击「择」，就会选中「选择」。
+在可选文本和 `RichEditor` 中，双击中文或日文时，Windows 会用系统词典选中整个词。例如，在「选择这一句话」中双击「择」，就会选中「选择」。在 `RichEditor` 中，Ctrl+Left、Ctrl+Right、Ctrl+Backspace 和 Ctrl+Delete 也按同样的词移动和删除。
 
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车
 不会提交。`onKeyPress` 报告的与 React Native 一致：输入的文字、`"Enter"`、`"Backspace"` 和 `"Escape"`；粘贴的文字不报告。

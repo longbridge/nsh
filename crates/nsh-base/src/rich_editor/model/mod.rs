@@ -69,7 +69,7 @@ pub fn utf16_len(text: &str) -> usize {
     if text.is_ascii() {
         return text.len();
     }
-    text.chars().map(char::len_utf16).sum()
+    nsh_core::text_edit::utf16_len(text)
 }
 
 /// The byte offset in `text` of the UTF-16 offset `offset`. An offset past the
@@ -87,10 +87,23 @@ pub(crate) fn utf16_position(text: &str, offset: usize) -> (usize, usize) {
         return (at, at);
     }
     let mut units = 0;
-    for (byte, ch) in text.char_indices() {
+    let mut from = 0;
+    // Counting a stretch is far cheaper than going through its characters.
+    while from < text.len() {
+        let mut to = (from + 64).min(text.len());
+        while !text.is_char_boundary(to) {
+            to -= 1;
+        }
+        let next = units + utf16_len(&text[from..to]);
+        if next > offset {
+            break;
+        }
+        (from, units) = (to, next);
+    }
+    for (byte, ch) in text[from..].char_indices() {
         let next = units + ch.len_utf16();
         if next > offset {
-            return (byte, units);
+            return (from + byte, units);
         }
         units = next;
     }
@@ -137,6 +150,16 @@ mod tests {
         assert_eq!(utf16_position(s, 3), (5, 3));
         assert_eq!(utf16_position(s, usize::MAX), (9, 5));
         assert_eq!(utf16_position("abc", 4), (3, 3));
+        // Past the stretches it counts at once.
+        let long = "a选😀é".repeat(20);
+        let mut units = 0;
+        for (byte, c) in long.char_indices() {
+            for inside in 0..c.len_utf16() {
+                assert_eq!(utf16_position(&long, units + inside), (byte, units));
+            }
+            units += c.len_utf16();
+        }
+        assert_eq!(utf16_position(&long, units), (long.len(), units));
         assert_eq!(utf16_to_byte(s, 0), 0);
         assert_eq!(utf16_to_byte(s, 1), 1);
         assert_eq!(utf16_to_byte(s, 2), 1, "inside the pair rounds down");
