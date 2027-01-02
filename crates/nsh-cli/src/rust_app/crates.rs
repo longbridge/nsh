@@ -2664,39 +2664,62 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     result
 }
 
-/// Drop the lock of `workspace` when Cargo cannot resolve the workspace with
-/// it but can without, for a lock this nsh has not resolved: one of nsh's
-/// crates asks for another version of a crate than is locked. Gives Cargo's
-/// reason when it dropped the lock.
+/// Why Cargo cannot resolve `workspace` with its lock when it can without it:
+/// one of nsh's crates asks for another version of a crate than is locked. For
+/// a lock this nsh has not resolved yet. One that goes with nsh's crates gets
+/// what they need, and nothing else in it moves; any other stays as it is.
 ///
-/// The lock stays when Cargo cannot resolve the workspace without it either
+/// `None` too when Cargo cannot resolve the workspace without the lock either
 /// (no network, a wrong manifest): the build reports the reason.
-pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<Option<String>> {
-    let resolve = || {
-        cargo_command()
-            .args(["update", "--workspace", "--dry-run", "--manifest-path"])
-            .arg(workspace.join("Cargo.toml"))
-            .current_dir(workspace)
-            .env("CARGO_TERM_COLOR", "never")
-            .output()
-            .context("run cargo update --dry-run")
-    };
+pub(super) fn lock_conflict(workspace: &Path) -> anyhow::Result<Option<String>> {
+    lock_conflict_with(workspace, cargo_command)
+}
+
+/// [`lock_conflict`] with the `cargo` that `cargo` makes.
+pub(super) fn lock_conflict_with(
+    workspace: &Path,
+    cargo: impl Fn() -> Command,
+) -> anyhow::Result<Option<String>> {
+    // Resolves as the build does, which then need not. `cargo update` would
+    // ask the index for every locked crate, to tell which are not the latest.
+    let resolve = || cargo_output(cargo(), workspace, &["tree", "--depth", "0"]);
+    let resolves_anew =
+        || cargo_output(cargo(), workspace, &["update", "--dry-run"]).map(|o| o.status.success());
+    if resolve()?.status.success() || !resolves_anew()? {
+        return Ok(None);
+    }
+    // Once more: what failed first may have been the network.
     let output = resolve()?;
     if output.status.success() {
         return Ok(None);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     ui::debug(stderr.trim());
-    let lock = workspace.join("Cargo.lock");
-    let copy = fs::read(&lock)?;
-    fs::remove_file(&lock)?;
-    if !resolve()?.status.success() {
-        fs::write(&lock, copy)?;
-        return Ok(None);
-    }
     let reason = stderr
         .lines()
         .find_map(|line| line.strip_prefix("error: "))
         .unwrap_or("Cargo cannot resolve them.");
     Ok(Some(reason.to_owned()))
+}
+
+/// Resolves `workspace` as if it had no lock, which stays in place until the
+/// new versions are in it.
+pub(super) fn resolve_anew(workspace: &Path) -> anyhow::Result<()> {
+    cargo_output(cargo_command(), workspace, &["update"]).map(drop)
+}
+
+/// Runs `cargo` with `args` on the manifest of `workspace`.
+pub(super) fn cargo_output(
+    mut cargo: Command,
+    workspace: &Path,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    cargo
+        .args(args)
+        .arg("--manifest-path")
+        .arg(workspace.join("Cargo.toml"))
+        .current_dir(workspace)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .with_context(|| format!("run cargo {}", args[0]))
 }

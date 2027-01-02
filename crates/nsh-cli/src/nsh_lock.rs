@@ -60,7 +60,8 @@ pub(crate) fn follow_patches(ws: &Path, names: &[&str]) -> Vec<String> {
     let mut cmd = crate::rust_app::cargo_command();
     cmd.arg("update")
         .arg("--manifest-path")
-        .arg(ws.join("Cargo.toml"));
+        .arg(ws.join("Cargo.toml"))
+        .current_dir(ws);
     for spec in &stale {
         cmd.args(["-p", spec]);
     }

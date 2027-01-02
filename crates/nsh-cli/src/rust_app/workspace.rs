@@ -326,36 +326,51 @@ incremental = false
     /// has any (built against a checkout, or a nightly with nshm), or at the
     /// release its generated crates ask crates.io for.
     pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
-        let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
+        let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
+        let patched = self.nsh.source().is_some() || self.nightly_patched();
+        let follow_patches = || match patched {
+            true => crate::nsh_lock::follow_patches(ws, &names),
+            false => Vec::new(),
+        };
+        let lock = ws.join("Cargo.lock");
+        // First, as naming nsh's crates of a release lets Cargo move what is
+        // locked for them too. Judged before, a good lock would be refused.
+        let mut left = follow_patches();
         // Cargo moves the versions a lock pins to what nsh's crates ask for
         // when these are new to the lock, from crates.io or a checkout. From
         // Git, or from crates.io at the version a nightly had, it does not,
-        // and every later build would fail with such a lock. One another nsh
-        // left goes then, and the workspace starts over as a new one.
+        // and every later build would fail with such a lock. The workspace
+        // starts over as a new one then.
         if self.lock_is_another_nshs(ws)
-            && settle_lock(ws)?.is_some()
-            && ws == self.workspace
-            && let Some(root) = &self.lock_root
+            && let Some(reason) = lock_conflict(ws)?
         {
-            // Cargo has written one in its place, as it does in a dry run too
-            // where there is none.
-            let _ = fs::remove_file(ws.join("Cargo.lock"));
-            seed_lock(ws, root)?;
-        }
-        if self.nsh.source().is_some() || self.nightly_patched() {
-            let mut left = crate::nsh_lock::follow_patches(ws, &names());
-            if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
-                && self.lock_is_the_apps(ws)
-                && let Some(reason) = settle_lock(ws)?
-            {
-                ui::warn(format_args!(
-                    "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
-                ));
-                left = crate::nsh_lock::follow_patches(ws, &names());
+            ui::warn(format_args!(
+                "the versions in {} do not go with this nsh's crates, so they are resolved anew: {reason}",
+                ui::path(&lock),
+            ));
+            let root = self.lock_root.as_ref().filter(|_| ws == self.workspace);
+            let apps = root.and_then(|root| fs::read_to_string(root.join("Cargo.lock")).ok());
+            if let Some(apps) = apps {
+                write(&lock, &apps)?;
+            } else {
+                resolve_anew(ws)?;
             }
+            left = follow_patches();
+        }
+        if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
+            && self.lock_is_the_apps(ws)
+            && let Some(reason) = lock_conflict(ws)?
+        {
+            ui::warn(format_args!(
+                "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
+            ));
+            resolve_anew(ws)?;
+            left = follow_patches();
+        }
+        if patched {
             crate::nsh_lock::warn_unpatched(&left, VERSION);
         } else if self.nsh == Nsh::Registry && self.links_others() {
-            crate::nsh_lock::share_release(ws, &names(), VERSION);
+            crate::nsh_lock::share_release(ws, &names, VERSION);
         }
         Ok(())
     }
