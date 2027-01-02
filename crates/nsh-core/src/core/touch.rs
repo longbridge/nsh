@@ -14,12 +14,13 @@
 
 use super::Core;
 use crate::{
-    Command, EventKind, EventPayload, MountItem, NodeId, ROOT_ID, TextEngine, TouchEvent,
-    TouchPhase, TouchPoint,
+    Command, EventKind, EventPayload, MountItem, NodeId, Point, Points, ROOT_ID, TextEngine,
+    TouchEvent, TouchPhase, TouchPoint,
     element::{
         ClaimRequest, Listener, PanGesture, ResponderEvent,
         responder::{ClaimPhase, ResponderEl},
     },
+    input::within_press_slop,
 };
 
 /// Whose responder blocks native scroll views.
@@ -72,6 +73,8 @@ pub(crate) struct TouchState {
     /// ([`Command::CancelPress`]): its release reports nothing, and it
     /// shows no `active:` styles, until the next press begins.
     pub(super) cancelled: Option<NodeId>,
+    /// Where the first finger went down.
+    began: Point<Points>,
     /// The held finger has lifted ([`crate::element::ElementRef::take_hold`]).
     /// Its hold ends with the next display frame: the platform reports the
     /// release of a press after the touch's.
@@ -127,16 +130,26 @@ impl<M: TextEngine> Core<M> {
             .filter(|p| !lifted || !p.changed)
             .count();
         let state = &mut self.components.touch;
+        let hold = &self.components.executor.hold;
         match phase {
             // The gesture starts with the first finger.
             TouchPhase::Start if down == 1 => {
                 state.gesture = PanGesture::begin(touch);
+                state.began = state.gesture.position;
                 state.hold_ends = false;
-                self.components.executor.hold.set(None);
+                hold.set(None);
             }
-            TouchPhase::Start | TouchPhase::Move => state.gesture.update(touch),
+            TouchPhase::Start | TouchPhase::Move => {
+                state.gesture.update(touch);
+                // Until what it is held for has come, a finger that moves away
+                // or is joined by another is held for nothing.
+                let held = down == 1 && within_press_slop(state.began, state.gesture.position);
+                if !held && hold.get() != state.cancelled {
+                    hold.set(None);
+                }
+            }
             TouchPhase::End | TouchPhase::Cancel => {
-                state.hold_ends = down == 0 && self.components.executor.hold.get().is_some();
+                state.hold_ends = down == 0 && hold.get().is_some();
             }
         }
         let Some(about) = touch.points.iter().find(|p| p.changed) else {

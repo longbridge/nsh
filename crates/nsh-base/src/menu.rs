@@ -51,6 +51,7 @@ use nsh_core::{
     AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
     element::{OrderWatch, Style, watch_placement},
     geometry::Axis,
+    input::within_press_slop,
     keymap::When,
     overlay::OverlayAnchor,
     platform::{CONTEXT_MENU_COMPONENT, Idiom, Os},
@@ -71,9 +72,8 @@ use crate::{
 
 /// How long a finger stays on a context menu's trigger before it opens
 /// (less than the platforms' long press, so it opens while the finger is
-/// still down), and how far it may move meanwhile.
+/// still down).
 const HOLD: Duration = Duration::from_millis(400);
-const SLOP: f32 = 10.0;
 /// How wide a popup with a `header` is at least. Its items give it its
 /// width, and a menu of narrow items (a column of icons, two-letter
 /// labels) would wrap a short title over them: a dropdown's list has its
@@ -3325,10 +3325,9 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                         }
                         TouchPhase::Move => {
                             let moved = hold.with(|h| {
-                                h.as_ref().zip(at).is_some_and(|((_, from, _), to)| {
-                                    let (dx, dy) = (to.x.0 - from.x.0, to.y.0 - from.y.0);
-                                    dx * dx + dy * dy > SLOP * SLOP
-                                })
+                                h.as_ref()
+                                    .zip(at)
+                                    .is_some_and(|((_, from, _), to)| !within_press_slop(*from, to))
                             });
                             if moved && let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
