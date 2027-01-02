@@ -299,12 +299,13 @@ test("a number input steps with the keys, holds a typed number to its range, and
   await app.type("label:Seats", "");
   await app.keyboard.press("up");
   await app.waitFor("Seats: 3");
-  // Typed past the maximum: reported as typed, then held to it when the
-  // field is left for the price's (a phone's Tab moves nothing).
+  // Typed past the maximum: reported held to it, and shown so when the field
+  // is left for the price's (a phone's Tab moves nothing).
   await app.type("label:Seats", "0");
-  await app.waitFor("Seats: 30");
-  await app.type("label:Price", "");
   await app.waitFor("Seats: 8");
+  expect(app.value("label:Seats")).toBe("30");
+  await app.type("label:Price", "");
+  expect(app.value("label:Seats")).toBe("8");
   // A page down is ten steps, stopped at the minimum.
   await app.type("label:Seats", "");
   await app.keyboard.press("pagedown");

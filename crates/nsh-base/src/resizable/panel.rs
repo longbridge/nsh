@@ -502,7 +502,19 @@ struct Entry {
     /// The size the user gave it (a drag, a screen reader's step), until
     /// the app gives it another `size`.
     dragged: Option<Points>,
+    /// Where a drag of its neighbors left it, when it did not move itself.
+    pinned: Option<Pin>,
     emit: Rc<dyn Fn(Points)>,
+}
+
+/// The size a panel showed at while a drag moved only others. The layout
+/// may have stretched or shrunk it from the size it wants, and would
+/// again, by another share, once the panels beside it want other sizes.
+#[derive(Debug, Clone, Copy)]
+struct Pin {
+    size: Points,
+    /// The group's length then.
+    length: Points,
 }
 
 impl Entry {
@@ -540,9 +552,9 @@ struct DragState {
     from: Points,
     /// Every panel's then.
     before: Vec<Points>,
-    /// Every panel's user size then, given back to a panel the drag
-    /// brings back to its size at the press.
-    held: Vec<Option<Points>>,
+    /// Every panel's user size and pin then, given back to the panels the
+    /// drag brings back to their sizes at the press.
+    held: Vec<(Option<Points>, Option<Pin>)>,
     /// Drag-start snapshot of panel sizes and bounds; each move evaluates from
     /// this immutable snapshot so cumulative pointer offsets never compound
     /// and reversing direction unwinds cleanly.
@@ -657,6 +669,7 @@ impl Model {
             props,
             frame: None,
             dragged: None,
+            pinned: None,
             emit,
         });
         self.sync();
@@ -668,7 +681,9 @@ impl Model {
     }
 
     /// The app's props of panel `id`: a new `size` is what it wants from
-    /// then on, over the size the user gave it. Returns whether anything
+    /// then on, over the size the user gave it. One that is not the size a
+    /// drag left it at (passed back from `onResize`) rearranges the group,
+    /// so no panel stays where that drag left it. Returns whether anything
     /// changed.
     fn set_props(&mut self, id: u64, props: PanelProps) -> bool {
         let Some(entry) = self.entry_mut(id) else {
@@ -677,10 +692,17 @@ impl Model {
         if entry.props == props {
             return false;
         }
+        let mut rearranged = false;
         if entry.props.size != props.size {
+            let left_at = entry.pinned.map(|pin| pin.size).or(entry.dragged);
+            rearranged = props.size.is_none() || props.size != left_at;
             entry.dragged = None;
+            entry.pinned = None;
         }
         entry.props = props;
+        if rearranged {
+            self.unpin();
+        }
         self.pending_reset = None;
         self.sync();
         true
@@ -700,6 +722,19 @@ impl Model {
         self.expected = None;
         self.pending_reset = None;
         ended
+    }
+
+    /// The group's length along the axis, as last laid out.
+    fn length(&self) -> Points {
+        self.container
+            .map_or(Points::ZERO, |frame| frame.size.along(self.axis))
+    }
+
+    /// Lets every panel go back to the size it wants.
+    fn unpin(&mut self) {
+        for entry in &mut self.entries {
+            entry.pinned = None;
+        }
     }
 
     fn refresh_layout_summary(&mut self) {
@@ -774,6 +809,9 @@ impl Model {
             self.expected = None;
             self.drag = None;
             self.pending_reset = None;
+            // The room a panel leaves or takes is shared between the sizes
+            // the others want, not those a drag among it left them at.
+            self.unpin();
         }
     }
 
@@ -810,7 +848,10 @@ impl Model {
     /// a panel without one takes its share of the rest (basis 0, so its
     /// content does not skew the shares). When every panel has a size, the
     /// room left over goes to them in proportion (each grows by its
-    /// basis), as `gpui-base`'s panels share a group that grows.
+    /// basis), as `gpui-base`'s panels share a group that grows. A pinned
+    /// panel has the size it was left at as its basis; one left smaller
+    /// than it wants, beside a panel without a size, takes the room the
+    /// group gains since until it is back at what it wants.
     fn flex(&self, id: u64) -> PanelFlex {
         let Some(entry) = self.entry(id) else {
             return PanelFlex::default();
@@ -827,6 +868,14 @@ impl Model {
             return flex;
         }
         if let Some(wanted) = entry.wanted() {
+            let wanted = match entry.pinned {
+                Some(pin) if self.summary.all_sized => pin.size,
+                Some(pin) => {
+                    let gained = (self.length() - pin.length).max(Points::ZERO);
+                    wanted.min(pin.size + gained)
+                }
+                None => wanted,
+            };
             let basis = self.clamp(entry, wanted);
             flex.basis = Some(basis);
             flex.grow = if self.summary.all_sized { basis.0 } else { 0.0 };
@@ -888,9 +937,10 @@ impl Model {
         })
     }
 
-    /// Forget the two neighboring panels' overrides. Flex lays them out
-    /// from their declared sizes, including the case where both share space.
-    /// Returns whether a deferred post-layout resize report was armed.
+    /// Forget the two neighboring panels' overrides, and the pins of the
+    /// others. Flex lays them out from their declared sizes, including the
+    /// case where both share space. Returns whether a deferred post-layout
+    /// resize report was armed.
     ///
     /// The double-click's own press went down on the handle, which began a
     /// drag there, and its release may come after the reset has been laid
@@ -925,6 +975,7 @@ impl Model {
         };
         before.dragged = None;
         after.dragged = None;
+        self.unpin();
         self.expected = None;
         self.refresh_layout_summary();
         armed
@@ -990,7 +1041,7 @@ impl Model {
                 flexible_count += 1;
                 flexible = Some(entry.id);
             }
-            held.push(entry.dragged);
+            held.push((entry.dragged, entry.pinned));
         }
         state.start_resizing(ix);
         self.drag = Some(DragState {
@@ -1005,19 +1056,23 @@ impl Model {
     }
 
     /// The drag moved by `by`: the panels it resizes want their new
-    /// sizes, evaluated from the drag-start snapshot.
+    /// sizes, evaluated from the drag-start snapshot, and the others are
+    /// pinned where they show, so that the sizes add up to the group's and
+    /// the layout neither stretches nor shrinks them again.
     fn drag(&mut self, by: Points) {
         if !by.is_finite() {
             return;
         }
+        let length = self.length();
         let Some(drag) = &self.drag else {
             return;
         };
         let expected = self.expected.get_or_insert_default();
         drag.state
             .sizes_at_handle(drag.ix, drag.from + by, expected);
+        let moved = *expected != drag.before;
         let mut all_sized = true;
-        for (((entry, &now), &was), &held) in self.entries[..self.summary.visible]
+        for (((entry, &now), &was), &(held, pinned)) in self.entries[..self.summary.visible]
             .iter_mut()
             .zip(expected.iter())
             .zip(&drag.before)
@@ -1027,6 +1082,11 @@ impl Model {
                 // Back at its size at the press: it wants what it wanted
                 // then, not the size an earlier move of this drag gave it.
                 entry.dragged = if now == was { held } else { Some(now) };
+                entry.pinned = match moved {
+                    true => (now == was && entry.wanted().is_some())
+                        .then_some(Pin { size: now, length }),
+                    false => pinned,
+                };
             }
             all_sized &= entry.wanted().is_some();
         }
@@ -1866,5 +1926,98 @@ mod tests {
         }
         let (sizes, _) = fixed.end_drag().expect("fixed drag resized");
         assert_eq!(sizes, [150.0, 200.0, 100.0, 350.0].map(px));
+    }
+
+    fn bases(m: &Model) -> [Option<Points>; 3] {
+        [0, 1, 2].map(|id| m.flex(id).basis)
+    }
+
+    /// Three panels that want 200 each, stretched over a group 1200 wide.
+    fn stretched() -> Model {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 1200.0, 100.0));
+        for id in 0..3 {
+            add(&mut m, id, Some(200.0), 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 400.0), (1, 400.0, 400.0), (2, 800.0, 400.0)],
+        );
+        m
+    }
+
+    #[test]
+    fn a_stretched_panel_beside_a_drag_stays_where_it_shows() {
+        let mut m = stretched();
+        m.start_drag(0, None);
+        m.drag(px(50.0));
+        assert_eq!(bases(&m), [450.0, 350.0, 400.0].map(|s| Some(px(s))));
+        // Back at the press, they share the group as they did.
+        m.drag(px(0.0));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+        assert!(m.end_drag().is_none());
+
+        m.step(0, px(50.0)).expect("step resized");
+        // The sizes passed back keep the third where the drag left it.
+        m.set_props(0, panel(Some(450.0), 100.0, None, true));
+        m.set_props(1, panel(Some(350.0), 100.0, None, true));
+        assert_eq!(bases(&m), [450.0, 350.0, 400.0].map(|s| Some(px(s))));
+        // The app's own sizes are shared with what the third wants.
+        m.set_props(0, panel(Some(200.0), 100.0, None, true));
+        m.set_props(1, panel(Some(200.0), 100.0, None, true));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+
+        // So are the sizes a double-click restores.
+        let mut m = stretched();
+        m.step(0, px(50.0)).expect("step resized");
+        assert!(m.reset_at(0));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+    }
+
+    #[test]
+    fn a_squeezed_panel_beside_a_drag_comes_back_to_its_size_with_the_room() {
+        // A sidebar and an inspector that want 300, and an editor between
+        // them at its minimum, in a group 500 wide.
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        for (id, size) in [(0, Some(300.0)), (1, None), (2, Some(300.0))] {
+            add(&mut m, id, size, 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 100.0), (2, 300.0, 200.0)],
+        );
+        m.step(0, px(-30.0)).expect("step resized");
+        assert_eq!(bases(&m), [Some(px(170.0)), None, Some(px(200.0))]);
+
+        // The inspector takes the room the group gains until it has its
+        // 300 again, and gives it back.
+        for (length, inspector) in [(560.0, 260.0), (900.0, 300.0), (500.0, 200.0)] {
+            m.set_container(rect(0.0, 0.0, length, 100.0));
+            assert_eq!(
+                bases(&m),
+                [Some(px(170.0)), None, Some(px(inspector))],
+                "a group {length} wide"
+            );
+        }
+    }
+
+    #[test]
+    fn a_squeezed_panel_comes_back_to_its_size_as_a_panel_is_hidden_after_a_drag() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        for (id, size) in [(0, Some(300.0)), (1, None), (2, Some(300.0))] {
+            add(&mut m, id, size, 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 100.0), (2, 300.0, 200.0)],
+        );
+        m.step(0, px(-30.0)).expect("step resized");
+        assert_eq!(bases(&m), [Some(px(170.0)), None, Some(px(200.0))]);
+
+        // The sidebar leaves the inspector the room for its 300.
+        m.set_props(0, panel(Some(300.0), 100.0, None, false));
+        assert_eq!(bases(&m), [None, None, Some(px(300.0))]);
     }
 }

@@ -5,12 +5,12 @@
 //! BGRA frames (what GPUI's `RenderImage` holds), keeping only the latest
 //! one. Frames and bus messages come on GStreamer's threads: the sample
 //! callback turns the frame into a `RenderImage` there and keeps it in the
-//! video's [`Shared`] slot, and the bus's sync handler lets the message
-//! through to the bus queue; both then wake the main thread once
+//! video's [`Shared`] slot, and the bus's sync handler keeps the message
+//! there too; both then wake the main thread once
 //! ([`Shared::wake`], coalesced), which finds the video again by surface
 //! key and node id, with the serial of the source the pipeline was made
 //! for (a late wake of a replaced source is dropped), takes the frame and
-//! drains the bus ([`VideoItem::pump`]). The picture is ordinary view
+//! handles the messages ([`VideoItem::pump`]). The picture is ordinary view
 //! content: painted with `paint_image`, clipped, transformed (at its
 //! bounds) and covered like any other. Each frame is a new image, so the
 //! one it replaces is removed from the window's sprite atlas the next time
@@ -165,6 +165,8 @@ mod player {
         frame: Mutex<Option<Frame>>,
         /// The buffer of the last preroll, whose sample is still to come.
         prerolled: Mutex<Option<gst::Buffer>>,
+        /// The bus's messages not handled yet, oldest first.
+        messages: Mutex<Vec<gst::Message>>,
         /// A wake is queued on the main thread.
         woken: AtomicBool,
         /// The surface and node of the video, and the source's serial.
@@ -205,7 +207,12 @@ mod player {
             }
         }
 
-        /// Asks the main thread to take the frame and drain the bus (once
+        /// The messages that came since the last call.
+        fn take_messages(&self) -> Vec<gst::Message> {
+            std::mem::take(&mut *self.messages.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        /// Asks the main thread to take the frame and the messages (once
         /// until it did).
         fn wake(self: &Arc<Self>) {
             if self.woken.swap(true, Ordering::AcqRel) {
@@ -241,6 +248,9 @@ mod player {
             }
             // Stops decoding and audio now.
             let _ = self.playbin.set_state(gst::State::Null);
+            // A message holds the element it came from, whose bus holds
+            // `shared`: left there, they would keep each other alive.
+            self.shared.take_messages();
         }
     }
 
@@ -401,6 +411,7 @@ mod player {
             let shared = Arc::new(Shared {
                 frame: Mutex::new(None),
                 prerolled: Mutex::default(),
+                messages: Mutex::default(),
                 woken: AtomicBool::new(false),
                 key: surface.key(),
                 id: self.id,
@@ -550,7 +561,7 @@ mod player {
         /// On the main thread after a wake: takes the new frame and handles
         /// the bus's messages.
         fn pump(&self, surface: &Rc<Surface>) {
-            let (frame, bus) = {
+            let (frame, messages) = {
                 let pipeline = self.pipeline.borrow();
                 let Some(pipeline) = &*pipeline else {
                     return;
@@ -561,7 +572,7 @@ mod player {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                (frame, pipeline.playbin.bus())
+                (frame, pipeline.shared.take_messages())
             };
             if let Some(frame) = frame {
                 self.retire_frame();
@@ -570,9 +581,8 @@ mod player {
                 surface.invalidate();
                 self.try_load();
             }
-            let Some(bus) = bus else { return };
             let serial = self.serial.get();
-            while let Some(message) = bus.pop() {
+            for message in messages {
                 self.message(surface, &message);
                 if self.serial.get() != serial {
                     // A handler replaced the source.
@@ -963,11 +973,7 @@ mod player {
             .build()
             .map_err(|_| "GStreamer's playbin is missing (install gst-plugins-base)".to_owned())?;
         let bus = playbin.bus().ok_or("the pipeline has no bus")?;
-        let messages = shared.clone();
-        bus.set_sync_handler(move |_, _| {
-            messages.wake();
-            gst::BusSyncReply::Pass
-        });
+        keep_messages(&bus, shared);
         Ok(playbin)
     }
 
@@ -997,6 +1003,24 @@ mod player {
                 .build(),
         );
         sink
+    }
+
+    /// Keeps the messages of `bus` in `shared` and wakes the main thread for
+    /// them. They do not go through the bus's own queue: a message enters it
+    /// only after this handler returns, so the main thread could wake, find
+    /// the queue empty and leave the message there until another one comes.
+    /// None comes after the last one (the end of the video).
+    fn keep_messages(bus: &gst::Bus, shared: &Arc<Shared>) {
+        let shared = shared.clone();
+        bus.set_sync_handler(move |_, message| {
+            shared
+                .messages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(message.clone());
+            shared.wake();
+            gst::BusSyncReply::Drop
+        });
     }
 
     /// The sample's picture as a GPUI image (BGRA, rows packed).
@@ -1047,6 +1071,7 @@ mod player {
             Arc::new(Shared {
                 frame: Mutex::new(None),
                 prerolled: Mutex::default(),
+                messages: Mutex::default(),
                 woken: AtomicBool::new(false),
                 key: 0,
                 id: 0,
@@ -1088,6 +1113,20 @@ mod player {
             assert!(result.is_ok());
             assert_eq!(state, gst::State::Paused);
             assert_eq!(frame.map(|frame| frame.size), Some((2, 1)));
+        }
+
+        #[test]
+        fn keeps_a_message_before_the_wake() {
+            let shared = shared();
+            let bus = gst::Bus::new();
+            keep_messages(&bus, &shared);
+            bus.post(gst::message::Eos::new()).unwrap();
+            let messages = shared.take_messages();
+            assert!(matches!(
+                messages.as_slice(),
+                [message] if message.type_() == gst::MessageType::Eos
+            ));
+            assert!(shared.take_messages().is_empty());
         }
 
         #[test]
