@@ -23,15 +23,17 @@ use nsh_platform_apple::{
     gradient_layer, outline,
 };
 use objc2::{
-    MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
+    Encode, Encoding, MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained,
+    runtime::AnyObject,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CACornerMask, CAGradientLayer, CALayer, CAMediaTiming,
-    CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
-    kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
+    CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions as _, UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing,
@@ -200,6 +202,29 @@ impl Decor {
     #[inline]
     pub(crate) fn sized(&self, size: Size<Points>) -> bool {
         self.sized || self.radius > size.width.0.min(size.height.0) / 2.0
+    }
+
+    /// Whether the view holds nothing of UIKit's that is resized with it:
+    /// neither the children in a view of their own nor a backdrop.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.content.is_none()
+            && self.effect.is_none()
+            && self.glass.is_none()
+            && self.visual.backdrop_view().is_none()
+    }
+
+    /// Whether nothing shows where the box of `view`, one that
+    /// [`Decor::holds_nothing`], ends: no paint, no clip, and no transform,
+    /// which goes around its middle.
+    pub(crate) fn is_bare(&self, view: &UIView) -> bool {
+        let layer = view.layer();
+        !self.sized
+            && self.radius == 0.0
+            && layer.backgroundColor().is_none()
+            && layer.borderWidth() == 0.0
+            && layer.shadowOpacity() == 0.0
+            && !layer.masksToBounds()
+            && layer.transform().is_identity()
     }
 
     /// Shows `image` with its natural size in points (fading in over `fade`
@@ -1217,6 +1242,135 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
 /// when they were added ([`dated_back`]) or else begin: one just added has no
 /// begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    newest_animation(layer, |key| {
+        key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))
+    })
+}
+
+/// The animation UIKit just gave the size of `layer`. Its bounds also scroll.
+pub(crate) fn size_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    newest_animation(layer, |key| key.hasPrefix(ns_string!("bounds.size")))
+}
+
+/// What the probe moves, in points: the blur of a shadow, by less than shows.
+const PROBE: f64 = 0.01;
+
+fn probe_key() -> &'static NSString {
+    ns_string!("nshProbe")
+}
+
+/// What the running probe of `layer` starts from.
+pub(crate) fn probe(layer: &CALayer) -> Option<f64> {
+    // SAFETY: a plain getter.
+    let probe = unsafe { layer.animationForKey(probe_key()) }?;
+    let from = probe.downcast::<CABasicAnimation>().ok()?.fromValue()?;
+    Some(from.downcast::<NSNumber>().ok()?.as_f64())
+}
+
+pub(crate) fn remove_probe(layer: &CALayer) {
+    layer.removeAnimationForKey(probe_key());
+}
+
+/// Whether a probe can tell how `surface`, the animation of the size of
+/// `layer`, runs: not with another one beside it, or of a spring.
+pub(crate) fn can_probe(layer: &CALayer, surface: &CABasicAnimation) -> bool {
+    let keys = layer.animationKeys().map(|keys| keys.to_vec());
+    let sizes = |key: &&Retained<NSString>| key.hasPrefix(ns_string!("bounds.size"));
+    surface.isAdditive()
+        && surface.downcast_ref::<CASpringAnimation>().is_none()
+        && keys.iter().flatten().filter(sizes).count() == 1
+}
+
+/// Runs a copy of `surface`, the animation of the size of `layer`, from
+/// `begin` on beside it, for [`probe_ahead`] to compare the two.
+pub(crate) fn add_probe(layer: &CALayer, surface: &CABasicAnimation, begin: f64) {
+    // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+    let probe: Retained<CABasicAnimation> = unsafe { msg_send![surface, copy] };
+    probe.setKeyPath(Some(ns_string!("shadowRadius")));
+    probe.setBeginTime(begin);
+    // The other way than the one it replaces, which may still show.
+    let from = self::probe(layer).map_or(PROBE, |from| -from);
+    // SAFETY: numbers for a radius; UIKit's delegate is told of its own.
+    unsafe {
+        probe.setFromValue(Some(&NSNumber::new_f64(from)));
+        probe.setToValue(Some(&NSNumber::new_f64(0.0)));
+        probe.setDelegate(None);
+    }
+    layer.addAnimation_forKey(&probe, Some(probe_key()));
+}
+
+/// How many seconds the probe of `layer` is ahead of `surface`. Both are read
+/// from one copy of what the layer shows: no clock says for when that is. And
+/// how far `surface` is there, from 0 to 1, to tell one copy from the next.
+/// `None` while either is at one of its ends, where it does not tell.
+pub(crate) fn probe_ahead(layer: &CALayer, surface: &CABasicAnimation) -> Option<(f64, f64)> {
+    let start = self::probe(layer)?;
+    let from = surface.fromValue()?.downcast::<NSValue>().ok()?;
+    let from = from.get_size()?;
+    // SAFETY: the presentation copy is only read.
+    let shown = unsafe { layer.presentationLayer() }?;
+    let (size, to) = (shown.bounds().size, layer.bounds().size);
+    let (from, left) = if from.width.abs() > from.height.abs() {
+        (from.width, size.width - to.width)
+    } else {
+        (from.height, size.height - to.height)
+    };
+    let [p1, p2] = control_points(&*surface.timingFunction()?);
+    let time = |left: f64| {
+        let done = 1.0 - left;
+        (0.0005..0.9995)
+            .contains(&done)
+            .then(|| time_of(done, p1, p2))
+    };
+    let probe = time((shown.shadowRadius() - layer.shadowRadius()) / start)?;
+    let at = time(left / from)?;
+    Some(((probe - at) * surface.duration(), at))
+}
+
+/// The two control points of `curve` between its ends.
+fn control_points(curve: &CAMediaTimingFunction) -> [[f64; 2]; 2] {
+    /// What a C parameter declared `float[2]` takes. The runtime names its
+    /// type an array, not a pointer, which debug builds check.
+    #[repr(transparent)]
+    struct Floats(*mut f32);
+    // SAFETY: a pointer, as the C parameter is.
+    unsafe impl Encode for Floats {
+        const ENCODING: Encoding = Encoding::Array(2, &Encoding::Float);
+    }
+    [1usize, 2].map(|i| {
+        let mut point = [0f32; 2];
+        let to = Floats(point.as_mut_ptr());
+        // SAFETY: it writes the two floats of the point there.
+        let () = unsafe { msg_send![curve, getControlPointAtIndex: i, values: to] };
+        point.map(f64::from)
+    })
+}
+
+/// When, from 0 to 1, the timing curve with these control points has come as
+/// far as `done`.
+fn time_of(done: f64, p1: [f64; 2], p2: [f64; 2]) -> f64 {
+    let at = |s: f64, i: usize| {
+        let t = 1.0 - s;
+        3.0 * t * t * s * p1[i] + 3.0 * t * s * s * p2[i] + s * s * s
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..30 {
+        let s = (low + high) / 2.0;
+        if at(s, 1) < done {
+            low = s;
+        } else {
+            high = s;
+        }
+    }
+    at(low, 0)
+}
+
+/// The one of the animations of `layer` under the keys `of` that was added
+/// last.
+fn newest_animation(
+    layer: &CALayer,
+    of: impl Fn(&NSString) -> bool,
+) -> Option<Retained<CABasicAnimation>> {
     let since = |a: &CABasicAnimation| {
         // SAFETY: an animation answers `nil` for a key it does not know.
         let added: Option<Retained<AnyObject>> = unsafe { msg_send![a, valueForKey: added_key()] };
@@ -1229,7 +1383,7 @@ fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
     };
     let keys = layer.animationKeys()?.to_vec();
     let frames = keys.iter().filter_map(|key| {
-        if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
+        if !of(key) {
             return None;
         }
         // SAFETY: a plain getter.
@@ -1527,6 +1681,51 @@ mod tests {
 
     use super::*;
     use crate::test_tree::TestTree;
+
+    #[test]
+    fn time_of_undoes_the_curve() {
+        // UIKit's ease in and out.
+        let time = |done| super::time_of(done, [0.42, 0.0], [0.58, 1.0]);
+        assert!((time(0.5) - 0.5).abs() < 1e-6);
+        assert!((time(0.25) + time(0.75) - 1.0).abs() < 1e-6);
+        // A tenth of the time in, about a fiftieth of the way.
+        assert!((time(0.019_7) - 0.1).abs() < 1e-3, "{}", time(0.019_7));
+        let linear = super::time_of(0.3, [1.0 / 3.0; 2], [2.0 / 3.0; 2]);
+        assert!((linear - 0.3).abs() < 1e-6);
+        // Debug builds check what the message sends.
+        let curve = CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0);
+        let points = control_points(&curve).map(|p| p.map(|v| v as f32));
+        assert_eq!(points, [[0.42, 0.0], [0.58, 1.0]]);
+    }
+
+    #[test]
+    fn a_probe_tells_itself_from_the_one_before() {
+        let layer = CALayer::new();
+        let resize = |key: &NSString| {
+            let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            animation.setAdditive(true);
+            layer.addAnimation_forKey(&animation, Some(key));
+            animation
+        };
+        let surface = resize(ns_string!("bounds.size"));
+        assert_eq!(probe(&layer), None);
+        assert!(can_probe(&layer, &surface));
+        add_probe(&layer, &surface, 1.0);
+        assert_eq!(probe(&layer), Some(PROBE));
+        add_probe(&layer, &surface, 2.0);
+        assert_eq!(probe(&layer), Some(-PROBE));
+        // Not one of the animations of the size itself.
+        let newest = size_animation(&layer).and_then(|a| a.keyPath());
+        assert_eq!(newest.as_deref(), Some(ns_string!("bounds.size")));
+        remove_probe(&layer);
+        assert_eq!(probe(&layer), None);
+
+        let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+        spring.setAdditive(true);
+        assert!(!can_probe(&layer, &spring), "a spring has no curve");
+        resize(ns_string!("bounds.size-2"));
+        assert!(!can_probe(&layer, &surface), "two sizes show as one");
+    }
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {

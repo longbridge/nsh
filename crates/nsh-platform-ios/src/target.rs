@@ -348,6 +348,11 @@ define_class!(
             self.with_mounter(|m| m.gpu_frame());
         }
 
+        #[unsafe(method(surfaceFrame:))]
+        fn surface_frame(&self, _link: &CADisplayLink) {
+            self.with_mounter(|m| m.surface_frame());
+        }
+
         #[unsafe(method(textColorFrame:))]
         fn text_color_frame(&self, _link: &CADisplayLink) {
             self.with_mounter(|m| m.text_color_frame());
