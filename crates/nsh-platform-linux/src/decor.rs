@@ -253,7 +253,8 @@ const MASKED_WHOLE: f32 = 160.0 * 160.0;
 /// without an antialiased seam.
 ///
 /// Each masked piece is an image of its own, so a small box with something in
-/// several corners is masked whole, in one ([`MASKED_WHOLE`]).
+/// several corners is masked whole, in one ([`MASKED_WHOLE`]), and so is a small
+/// band between two such corners together with them.
 pub(crate) fn append_clipped(
     snapshot: &gtk::Snapshot,
     clip: &PiecewiseClip,
@@ -307,7 +308,7 @@ pub(crate) fn append_clipped(
     // The corners' outer sides reach past the box: there the path alone
     // antialiases the edge, not the path and the clip twice over.
     let o = 1.0;
-    let masked = [
+    let mut masked = [
         rect(-o, y0 - o, left, top),
         rect(right, y0 - o, s.w + o, top),
         rect(right, bottom, s.w + o, y1 + o),
@@ -325,11 +326,21 @@ pub(crate) fn append_clipped(
         snapshot.pop();
         return;
     }
-    let plain = [
+    let mut plain = [
         rect(x0, top, x1, bottom),
         rect(left, band0, right, top),
         rect(left, bottom, right, band1),
     ];
+    // The corners, the strip and the band of the top and of the bottom row. A
+    // row saves one image, the whole box up to three: it may be half as large.
+    let rows = [([0, 1, 6], 1, y0 - o, top), ([3, 2, 7], 2, bottom, y1 + o)];
+    for ([a, b, strip], band, y0, y1) in rows {
+        let small = s.w * (y1 - y0) * k * k <= MASKED_WHOLE / 2.0;
+        if small && masked[a].is_some() && masked[b].is_some() {
+            masked[a] = rect(-o, y0, s.w + o, y1);
+            (masked[b], masked[strip], plain[band]) = (None, None, None);
+        }
+    }
     for r in plain.into_iter().flatten().filter(shows) {
         snapshot.append_node(gsk::ClipNode::new(node, &r));
     }
@@ -1663,13 +1674,14 @@ mod tests {
     }
 
     /// A small box with something in its corners is one image, not one for each
-    /// corner; a large one stays in pieces, and a box with empty corners has none.
+    /// corner; a larger one has one for its top and one for its bottom while those
+    /// are small, and a box with empty corners has none.
     #[test]
     fn a_small_continuous_clip_is_one_mask() {
         crate::gtk_test::run(|| {
-            let fills = |w: f32, h: f32, scale: f32, inset: f32| {
+            let fills = |w: f32, h: f32, radius: f32, scale: f32, inset: f32| {
                 let clip = PiecewiseClip {
-                    shape: Shape::new((0.0, 0.0, w, h), [4.0; 4], true),
+                    shape: Shape::new((0.0, 0.0, w, h), [radius; 4], true),
                     origin: (0.0, 0.0),
                     scale,
                 };
@@ -1681,11 +1693,12 @@ mod tests {
                 let text = String::from_utf8_lossy(&drawn).into_owned();
                 text.matches("fill {").count()
             };
-            assert_eq!(fills(80.0, 20.0, 1.0, 0.0), 1);
-            assert_eq!(fills(80.0, 24.0, 1.0, 8.0), 0);
-            assert_eq!(fills(160.0, 100.0, 1.0, 0.0), 1);
-            assert_eq!(fills(160.0, 100.0, 2.0, 0.0), 4);
-            assert_eq!(fills(600.0, 390.0, 1.0, 0.0), 4);
+            assert_eq!(fills(80.0, 20.0, 4.0, 1.0, 0.0), 1);
+            assert_eq!(fills(80.0, 24.0, 4.0, 1.0, 8.0), 0);
+            assert_eq!(fills(160.0, 100.0, 4.0, 1.0, 0.0), 1);
+            assert_eq!(fills(160.0, 100.0, 4.0, 2.0, 0.0), 2);
+            assert_eq!(fills(600.0, 390.0, 4.0, 1.0, 0.0), 2);
+            assert_eq!(fills(600.0, 390.0, 60.0, 1.0, 0.0), 4);
         });
     }
 
@@ -1733,6 +1746,7 @@ mod tests {
                     (2.0, (0.5, 0.25), 0.0, [24.0, 0.0, 12.0, 60.0]),
                     (1.6, (0.0, 0.0), 0.0, [100.0; 4]),
                     (0.8, (3.0, 7.7), 0.0, [20.0; 4]),
+                    (1.0, (0.3, 0.6), 0.0, [8.0; 4]),
                 ] {
                     let shape = Shape::new((0.0, -above, 300.0, 180.0 + above), radii, true);
                     let render = |draw: &dyn Fn(&gtk::Snapshot)| {

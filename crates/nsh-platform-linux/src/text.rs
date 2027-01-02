@@ -3488,17 +3488,18 @@ fn draw_shadowed(
 
 /// A text's `node` for GSK to draw into an image of its bounds (a color matrix,
 /// a mask, a shadow). A text node's bounds may miss a row of a hinted glyph on
-/// a fractional baseline: a clear node around it makes room.
+/// a fractional baseline: a clear node beside it makes room.
 fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
     let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&node.bounds()));
     gsk::ContainerNode::new(&[room.upcast(), node.clone()]).upcast()
 }
 
-/// `bounds` with a point more above and below, out to whole points: a fractional
-/// baseline may take a row a part of one further.
+/// The left edge of `bounds`, a point longer above and below, out to whole points:
+/// a fractional baseline may take a row a part of one further. Without a width it
+/// counts in the bounds of a container, and GSK draws nothing for it.
 fn roomy_bounds(bounds: &graphene::Rect) -> graphene::Rect {
-    let [x0, y0, x1, y1] = edges(bounds);
-    rect([x0, (y0 - HINTED_INK).floor(), x1, (y1 + HINTED_INK).ceil()])
+    let [x, y0, _, y1] = edges(bounds);
+    rect([x, (y0 - HINTED_INK).floor(), x, (y1 + HINTED_INK).ceil()])
 }
 
 /// Appends the text's node in the color it has now. `roomy` keeps the node
