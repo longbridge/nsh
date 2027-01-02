@@ -3735,7 +3735,9 @@ fn build(
             !same(&runs[i - 1], &runs[i]) && runs[..i - 1].iter().any(|r| same(r, &runs[i]))
         })
     };
-    let by_font = changes == 3 && gsk_measures_with_copies() && returns();
+    // An unhinted font it measures with as it is.
+    let hinted = || font_rendering().hint_style != pangocairo::cairo::HintStyle::None;
+    let by_font = changes == 3 && gsk_measures_with_copies() && hinted() && returns();
     let mut stretches: Vec<Stretch> = Vec::new();
     // The fonts of the text, few.
     let mut fonts: Vec<TextFont> = Vec::with_capacity(1);
