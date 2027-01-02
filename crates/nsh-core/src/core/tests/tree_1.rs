@@ -1560,9 +1560,12 @@ fn accessibility_relations_name_other_views() {
     // A view named before it is made is named once it is.
     apply(&mut c, vec![active(Some(10))]);
     assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
-    apply(&mut c, vec![view(10), insert(4, 10)]);
+    // Creation alone makes the id resolvable, before insertion.
+    apply(&mut c, vec![view(10)]);
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((Some(10), Some(4))));
+    apply(&mut c, vec![insert(4, 10)]);
+    assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
     // Cleared.
     apply(
         &mut c,
@@ -1577,6 +1580,18 @@ fn accessibility_relations_name_other_views() {
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((None, None)));
     assert!(c.relators.is_empty());
+}
+
+#[test]
+fn controls_follow_an_alias_while_its_host_stays_mounted() {
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, ""), (4, ROOT_ID, "")]);
+    apply(&mut c, vec![controls_op(2, &[6])]);
+    c.commit();
+    c.alias(6, 4).unwrap();
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, Some(4))));
+    c.unalias(6);
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, None)));
 }
 
 #[test]

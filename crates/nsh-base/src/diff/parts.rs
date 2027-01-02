@@ -6,6 +6,14 @@ use nsh_core::{element::Style, prelude::*};
 
 use crate::text_view::PartStyle;
 
+/// The parts of a row's box of code.
+const LINE_PARTS: [DiffViewPart; 4] = [
+    DiffViewPart::Line,
+    DiffViewPart::LineAdded,
+    DiffViewPart::LineDeleted,
+    DiffViewPart::Filler,
+];
+
 macro_rules! parts {
     ($( $(#[doc = $doc:literal])* $field:ident => $variant:ident ),* $(,)?) => {
         /// Tailwind classes of a `DiffView`'s parts
@@ -32,6 +40,11 @@ macro_rules! parts {
         }
 
         impl DiffViewClasses {
+            /// Whether any of the rows' parts has classes.
+            pub(crate) fn lines_set(&self) -> bool {
+                LINE_PARTS.iter().any(|p| self.get(*p).is_some())
+            }
+
             pub(crate) fn get(&self, part: DiffViewPart) -> Option<&SharedString> {
                 match part {
                     $( DiffViewPart::$variant => self.$field.as_ref(), )*
@@ -40,6 +53,18 @@ macro_rules! parts {
         }
 
         impl DiffViewStyles {
+            /// Whether any of the rows' parts has typed styles.
+            pub(crate) fn lines_typed(&self) -> bool {
+                LINE_PARTS
+                    .iter()
+                    .any(|p| self.get(*p).is_some_and(Style::is_typed))
+            }
+
+            /// Whether any of the rows' parts has styles.
+            pub(crate) fn lines_set(&self) -> bool {
+                LINE_PARTS.iter().any(|p| self.get(*p).is_some())
+            }
+
             pub(crate) fn get(&self, part: DiffViewPart) -> Option<&Style> {
                 match part {
                     $( DiffViewPart::$variant => self.$field.as_ref().map(|s| &s.0), )*
@@ -87,8 +112,8 @@ parts! {
     /// The box of the app's hunk actions (`renderHunkActions`), at the top
     /// right of a change.
     hunk_actions => HunkActions,
-    /// Over the selected lines' rows of their side, gutter and text (a
-    /// faint tint of the theme's `primary`).
+    /// Over the selected lines' rows of their side, under the numbers and the
+    /// code (the theme's selection color).
     line_selected => LineSelected,
     /// The box of an annotation (`renderAnnotation`), under its line
     /// across its side.

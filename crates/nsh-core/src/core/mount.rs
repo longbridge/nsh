@@ -59,6 +59,7 @@ impl<M: TextEngine> Core<M> {
             // Laid out by what it was in, if at all.
             self.layout.set_fitted(layout, Fitted::NEVER);
         }
+        self.mark_relations_dirty();
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
         // watched span changing its inline context can change the block that
@@ -113,6 +114,7 @@ impl<M: TextEngine> Core<M> {
         // What it holds is held back again below.
         node.prop_bits &= !prop_bit::HOLDS_CULLED;
         self.pace.made += 1;
+        self.mark_relations_dirty();
         if !self.cull_walking {
             self.cull_epoch += 1;
             self.invalidate_parent_column(key);
