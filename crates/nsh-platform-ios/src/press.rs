@@ -44,6 +44,10 @@ use crate::{
 const SCROLL_PRESS_DELAY: f64 = 0.13;
 /// How long a press must be held to become a long press (by default).
 pub(crate) const LONG_PRESS: f64 = 0.5;
+/// A pointer's secondary button (`UIEventButtonMaskSecondary`), and the
+/// Control key (`UIKeyModifierControl`), which makes its click one of that.
+const SECONDARY: isize = 1 << 1;
+const CONTROL: isize = 1 << 18;
 /// How far outside the view the finger may wander before the press ends.
 const RETENTION: f64 = 20.0;
 
@@ -62,6 +66,9 @@ pub(crate) struct PressIvars {
     /// The touch only dismisses the keyboard if it is a tap
     /// (`keyboardShouldPersistTaps` "never"): its release is not a press.
     tap_only: Cell<bool>,
+    /// The current touch is a long press if it is held: of a finger, or of a
+    /// pointer that does not ask for a menu with it.
+    holds: Cell<bool>,
     /// Invalidates delayed callbacks of earlier touches.
     generation: Cell<u64>,
     /// Report long presses.
@@ -146,6 +153,12 @@ define_class!(
             // SAFETY: UIEvent's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![event, modifierFlags] };
+            // SAFETY: UIEvent's `buttonMask` (iOS 13.4), a UIEventButtonMask
+            // (NSInteger).
+            let buttons: isize = unsafe { msg_send![event, buttonMask] };
+            let asks_for_menu = touch.r#type() == objc2_ui_kit::UITouchType::IndirectPointer
+                && (buttons & SECONDARY != 0 || modifiers & CONTROL != 0);
+            ivars.holds.set(long_press && !asks_for_menu);
             ivars.at.set(PressAt {
                 in_window: crate::touch::in_window(&touch),
                 modifiers,
@@ -243,6 +256,7 @@ define_class!(
             let ivars = self.ivars();
             ivars.generation.set(ivars.generation.get() + 1);
             self.press_out();
+            ivars.holds.set(false);
             ivars.link.set(None);
             ivars.editor.set(false);
         }
@@ -302,6 +316,7 @@ impl PressRecognizer {
             lifted: Cell::new(false),
             long_pressed: Cell::new(false),
             tap_only: Cell::new(false),
+            holds: Cell::new(false),
             generation: Cell::new(0),
             long_press: Cell::new(false),
             long_press_delay: Cell::new(LONG_PRESS),
@@ -531,6 +546,17 @@ pub(crate) fn takes_tap(view: &UIView, point: CGPoint) -> bool {
                     .is_some_and(PressRecognizer::handles_tap)
             })
         })
+}
+
+/// Whether a finger is down whose hold is a long press of `view`, or of a
+/// pressable span of its text.
+pub(crate) fn holds(view: &UIView) -> bool {
+    view.gestureRecognizers().is_some_and(|recognizers| {
+        recognizers.iter().any(|r| {
+            r.downcast_ref::<PressRecognizer>()
+                .is_some_and(|r| r.ivars().holds.get())
+        })
+    })
 }
 
 /// A tap recognizer UIKit attaches to a window or a navigation bar (the

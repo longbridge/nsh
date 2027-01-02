@@ -288,9 +288,8 @@ final class MediaSessions {
     }
 
     private PendingIntent launchIntent() {
-        Intent launch = appContext.getPackageManager().getLaunchIntentForPackage(appContext.getPackageName());
+        Intent launch = Notifications.launch(mounter);
         if (launch == null) return null;
-        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return PendingIntent.getActivity(
                 appContext,
                 instanceId * 8,

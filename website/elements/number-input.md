@@ -15,7 +15,7 @@ A number input holds a number that the user types or steps, such as a quantity, 
   signs from other keyboards.
 - The buttons, Up, Down and a screen reader's increment and decrement change the number by `step`. They keep the
   step's decimals and stop at `min` and `max`.
-- When the field loses focus, a typed number is clamped to `min` and `max`.
+- The value it reports is always between `min` and `max`. When the field loses focus, its text is clamped too.
 
 Your app owns the look. A `NumberInput` has no colors, sizes, borders, icons or strings of its own. Its parts are the
 decrement button, the field between your `prefix` and `suffix`, and the increment button. With `controlsRight`, the
@@ -98,9 +98,9 @@ The field's text and the value are kept apart where they must be, so the user ca
 - The text stays as the user types it while it reads as the value the input holds, so a controlled input that passes
   each reported value back keeps `1.` and `2.50`. A value the app sets that the input did not report shows in the
   field, as the shortest text that reads as it (`0.3`, `12`).
-- While typing, a number may be outside `min` and `max` (1 on the way to 15 with `min={10}`), and is reported as typed.
-  When the field is left, or on Return / Enter, it is held to the range and that is reported; a text that reads as no
-  number stays as it is.
+- While typing, the text may be outside `min` and `max` (1 on the way to 15 with `min={10}`). `onChange` reports the
+  number held to the range (10, then 15), so the value is in range whenever the app reads it. When the field is left,
+  or on Return / Enter, the text shows that value; a text that reads as no number stays as it is.
 - A step (a button, a key, a screen reader's action) asks for the next value with `onChange`; with a controlled value
   the field moves when the app passes it back, keeping the step's decimals (`99.5` up to `max={100}` shows `100.0`), so
   an app that refuses a step keeps the field where it is. An edit the app refuses stays in the field while it edits, and
@@ -135,7 +135,7 @@ The field takes:
 |---|---|---|---|---|
 | `value` | `.value(..)` | `number \| null` | none | The value (controlled): a number, or `null` for an empty field once a number has been passed (`null` from the start is the same as no `value`, keeping `defaultValue`). The app sets the one `onChange` reports. |
 | `defaultValue` | `.default_value(..)` | `number \| null` | none | The value at first while `value` is not set; the input then keeps its own. |
-| `min` | `.min(..)` | `number` | none | The smallest value: steps stop at it, a typed value below it is held to it when the field is left. |
+| `min` | `.min(..)` | `number` | none | The smallest value: steps stop at it, a typed value below it is reported as it. |
 | `max` | `.max(..)` | `number` | none | The largest value, as `min` from above; one below `min` is `min`. |
 | `step` | `.step(..)` | `number` | `1` | How far a step goes (Page Up / Page Down: ten steps); one that is not a positive number is `1`. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No typing, steps or focus; `disabled:` classes apply to the input and its parts. |
@@ -157,7 +157,7 @@ The field takes:
 
 | Event | Rust | Payload | When |
 |---|---|---|---|
-| `onChange` | `.on_change(\|value: &Option<f64>\| ..)` | `{ value: number \| null }` | The number the field reads as changed (typing, a step, a screen reader's increment or decrement, the field left with a value out of range). |
+| `onChange` | `.on_change(\|value: &Option<f64>\| ..)` | `{ value: number \| null }` | The number the field reads as, held to `min` and `max`, changed (typing, a step, a screen reader's increment or decrement). |
 | `onSubmit` | `.on_submit(\|value: &Option<f64>\| ..)` | `{ value: number \| null }` | Return / Enter in the field: the value, held to `min` and `max`. |
 | `onFocus` | `.on_focus(..)` | none | The field took the keyboard focus. |
 | `onBlur` | `.on_blur(..)` | none | The field lost the keyboard focus (its value held to `min` and `max` first). |

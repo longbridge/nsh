@@ -725,6 +725,7 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         if focused {
             self.focus = (key != self.root).then_some((key, id));
+            self.tab_beside.due = true;
             self.focus_visible = self.focus_shows(key);
             // The focus a dialog gave its first control as it opened: no
             // hint for it (`Core::modal_focus_given`).
@@ -741,6 +742,7 @@ impl<M: TextEngine> Core<M> {
             self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
+            self.tab_beside.due = true;
             self.blur_held = true;
         } else {
             return;
@@ -923,6 +925,7 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
         if focus.is_none() {
             self.focus = None;
+            self.tab_beside.due = true;
         }
         let mut chain = std::mem::take(&mut self.focus_scratch);
         chain.clear();
@@ -941,6 +944,7 @@ impl<M: TextEngine> Core<M> {
         {
             chain.clear();
             self.focus = None;
+            self.tab_beside.due = true;
             self.blur_detached_focus(key, id);
         }
         if chain == self.focus_chain {
@@ -1071,6 +1075,7 @@ impl<M: TextEngine> Core<M> {
         }
         if node.states != before {
             self.disabled_focus |= disabled;
+            self.tab_beside.goes_stale();
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }

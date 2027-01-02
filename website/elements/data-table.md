@@ -247,7 +247,7 @@ table. Escape gives the keyboard and the focus back. Its columns' resize handles
 | Home, End | Move to the first or the last. |
 | Shift with the keys above | With `cellRangeSelectable`, move the far end of a cell range and keep its start, scrolling that end into view; the end stops at the table's edges. |
 | Enter, Return | Activates the focused row (`onRowActivate({ row })`), unless an input or a control inside the table takes the key. |
-| Escape | Clears the selection, then gives the keyboard and the focus back. |
+| Escape | Clears the selection, then gives the keyboard and the focus back; outside a terminal, an unused Escape also passes on so an enclosing dialog can close. |
 | Copy shortcut | Puts the selection's text on the clipboard (`copy()`). |
 
 `loopSelection` (default `true`) makes the arrow keys go around the ends.

@@ -416,7 +416,7 @@ impl Inline {
 }
 
 /// Whether a link is among `inlines`, at any depth.
-fn has_links(inlines: &[Inline]) -> bool {
+pub(super) fn has_links(inlines: &[Inline]) -> bool {
     inlines.iter().any(|inline| match inline {
         Inline::Link { .. } => true,
         Inline::Strong { content }

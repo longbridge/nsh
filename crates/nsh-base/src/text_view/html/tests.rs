@@ -347,6 +347,44 @@ fn lists() {
     );
 }
 
+/// How Chrome's indent command, Gmail and Google Docs write a nested list.
+#[test]
+fn a_list_directly_in_a_list_nests_in_the_item_before_it() {
+    let list = |ordered, items: Vec<Vec<Block>>| Block::List {
+        ordered,
+        start: 1,
+        loose: false,
+        items: items.into_iter().map(ListItem::new).collect(),
+    };
+    assert_eq!(
+        doc("<ol>\n<li>a</li>\n<ol><li>b</li></ol>\n<ul><li>c</li></ul>\n<li>d</li>\n</ol>"),
+        [list(
+            true,
+            vec![
+                vec![
+                    p(vec![t("a")]),
+                    list(true, vec![vec![p(vec![t("b")])]]),
+                    list(false, vec![vec![p(vec![t("c")])]]),
+                ],
+                vec![p(vec![t("d")])],
+            ]
+        )]
+    );
+    // With no item before it, and after other content, it is an item's own.
+    let inner = || list(false, vec![vec![p(vec![t("b")])]]);
+    assert_eq!(
+        doc("<ul><ul><li>b</li></ul><li>a</li>text<ul><li>b</li></ul></ul>"),
+        [list(
+            false,
+            vec![
+                vec![inner()],
+                vec![p(vec![t("a")])],
+                vec![p(vec![t("text")]), inner()],
+            ]
+        )]
+    );
+}
+
 #[test]
 fn task_lists() {
     let blocks = doc(concat!(
@@ -916,6 +954,116 @@ fn images_in_text_and_links() {
     );
 }
 
+/// An element around blocks is around the content of each, as a browser
+/// shows it: a card's link, a struck price.
+#[test]
+fn links_and_formatting_around_blocks_are_around_their_content() {
+    let link = |url: &str, content: Vec<Inline>| Inline::Link {
+        url: url.into(),
+        title: None,
+        content,
+    };
+    assert_eq!(
+        doc(concat!(
+            "<a href=\"/post\">\n<h3>Title</h3>\n<pre>code</pre><hr>",
+            "<blockquote>Quote</blockquote>\n <p>Teaser </p>more\n</a> <p>After</p>"
+        )),
+        [
+            Block::Heading {
+                level: 3,
+                content: vec![link("/post", vec![t("Title")])],
+                anchor: Some("title".into()),
+                align: ColumnAlign::None
+            },
+            Block::CodeBlock(CodeBlock::new(None, "code")),
+            Block::Rule,
+            Block::Blockquote {
+                children: vec![p(vec![link("/post", vec![t("Quote")])])],
+                alert: None
+            },
+            p(vec![link("/post", vec![t("Teaser")])]),
+            p(vec![link("/post", vec![t("more")])]),
+            p(vec![t("After")]),
+        ]
+    );
+    // Nested as they are; Google Docs puts what it copies in a `<b>` that
+    // is not bold.
+    assert_eq!(
+        doc(concat!(
+            "<b style=\"font-weight:normal;\"><p>Price</p><del><b><ul><li>old <i>10</i></li></ul></b></del>",
+            "<p>new</p></b>"
+        )),
+        [
+            p(vec![t("Price")]),
+            Block::List {
+                ordered: false,
+                start: 1,
+                loose: false,
+                items: vec![ListItem::new(vec![p(vec![Inline::Strikethrough {
+                    content: vec![Inline::Strong {
+                        content: vec![
+                            t("old "),
+                            Inline::Emphasis {
+                                content: vec![t("10")]
+                            }
+                        ]
+                    }]
+                }])])],
+            },
+            p(vec![t("new")]),
+        ]
+    );
+    // A section's summary opens the section, not the link.
+    assert_eq!(
+        doc("<a href=\"/x\"><b><details><summary>More</summary><p>text</p></details></b></a>"),
+        [Block::Details {
+            open: false,
+            summary: vec![Inline::Strong {
+                content: vec![t("More")]
+            }],
+            children: vec![p(vec![link(
+                "/x",
+                vec![Inline::Strong {
+                    content: vec![t("text")]
+                }]
+            )])],
+        }]
+    );
+    // A link holds no link: a cell with its own keeps it.
+    let blocks = doc(concat!(
+        "<a href=\"/all\"><table><tr><td>All</td><td></td>",
+        "<td>by <a href=\"/ann\">Ann</a></td></tr></table></a>"
+    ));
+    let [Block::Table(table)] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    assert_eq!(
+        table.rows,
+        [vec![
+            TableCell::new(vec![link("/all", vec![t("All")])]),
+            cell(""),
+            TableCell::new(vec![t("by "), link("/ann", vec![t("Ann")])]),
+        ]]
+    );
+}
+
+/// Each element around a block is made again for every block in it: the
+/// input is untrusted, so only so many are read.
+#[test]
+fn formatting_around_blocks_is_bounded() {
+    let blocks = doc(&format!("{}<div><p>x</p></div>", "<b>".repeat(200)));
+    let [Block::Paragraph { content, .. }] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    let mut content = content;
+    let mut around = 0;
+    while let [Inline::Strong { content: inner }] = &content[..] {
+        content = inner;
+        around += 1;
+    }
+    assert_eq!((around, &content[..]), (16, &[t("x")][..]));
+}
+
 #[test]
 fn mark_colors() {
     // gpui-kit's `test_mark`: `color` first, then the style's background.
@@ -1050,6 +1198,100 @@ fn an_aligned_paragraph_serializes_its_alignment() {
     let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
     assert_eq!(json[0]["align"], "center");
     assert!(json[1].get("align").is_none());
+}
+
+/// The cells a `rowspan` covers in the rows below are empty ones, so the
+/// others stay in their columns, as in a browser.
+#[test]
+fn cells_stay_in_their_columns_beside_a_rowspan() {
+    let table = |source: &str| match &doc(source)[..] {
+        [Block::Table(table)] => table.clone(),
+        other => panic!("not one table: {other:?}"),
+    };
+    let wide = |text: &str, span| TableCell {
+        colspan: Some(span),
+        ..cell(text)
+    };
+
+    let read = table(concat!(
+        "<table><tr><th>Region</th><th>Quarter</th><th>Sales</th></tr>",
+        "<tr><td rowspan=2>North</td><td>Q1</td><td>10</td></tr>",
+        "<tr><td>Q2</td><td>20</td></tr>",
+        "<tr><td>South</td><td>Q1</td><td>30</td></tr></table>",
+    ));
+    assert_eq!(read.head, [cell("Region"), cell("Quarter"), cell("Sales")]);
+    assert_eq!(
+        read.rows,
+        [
+            [cell("North"), cell("Q1"), cell("10")],
+            [cell(""), cell("Q2"), cell("20")],
+            [cell("South"), cell("Q1"), cell("30")],
+        ]
+    );
+
+    // A header of two rows.
+    let read = table(concat!(
+        "<table><thead><tr><th rowspan=2>Name</th><th colspan=2>2026</th></tr>",
+        "<tr><th>H1</th><th>H2</th></tr></thead>",
+        "<tbody><tr><td>a</td><td>1</td><td>2</td></tr></tbody></table>",
+    ));
+    assert_eq!(read.head, [cell("Name"), wide("2026", 2)]);
+    assert_eq!(
+        read.rows,
+        [
+            [cell(""), cell("H1"), cell("H2")],
+            [cell("a"), cell("1"), cell("2")],
+        ]
+    );
+
+    // Two at once, one of them in the middle and two columns wide.
+    let read = table(concat!(
+        "<table><tr><td rowspan=3>a</td><td>b</td><td rowspan=2 colspan=2>c</td><td>d</td></tr>",
+        "<tr><td>e</td><td>f</td></tr><tr><td>g</td><td>h</td><td>i</td><td>j</td></tr></table>",
+    ));
+    assert_eq!(
+        read.rows,
+        [
+            vec![cell("a"), cell("b"), wide("c", 2), cell("d")],
+            vec![cell(""), cell("e"), wide("", 2), cell("f")],
+            vec![cell(""), cell("g"), cell("h"), cell("i"), cell("j")],
+        ]
+    );
+
+    // It ends with its part of the table; 0 is the rest of that part.
+    for span in ["0", "9"] {
+        let read = table(&format!(
+            "<table><tbody><tr><td rowspan={span}>a</td><td>b</td></tr><tr><td>c</td></tr></tbody>\
+             <tbody><tr><td>d</td><td>e</td></tr></tbody></table>"
+        ));
+        assert_eq!(
+            read.rows,
+            [
+                [cell("a"), cell("b")],
+                [cell(""), cell("c")],
+                [cell("d"), cell("e")],
+            ],
+            "rowspan={span}"
+        );
+    }
+
+    // However many cells span, and however wide, they take 64 columns of the
+    // rows below at most.
+    for (cell, count) in [
+        ("<td rowspan=65534>a</td>", 3_000),
+        ("<td rowspan=0 colspan=3>a</td>", 1_000),
+    ] {
+        let read = table(&format!(
+            "<table><tr>{}</tr>{}</table>",
+            cell.repeat(count),
+            "<tr><td>b</td></tr>".repeat(100)
+        ));
+        for row in &read.rows[1..] {
+            let before = row.iter().position(|cell| !cell.content.is_empty());
+            let taken: usize = row[..before.unwrap()].iter().map(TableCell::span).sum();
+            assert_eq!(taken, 64 - 64 % read.rows[0][0].span(), "{cell}");
+        }
+    }
 }
 
 /// One wide row does not fill every other with as many empty cells: a row

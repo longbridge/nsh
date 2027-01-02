@@ -15,12 +15,8 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 use nsh_platform_apple::picked_image;
-use objc2::{
-    msg_send,
-    rc::Retained,
-    runtime::{AnyClass, AnyObject},
-};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2::{msg_send, rc::Retained};
+use objc2_foundation::{NSArray, NSString};
 
 use crate::surface::Surface;
 
@@ -39,13 +35,12 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
-    let Some(class) = AnyClass::get(c"NSOpenPanel") else {
+    let Some(panel) = crate::file_requests::new_open_panel() else {
         answer(&control, id, Vec::new());
         return;
     };
     // SAFETY: AppKit's documented NSOpenPanel API, on the main thread.
     unsafe {
-        let panel: Retained<AnyObject> = msg_send![class, openPanel];
         let _: () = msg_send![&panel, setCanChooseFiles: true];
         let _: () = msg_send![&panel, setCanChooseDirectories: false];
         let _: () = msg_send![&panel, setAllowsMultipleSelection: request.multiple()];
@@ -59,10 +54,13 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
         crate::file_requests::begin(surface, &panel, move |response: isize| {
             // NSModalResponseOK = 1.
             let urls: Vec<String> = if response == 1 {
-                let urls: Retained<NSArray<NSURL>> = msg_send![&chosen, URLs];
-                urls.iter()
-                    .filter_map(|u| u.path().map(|p| p.to_string()))
-                    .collect()
+                crate::file_requests::panel_urls(&chosen)
+                    .map(|urls| {
+                        urls.iter()
+                            .filter_map(|u| u.path().map(|p| p.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
