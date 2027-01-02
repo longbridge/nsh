@@ -410,6 +410,7 @@ impl Highlighter {
             edit.new_end = EditorTextPoint::new(lines - 1, buffer.line_len(lines - 1));
         }
         self.told(buffer);
+        self.tokens.clear();
         self.edited_keeping(edit, None);
     }
 
@@ -965,6 +966,11 @@ mod syntect_lines {
             syntect
         }
 
+        #[cfg(test)]
+        pub(super) fn line_count(&self) -> usize {
+            self.lines.len()
+        }
+
         /// Whether the lines up to `last_line` are current.
         fn current(&self, last_line: usize) -> bool {
             self.parsed > last_line || self.parsed >= self.lines.len()
@@ -1006,15 +1012,19 @@ mod syntect_lines {
                 self.state = None;
             }
             let start = self.lines[first].start.take();
-            let end = (first + old_count).min(self.lines.len());
-            self.undone -= self.lines[first..end].iter().filter(|l| !l.done).count();
-            splice(&mut self.lines, first, old_count, new_count, Line::default);
-            // The lines `splice` added, none done.
-            self.undone += self
-                .lines
-                .len()
-                .min(first + new_count)
-                .saturating_sub(first);
+            if first == 0 && old_count >= self.lines.len() {
+                self.truncate(0);
+            } else {
+                let end = (first + old_count).min(self.lines.len());
+                self.undone -= self.lines[first..end].iter().filter(|l| !l.done).count();
+                splice(&mut self.lines, first, old_count, new_count, Line::default);
+                // The lines `splice` added, none done.
+                self.undone += self
+                    .lines
+                    .len()
+                    .min(first + new_count)
+                    .saturating_sub(first);
+            }
             if self.lines.len() == first {
                 self.lines.push(Line::default());
                 self.undone += 1;
@@ -1916,6 +1926,43 @@ mod tests {
             assert!(h.tokens(0).is_none());
             assert!(h.tokens(5).is_none() && h.tokens(20).is_none() && h.tokens(39).is_none());
             check_fresh(&mut h, "rust", &short);
+        }
+
+        #[test]
+        fn reset_to_longer_buffer_does_not_allocate_empty_line_entries() {
+            let short = "fn main() {\n}";
+            let long = rust_lines(10_000);
+            let long_buf = Buffer::new(&long);
+
+            let mut h = highlighted("rust", short);
+            assert_eq!(h.tokens.len(), 2);
+            h.reset(&long_buf);
+
+            let mut syntect = syntect_lines::Syntect::new("rust").unwrap();
+            let short_text = EditorText::new(Rope::from_str(short));
+            let mut tokens = EditorTokens::default();
+            syntect.highlight(&short_text, usize::MAX, Duration::MAX, &mut tokens);
+            assert_eq!(syntect.line_count(), 2);
+            syntect.edited(&EditorTextEdit::lines(0, 2, 10_002));
+            assert_eq!((h.tokens.len(), syntect.line_count()), (0, 1));
+
+            let (_, current) = h.highlight(long_buf.rope(), 10, Duration::MAX);
+            assert!(current);
+            assert_eq!(h.tokens.len(), 11);
+            assert_eq!(token_of(&h, &long, 5, "let"), Some(Token::Keyword));
+            tokens.lines.clear();
+            assert!(syntect.highlight(
+                &EditorText::new(long_buf.rope().clone()),
+                10,
+                Duration::MAX,
+                &mut tokens,
+            ));
+            assert_eq!(syntect.line_count(), 12);
+            syntect.edited(&EditorTextEdit::lines(0, 12, 0));
+            assert_eq!(syntect.line_count(), 1);
+            tokens.lines.clear();
+            assert!(syntect.highlight(&short_text, usize::MAX, Duration::MAX, &mut tokens));
+            assert_eq!(syntect.line_count(), 2);
         }
     }
 }
