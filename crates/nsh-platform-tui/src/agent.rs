@@ -98,6 +98,77 @@ impl TuiNative {
             release: true,
         })
     }
+
+    fn drag_to(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+        held: bool,
+    ) -> Result<(), String> {
+        let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
+        run_drag(
+            from,
+            to,
+            hold,
+            held,
+            |at| {
+                self.pointer(at, MouseKind::Move)?;
+                self.pointer(at, MouseKind::Down(MouseButton::Left))
+            },
+            |at| self.pointer(at, MouseKind::Move),
+            || self.on_view(|_, _| ()),
+            |at| self.pointer(at, MouseKind::Up(MouseButton::Left)),
+        )
+    }
+}
+
+/// Runs the pointer down, optional hold, drag steps, and release or held-drag
+/// liveness check. Separated from terminal view dispatch so stationary-hold,
+/// custom-hold, and surface-loss edge cases can be unit-tested directly.
+#[allow(clippy::too_many_arguments)]
+fn run_drag(
+    from: Point<Points>,
+    to: Point<Points>,
+    hold: Duration,
+    held: bool,
+    down: impl FnOnce(Point<Points>) -> Result<(), String>,
+    mut moved: impl FnMut(Point<Points>) -> Result<(), String>,
+    still_alive: impl FnOnce() -> Result<(), String>,
+    up: impl FnOnce(Point<Points>) -> Result<(), String>,
+) -> Result<(), String> {
+    down(from)?;
+    let outcome = (|| {
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        let mut last = from;
+        // A stationary press-and-hold stays on pointer down without a spurious
+        // zero-displacement move event or an extra frame wait.
+        if from != to {
+            for at in nsh_testing::agent::drag_path(from, to) {
+                std::thread::sleep(FRAME);
+                moved(at)?;
+                last = at;
+            }
+        }
+        if held {
+            // Confirm the terminal surface did not close while resting on a
+            // stationary hold before handing the held press to `drop_at`.
+            if from == to {
+                still_alive()?;
+            }
+        } else {
+            up(last)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() && !held {
+        // A drag can cause the app to exit mid-drag or on release. It ended
+        // there. Only a held drag needs a live surface for `drop_at`.
+        return Ok(());
+    }
+    outcome
 }
 
 impl Native for TuiNative {
@@ -206,18 +277,20 @@ impl Native for TuiNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        let _ = self.pointer(from, MouseKind::Move);
-        let _ = self.pointer(from, MouseKind::Down(MouseButton::Left));
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(FRAME);
-            let _ = self.pointer(at, MouseKind::Move);
-            last = at;
-        }
-        let _ = self.pointer(last, MouseKind::Up(MouseButton::Left));
-        Ok(())
+        self.drag_to(from, to, options, false)
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        self.drag_to(from, to, options, true)
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        self.pointer(at, MouseKind::Up(MouseButton::Left))
     }
 
     fn type_text(&self, text: &str) {
@@ -426,5 +499,221 @@ fn color(color: Color) -> String {
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
         Color::Indexed(index) => format!("indexed:{index}"),
         named => format!("{named:?}").to_ascii_lowercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use nsh_core::{Point, Points};
+
+    use super::run_drag;
+
+    #[test]
+    fn run_drag_handles_stationary_hold_custom_timing_and_surface_loss() {
+        let from = Point::new(Points(10.0), Points(20.0));
+        let to = Point::new(Points(30.0), Points(20.0));
+
+        // Stationary dragAndHold with hold: 0 skips moves and checks liveness.
+        let mut moves = Vec::new();
+        let mut liveness_checks = 0usize;
+        let mut ups = Vec::new();
+        run_drag(
+            from,
+            from,
+            Duration::ZERO,
+            true,
+            |_| Ok(()),
+            |at| {
+                moves.push(at);
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+            |at| {
+                ups.push(at);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(moves.is_empty());
+        assert_eq!(liveness_checks, 1);
+        assert!(ups.is_empty());
+
+        // Stationary dragAndHold fails if the surface closes during the hold.
+        let err = run_drag(
+            from,
+            from,
+            Duration::ZERO,
+            true,
+            |_| Ok(()),
+            |_| Ok(()),
+            || Err("the terminal surface is gone".into()),
+            |_| Ok(()),
+        );
+        assert_eq!(err, Err("the terminal surface is gone".into()));
+
+        // Stationary non-held drag skips moves and releases at `from`.
+        let mut moves = Vec::new();
+        let mut liveness_checks = 0usize;
+        let mut ups = Vec::new();
+        run_drag(
+            from,
+            from,
+            Duration::ZERO,
+            false,
+            |_| Ok(()),
+            |at| {
+                moves.push(at);
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+            |at| {
+                ups.push(at);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(moves.is_empty());
+        assert_eq!(liveness_checks, 0);
+        assert_eq!(ups, [from]);
+
+        // Custom hold sleeps before stepping along drag_path when `from != to`.
+        let hold = Duration::from_millis(25);
+        let mut moves = Vec::new();
+        let mut liveness_checks = 0usize;
+        let mut ups = Vec::new();
+        let started = Instant::now();
+        run_drag(
+            from,
+            to,
+            hold,
+            false,
+            |_| Ok(()),
+            |at| {
+                moves.push(at);
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+            |at| {
+                ups.push(at);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() >= hold);
+        assert_eq!(
+            moves,
+            nsh_testing::agent::drag_path(from, to).collect::<Vec<_>>()
+        );
+        assert_eq!(liveness_checks, 0);
+        assert_eq!(ups, [to]);
+
+        // Held drag with movement steps along drag_path and leaves release to `drop_at`.
+        let mut moves = Vec::new();
+        let mut liveness_checks = 0usize;
+        let mut ups = Vec::new();
+        run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            true,
+            |_| Ok(()),
+            |at| {
+                moves.push(at);
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+            |at| {
+                ups.push(at);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            moves,
+            nsh_testing::agent::drag_path(from, to).collect::<Vec<_>>()
+        );
+        assert_eq!(liveness_checks, 0);
+        assert!(ups.is_empty());
+
+        // Mid-drag and release surface exit end cleanly for `!held`, but error for `held`.
+        let non_held = run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            false,
+            |_| Ok(()),
+            |_| Err("the terminal surface is gone".into()),
+            || Ok(()),
+            |_| Ok(()),
+        );
+        assert_eq!(non_held, Ok(()));
+
+        let non_held_up = run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+            |_| Err("the terminal surface is gone".into()),
+        );
+        assert_eq!(non_held_up, Ok(()));
+
+        let held_mid = run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            true,
+            |_| Ok(()),
+            |_| Err("the terminal surface is gone".into()),
+            || Ok(()),
+            |_| Ok(()),
+        );
+        assert_eq!(held_mid, Err("the terminal surface is gone".into()));
+
+        // Initial pointer-down failure propagates for both `!held` and `held`.
+        for held in [false, true] {
+            let mut moved = false;
+            let mut checked = false;
+            let mut released = false;
+            let res = run_drag(
+                from,
+                to,
+                Duration::from_millis(200),
+                held,
+                |_| Err("the terminal surface is gone".into()),
+                |_| {
+                    moved = true;
+                    Ok(())
+                },
+                || {
+                    checked = true;
+                    Ok(())
+                },
+                |_| {
+                    released = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Err("the terminal surface is gone".into()));
+            assert!(!moved);
+            assert!(!checked);
+            assert!(!released);
+        }
     }
 }
