@@ -74,17 +74,12 @@ final class InputBox extends FrameLayout implements Node {
     private boolean applying;
     /** The text changed without a new `Editable` and its undo history ({@link #refill}), which no longer fits it. */
     private boolean undoStale;
-    /**
-     * The app emptied the field without a new `Editable` ({@link #empty}): its undo history still starts with the edits
-     * of the text that went, which must not come back. Only those made since are undone and redone.
-     */
-    private boolean emptied, undoes, redoes;
-    /** An undo or redo changes the text, not a new edit. */
-    private boolean undoing;
-    /** The last key was a hardware keyboard's, which needs no input connection. */
-    private boolean hardwareKey;
+    /** The saved state of an input nobody has typed in: restored, the undo history is empty ({@link #empty}). */
+    private static android.os.Parcelable newInput;
     /** The keyboard's last edit was a Delete key, which the engine takes: the text deleted is still in the field. */
     private boolean deleteKey;
+    /** The text the keyboard composes (a word it may still change), for the keys {@link KeyConnection} reports. */
+    private CharSequence composing;
     private boolean configured;
     /** The input type of the last props ({@link InputType}). */
     private int inputType;
@@ -268,7 +263,6 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             public boolean onKeyDown(int code, android.view.KeyEvent event) {
                 // Hardware keys, and keys the keyboard sends as key events.
-                hardwareKey = (event.getFlags() & android.view.KeyEvent.FLAG_SOFT_KEYBOARD) == 0;
                 if (code == android.view.KeyEvent.KEYCODE_DEL) key("Backspace");
                 else if (code == android.view.KeyEvent.KEYCODE_ENTER) key("Enter");
                 else if (event.getUnicodeChar() != 0) key(String.valueOf((char) event.getUnicodeChar()));
@@ -355,16 +349,7 @@ final class InputBox extends FrameLayout implements Node {
 
             @Override
             public boolean onTextContextMenuItem(int item) {
-                if (item == android.R.id.undo || item == android.R.id.redo) {
-                    boolean undo = item == android.R.id.undo;
-                    if (undoStale || emptied && !(undo ? undoes : redoes)) return true;
-                    undoing = true;
-                    boolean done = super.onTextContextMenuItem(item);
-                    undoing = false;
-                    // Undone to the empty field, the edits since are all undone.
-                    undoes = !undo || length() > 0;
-                    return done;
-                }
+                if (undoStale && (item == android.R.id.undo || item == android.R.id.redo)) return true;
                 if (item != android.R.id.paste && item != android.R.id.pasteAsPlainText) {
                     return super.onTextContextMenuItem(item);
                 }
@@ -465,7 +450,6 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             public void afterTextChanged(Editable s) {
                 if (applying) return;
-                if (!undoing) undoes = redoes = true;
                 syncEditPadding(edit);
                 if (usesLineHeightSpans) repairLineHeightSpans(s, editStart, editAfter, editTouchedNewline);
                 // Reconfiguring (filters, input type) sets the same text
@@ -1008,12 +992,10 @@ final class InputBox extends FrameLayout implements Node {
      * connection rather than with key events.
      */
     private final class KeyConnection extends InputConnectionWrapper {
-        /** The text being composed (a word the keyboard may still change). */
-        private CharSequence composing;
-
         KeyConnection(InputConnection target) {
             super(target, true);
             deleteKey = false;
+            composing = null;
         }
 
         @Override
@@ -1026,9 +1008,7 @@ final class InputBox extends FrameLayout implements Node {
 
         @Override
         public boolean setComposingText(CharSequence text, int position) {
-            deleteKey = hardwareKey = false;
-            // Ended without the keyboard (the action key submitted the text).
-            if (!inComposition) composing = null;
+            deleteKey = false;
             int before = composing == null ? 0 : composing.length();
             if (text.length() > before) key(text.subSequence(text.length() - 1, text.length()).toString());
             else if (text.length() < before) key("Backspace");
@@ -1055,8 +1035,7 @@ final class InputBox extends FrameLayout implements Node {
 
         @Override
         public boolean commitText(CharSequence text, int position) {
-            deleteKey = hardwareKey = false;
-            if (!inComposition) composing = null;
+            deleteKey = false;
             String added = text.toString();
             // Committing the word being composed adds only what is new.
             if (composing != null && added.startsWith(composing.toString())) added = added.substring(composing.length());
@@ -1340,7 +1319,7 @@ final class InputBox extends FrameLayout implements Node {
         boolean kept = text.isEmpty() && empty() || atEnd && refill(text);
         if (!kept) {
             edit.setText(usesLineHeightSpans ? styledWithLineHeight(text) : text);
-            undoStale = emptied = false;
+            undoStale = false;
         } else if (usesLineHeightSpans) {
             Editable content = edit.getText();
             if (content != null) repairLineHeightSpans(content, 0, content.length(), true);
@@ -1973,12 +1952,12 @@ final class InputBox extends FrameLayout implements Node {
 
     /**
      * Empties the focused field (a message sent) as an edit: `setText` restarts the keyboard's input, and Android drops
-     * what the keyboard types until it has heard of that. False for an editor's hidden input ({@link #refill}), and
-     * after a hardware key: those are not dropped, and `setText` leaves the whole undo history to what is typed next.
+     * what the keyboard types until it has heard of that. What else `setText` forgets is forgotten here: the undo
+     * history, the styles of pasted text and the word composed. False for an editor's hidden input ({@link #refill}).
      */
     private boolean empty() {
         Editable content = edit.getText();
-        if (hardwareKey || !edit.isFocused() || !edit.isCursorVisible() || content == null) return false;
+        if (!edit.isFocused() || !edit.isCursorVisible() || content == null) return false;
         // The end of the batch tells the keyboard where the caret is now, before it types on.
         edit.beginBatchEdit();
         // Without the filters, as in `refill`.
@@ -1991,9 +1970,24 @@ final class InputBox extends FrameLayout implements Node {
             if (span instanceof CharacterStyle || span instanceof ParagraphStyle) content.removeSpan(span);
         }
         edit.endBatchEdit();
-        emptied = true;
-        undoes = redoes = false;
+        if (newInput == null) newInput = newInput(edit.getContext());
+        edit.onRestoreInstanceState(newInput);
+        undoStale = false;
+        // The action key submits a word without the end of its composition.
+        composing = null;
         return true;
+    }
+
+    /** {@link #newInput}: Android has no public call that only forgets the undo history. */
+    private static android.os.Parcelable newInput(android.content.Context context) {
+        EditText input = new EditText(context) {
+            @Override
+            public boolean getFreezesText() {
+                return false; // A state with a text is restored with `setText`.
+            }
+        };
+        input.setSelection(0); // With neither a text nor a selection there is no state.
+        return input.onSaveInstanceState();
     }
 
     /**

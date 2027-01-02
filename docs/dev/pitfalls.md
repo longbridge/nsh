@@ -1241,9 +1241,9 @@ Things that were found the hard way. Read the section of the area you change bef
   the input still holds the text deleted: with `setText`, it stopped after one character.
   A focused input the app empties (a message sent) is emptied as an edit too (`InputBox.empty`): `setText` makes Android
   start the keyboard's connection again, and the keys sent to the old one until the keyboard hears of it are dropped. An
-  edit keeps what `setText` forgets, so `InputBox` itself bars undo from the text that went, and removes its styles; a
-  screen reader would hear the user delete the text, so that event is made the one `setText` sends. After a hardware key,
-  which is never dropped, `setText` stays.
+  edit keeps what `setText` forgets, so `InputBox` removes the styles of the text that went, and restores the saved state
+  of a new `EditText`, the one public way to forget the undo history. A screen reader would hear the user delete the
+  text, so that event is made the one `setText` sends.
 - **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
   Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
   commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with

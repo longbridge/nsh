@@ -26,9 +26,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
  * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
  * input takes the text before the caret after each step of a held Delete without a restart of its keyboard, and a field
- * the app empties as a message is sent does without one too. A multiline input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key. A stylus
- * gesture whose text Android cannot find fails rather than ending the app. A view that listens with `onTextInput`
- * hears what a keyboard changes in the text it has typed.
+ * the app empties as a message is sent does without one too. A multiline input that submits takes the line breaks a
+ * keyboard commits, and submits on the keyboard's action key. A stylus gesture whose text Android cannot find fails
+ * rather than ending the app. A view that listens with `onTextInput` hears what a keyboard changes in the text it has
+ * typed.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -188,20 +189,16 @@ public final class InputCompositionRegression extends Instrumentation {
         check(held.length() == 0, "undoing the new text left \"" + held + "\"");
         for (int i = 0; i < 3; i++) field.edit.onTextContextMenuItem(redo);
         check(held.toString().equals("new"), "redoing the new text left \"" + held + "\"");
-        // Deleted by the user, it is undone.
+        // Deleted by the user and typed anew, every step is undone, up to the text the app emptied.
         method.deleteSurroundingText(3, 0);
+        method.commitText("last", 1);
+        field.edit.onTextContextMenuItem(undo);
         field.edit.onTextContextMenuItem(undo);
         check(held.toString().equals("new"), "undoing a deletion left \"" + held + "\"");
+        for (int i = 0; i < 3; i++) field.edit.onTextContextMenuItem(undo);
+        check(held.length() == 0, "undoing everything left \"" + held + "\"");
 
-        // After a hardware key, which needs no connection, the undo history starts anew.
-        long now = SystemClock.uptimeMillis();
-        field.edit.onKeyDown(KeyEvent.KEYCODE_A, new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0));
-        check(held.toString().equals("newa"), "after a hardware key the field holds " + held);
-        field.setValue("", field.count);
-        check(field.edit.getText() != held && field.edit.length() == 0, "emptied after a hardware key the field holds " + held);
-
-        // So it does for any other value.
-        held = field.edit.getText();
+        // Another value takes a new `Editable`, with an undo history of its own.
         field.setValue("else", field.count);
         check(field.edit.getText() != held, "another value kept the undo history");
         field.edit.onTextContextMenuItem(undo);
