@@ -407,6 +407,16 @@ impl Compiler<'_> {
         format!("{prop}({v}, {}, {value});", quote(name))
     }
 
+    /// [`Self::prop`] for a value that never changes. A handler is of this
+    /// view for good, where `bindProp`'s goes with its effect.
+    fn set_once(&mut self, v: &str, name: &str, value: &str) -> String {
+        if !is_event(name) && !sets_props(name) {
+            return self.prop(v, name, value);
+        }
+        let handler = self.use_helper("handler");
+        format!("{handler}({v}, {}, {value});", quote(name))
+    }
+
     /// The statement giving `node` to `ref={e}`; other expressions come
     /// back, to be a prop.
     #[allow(clippy::result_large_err)]
@@ -477,7 +487,7 @@ impl Compiler<'_> {
             self.layer(v, &name, &kept, false, under, body);
             return;
         }
-        body.push_str(&self.prop(v, &name, &kept));
+        body.push_str(&self.set_once(v, &name, &kept));
         under.fixed.push((name, kept));
     }
 
@@ -546,7 +556,7 @@ impl Compiler<'_> {
             let made = if makes { ", true" } else { "" };
             body.push_str(&format!("{bind}({v}, {name}, () => {hole}{made});"));
         } else {
-            body.push_str(&self.prop(v, name, &hole));
+            body.push_str(&self.set_once(v, name, &hole));
         }
     }
 

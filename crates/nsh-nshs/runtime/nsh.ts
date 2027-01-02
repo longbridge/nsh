@@ -16,7 +16,7 @@ import {
   track,
   write,
 } from "nsh-reactive";
-import { bindProp, element, insert, prop, setRootHandler, spread } from "nsh:rt";
+import { bindProp, element, handler, insert, prop, setRootHandler, spread } from "nsh:rt";
 import { firstScheme, mountRoot, ownScheme, schemesUsed } from "nsh:windows";
 import {
   accentIn,
@@ -984,9 +984,9 @@ function nativeRenderer(
     if (tag === "gpuview") insert(node, (): any => p.children);
     for (const key of own) bindProp(node, "$" + key, (): any => p[key]);
     if (names.length > 0) {
-      prop(node, "onNativeEvent", (e: { name: string; data: any }): void => {
-        const handler: any = p[handlerName(e.name)];
-        if (typeof handler === "function") handler(e.data);
+      handler(node, "onNativeEvent", (e: { name: string; data: any }): void => {
+        const call: any = p[handlerName(e.name)];
+        if (typeof call === "function") call(e.data);
       });
     }
     return node;

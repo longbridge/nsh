@@ -13,8 +13,8 @@
 // transition or animated value, nor one whose props or children changed since
 // it was drawn, which is not what the host compares with.
 import { draw } from "native:nsh";
-import { computationsMade, currentOwner } from "nsh-reactive";
-import type { Computation, Owner } from "nsh-reactive";
+import { Computation, computationsMade, currentOwner } from "nsh-reactive";
+import type { Owner } from "nsh-reactive";
 import { Shown, ViewNode, link, nextNode, refsGiven, unlink } from "nsh:dom";
 import { touchesFollowed } from "nsh:touch";
 
@@ -140,13 +140,17 @@ function follows(c: Computation): boolean {
   return c.sources !== null && !c.user;
 }
 
-/** How many computations go with `o`. */
+/** How many computations go with `o`. (It may own the owner of its views too,
+ * which is none: `madeHere` of `nsh-reactive`.) */
 function owned(o: Owner): number {
   const list = o.owned;
   if (list === null) return 0;
-  let n: number = list.length;
+  let n = 0;
   for (const c of list) {
-    if (follows(c)) follow = true;
+    if (c instanceof Computation) {
+      n++;
+      if (follows(c)) follow = true;
+    }
     if (c.owned !== null) n += owned(c);
   }
   return n;
@@ -157,7 +161,7 @@ function watch(o: Owner, redraw: Redraw): void {
   const list = o.owned;
   if (list === null) return;
   for (const c of list) {
-    if (follows(c)) {
+    if (c instanceof Computation && follows(c)) {
       const fn = c.fn;
       c.fn = (): void => {
         redraw.changed = true;

@@ -26,7 +26,7 @@ import {
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
 import { Redraw, RenderCall, mayRedraw, rendered } from "nsh:redraw";
-import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
+import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, hold, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
   Computation,
@@ -38,6 +38,7 @@ import {
   failed,
   flushWrites,
   guarded,
+  give,
   memo,
   onCleanup,
   undoWithOwner,
@@ -575,17 +576,14 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     }
     if (failed !== undefined) throw failed;
   });
-  if (typeof props.ref === "function") {
+  const ref: any = props.ref;
+  if (typeof ref === "function") {
     // (The ref of a component with methods: an object of its own, which
     // the set's module makes when the declarations name its type.)
     const methods: any[] = spec.methods;
     const target: any = methods.length === 0 ? node : makeRef !== undefined ? makeRef(node) : { node: node };
-    untracked((): void => {
-      // (Read, then called: a merged props object's `ref` is a property,
-      // not a method.)
-      const ref: any = props.ref;
-      ref(target);
-    });
+    hold(node);
+    give(ref, target);
   }
   if (takesChildren) {
     // (A memo: it runs again only when what the children's expression reads

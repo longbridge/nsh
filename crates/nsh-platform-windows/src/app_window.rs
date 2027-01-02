@@ -1150,6 +1150,21 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     }
 }
 
+/// Whether the window showing dialog root `id` has a composition that can
+/// place host backdrops (`windows={{ backdrop }}`).
+pub(crate) fn takes_backdrops(surface: &Surface, id: NodeId) -> bool {
+    get(surface, id).is_some_and(|w| {
+        w.composition
+            .as_deref()
+            .is_some_and(Composition::takes_backdrops)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn composition_for_test(surface: &Surface, id: NodeId) -> Option<Rc<Composition>> {
+    get(surface, id).and_then(|w| w.composition.clone())
+}
+
 /// Fills the redirection surface of window `hwnd` (root `id`), if it has
 /// one, with its background.
 fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {

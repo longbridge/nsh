@@ -78,6 +78,7 @@ pub(crate) use self::motion_cache::{
 #[cfg(test)]
 pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache_bytes_for_test};
 use crate::{
+    backdrop::BackdropPlacement,
     compose::{Composition, Placement},
     geom::{Mat4, Upright},
     gfx::{self, Gfx, SwapChain},
@@ -202,7 +203,7 @@ pub(crate) struct DrawCx<'a> {
     /// The views with `windows={{ backdrop }}` a see-through window's pass
     /// reached, in paint order, with where they go ([`crate::backdrop`]);
     /// `None` in other passes.
-    pub(crate) backdrops: Option<Vec<Placement>>,
+    pub(crate) backdrops: Option<Vec<BackdropPlacement>>,
     /// The window's pass of a surface with a composition: what is drawn
     /// after a composed item goes into the next layer.
     pub(crate) split: Option<Split<'a>>,
@@ -2009,10 +2010,15 @@ pub(super) fn draw_content_inner(
             if let Some(at) = cx.placement(world, size, state.radii(), false)
                 && let Some(backdrops) = &mut cx.backdrops
             {
-                backdrops.push(at);
+                backdrops.push(BackdropPlacement {
+                    placement: at,
+                    clip_path: state.style.clip_path().cloned(),
+                    scale: cx.scale,
+                });
             }
+        } else {
+            crate::decor::draw_backdrop(cx, view, &state);
         }
-        crate::decor::draw_backdrop(cx, view, &state);
         if external_frame {
             crate::decor::draw_background_interior(cx, &state);
         } else {
@@ -2789,10 +2795,17 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
             drop(swap);
             surface.items_placed(drawn.items, redraw.as_deref());
             surface.composed_placed(composition.as_deref(), drawn.composed, &drawn.layers);
-            if let Some(base) = surface.base.borrow().as_deref() {
-                base.backdrops_placed(&drawn.backdrops);
-            }
+            let backdrops_given_up = surface
+                .base
+                .borrow()
+                .as_deref()
+                .is_some_and(|base| base.backdrops_placed(&drawn.backdrops));
             surface.keep_backdrops(drawn.backdrops);
+            if backdrops_given_up {
+                // Host backdrops were just given up: schedule a whole redraw so
+                // any `backdropFilter` fallback paints immediately.
+                surface.invalidate_main();
+            }
             FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
@@ -3073,7 +3086,7 @@ pub(crate) struct Drawn {
     /// The layers drawn: how many composed items are below each.
     layers: Vec<usize>,
     /// Where the backdrop views drawn go.
-    backdrops: Vec<Placement>,
+    backdrops: Vec<BackdropPlacement>,
 }
 
 /// A window of the app's own as its frame draws it
@@ -3340,10 +3353,15 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 drawn.composed,
                 &drawn.layers,
             );
-            if let Some(base) = base {
-                base.backdrops_placed(&drawn.backdrops);
-            }
+            let backdrops_given_up =
+                base.is_some_and(|base| base.backdrops_placed(&drawn.backdrops));
             surface.keep_backdrops(drawn.backdrops);
+            if backdrops_given_up {
+                // Host backdrops were just given up: mark the window damaged
+                // and schedule an immediate redraw so `backdropFilter` paints.
+                damage.whole();
+                return FrameResult::Retry;
+            }
             FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
@@ -3528,6 +3546,9 @@ pub(crate) struct PopupFrame<'a> {
 pub(crate) enum PopupDrawn {
     /// Drawn and presented.
     Shown,
+    /// Drawn and presented, but host backdrops were just given up so the popup
+    /// must redraw once more to paint any `backdropFilter` fallback.
+    Redraw,
     /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
     /// has, as the main window's ([`frame`]).
     Deferred,
@@ -3614,14 +3635,17 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         view,
         (scale, size),
         inset,
-        true,
+        base.takes_backdrops(),
     ) {
         Ok(backdrops) => match chain.present(None) {
             Ok(()) => {
                 // The system's blur under its `windows={{ backdrop }}`
                 // views, as a see-through window's ([`crate::backdrop`]).
-                base.backdrops_placed(&backdrops);
-                PopupDrawn::Shown
+                if base.backdrops_placed(&backdrops) {
+                    PopupDrawn::Redraw
+                } else {
+                    PopupDrawn::Shown
+                }
             }
             Err(err) => {
                 log::warn!("present failed: {err}");
@@ -3660,7 +3684,7 @@ pub(crate) fn draw_popup(
     (scale, size): (f32, (u32, u32)),
     inset: (f32, f32),
     backdrops: bool,
-) -> windows::core::Result<Vec<Placement>> {
+) -> windows::core::Result<Vec<BackdropPlacement>> {
     let _frame = crate::decor::begin_frame();
     let (session, _) =
         DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
@@ -3738,8 +3762,17 @@ pub(crate) fn draw_into(
     // app's own draws its root alone, whose views are its own).
     cx.records = !offscreen;
     // A see-through window (it clears to transparent) shows the system's
-    // blur under its backdrop views.
-    if !offscreen && background.a <= 0.0 && crate::backdrop::supported() {
+    // blur under its backdrop views when its composition can place them
+    // (not a nested or child view, and not after the blur was given up).
+    let takes_backdrops = match window {
+        Some(root) => crate::app_window::takes_backdrops(surface, root.id()),
+        None => surface
+            .base
+            .borrow()
+            .as_deref()
+            .is_some_and(Composition::takes_backdrops),
+    };
+    if !offscreen && background.a <= 0.0 && takes_backdrops && crate::backdrop::supported() {
         cx.backdrops = Some(surface.take_backdrops());
     }
     let (w, h) = match window {
@@ -4369,11 +4402,505 @@ mod tests {
             return;
         }
         assert_eq!(shown.len(), 1);
-        let at = &shown[0];
+        let at = &shown[0].placement;
         assert_eq!(at.size, (100, 50));
         assert_eq!((at.matrix.M31, at.matrix.M32), (10.0, 20.0));
         assert_eq!(at.radii, [12.0; 4]);
         assert_eq!(at.alpha, 1.0);
+    }
+
+    /// `windows={{ backdrop }}` overrides cross-platform `backdropFilter` when
+    /// the host backdrop is active (transparent window on Windows 11+), and
+    /// falls back to `backdropFilter` when host backdrops are unavailable
+    /// (opaque window, offscreen snapshot, or pre-Windows 11).
+    #[test]
+    fn windows_backdrop_overrides_backdrop_filter_when_supported() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let clip = ClipPath::Inset(nsh_core::ClipInset::new().inset(Points(6.0)));
+        let run = |transparent, offscreen, scale: f32| {
+            let pixels = ((240.0 * scale) as u32, (140.0 * scale) as u32);
+            let app = crate::app::AppView::new(
+                None,
+                crate::app::AppOptions {
+                    size: (240, 140),
+                    transparent,
+                    skip_taskbar: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let surface = app.surface().clone();
+            surface.resized(pixels, scale);
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(10.0, 20.0, 100.0, 50.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.background_color = Color(0xffff_ff40);
+                s.style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
+                s.style.effects = Some(std::sync::Arc::new(Effects {
+                    backdrop_filters: vec![nsh_core::Filter::Blur(Points(12.0))],
+                    clip_path: Some(clip.clone()),
+                    ..Effects::default()
+                }));
+            }
+            let fallback_only = view(
+                Some(&surface.root),
+                3,
+                ViewKind::View,
+                rect(120.0, 20.0, 80.0, 50.0),
+            );
+            {
+                let mut s = fallback_only.state_mut();
+                s.style.background_color = Color(0xffff_ff40);
+                s.style.effects = Some(std::sync::Arc::new(Effects {
+                    backdrop_filters: vec![nsh_core::Filter::Blur(Points(12.0))],
+                    ..Effects::default()
+                }));
+            }
+            let back = target(&gfx, pixels);
+            crate::decor::probe::reset();
+            let drawn =
+                draw_into(&surface, &gfx, &back, scale, offscreen, None, None, None).unwrap();
+            let card_counts = crate::decor::probe::counts(card.id());
+            let fallback_counts = crate::decor::probe::counts(fallback_only.id());
+            let card_is_reader = surface
+                .backdrop_readers
+                .borrow()
+                .iter()
+                .any(|w| w.ptr_eq(&card));
+            let hwnd = app.hwnd();
+            app.stop();
+            // SAFETY: the test's own window.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+            (
+                drawn.backdrops,
+                card_counts,
+                fallback_counts,
+                card_is_reader,
+            )
+        };
+
+        // Opaque window: host backdrop is inactive, so `backdropFilter` runs.
+        let (opaque_backdrops, opaque_card, opaque_fallback, _) = run(false, false, 1.0);
+        assert!(opaque_backdrops.is_empty());
+        assert_eq!(opaque_card.backdrops, 1);
+        assert_eq!(opaque_fallback.backdrops, 1);
+
+        // Offscreen pass on a transparent window: host backdrop is inactive,
+        // so `backdropFilter` runs as fallback.
+        let (offscreen_backdrops, offscreen_card, _, _) = run(true, true, 1.0);
+        assert!(offscreen_backdrops.is_empty());
+        assert_eq!(offscreen_card.backdrops, 1);
+
+        // Live transparent window: host backdrop wins on Windows 11+ and
+        // suppresses `decor::draw_backdrop`; on earlier Windows it falls back.
+        let (live_backdrops, live_card, live_fallback, card_is_reader) = run(true, false, 1.5);
+        assert_eq!(live_fallback.backdrops, 1);
+        if crate::backdrop::supported() {
+            assert_eq!(live_backdrops.len(), 1);
+            assert_eq!(live_backdrops[0].clip_path.as_ref(), Some(&clip));
+            assert_eq!(live_backdrops[0].scale, 1.5);
+            assert_eq!(live_card.backdrops, 0);
+            assert!(!card_is_reader);
+        } else {
+            assert!(live_backdrops.is_empty());
+            assert_eq!(live_card.backdrops, 1);
+        }
+    }
+
+    /// Populates `parent` with a 120x80 red/blue split and an overlapping
+    /// transparent card that requests both `windows.backdrop` and
+    /// `backdropFilter: blur(12px)`.
+    fn build_red_blue_backdrop_scene(parent: &NshView, base_id: NodeId) -> NshView {
+        let left = view(
+            Some(parent),
+            base_id,
+            ViewKind::View,
+            rect(0.0, 0.0, 60.0, 80.0),
+        );
+        left.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+        let right = view(
+            Some(parent),
+            base_id + 1,
+            ViewKind::View,
+            rect(60.0, 0.0, 60.0, 80.0),
+        );
+        right.state_mut().style.background_color = Color::rgba(0, 0, 255, 255);
+        let card = view(
+            Some(parent),
+            base_id + 2,
+            ViewKind::View,
+            rect(20.0, 10.0, 80.0, 60.0),
+        );
+        {
+            let mut s = card.state_mut();
+            s.style.background_color = Color::TRANSPARENT;
+            s.style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
+            s.style.effects = Some(std::sync::Arc::new(Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(12.0))],
+                ..Effects::default()
+            }));
+        }
+        card
+    }
+
+    /// Verifies that the red/blue seam at `x = 60` is blurred inside the card
+    /// (`y = 40`) while remaining crisp outside the card (`y = 4`).
+    fn assert_red_blue_blurred(pixels: &[u8], size: (u32, u32), what: &str) {
+        let px = |x: usize, y: usize| {
+            let at = (y * size.0 as usize + x) * 4;
+            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+        };
+        let left_in = px(58, 40);
+        let right_in = px(62, 40);
+        assert!(
+            left_in[0] > 20 && left_in[2] > 20,
+            "{what}: expected blurred left-of-seam pixel, got BGRA {left_in:?}"
+        );
+        assert!(
+            right_in[0] > 20 && right_in[2] > 20,
+            "{what}: expected blurred right-of-seam pixel, got BGRA {right_in:?}"
+        );
+        assert_eq!(
+            px(58, 4),
+            [0, 0, 255, 255],
+            "{what}: outside-card left pixel must stay sharp red"
+        );
+        assert_eq!(
+            px(62, 4),
+            [255, 0, 0, 255],
+            "{what}: outside-card right pixel must stay sharp blue"
+        );
+    }
+
+    /// A transparent surface with a nested composition (`Composition::new_nested`)
+    /// or no composition (`base == None`) cannot place host backdrops, so frame 1
+    /// collects 0 host backdrops and immediately paints `backdropFilter` across
+    /// the red/blue split.
+    #[test]
+    fn nested_composition_falls_back_to_backdrop_filter() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (120u32, 80u32);
+        let host_app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let host_comp = host_app
+            .surface()
+            .base
+            .borrow()
+            .clone()
+            .expect("host composition");
+        let portal = crate::compose::Portal::new(host_comp.clone()).unwrap();
+        let nested = Composition::new_nested(&host_comp, portal.target()).unwrap();
+        assert!(!nested.takes_backdrops());
+
+        let child_app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = child_app.surface().clone();
+        if let Some(old) = surface.base.borrow_mut().replace(nested.clone()) {
+            old.detach();
+        }
+        assert!(surface.transparent());
+        surface.resized(size, 1.0);
+        let card = build_red_blue_backdrop_scene(&surface.root, 2);
+
+        let back = target(&gfx, size);
+        crate::decor::probe::reset();
+        let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert!(drawn.backdrops.is_empty());
+        assert_eq!(crate::decor::probe::counts(card.id()).backdrops, 1);
+        let pixels = read(&gfx, &back, size);
+        assert_red_blue_blurred(&pixels, size, "nested composition frame 1");
+
+        // Plain child `AppView` (`base == None`) also skips host backdrops.
+        if let Some(old) = surface.base.borrow_mut().take() {
+            old.detach();
+        }
+        let back_plain = target(&gfx, size);
+        crate::decor::probe::reset();
+        let plain = draw_into(&surface, &gfx, &back_plain, 1.0, false, None, None, None).unwrap();
+        assert!(plain.backdrops.is_empty());
+        assert_eq!(crate::decor::probe::counts(card.id()).backdrops, 1);
+        let plain_pixels = read(&gfx, &back_plain, size);
+        assert_red_blue_blurred(&plain_pixels, size, "plain child view frame 1");
+
+        let child_hwnd = child_app.hwnd();
+        let host_hwnd = host_app.hwnd();
+        child_app.stop();
+        host_app.stop();
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(child_hwnd);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_hwnd);
+        }
+    }
+
+    /// When a window's upper composition slot is already occupied, frame 1 hits
+    /// `Composition::give_up`, flips `takes_backdrops()` to `false`, requests an
+    /// immediate redraw (`invalidate_main` / `FrameResult::Retry` /
+    /// `PopupDrawn::Redraw`), and the subsequent draw paints blurred
+    /// `backdropFilter` pixels across the red/blue split.
+    #[test]
+    fn backdrop_give_up_requests_redraw_and_falls_back_to_backdrop_filter() {
+        use nsh_core::{
+            Command, MountItem, ROOT_ID,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+        use windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice2, IDCompositionDesktopDevice,
+        };
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        if !crate::backdrop::supported() {
+            return;
+        }
+        let size = (120u32, 80u32);
+        // SAFETY: plain DirectComposition device creation for occupying test slots.
+        let other: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(None) }.unwrap();
+
+        // 1. Main window (`render::frame`): `give_up` triggers `invalidate_main`
+        //    and the redraw paints `backdropFilter`.
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+        surface.resized(size, 1.0);
+        let card = build_red_blue_backdrop_scene(&surface.root, 2);
+        let comp = surface.base.borrow().clone().expect("main composition");
+        assert!(comp.takes_backdrops());
+        // SAFETY: occupies the test window's upper composition slot.
+        let taken_main = unsafe { other.CreateTargetForHwnd(app.hwnd(), true) }.unwrap();
+
+        crate::decor::probe::reset();
+        let whole_before = surface.whole_change();
+        assert_eq!(frame(&surface), FrameResult::Done);
+        assert!(!comp.takes_backdrops());
+        assert!(!comp.has_backdrops());
+        assert_eq!(crate::decor::probe::counts(card.id()).backdrops, 0);
+        assert!(
+            surface.has_damage(),
+            "give_up on main window must queue a whole redraw"
+        );
+        assert!(
+            surface.whole_change() > whole_before,
+            "give_up on main window must bump whole_change via invalidate_main"
+        );
+
+        crate::decor::probe::reset();
+        assert!(
+            surface.paint_until(|| !surface.has_damage()),
+            "main window redraw after give_up must complete"
+        );
+        assert_eq!(crate::decor::probe::counts(card.id()).backdrops, 1);
+        assert!(!surface.has_damage());
+
+        // Inspect actual post-`give_up` rendered pixels on the same surface
+        // (`takes_backdrops() == false`, `offscreen == false`).
+        let back = target(&gfx, size);
+        crate::decor::probe::reset();
+        let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert!(drawn.backdrops.is_empty());
+        assert_eq!(crate::decor::probe::counts(card.id()).backdrops, 1);
+        assert_red_blue_blurred(&read(&gfx, &back, size), size, "main window after give_up");
+
+        // 2. Secondary app window (`render::window_frame`): `give_up` marks
+        //    `damage.whole()` and returns `FrameResult::Retry`.
+        let sec_id = 80;
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("transparent-backdrop-test");
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+        opts.options.attributes.transparent = Some(true);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: sec_id,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: sec_id,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: sec_id,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+            m.end_batch(&surface);
+        }
+        let sec_hwnd = crate::app_window::hwnd_of(&surface, sec_id).expect("secondary hwnd");
+        let sec_root = crate::app_window::root_view(&surface, sec_id).expect("secondary root");
+        let sec_comp =
+            crate::app_window::composition_for_test(&surface, sec_id).expect("secondary comp");
+        sec_root.state_mut().frame = rect(0.0, 0.0, 120.0, 80.0);
+        let sec_card = build_red_blue_backdrop_scene(&sec_root, 82);
+        assert!(crate::app_window::takes_backdrops(&surface, sec_id));
+        // SAFETY: occupies the secondary test window's upper composition slot.
+        let taken_sec = unsafe { other.CreateTargetForHwnd(sec_hwnd, true) }.unwrap();
+
+        let sec_swap = RefCell::new(None);
+        let sec_target_scale = std::cell::Cell::new(0.0);
+        let sec_placed = RefCell::new(Vec::new());
+        let sec_composed = RefCell::new(Vec::new());
+        let sec_damage = crate::surface::Damage::new_full(sec_id);
+
+        crate::decor::probe::reset();
+        let sec_res = window_frame(
+            &surface,
+            WindowFrame {
+                root: &sec_root,
+                hwnd: sec_hwnd,
+                base: Some(&sec_comp),
+                composition: None,
+                swap: &sec_swap,
+                target_scale: &sec_target_scale,
+                size,
+                scale: 1.0,
+                placed: &sec_placed,
+                composed: &sec_composed,
+                damage: &sec_damage,
+            },
+        );
+        assert_eq!(sec_res, FrameResult::Retry);
+        assert!(!crate::app_window::takes_backdrops(&surface, sec_id));
+        assert!(sec_damage.has_pending());
+        assert_eq!(crate::decor::probe::counts(sec_card.id()).backdrops, 0);
+
+        let sec_back = target(&gfx, size);
+        crate::decor::probe::reset();
+        let sec_drawn = draw_into(
+            &surface,
+            &gfx,
+            &sec_back,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&sec_root, size)),
+        )
+        .unwrap();
+        assert!(sec_drawn.backdrops.is_empty());
+        assert_eq!(crate::decor::probe::counts(sec_card.id()).backdrops, 1);
+        assert_red_blue_blurred(
+            &read(&gfx, &sec_back, size),
+            size,
+            "app window after give_up",
+        );
+
+        // 3. Popup window (`render::popup_frame`): `give_up` returns
+        //    `PopupDrawn::Redraw` and `draw_popup` paints `backdropFilter` once
+        //    `takes_backdrops()` is `false`.
+        let popup_app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let popup_comp = popup_app
+            .surface()
+            .base
+            .borrow()
+            .clone()
+            .expect("popup composition");
+        assert!(popup_comp.takes_backdrops());
+        // SAFETY: occupies the popup test window's upper composition slot.
+        let taken_popup = unsafe { other.CreateTargetForHwnd(popup_app.hwnd(), true) }.unwrap();
+        let overlay = view(None, 90, ViewKind::View, rect(0.0, 0.0, 120.0, 80.0));
+        let popup_card = build_red_blue_backdrop_scene(&overlay, 92);
+
+        let mut popup_swap = None;
+        let popup_target_scale = std::cell::Cell::new(0.0);
+        crate::decor::probe::reset();
+        let popup_res = popup_frame(
+            &surface,
+            PopupFrame {
+                view: &overlay,
+                hwnd: popup_app.hwnd(),
+                base: &popup_comp,
+                swap: &mut popup_swap,
+                target_scale: &popup_target_scale,
+                size,
+                scale: 1.0,
+                inset: (0.0, 0.0),
+                origin_hwnd: None,
+            },
+        );
+        assert_eq!(popup_res, PopupDrawn::Redraw);
+        assert!(!popup_comp.takes_backdrops());
+        assert_eq!(crate::decor::probe::counts(popup_card.id()).backdrops, 0);
+
+        let popup_back = target(&gfx, size);
+        crate::decor::probe::reset();
+        let popup_backdrops = draw_popup(
+            &surface,
+            &gfx,
+            &popup_back,
+            popup_app.hwnd(),
+            &overlay,
+            (1.0, size),
+            (0.0, 0.0),
+            popup_comp.takes_backdrops(),
+        )
+        .unwrap();
+        assert!(popup_backdrops.is_empty());
+        assert_eq!(crate::decor::probe::counts(popup_card.id()).backdrops, 1);
+        assert_red_blue_blurred(&read(&gfx, &popup_back, size), size, "popup after give_up");
+
+        drop(popup_swap);
+        drop(sec_swap);
+        drop(taken_popup);
+        drop(taken_sec);
+        drop(taken_main);
+        let popup_hwnd = popup_app.hwnd();
+        let main_hwnd = app.hwnd();
+        popup_app.stop();
+        crate::app_window::close_all(&surface);
+        app.stop();
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(popup_hwnd);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(main_hwnd);
+        }
     }
 
     /// A see-through window's frames collect their backdrops' placements in
@@ -4413,7 +4940,7 @@ mod tests {
         let capacity = first.backdrops.capacity();
         surface.keep_backdrops(first.backdrops);
         // Takes the address of a buffer that was freed instead of kept.
-        let _decoy = Vec::<crate::compose::Placement>::with_capacity(capacity);
+        let _decoy = Vec::<BackdropPlacement>::with_capacity(capacity);
         let second = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };

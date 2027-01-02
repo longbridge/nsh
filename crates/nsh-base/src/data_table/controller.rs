@@ -150,6 +150,7 @@ pub(crate) type CellMarks = (
     Option<(usize, usize)>,
     Option<usize>,
     Option<(usize, usize)>,
+    bool,
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
@@ -172,6 +173,13 @@ impl std::ops::Deref for Dt {
     }
 }
 
+struct RangeCell {
+    row: usize,
+    def: usize,
+    selected: bool,
+    mark: Signal<bool>,
+}
+
 /// What a [`Dt`] points to.
 pub(crate) struct Table {
     pub(crate) props: DataTableProps,
@@ -186,6 +194,7 @@ pub(crate) struct Table {
     /// Cell/column selection and cell menu target; unchanged on row selection.
     pub(crate) cell_marks: Signal<CellMarks>,
     pub(crate) cell_range: Signal<Option<DataTableCellRange>>,
+    range_cells: RefCell<FxHashMap<u64, RangeCell>>,
     /// Row selection and row menu target; unchanged on cell/column selection.
     pub(crate) row_marks: Signal<RowMarks>,
     // Native scroll reports can arrive several wheel events behind.
@@ -351,7 +360,8 @@ impl Dt {
             layout_rev: signal(0),
             data_rev: signal(0),
             columns_rev: signal(0),
-            cell_marks: signal((None, None, None)),
+            cell_marks: signal((None, None, None, false)),
+            range_cells: RefCell::default(),
             cell_range: signal(None),
             row_marks: signal((None, None)),
             wheel_x: signal(None),
@@ -399,6 +409,7 @@ impl Dt {
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
+        dt.sync_range_cells();
         dt.sync_rows_axis();
         dt.report();
         dt.bind_keys();
@@ -439,15 +450,69 @@ impl Dt {
                 _ => None,
             };
             (
-                (sel_cell, sel_col, active_cell),
+                (sel_cell, sel_col, active_cell, range.is_some()),
                 (sel_row, active_row),
                 range,
             )
         };
+        self.cell_range.set(range);
         self.cell_marks.set(cell_marks);
         self.row_marks.set(row_marks);
-        self.cell_range.set(range);
         self.data_rev.update(|r| *r += 1);
+    }
+
+    /// The cell memo drops its subscription when the slot changes row or
+    /// column, or the selection stops being a range.
+    pub(super) fn range_mark(&self, key: u64, row: usize, def: usize) -> ReadSignal<bool> {
+        let selected = untracked(|| self.range_membership()(row, def));
+        let mark = signal(selected);
+        self.range_cells.borrow_mut().insert(
+            key,
+            RangeCell {
+                row,
+                def,
+                selected,
+                mark,
+            },
+        );
+        let dt = self.clone();
+        cleanup(move || {
+            dt.range_cells.borrow_mut().remove(&key);
+        });
+        mark.read_only()
+    }
+
+    fn range_membership(&self) -> impl Fn(usize, usize) -> bool + '_ {
+        let bounds = self
+            .cell_range
+            .get()
+            .and_then(|range| self.range_columns(range).map(|cols| (range.rows(), cols)));
+        let st = self.st.borrow();
+        move |row, def| {
+            bounds.as_ref().is_some_and(|(rows, cols)| {
+                rows.contains(&(row as u32))
+                    && st
+                        .columns
+                        .display_of(def)
+                        .is_some_and(|col| cols.contains(&col))
+            })
+        }
+    }
+
+    fn sync_range_cells(&self) {
+        let dt = self.clone();
+        effect(move || {
+            let contains = dt.range_membership();
+            untracked(|| {
+                for cell in dt.range_cells.borrow_mut().values_mut() {
+                    let selected = contains(cell.row, cell.def);
+                    if cell.selected != selected {
+                        cell.selected = selected;
+                        cell.mark.set(selected);
+                    }
+                }
+            });
+        });
     }
 
     // Props to state.

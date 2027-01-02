@@ -706,6 +706,7 @@ img.nsh-fill { pointer-events: none; }
 .nsh-scroll.nsh-zoom.nsh-zoom { touch-action: none; }
 .nsh-snap-x { scroll-snap-type: x mandatory; }
 .nsh-snap-y { scroll-snap-type: y mandatory; }
+.nsh-snap-x, .nsh-snap-y { scroll-padding: 0 !important; }
 .nsh-scroll-animating { scroll-snap-type: none; }
 .nsh-snap { position: absolute; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; scroll-snap-align: start; }
 .nsh-snap-stop { scroll-snap-stop: always; }
@@ -4804,6 +4805,20 @@ class Player {
     }
     this.staleValues = null;
     this.settleMirrors();
+    if (this.insetMoved?.size) {
+      const moved = this.insetMoved;
+      this.insetMoved = null;
+      for (const el of moved) {
+        if (this.view(el._id) !== el) continue;
+        const x = (el._told = this.offsetX(el)), y = this.offsetY(el);
+        this.call((w) => {
+          if (this.view(el._id) !== el) return;
+          let d = w.nsh_scroll(el._id, x, y, el._applied);
+          if (!el._touchDrag && !el._barHeld && !el._driven) d = w.nsh_scroll_ended(el._id);
+          return d;
+        });
+      }
+    }
     if (this.sprung) this.goOnSpringing();
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
@@ -5540,6 +5555,7 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.barred?.delete(el);
     this.reporting?.delete(el);
+    this.insetMoved?.delete(el);
     if (el._shader) this.dropShader(el);
     if (el._canvas) {
       this.drawQueue?.delete(el);
@@ -5605,6 +5621,7 @@ class Player {
     el._frame = [x, y, w, h];
     if (resized && el._kind === "scroll") {
       this.scrollFits(el);
+      if (this.zooms(el) || this.hasInset(el)) this.placeLayer(el);
       this.snapMarkers(el);
       this.fadeEdges(el);
     }
@@ -9750,9 +9767,26 @@ class Player {
     return f[0] > -500000 && this.mirrorOf(el) ? `calc(var(--nsh-mirror) - ${f[0] + f[2]}px)` : `${f[0]}px`;
   }
 
+  /** `el`'s `contentInset`: `[top, right, bottom, left]`. */
+  contentInset(el) {
+    return el._behavior?.inset ?? [0, 0, 0, 0];
+  }
+
+  /** Whether `el` keeps room around its content (`contentInset`). */
+  hasInset(el) {
+    return this.contentInset(el).some((v) => v !== 0);
+  }
+
   /** `el`'s offset along x as the core counts it. */
-  offsetX(el) {
-    return el._mirrored ? el._mirrorMax - el.scrollLeft : el.scrollLeft;
+  offsetX(el, scrollLeft = el.scrollLeft) {
+    const [, , , left] = this.contentInset(el);
+    return (el._mirrored ? el._mirrorMax - scrollLeft : scrollLeft) - left;
+  }
+
+  /** `el`'s offset along y as the core counts it. */
+  offsetY(el, scrollTop = el.scrollTop) {
+    const [top] = this.contentInset(el);
+    return scrollTop - (el._pull ?? 0) - top;
   }
 
   /** Mirrored list `el` or its content is about to change width: keeps
@@ -9768,10 +9802,12 @@ class Player {
   settleMirrors() {
     for (const [el, x] of this.mirrors ?? []) {
       this.mirrors.delete(el);
+      const [, right, , left] = this.contentInset(el);
       const width = el._frame?.[2] ?? 0;
       const was = el._mirrorMax;
-      el._mirrorWidth = Math.max(el._content?.[0] ?? 0, width);
-      el._mirrorMax = el._mirrorWidth - width;
+      const content = el._content?.[0] ?? 0;
+      el._mirrorWidth = Math.max(content, width - left - right);
+      el._mirrorMax = Math.max(0, content + left + right - width);
       el.style.setProperty("--nsh-mirror", `${el._mirrorWidth}px`);
       if (el._mirrorMax !== was || el.scrollLeft !== x) this.shiftScroll(el, el._mirrorMax - was, 0, [x, el.scrollTop]);
       this.mirrorMoved(el);
@@ -9793,12 +9829,14 @@ class Player {
   setMirrored(el, mirrored) {
     if (mirrored === !!el._mirrored) return;
     const offset = this.offsetX(el);
+    const [, , , left] = this.contentInset(el);
     (this.mirrors ??= new Map()).delete(el);
     el._mirrored = mirrored;
     el._mirrorMax = 0;
     el._told = offset;
-    if (mirrored) this.mirrors.set(el, -offset);
-    else el.scrollLeft = offset;
+    if (mirrored) this.mirrors.set(el, -(offset + left));
+    else el.scrollLeft = offset + left;
+    if (el._layer) this.placeLayer(el);
     for (const child of (el._layer ?? el).children) if (child._frame) this.placeFrame(child);
     for (const cell of el._tracks?.values() ?? []) this.placeTrack(cell);
   }
@@ -9885,6 +9923,7 @@ class Player {
     if (!el) return;
     const refresh = el._behavior?.refreshIndicator?.height !== behavior.refreshIndicator?.height;
     const bar = String(this.barInset(el)) !== String(behavior.bar ?? [0, 0, 0, 0]);
+    const [wasTop, wasRight, wasBottom, wasLeft] = this.contentInset(el);
     el._behavior = behavior;
     // The browser's own indicator (phones) keeps its track within the
     // insets where its scroll bar can be styled (`.nsh-scroll`'s track).
@@ -9903,8 +9942,19 @@ class Player {
       el._zoom = Math.min(Math.max(el._zoom, behavior.minZoom), behavior.maxZoom);
       this.placeLayer(el);
     }
-    // Fading edges fade the content layer, made once they are set.
+    // Fading edges and content insets place content inside the layer
+    // without taking native wheel scrolling away (`moves = false`).
     if (this.fades(el)) this.ensureLayer(el, false);
+    if (this.hasInset(el)) this.ensureLayer(el, false);
+    const inset = this.contentInset(el);
+    const [top, right, bottom, left] = inset;
+    if (top !== wasTop || right !== wasRight || bottom !== wasBottom || left !== wasLeft) {
+      if (el._mirrored && (left !== wasLeft || right !== wasRight)) this.mirrorChanges(el);
+      this.placeLayer(el);
+      for (const cell of el._tracks?.values() ?? []) this.placeTrack(cell);
+      el.style.scrollPadding = inset.some((v) => v > 0) ? inset.map((v) => `${Math.max(0, v)}px`).join(" ") : "";
+      if (top !== wasTop || left !== wasLeft) (this.insetMoved ??= new Set()).add(el);
+    }
     this.scrollOverflow(el);
     this.snapMarkers(el);
     this.fadeEdges(el);
@@ -9930,7 +9980,9 @@ class Player {
    * what it cannot take. A zoomable view keeps its own. */
   scrollFits(el) {
     const axis = el._horizontal ? 0 : 1;
-    const fits = !!el._content && !!el._frame && !this.zooms(el) && el._content[axis] <= el._frame[2 + axis] + 0.5;
+    const [top, right, bottom, left] = this.contentInset(el);
+    const room = axis ? top + bottom : left + right;
+    const fits = !!el._content && !!el._frame && !this.zooms(el) && el._content[axis] + room <= el._frame[2 + axis] + 0.5;
     el.classList.toggle("nsh-fits", fits);
   }
 
@@ -9957,7 +10009,10 @@ class Player {
     if (!b || !el._content || !el._frame) return;
     const axis = el._horizontal ? 0 : 1;
     const viewport = el._frame[2 + axis];
-    const max = Math.max(0, el._content[axis] - viewport);
+    const [top, right, bottom, left] = this.contentInset(el);
+    const [before, after] = axis ? [top, bottom] : [left, right];
+    const max = Math.max(0, el._content[axis] + after - viewport);
+    const maxDom = Math.max(0, el._content[axis] + before + after - viewport);
     let points = [];
     if (b.snapInterval > 0) {
       const interval = b.snapInterval;
@@ -9965,12 +10020,12 @@ class Player {
         : b.snapAlignment === "end" ? viewport - interval : 0;
       const count = Math.max(0, Math.ceil((max + shift) / interval));
       for (let i = 0; i <= count; i++) points.push(Math.min(max, Math.max(0, i * interval - shift)));
-    } else if (b.snapOffsets?.length) points = b.snapOffsets.map(p => Math.min(max, Math.max(0, p)));
+    } else if (b.snapOffsets?.length) points = b.snapOffsets.map((p) => Math.min(max, Math.max(0, p)));
     else if (b.paging && viewport > 0) {
       for (let i = 0; i <= Math.ceil(max / viewport); i++) points.push(Math.min(max, i * viewport));
     }
     if (!points.length) return;
-    if (el._mirrored) points = points.map((p) => max - p);
+    points = points.map((p) => Math.min(maxDom, Math.max(0, el._mirrored ? maxDom - (p + before) : p + before)));
     el._snapPoints = [...points].sort((a, b) => a - b);
     el.classList.add(el._horizontal ? "nsh-snap-x" : "nsh-snap-y");
     const oneStep = !!b.oneStep || (!!b.paging && !(b.snapInterval > 0 || b.snapOffsets?.length));
@@ -10130,7 +10185,8 @@ class Player {
     if (cell._track._pinned) {
       const track = cell._track;
       const t = track.style;
-      const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+      const [top, right, bottom, left] = this.contentInset(list);
+      const content = Math.max(0, (list._content?.[horizontal ? 0 : 1] ?? 0) + (horizontal ? left + right : top + bottom));
       t.left = horizontal ? "-4096px" : "0px";
       t.top = horizontal ? "0px" : "-4096px";
       t.width = horizontal ? `${content + 4096}px` : "0px";
@@ -10150,6 +10206,9 @@ class Player {
     // the list starts at `origin`.
     const page = cell._track._page;
     const origin = page ? this.trackOrigin(cell._track, horizontal) : 0;
+    // Blink evaluates `position: sticky` thresholds before `_layer`'s
+    // `transform: translate(ox, oy)`, so compensate by the layer offset.
+    const [ox, oy] = list._layer ? this.layerOffset(list) : [0, 0];
     const t = cell._track.style;
     const s = cell.style;
     const travel = range[1] - range[0];
@@ -10168,7 +10227,7 @@ class Player {
         : horizontal
           ? list.clientWidth
           : list.clientHeight;
-      const inset = `${range[0] - (at + origin) - size + viewport}px`;
+      const inset = `${range[0] - (at + origin) - size + viewport + (horizontal ? ox : oy)}px`;
       // The auto margin of a cell in a track would take the room before it.
       s.margin = horizontal ? "0" : "";
       s.left = "auto";
@@ -10187,7 +10246,7 @@ class Player {
     t.top = `${f[1]}px`;
     t.width = `${horizontal ? length : 0}px`;
     t.height = `${horizontal ? 0 : length}px`;
-    const inset = `${at + origin - range[0] + (cell._stickyOffset ?? 0)}px`;
+    const inset = `${at + origin - range[0] + (cell._stickyOffset ?? 0) + (horizontal ? (mirrored ? ox : -ox) : -oy)}px`;
     if (s.margin || mirrored) s.margin = mirrored ? "0 0 0 auto" : "";
     s.left = horizontal && !mirrored ? inset : "auto";
     s.top = horizontal ? "auto" : inset;
@@ -10354,7 +10413,8 @@ class Player {
     const list = track._list;
     const axis = list._horizontal ? 0 : 1;
     const at = this.barOffset(list)?.[axis] ?? 0;
-    const by = (list._mirrored ? list._mirrorMax - at : at) - range[0];
+    const [top, , , left] = this.contentInset(list);
+    const by = (list._mirrored ? list._mirrorMax - at : at) - (axis ? top : left) - range[0];
     const travel = range[1] - range[0];
     if (travel < 0) return Math.min(0, Math.max(travel, by));
     const room = (list._content?.[axis] ?? 0) - f[axis] - f[2 + axis];
@@ -10649,15 +10709,15 @@ class Player {
       if (this.desktopUI) this.showBar(el);
       if (nested) this.applyNestedBars(nested);
       this.fadeEdges(el);
-      let x = scrollLeft;
+      const x = this.offsetX(el, scrollLeft);
       if (el._mirrored) {
         // Its content changed, and it is as far from its start as before.
-        if (!this.mirrorUntold(el)) return;
-        x = el._told = this.offsetX(el);
+        if (Math.abs(x - el._told) <= 0.5) return;
+        el._told = x;
         cancelAnimationFrame(el._heldFrame);
         el._heldFrame = 0;
       }
-      return w.nsh_scroll(el._id, x, scrollTop - (el._pull ?? 0), el._applied);
+      return w.nsh_scroll(el._id, x, this.offsetY(el, scrollTop), el._applied);
     });
   }
 
@@ -10720,21 +10780,29 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
-   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
+  /** Where the content starts in the scrolled area: past the leading
+   * `contentInset` (or the trailing one for a mirrored list), and centered
+   * in the remaining room while smaller than it in a zoomable view with
+   * `centerContent` (`ScrollState::centered`). */
   layerOffset(el) {
-    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
+    const [top, right, bottom, left] = this.contentInset(el);
+    const ox = el._mirrored ? right : left;
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [ox, top];
     const z = el._zoom ?? 1;
-    return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
+    return [
+      ox + Math.max(0, (el._frame[2] - left - right - el._content[0] * z) / 2),
+      top + Math.max(0, (el._frame[3] - top - bottom - el._content[1] * z) / 2),
+    ];
   }
 
-  /** Places the layer and sizes the scrolled area for the zoom and the pull. */
+  /** Places the layer and sizes the scrolled area for the insets, zoom and pull. */
   placeLayer(el) {
     const [w, h] = el._content ?? [1, 1];
     const z = el._zoom ?? 1;
     const pull = el._pull ?? 0;
-    el._spacer.style.width = `${w * z}px`;
-    el._spacer.style.height = `${h * z + pull}px`;
+    const [top, right, bottom, left] = this.contentInset(el);
+    el._spacer.style.width = `${Math.max(0, w * z + left + right)}px`;
+    el._spacer.style.height = `${Math.max(0, h * z + top + bottom + pull)}px`;
     if (!el._layer) return;
     const [ox, oy] = this.layerOffset(el);
     el._layer.style.transform = `translate(${ox}px, ${oy + pull}px)${z !== 1 ? ` scale(${z})` : ""}`;
@@ -10785,7 +10853,8 @@ class Player {
     const z = el._zoom ?? 1;
     const pull = el._pull ?? 0;
     const view = el._frame[2 + axis];
-    const total = el._content[axis] * z;
+    const [top, right, bottom, left] = this.contentInset(el);
+    const total = el._content[axis] * z + (h ? left + right : top + bottom);
     const [x, y] = el._offset ?? [0, 0];
     const offset = h ? x : y - pull;
     const [[l0, s0], [l1, s1]] = fadingEdges(el._behavior.fade, view, total, offset);
@@ -10796,10 +10865,11 @@ class Player {
     // reaches back past the origin, where its views' frames start, without
     // moving them. It ends at the content's end, adding nothing to the
     // scrolled area (the spacer's), as nothing back from the origin does.
+    const [ox, oy] = this.layerOffset(el);
     const [fw, fh] = [el._frame[2] / z, el._frame[3] / z];
     const [cw, ch] = el._content;
-    const [x0, x1] = [-fw, cw];
-    const [y0, y1] = [-fh, ch];
+    const [x0, x1] = [Math.min(-fw, -ox / z), cw + Math.max(0, right) / z];
+    const [y0, y1] = [Math.min(-fh, -oy / z), ch + Math.max(0, bottom) / z];
     const box = `${x0} ${x1} ${y0} ${y1}`;
     const newBox = el._fadeBox !== box;
     if (newBox) {
@@ -10815,11 +10885,10 @@ class Player {
       s.transformOrigin = `${-x0}px ${-y0}px`;
     }
     // The viewport in the layer's coordinates.
-    const [ox, oy] = this.layerOffset(el);
     const start = ((h ? x : y) - (h ? ox : oy + pull)) / z;
     const len = view / z;
     const pad = (total + view) / z;
-    const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
+    const across = (el._content[1 - axis] * z + Math.max(0, h ? top + bottom : left + right) + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
     const newImage = el._fadeImage !== image;
@@ -10952,16 +11021,24 @@ class Player {
     return true;
   }
 
+  /** Whether a finger is on the screen. */
+  touched() {
+    for (const p of this.pointers.values()) if (p.pointerType === "touch") return true;
+    return false;
+  }
+
   /** `onPinch` of Safari's touchpad pinches (gesture events, `phase` 0 /
    * 1 / 2): the nearest view around the target that listens hears the
    * pinch from its start to its end; true when it takes it: no view that
    * pinches natively (a zoomable scroll view, `pinch` values) is nearer,
    * nor is it one (`input::wheel_listener`). Other browsers send a pinch
-   * as Ctrl + wheel, which `onWheel` hears. */
+   * as Ctrl + wheel, which `onWheel` hears. iOS Safari sends these for two
+   * fingers on the screen too, which `onTouch` and `onPinchStart` hear. */
   pinchEvent(e, phase) {
     let p = this.pinching;
     if (phase === 0) {
       p = this.pinching = null;
+      if (this.touched()) return false;
       const view = this.viewOf(e.target);
       let nearer = false;
       for (const el of view ? this.ancestors(view) : []) {
@@ -11027,7 +11104,7 @@ class Player {
     if (phase === 0) {
       this.gesturePinchState = p = null;
       if (this.gesture) return;
-      for (const q of this.pointers.values()) if (q.pointerType === "touch") return;
+      if (this.touched()) return;
       const view = this.viewOf(e.target);
       const el = view && this.ancestors(view).find((v) => v._gestures?.pinch);
       if (!el) return;
@@ -14490,7 +14567,11 @@ class Player {
         break;
       case "scrollToEnd": {
         if (!el) break;
-        const [x, y] = el._horizontal ? [el.scrollWidth, 0] : [0, el.scrollHeight];
+        this.settleMirrors();
+        const [top, , , left] = this.contentInset(el);
+        const [x, y] = el._horizontal
+          ? [(el._mirrored ? el._mirrorMax : Math.max(0, el.scrollWidth - el.clientWidth)) - left, 0]
+          : [0, Math.max(0, el.scrollHeight - el.clientHeight) - top];
         this.scrollCommand(el, x, y, args[0]);
         break;
       }
@@ -18177,7 +18258,9 @@ class Player {
   scrollCommand(el, x, y, animated) {
     el._applied++;
     this.settleMirrors();
-    if (el._mirrored) x = el._mirrorMax - x;
+    const [top, , , left] = this.contentInset(el);
+    x = el._mirrored ? el._mirrorMax - (x + left) : x + left;
+    y += top;
     // Zoomable content goes to both; any other view along its axis.
     if (!this.zooms(el)) {
       if (el._horizontal) y = el.scrollTop;
@@ -18205,7 +18288,15 @@ class Player {
     // The animation below ends the scroll it takes over, so the glide
     // only stops.
     this.cancelGlide(el);
-    this.animateScroll(el, x, y);
+    const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+    const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+    const tx = Math.min(Math.max(x, 0), maxX);
+    const ty = Math.min(Math.max(y, 0), maxY);
+    if (el.scrollLeft === tx && el.scrollTop === ty && (Math.abs(el.scrollLeft - x) >= 1 || Math.abs(el.scrollTop - y) >= 1)) {
+      this.reportHeld(el);
+      this.mirrorMoved(el);
+    }
+    this.animateScroll(el, tx, ty);
   }
 
   /** Reports where `el` is in the next frame, as a scroll event would: an
@@ -18215,7 +18306,7 @@ class Player {
       el._heldFrame = 0;
       if (this.view(el._id) !== el) return;
       const x = (el._told = this.offsetX(el));
-      this.call((w) => w.nsh_scroll(el._id, x, el.scrollTop - (el._pull ?? 0), el._applied));
+      this.call((w) => w.nsh_scroll(el._id, x, this.offsetY(el), el._applied));
     });
   }
 
@@ -18363,7 +18454,7 @@ class Player {
   scrollEvent(el, name) {
     // Snapping animated values that follow it settle, listened to or not.
     if (name === "onScrollEnd") this.call((w) => w.nsh_scroll_ended(el._id));
-    if (el._events.has(name)) this.event(el._id, name, { x: this.offsetX(el), y: el.scrollTop });
+    if (el._events.has(name)) this.event(el._id, name, { x: this.offsetX(el), y: this.offsetY(el) });
   }
 
   /** Where `e` is in the coordinates of the root view it is on: the root,

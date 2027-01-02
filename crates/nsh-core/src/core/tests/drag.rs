@@ -1052,8 +1052,7 @@ fn a_held_drag_steps_a_right_to_left_list_towards_the_edge_it_is_near() {
 }
 
 /// `contentInset` keeps room before the first row, which offsets before 0
-/// show: a drag held near that edge scrolls back over it and stays there. In a
-/// browser offsets start at 0.
+/// show: a drag held near that edge scrolls back over it and stays there.
 #[test]
 fn a_held_drag_steps_a_list_back_over_the_room_before_it() {
     use crate::platform::{Idiom, Os};
@@ -1062,8 +1061,10 @@ fn a_held_drag_steps_a_list_back_over_the_room_before_it() {
             let on = (Os::MacOs, Idiom::Desktop);
             list_step(on, direction, 40.0, offset, back)
         };
-        let on = (Os::Android, Idiom::Phone);
-        assert_eq!(list_step(on, direction, 40.0, -35.0, back), Some(-5.0));
+        for on in [(Os::Android, Idiom::Phone), (Os::Web, Idiom::Desktop)] {
+            assert_eq!(list_step(on, direction, 40.0, -35.0, back), Some(-5.0));
+            assert_eq!(list_step(on, direction, 40.0, -40.0, back), None);
+        }
         assert_eq!(step(-40.0), None, "{direction:?}");
         assert_eq!(step(-35.0), Some(-5.0), "{direction:?}");
         assert!(step(0.0).unwrap() < 0.0, "{direction:?}");
@@ -1078,8 +1079,6 @@ fn a_held_drag_steps_a_list_back_over_the_room_before_it() {
             300.0 - back,
         );
         assert_eq!(ahead, None, "{direction:?}");
-        let on = (Os::Web, Idiom::Desktop);
-        assert_eq!(list_step(on, direction, 40.0, 0.0, back), None);
     }
 }
 
