@@ -97,9 +97,13 @@ pub fn decode<L: HostList<Item: HostInput>>(
     end: usize,
 ) -> Result<Drawing, OpsError> {
     let mut rec = Recording::default();
+    let mut ops = Vec::new();
     let mut r = OpReader::new(list, start, end);
     while r.more() {
-        let code = r.code()?;
+        let Some(code) = r.arg()?.as_number() else {
+            return Err(OpsError::NotAnOperation);
+        };
+        let code = code as i32;
         // `currentColor` is the canvas view's text color (as a browser's
         // canvas takes its element's `color`), filled in as the view's
         // style resolves and again when it changes.
@@ -109,7 +113,7 @@ pub fn decode<L: HostList<Item: HostInput>>(
                 .is_some_and(|s| crate::css::is_current_color(&s))
         {
             r.arg()?;
-            let at = rec.drawing.ops.len() as u32;
+            let at = ops.len() as u32;
             let (op, view) = if code == CV_FILL_STYLE {
                 (
                     CanvasOp::FillStyle(Paint::Color(Color::BLACK)),
@@ -121,16 +125,19 @@ pub fn decode<L: HostList<Item: HostInput>>(
                     ViewPaint::StrokeCurrentColor,
                 )
             };
-            rec.drawing.ops.push(op);
+            ops.push(op);
             rec.drawing.view_paints.push((at, view));
             continue;
         }
-        match CanvasOp::decode(code, &mut r, &mut rec)? {
-            Some(Some(op)) => rec.drawing.ops.push(op),
-            Some(None) => {}
-            None => return Err(OpsError::Unknown(code)),
+        let len = ops.len();
+        if !CanvasOp::decode_into(code, &mut r, &mut rec, |op| ops.push(op))? {
+            return Err(OpsError::Unknown(code));
+        }
+        if !r.finite() {
+            ops.truncate(len);
         }
     }
+    rec.drawing.ops = ops;
     Ok(rec.drawing)
 }
 
@@ -147,8 +154,7 @@ impl OpArg<Recording> for Num {
     ) -> Result<Option<Self>, OpsError> {
         let v = r.arg()?;
         if let Some(n) = v.as_number() {
-            let n = n as f32;
-            return Ok(n.is_finite().then_some(Num::Const(n)));
+            return Ok(Some(Num::Const(r.number(n))));
         }
         Ok(Some(
             match v.animated_node().and_then(|node| rec.slot(node)) {
@@ -192,10 +198,12 @@ impl OpArg<Recording> for Option<Path> {
                 }
                 continue;
             }
-            match PathOp::decode(code, &mut path, rec)? {
-                Some(Some(op)) => ops.push(op),
-                Some(None) => {}
-                None => return Err(OpsError::Misplaced(code)),
+            let len = ops.len();
+            if !PathOp::decode_into(code, &mut path, rec, |op| ops.push(op))? {
+                return Err(OpsError::Misplaced(code));
+            }
+            if !path.finite() {
+                ops.truncate(len);
             }
         }
         Ok(Some(Some(ops.into())))

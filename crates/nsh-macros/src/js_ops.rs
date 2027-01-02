@@ -120,10 +120,8 @@ pub(crate) fn js_ops(input: DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             };
             nested.push(quote! {
-                if let ::core::option::Option::Some(op) =
-                    <#ty as #ops::JsOps>::decode(code, r, cx)?
-                {
-                    return ::core::result::Result::Ok(::core::option::Option::Some(op.map(Self::#ident)));
+                if <#ty>::decode_into(code, r, cx, |op| out(Self::#ident(op)))? {
+                    return ::core::result::Result::Ok(true);
                 }
             });
             continue;
@@ -137,7 +135,11 @@ pub(crate) fn js_ops(input: DeriveInput) -> syn::Result<TokenStream2> {
         // Read every argument (they are in the list either way), then keep
         // the operation if each was valid.
         let decode = if let Some(with) = &a.with {
-            quote!(#with(r, cx)?)
+            quote! {
+                if let ::core::option::Option::Some(op) = #with(r, cx)? {
+                    out(op);
+                }
+            }
         } else {
             let locals: Vec<_> = (0..fields.len()).map(|i| format_ident!("f{i}")).collect();
             let reads = fields
@@ -162,20 +164,17 @@ pub(crate) fn js_ops(input: DeriveInput) -> syn::Result<TokenStream2> {
                     quote!(Self::#ident { #(#names: #locals),* })
                 }
             };
-            quote! {{
-                #(#reads)*
-                match (#(#locals,)*) {
-                    (#(::core::option::Option::Some(#locals),)*) => {
-                        #clamp
-                        ::core::option::Option::Some(#build)
-                    }
-                    #[allow(unreachable_patterns)]
-                    _ => ::core::option::Option::None,
-                }
-            }}
+            let keep = locals.iter().rev().fold(
+                quote!(#clamp out(#build);),
+                |keep, local| quote!(if let ::core::option::Option::Some(#local) = #local { #keep }),
+            );
+            quote!(#(#reads)* #keep)
         };
         arms.push(quote! {
-            #code => return ::core::result::Result::Ok(::core::option::Option::Some(#decode)),
+            #code => {
+                #decode
+                return ::core::result::Result::Ok(true);
+            }
         });
         let doc = decl(&ts_doc(&v.attrs));
         if let Some(method) = &a.method {
@@ -237,6 +236,27 @@ pub(crate) fn js_ops(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
     Ok(quote! {
+        impl #name {
+            /// `JsOps::decode` handing the operation to `out` where it is
+            /// built, instead of through its result: whether `code` is one
+            /// of these operations.
+            #[inline]
+            pub(crate) fn decode_into<L: #host::HostList<Item: #host::HostInput>>(
+                code: i32,
+                r: &mut #ops::OpReader<'_, L>,
+                cx: &mut #cx,
+                mut out: impl FnMut(Self),
+            ) -> ::core::result::Result<bool, #ops::OpsError> {
+                let _ = (&r, &cx);
+                match code {
+                    #(#arms)*
+                    _ => {}
+                }
+                #(#nested)*
+                ::core::result::Result::Ok(false)
+            }
+        }
+
         impl #ops::JsOps for #name {
             type Cx = #cx;
 
@@ -245,13 +265,11 @@ pub(crate) fn js_ops(input: DeriveInput) -> syn::Result<TokenStream2> {
                 r: &mut #ops::OpReader<'_, L>,
                 cx: &mut Self::Cx,
             ) -> ::core::result::Result<::core::option::Option<::core::option::Option<Self>>, #ops::OpsError> {
-                let _ = (&r, &cx);
-                match code {
-                    #(#arms)*
-                    _ => {}
-                }
-                #(#nested)*
-                ::core::result::Result::Ok(::core::option::Option::None)
+                let mut op = ::core::option::Option::None;
+                let known = Self::decode_into(code, r, cx, |read| {
+                    op = ::core::option::Option::Some(read);
+                })?;
+                ::core::result::Result::Ok(known.then_some(op))
             }
 
             fn methods(types: &mut ::nsh_core::element::TsTypes, out: &mut ::std::vec::Vec<#ops::OpMethod>) {

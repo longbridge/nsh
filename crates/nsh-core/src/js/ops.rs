@@ -45,6 +45,9 @@ pub struct OpReader<'a, L> {
     list: &'a L,
     pos: usize,
     end: usize,
+    /// 0 while the numbers read since [`OpReader::finite`] are finite, else
+    /// NaN: one addition for each, and one test for an operation.
+    rest: f32,
 }
 
 impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
@@ -54,6 +57,7 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
             list,
             pos: start,
             end,
+            rest: 0.0,
         }
     }
 
@@ -88,6 +92,25 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
         self.list.item(self.pos)
     }
 
+    /// `n`, read as an argument: one that is not finite drops the operation
+    /// ([`OpReader::finite`]).
+    #[inline]
+    pub(crate) fn number(&mut self, n: f64) -> f32 {
+        let n = n as f32;
+        self.rest += n - n;
+        n
+    }
+
+    /// Whether the numbers of the operation just read are finite.
+    #[inline]
+    pub(crate) fn finite(&mut self) -> bool {
+        let finite = self.rest == 0.0;
+        if !finite {
+            self.rest = 0.0;
+        }
+        finite
+    }
+
     /// The next item as an operation's code.
     #[inline]
     pub fn code(&mut self) -> Result<i32, OpsError> {
@@ -104,9 +127,8 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
 pub trait OpArg<Cx>: Sized {
     /// How many items it takes (an `[f32; 4]` four, one parameter each).
     const ARITY: usize = 1;
-    /// The argument; `None` drops the operation (an invalid color, a number
-    /// that is not finite, as in HTML Canvas). Values of another type are the
-    /// type's default.
+    /// The argument; `None` drops the operation (an invalid color, as in
+    /// HTML Canvas). Values of another type are the type's default.
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         cx: &mut Cx,
@@ -174,15 +196,14 @@ pub trait JsOps: Sized {
     fn properties(types: &mut TsTypes, out: &mut Vec<OpProperty>);
 }
 
-/// Values of another type are 0; a number that is not finite drops the
-/// operation.
+/// Values of another type are 0. The reader notes a number that is not finite
+/// ([`OpReader::finite`]), which drops a canvas's operation.
 impl<Cx> OpArg<Cx> for f32 {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         _: &mut Cx,
     ) -> Result<Option<Self>, OpsError> {
-        let n = r.arg()?.as_number().map_or(0.0, |n| n as f32);
-        Ok(n.is_finite().then_some(n))
+        Ok(Some(r.arg()?.as_number().map_or(0.0, |n| r.number(n))))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -190,15 +211,13 @@ impl<Cx> OpArg<Cx> for f32 {
     }
 }
 
-/// A number, or nothing (`maxWidth`); one that is not finite drops the
-/// operation.
+/// A number, or nothing (`maxWidth`); one that is not finite is noted too.
 impl<Cx> OpArg<Cx> for Option<f32> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         _: &mut Cx,
     ) -> Result<Option<Self>, OpsError> {
-        let n = r.arg()?.as_number().map(|n| n as f32);
-        Ok(n.is_none_or(f32::is_finite).then_some(n))
+        Ok(Some(r.arg()?.as_number().map(|n| r.number(n))))
     }
 
     fn ts(_: &mut TsTypes) -> String {
