@@ -338,3 +338,88 @@ fn headings_do_not_shift_the_text_of_a_long_document() {
         }
     }
 }
+
+/// While viewport resize steps keep arriving within the 150 ms settle window,
+/// each step replaces and cancels the previous settle timer so the mounted
+/// block window does not expand early mid-resize.
+#[test]
+fn continuous_viewport_resizes_defer_window_settlement_until_resize_stops() {
+    let rows: Vec<String> = (0..400).map(|i| format!("row{i:03}")).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let look = Look {
+        line_height: 20.0,
+        gap: 0.0,
+    };
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(300.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<LongDocument>(move || {
+            let session = session(paragraphs(&["first"]));
+            *capture.lock().unwrap() = Some(session.clone());
+            LongDocumentProps {
+                session: Some(session),
+                line_height: look.line_height,
+                gap: look.gap,
+                restyled_line_height: look.line_height,
+                restyled_gap: look.gap,
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.pixel_ratio = 1.0;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.pause_clock().unwrap();
+    app.wait_for("text:Ready").unwrap();
+
+    let session = captured.lock().unwrap().clone().expect("session mounted");
+    let state = session.state();
+    let doc = state.schema().node_from_json(&paragraphs(&rows)).unwrap();
+    let mut tr = state.tr();
+    tr.replace_with(0, state.doc().content().size(), doc.content().clone())
+        .unwrap();
+    let start = Selection::at_start(tr.doc());
+    tr.set_selection(start);
+    session.dispatch(tr).unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+
+    let mounted_rows = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                n.text
+                    .as_ref()
+                    .is_some_and(|t| t.text.text.starts_with("row"))
+            })
+            .count()
+    };
+
+    let initial_mounted = mounted_rows(&app);
+    assert!(initial_mounted > 0 && initial_mounted < 100);
+
+    // Step viewport height every 60 ms across 300 ms (> 2x RESIZE_SETTLE).
+    // The initially mounted window still covers the visible viewport, so the
+    // window must not grow while resize steps keep arriving.
+    for height in [360.0, 420.0, 480.0, 540.0, 600.0] {
+        app.set_viewport(Size::new(px(600.0), px(height))).unwrap();
+        app.run_for(Duration::from_millis(60)).unwrap();
+        assert_eq!(
+            mounted_rows(&app),
+            initial_mounted,
+            "window settled early during live resize at height {height}"
+        );
+    }
+
+    // Once resizing stops for longer than RESIZE_SETTLE (150 ms), the final
+    // settle timer fires and expands the window for the new viewport height.
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        mounted_rows(&app) > initial_mounted,
+        "window should expand after resize settles"
+    );
+}

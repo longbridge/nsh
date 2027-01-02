@@ -164,6 +164,11 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            if self.tab_beside.has_far(parent)
+                && let Some((_, id)) = self.far_after(parent, Some(pos), anchors)
+            {
+                return Some(id);
+            }
             if self.nodes[parent as usize].has_ranked_children()
                 && let Some(id) =
                     self.first_ranked_in_range(parent, child, (0, false), false, None, in_parent)
@@ -208,6 +213,11 @@ impl<M: TextEngine> Core<M> {
             }) {
                 return Some(id);
             }
+        }
+        if self.tab_beside.has_far(parent)
+            && let Some((_, id)) = self.far_after(parent, None, anchors)
+        {
+            return Some(id);
         }
         if let Some(id) =
             self.first_ranked_in_range(parent, child, (0, false), false, None, in_parent)
@@ -329,6 +339,7 @@ impl<M: TextEngine> Core<M> {
             && node.kind != Kind::Modal
             && node.list.is_none()
             && !node.has_ranked_children()
+            && !self.tab_beside.has_far(parent)
             && (node.created_end as usize)
                 .checked_sub(1)
                 .is_some_and(|at| node.children.get(at) == Some(&child))
@@ -356,7 +367,7 @@ impl<M: TextEngine> Core<M> {
             .filter(|&k| self.nodes[k as usize].parent == parent)
             .collect();
         let ranked = node.has_ranked_children();
-        let limit = if ranked || !raised.is_empty() {
+        let limit = if ranked || !raised.is_empty() || self.tab_beside.has_far(parent) {
             node.children.len()
         } else {
             (node.created_end as usize).min(node.children.len())
