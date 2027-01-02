@@ -409,6 +409,10 @@ fn Forecast() -> impl IntoElement {
             .w(px(300.0))
             .h(px(120.0))
             .dot_class("size-2 rounded-full bg-black")
+            .motion(PlotMotion {
+                pointer: Some(Spring::default()),
+                ..PlotMotion::default()
+            })
             .child(line().y(RowAccessor::key("plan")))
             .child(line().y(RowAccessor::key("actual")))
             .child(line().data(Some(own)).y(RowAccessor::key("sum")))
@@ -427,7 +431,7 @@ fn a_lines_hover_dot_shows_only_at_the_rows_it_has_a_value_in() {
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     // The animation graph, and the dots: what moves along both axes and
-    // fades (by view: its opacity and its x).
+    // fades (by view: its opacity, its x and its y).
     let dots = Arc::new(Mutex::new((Graph::default(), HashMap::new())));
     let into = dots.clone();
     app.observe(move |_, batch| {
@@ -447,8 +451,8 @@ fn a_lines_hover_dot_shows_only_at_the_rows_it_has_a_value_in() {
                     let fade = bindings
                         .iter()
                         .find(|(prop, _)| *prop == AnimationProp::Opacity);
-                    if let ([(_, x), _], Some((_, fade))) = (&moves[..], fade) {
-                        dots.insert(*id, (*fade, *x));
+                    if let ([(_, x), (_, y)], Some((_, fade))) = (&moves[..], fade) {
+                        dots.insert(*id, (*fade, *x, *y));
                     }
                 }
                 _ => {}
@@ -459,8 +463,10 @@ fn a_lines_hover_dot_shows_only_at_the_rows_it_has_a_value_in() {
         let (graph, dots) = &*dots.lock().unwrap();
         let mut at: Vec<i32> = dots
             .values()
-            .filter(|(fade, _)| graph.eval(*fade).number() > 0.0)
-            .map(|(_, x)| graph.eval(*x).number().round() as i32)
+            .filter(|(fade, _, _)| graph.eval(*fade).number() > 0.0)
+            // One that is hidden waits above the plot.
+            .filter(|(_, _, y)| graph.eval(*y).number() >= 0.0)
+            .map(|(_, x, _)| graph.eval(*x).number().round() as i32)
             .collect();
         at.sort();
         at
@@ -475,6 +481,15 @@ fn a_lines_hover_dot_shows_only_at_the_rows_it_has_a_value_in() {
     assert_eq!(shown(), [100, 250]);
     app.hover("label:Tuesday").unwrap();
     assert_eq!(shown(), [50, 50, 50]);
+    // The keys glide from day to day, but out of the gap the dot of what
+    // came of the plan takes its point at once: the third day's.
+    app.hover("label:Saturday").unwrap();
+    app.press_key("tab").unwrap();
+    for _ in 0..3 {
+        app.press_key("left").unwrap();
+    }
+    // (No frames pass in this graph: the plan's dot has yet to leave.)
+    assert_eq!(shown(), [100, 100, 250]);
 }
 
 /// A market map made in Rust: two sectors and three stocks, their ids and

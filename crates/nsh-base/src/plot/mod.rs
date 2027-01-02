@@ -301,9 +301,9 @@ pub struct PlotProps {
     pub cross_line_style: Prop<Style>,
     /// The Tailwind classes of the hover's dots (`TooltipState::dots`): one
     /// view per `Line` and `Area`, centered on its point at the row under
-    /// the pointer (its size, color and border the app's), none at a row it
-    /// has no value in. A mark's `hoverDotClass` replaces it for that mark's
-    /// dot.
+    /// the pointer (its size, color and border the app's), none at a row of
+    /// the plot's it has no value in. A mark's `hoverDotClass` replaces it
+    /// for that mark's dot.
     pub dot_class: Prop<Option<SharedString>>,
     /// The style of the hover's dots, over `dotClass`; a mark's
     /// `hoverDotStyle` replaces it for that mark's dot.
@@ -1210,6 +1210,23 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     });
 
     let place = TooltipPlace::new(props.tooltip_placement, props.tooltip_offset);
+    // The marks whose dot is hidden: they have no value at the hovered row.
+    let hidden = stored(Vec::<u64>::new());
+    // Puts a mark's dot out of sight, by its place: unlike a fade for each
+    // dot, that takes no node of the animation graph.
+    let hide_dot = move |mark: &Mark| {
+        if mark.edges.is_some() && !hidden.with(|all| all.contains(&mark.key)) {
+            hidden.with(|all| all.push(mark.key));
+            mark.dot_y.set(series::DOT_ASIDE);
+        }
+    };
+    // Whether a mark's dot was hidden, as it is shown again.
+    let show_dot = move |mark: &Mark| {
+        hidden.with(|all| {
+            let at = all.iter().position(|key| *key == mark.key);
+            at.map(|at| all.swap_remove(at)).is_some()
+        })
+    };
     // `pointer_x`: a radial mark found the row, and the parts follow the
     // pointer rather than the row (`gpui-base`'s pie puts the cross line at
     // the cursor, and `gpui-component`'s pie tooltip follows it). `keys`:
@@ -1278,16 +1295,17 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             marks.with_untracked(|all| {
                 for mark in all {
                     let Some(p) = mark.at(index, at) else {
+                        hide_dot(mark);
                         continue;
                     };
-                    // From a row without a value, where it was hidden, the
-                    // dot takes the point at once.
-                    if was.is_some_and(|was| mark.at(was, at).is_some()) {
-                        to(mark.dot_x, p.x.0);
-                        to(mark.dot_y, p.y.0);
-                    } else {
+                    // Hidden before, at a row without a value, the dot takes
+                    // the point at once rather than glide there.
+                    if show_dot(mark) {
                         mark.dot_x.set(p.x.0);
                         mark.dot_y.set(p.y.0);
+                    } else {
+                        to(mark.dot_x, p.x.0);
+                        to(mark.dot_y, p.y.0);
                     }
                 }
             });
@@ -1311,6 +1329,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             for mark in all {
                 let _ = mark.points.try_get();
             }
+            // A mark that is gone takes its hidden dot with it.
+            hidden.with(|keys| keys.retain(|key| all.iter().any(|m| m.key == *key)));
         });
         let Some(index) = hovered.get_untracked() else {
             return;
@@ -1333,9 +1353,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         cross.x.set(at);
         marks.with_untracked(|all| {
             for mark in all {
-                if let Some(p) = mark.at(index, at) {
-                    mark.dot_x.set(p.x.0);
-                    mark.dot_y.set(p.y.0);
+                match mark.at(index, at) {
+                    Some(p) => {
+                        show_dot(mark);
+                        mark.dot_x.set(p.x.0);
+                        mark.dot_y.set(p.y.0);
+                    }
+                    None => hide_dot(mark),
                 }
             }
         });
@@ -1639,18 +1663,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                             move || own.is_some_and(|o| has_dots() || o.is_set()),
                             move || {
                                 let (x, y) = (x_tween.shown(&m.dot_x), y_tween.shown(&m.dot_y));
-                                // Hidden at a row the series has no value
-                                // in; as it was while the hover fades out.
-                                let on = animated_value(1.0);
-                                let placed = computed(move || {
-                                    hovered.get().map(|row| m.at(row, 0.0).is_some())
-                                });
-                                effect(move || {
-                                    if let Some(placed) = placed.get() {
-                                        on.set(f32::from(placed));
-                                    }
-                                });
-                                dot_anchor(&x, &y, &fade.mul(&on)).child(
+                                dot_anchor(&x, &y, &fade).child(
                                     view()
                                         .flex_none()
                                         .app_class(move || {
