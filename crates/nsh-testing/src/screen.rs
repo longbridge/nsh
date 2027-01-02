@@ -469,8 +469,7 @@ struct View {
     level: Option<u32>,
     /// Its `accessibilityDescription`.
     description: Option<Arc<str>>,
-    /// The orientation it reports to assistive technologies (a tab list's),
-    /// ARIA's `aria-orientation`.
+    /// Its `accessibilityOrientation`.
     orientation: Option<nsh_core::geometry::Axis>,
     /// The view its `accessibilityActiveDescendant` names.
     active_descendant: Option<NodeId>,
@@ -3393,8 +3392,9 @@ impl Screen {
     }
 
     /// The orientation the view `selector` names reports to assistive
-    /// technologies (a tab list's, ARIA's `aria-orientation`); `None` for a
-    /// view without one. An error when none or several match.
+    /// technologies (its `accessibilityOrientation`, ARIA's
+    /// `aria-orientation`); `None` for a view without one. An error when
+    /// none or several match.
     pub fn accessibility_orientation(
         &self,
         selector: &str,
@@ -5448,6 +5448,22 @@ fn unproject(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
         return None;
     }
     Some(Point::new(Points((lx / w) as f32), Points((ly / w) as f32)))
+}
+
+/// The answer to a `SceneQuery::Pick` from a host or a remote scene.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn from_protocol_pick(value: &serde_json::Value) -> Result<Pick, String> {
+    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::One(id as NodeId));
+    }
+    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::Many(n as usize));
+    }
+    match value.as_str() {
+        Some("none") => Ok(Pick::None),
+        Some("disabled") => Ok(Pick::Disabled),
+        _ => Err(format!("the host answered oddly: {value}")),
+    }
 }
 
 /// A [`ViewLayout`] as the test protocol carries it.

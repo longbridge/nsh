@@ -166,6 +166,8 @@ mod overlay_menu_bar;
 mod overlay_open_focus;
 #[cfg(target_os = "macos")]
 mod pan_input;
+#[cfg(all(target_os = "macos", feature = "shader"))]
+mod popover_backdrop;
 #[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
@@ -218,6 +220,8 @@ mod scroll_indicator_layout;
 mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
+#[cfg(target_os = "macos")]
+mod scroll_to_held;
 #[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
@@ -433,6 +437,9 @@ fn main() {
             } else if std::env::var_os("NSH_SHADER_CONTENT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
+            } else if std::env::var_os("NSH_POPOVER_BACKDROP_CHECK_ONLY").is_some() {
+                #[cfg(feature = "shader")]
+                popover_backdrop::run();
             } else if std::env::var_os("NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 window_screen_effect::run();
@@ -596,6 +603,8 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_SCROLL_TO_HELD_CHECK_ONLY").is_some() {
+                scroll_to_held::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
             } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
@@ -758,6 +767,8 @@ fn main() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
                 #[cfg(feature = "shader")]
+                popover_backdrop::run();
+                #[cfg(feature = "shader")]
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
@@ -850,6 +861,7 @@ fn main() {
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 wheel_momentum::run();
+                scroll_to_held::run();
                 fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();

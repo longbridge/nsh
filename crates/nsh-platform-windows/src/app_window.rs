@@ -480,9 +480,12 @@ pub(crate) fn command(
                 hold_owner(surface, &window);
                 // Hiding it dropped its swap chain: the frame it shows with
                 // is drawn first, as [`first_show`] does. Drawn once DWM
-                // composites it, it would show empty meanwhile (#7442).
+                // composites it, it would show empty meanwhile (#7442). One
+                // that shows in another mode draws it there.
                 // SAFETY: a plain query on the window, alive while listed.
-                if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    && !crate::window::waits_for_a_mode(hwnd)
+                {
                     paint(surface, &window);
                 }
                 crate::shell::request(hwnd, request);
@@ -527,22 +530,25 @@ impl Requests {
 }
 
 /// Whether `request` was put off until the drain is over ([`run_requests`]).
-/// Maximizing a window on screen waits for its layout at the new size
-/// ([`prepare_maximized`]), which nothing can do inside a drain
+/// Maximizing a window on screen, or showing one in another mode than it was
+/// hidden in, waits for its layout at the new size ([`prepare_maximized`],
+/// [`crate::window::show`]), which nothing can do inside a drain
 /// ([`Surface::await_layout`]). What is asked of any window after that, or
 /// while it maximizes, is put off too: requests run in order (the last one
 /// focused has the focus), and none inside another.
 pub(crate) fn deferred(surface: &Surface, id: NodeId, hwnd: HWND, request: &WindowRequest) -> bool {
     let requests = &surface.window_requests;
-    let maximizes = match request {
-        WindowRequest::SetMode(mode) => *mode == WindowMode::Maximized,
-        WindowRequest::SetPlacement(placement) => placement.mode == WindowMode::Maximized,
+    let paintable = || crate::window::is_paintable(hwnd);
+    let resizes = || match request {
+        WindowRequest::SetMode(mode) => *mode == WindowMode::Maximized && paintable(),
+        WindowRequest::SetPlacement(placement) => {
+            placement.mode == WindowMode::Maximized && paintable()
+        }
+        WindowRequest::Show | WindowRequest::Focus => crate::window::waits_for_a_mode(hwnd),
         _ => false,
     };
     let defer = surface.is_draining()
-        && (requests.running.get()
-            || requests.any()
-            || (maximizes && id != ROOT_ID && crate::window::is_paintable(hwnd)));
+        && (requests.running.get() || requests.any() || (id != ROOT_ID && resizes()));
     if defer {
         let entry = (id, request.clone());
         requests.queue.borrow_mut().push_back(entry);
@@ -840,7 +846,10 @@ fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
         report_now(surface, window);
         return;
     }
-    paint(surface, window);
+    // One that opens in another mode draws its first frame there.
+    if !crate::window::waits_for_a_mode(window.hwnd) {
+        paint(surface, window);
+    }
     let focus = matches!(
         window.show_state.replace(ShowState::Opened),
         ShowState::Opening { focus: true }
@@ -1376,7 +1385,7 @@ fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
 
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
-    if window.painting.get() {
+    if window.painting.get() || crate::window::is_entering_mode(window.hwnd) {
         return;
     }
     window.invalid.set(false);
@@ -1859,6 +1868,21 @@ pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> 
         return Some(enter_main(surface));
     }
     enter(surface, id)
+}
+
+/// [`enter_any`] only while window `id` is still open (`ROOT_ID` always is
+/// while the surface lives; an app window stops being open once closed or
+/// removed).
+#[cfg(feature = "dev")]
+pub(crate) fn enter_open(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
+    if id == ROOT_ID {
+        return Some(enter_main(surface));
+    }
+    let window = get(surface, id)?;
+    (!window.closed.get()).then(|| {
+        let outer = surface.input_root.replace(Some(window.view.clone()));
+        InputRoot { surface, outer }
+    })
 }
 
 /// A synchronous message to the main HWND can interrupt an app window.
@@ -3083,6 +3107,126 @@ pub(crate) mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    /// Windows changes a window's mode by showing it: the window is not
+    /// seen in the mode it was in before, nor with a frame of that size.
+    #[test]
+    fn a_window_that_opens_in_a_mode_is_first_seen_in_it() {
+        use nsh_engine::MountSink as _;
+        use windows::Win32::{
+            Foundation::{LPARAM, LRESULT, WPARAM},
+            Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            UI::{
+                Shell::{DefSubclassProc, SetWindowSubclass},
+                WindowsAndMessaging::{IsWindowVisible, WM_WINDOWPOSCHANGED},
+            },
+        };
+
+        thread_local! {
+            /// The mode the window is asked for.
+            static ASKED: Cell<WindowMode> = const { Cell::new(WindowMode::Normal) };
+            /// Changes of the window while it was visible, and those of
+            /// them DWM showed in another mode.
+            static SEEN: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        }
+
+        fn mode(hwnd: HWND) -> WindowMode {
+            // SAFETY: a plain query.
+            if crate::window::is_full_screen(hwnd) {
+                WindowMode::FullScreen
+            } else if unsafe { IsZoomed(hwnd) }.as_bool() {
+                WindowMode::Maximized
+            } else {
+                WindowMode::Normal
+            }
+        }
+
+        fn cloaked(hwnd: HWND) -> bool {
+            let mut cloaked = 0u32;
+            // SAFETY: a plain query into a local of the attribute's size.
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .unwrap();
+            cloaked != 0
+        }
+
+        unsafe extern "system" fn watch(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            // SAFETY: a plain query on the window the message is for.
+            if msg == WM_WINDOWPOSCHANGED && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let other = mode(hwnd) != ASKED.get() && !cloaked(hwnd);
+                let (changes, others) = SEEN.get();
+                SEEN.set((changes + 1, others + u32::from(other)));
+            }
+            // SAFETY: hands the message on unchanged.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        fn check(surface: &Rc<Surface>, id: NodeId, asked: WindowMode, show: impl FnOnce()) {
+            ASKED.set(asked);
+            SEEN.set((0, 0));
+            show();
+            let (changes, others) = SEEN.get();
+            let window = get(surface, id).unwrap();
+            let hwnd = window.hwnd;
+            assert!(changes > 0, "{asked:?}: the window did not show");
+            assert_eq!(others, 0, "{asked:?}: it was seen in another mode");
+            assert_eq!(mode(hwnd), asked);
+            assert_eq!(cloaked(hwnd), crate::headless::is_enabled());
+            let swap = window.swap.borrow();
+            let chain = swap.as_ref().unwrap();
+            assert!(chain.shows_a_frame(), "{asked:?}: it has no frame");
+            assert_eq!(chain.size, client_pixels(hwnd), "{asked:?}: its frame");
+            assert_eq!(chain.presents(), 1, "{asked:?}: it drew on the way");
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        for (id, asked) in [(7, WindowMode::Maximized), (8, WindowMode::FullScreen)] {
+            let hwnd = open_test_window(surface, id, None);
+            // SAFETY: a window of this thread and a procedure that outlives it.
+            assert!(unsafe { SetWindowSubclass(hwnd, Some(watch), 1, 0) }.as_bool());
+            crate::window_state::set_mode(hwnd, asked);
+            check(surface, id, asked, || {
+                first_show(surface, &get(surface, id).unwrap());
+            });
+            // Shown again in another mode than it was hidden in.
+            let submit = |requests: &[WindowRequest]| {
+                let command = |request: &WindowRequest| nsh_core::MountItem::Command {
+                    id,
+                    command: nsh_core::Command::Desktop(Box::new(DesktopCommand::Request(
+                        request.clone(),
+                    ))),
+                };
+                surface.queue_for_test().submit(nsh_core::MountBatch {
+                    items: requests.iter().map(command).collect(),
+                });
+                surface.drain();
+            };
+            for next in [WindowMode::Normal, asked] {
+                submit(&[WindowRequest::Hide]);
+                surface.visibility_changed();
+                check(surface, id, next, || {
+                    submit(&[WindowRequest::SetMode(next), WindowRequest::Show]);
+                });
+            }
+        }
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
     /// Maximizing waits for the layout, so it runs once the drain is over,

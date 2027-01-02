@@ -282,6 +282,8 @@ function currentGrant(): number {
 /** A dispatch's responder: the grant it found, or the one it made. */
 interface Ours {
   grant: number;
+  /** Whether it is of a move. */
+  moved: boolean;
 }
 
 /** Whether view `id` is `of` or around it (both with handlers). */
@@ -327,7 +329,8 @@ function grant(id: number, e: ResponderEvent, ours: Ours): void {
   ours.grant = grants;
   const block = runTouch(id, "onResponderGrant", e) === true;
   // A nested dispatch may already have released or replaced this grant.
-  if (currentGrant() === ours.grant) setJsResponder(id, block);
+  // One as a finger goes down leaves the presses inside be.
+  if (currentGrant() === ours.grant) setJsResponder(id, block, ours.moved);
 }
 
 /** View `wanting` wants the touches: it becomes the responder unless the
@@ -421,7 +424,7 @@ function dispatchTouch(t: TouchJson): void {
   // The last finger lifted or the touches were cancelled: the gesture ends,
   // and with it the responder (one finger of several lifting ends nothing).
   const terminal = phase === "cancel" || (phase === "end" && down.length === 0);
-  const ours: Ours = { grant: currentGrant() };
+  const ours: Ours = { grant: currentGrant(), moved: phase === "move" };
   try {
     const raw = phase === "start" ? "onTouchStart" : phase === "move" ? "onTouchMove" : phase === "end" ? "onTouchEnd" : "onTouchCancel";
     twoPhase(path, raw, e);

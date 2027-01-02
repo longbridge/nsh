@@ -893,9 +893,42 @@ fn toggle_full_screen_inner(hwnd: HWND) {
 /// say so), in the mode it was asked for while hidden, and keeps it out of
 /// the taskbar if it is. A background app's shows without activating, the
 /// window that would have the keyboard.
+///
+/// Windows changes a window's mode by showing it, in the mode it was in
+/// first. One that waits for another stays cloaked until it is in it, and
+/// draws its first frame there: one drawn on the way would hold the swap
+/// chain until DWM took it, and be seen in the larger window meanwhile.
 pub(crate) fn show(hwnd: HWND) {
+    if !waits_for_a_mode(hwnd) {
+        show_as_it_is(hwnd);
+        crate::window_state::enter_held_mode(hwnd);
+        return;
+    }
+    set_cloaked(hwnd, true);
+    let outer = ENTERING_MODE.replace(Some(hwnd));
     show_as_it_is(hwnd);
     crate::window_state::enter_held_mode(hwnd);
+    ENTERING_MODE.set(outer);
+    invalidate(hwnd);
+    // SAFETY: a plain call on a window of this thread: it draws now.
+    let _ = unsafe { UpdateWindow(hwnd) };
+    set_cloaked(hwnd, false);
+}
+
+thread_local! {
+    /// The window on its way into the mode held for it ([`show`]), which
+    /// draws nothing at the sizes it passes.
+    static ENTERING_MODE: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// Whether `hwnd` takes another mode than it is in when it shows.
+pub(crate) fn waits_for_a_mode(hwnd: HWND) -> bool {
+    held_mode(hwnd).is_some()
+}
+
+/// Whether `hwnd` is on its way into the mode held for it ([`show`]).
+pub(crate) fn is_entering_mode(hwnd: HWND) -> bool {
+    ENTERING_MODE.get() == Some(hwnd)
 }
 
 /// [`show`] without the mode held for it, which the caller enters

@@ -1906,6 +1906,95 @@ test("stopping the app pauses videos, clears progress timers, and drops leftPlay
   assert.equal(paused, 1);
 });
 
+test("stop() disposes audio players, audio context, and page-leave listeners, and closed players ignore late playing events", (t) => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const intervals = new Map();
+  let nextInterval = 1;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextInterval++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  const winListeners = [];
+  let ctxClosed = 0;
+  class FakeAudioContext {
+    constructor() {
+      this.state = "suspended";
+      this.listeners = [];
+    }
+    addEventListener(type, fn) { this.listeners.push([type, fn]); }
+    close() { ctxClosed += 1; this.state = "closed"; return Promise.resolve(); }
+  }
+  globalThis.window = {
+    AudioContext: FakeAudioContext,
+    addEventListener(type, fn, opts) { winListeners.push([type, fn, Boolean(opts?.capture)]); },
+    removeEventListener(type, fn, opts) {
+      const idx = winListeners.findIndex(([t2, f2, c2]) => t2 === type && f2 === fn && c2 === Boolean(opts?.capture));
+      if (idx >= 0) winListeners.splice(idx, 1);
+    },
+  };
+  let audioEl = null;
+  let paused = 0;
+  let loaded = 0;
+  globalThis.Audio = class FakeAudio {
+    constructor() {
+      this.listeners = [];
+      this.attrs = new Map();
+      this.currentTime = 0;
+      this.duration = 10;
+      this.ended = false;
+      this.paused = false;
+      audioEl = this;
+    }
+    set src(v) { this.attrs.set("src", v); }
+    get src() { return this.attrs.get("src") ?? ""; }
+    getAttribute(name) { return this.attrs.get(name) ?? null; }
+    removeAttribute(name) { this.attrs.delete(name); }
+    addEventListener(type, fn) { this.listeners.push([type, fn]); }
+    pause() { paused += 1; this.paused = true; }
+    load() { loaded += 1; }
+  };
+  t.after(() => {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+  });
+
+  const { player, sent } = fakePlayer();
+  player.audioContext();
+  player.askBeforeLeaving(true);
+  player.watchPageEnd(true);
+  player.playerOpen(1, "https://example.com/song.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerPreload(1);
+  // Start progress timer via playing event.
+  for (const [type, fn] of audioEl.listeners) if (type === "playing") fn();
+  assert.equal(intervals.size, 1);
+  assert.equal(winListeners.some(([type]) => type === "beforeunload"), true);
+  assert.equal(winListeners.some(([type]) => type === "pagehide"), true);
+
+  player.stop();
+  assert.equal(intervals.size, 0, "audio progress interval cleared on stop");
+  assert.equal(paused, 1, "HTMLAudio paused on stop");
+  assert.equal(loaded, 1, "HTMLAudio load() called on stop");
+  assert.equal(audioEl.getAttribute("src"), null);
+  assert.equal(ctxClosed, 1, "AudioContext closed on stop");
+  assert.equal(player.audio, null);
+  assert.equal(winListeners.length, 0, "beforeunload, pagehide, and audio-unlock listeners removed on stop");
+
+  // Queued async `playing` event firing after close/stop must not leak a new interval or emit events.
+  const sentBefore = events(sent).length;
+  for (const [type, fn] of audioEl.listeners) if (type === "playing" || type === "pause" || type === "ended") fn();
+  assert.equal(intervals.size, 0, "closed player must not restart progress interval on late playing");
+  assert.equal(events(sent).length, sentBefore);
+});
+
 test("events sent after the app stopped wait for the next app", () => {
   // `stop` cancels the frame it asked for; node has no frames.
   globalThis.cancelAnimationFrame ??= () => {};

@@ -18,6 +18,22 @@ test("where nothing listens the page scrolls by the wheel", async () => {
   await app.waitFor("turns 0");
 });
 
+test("a wheel leaves a fixed page or strip in place while the other still scrolls", async () => {
+  const app = await open("./MouseWheel.tsx");
+  // Pressing an offset makes just that view unscrollable.
+  await app.press("page 0");
+  await app.wheel("id:plain", { y: 50 });
+  await app.wheel("id:strip", { x: 40 });
+  await app.waitFor("across 40");
+  expect(app.texts()).toContain("page 0");
+
+  await app.press("across 40");
+  await app.wheel("id:strip", { x: 40 });
+  await app.wheel("id:strip", { y: 50 });
+  await app.waitFor("page 50");
+  expect(app.texts()).toContain("across 40");
+});
+
 test("a listener with a pan along one axis leaves the wheels across it to the page", async () => {
   const app = await open("./MouseWheel.tsx");
   await app.wheel("id:timeline", { x: 64 });

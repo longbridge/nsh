@@ -859,6 +859,28 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     })
 }
 
+/// The host of `panel`, if it is the panel of an open overlay: the top of
+/// what shows there.
+pub(crate) fn host_in(panel: &NSWindow) -> Option<Retained<PopupHost>> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| is_panel(&p.panel, panel))
+            .map(|p| p.host.clone())
+    })
+}
+
+/// The node of the overlay shown in a panel of its own that `view` is in.
+pub(crate) fn overlay_of(view: &NshView) -> Option<NodeId> {
+    let mut at = Some(view.clone());
+    while let Some(view) = at {
+        if adopted(&view) {
+            return Some(view.id());
+        }
+        at = view.parent_view();
+    }
+    None
+}
+
 /// The overlay whose panel's host is `view`.
 pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
     OPEN.with_borrow(|o| {

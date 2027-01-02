@@ -604,9 +604,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
-  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
-  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
-  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
+  The exception is an enabled `Adjustable` with a horizontal orientation (the thumb of a horizontal `Slider`, a slider
+  the app draws itself with `accessibilityOrientation`), which keeps the gesture off itself as a `SeekBar`'s thumb does
+  (`Box.java` `keepsEdgeSwipe`): the system decides as the finger goes down, before a responder is granted.
+  `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`
@@ -631,7 +632,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   style it; a slot's element keeps the app's beside the component's states),
   `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
   beside the component's states);
-  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
+  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth); `accessibilityOrientation`
+  (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
@@ -855,6 +857,14 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
   echo, and one set while an input method composes is an answer to it (not an empty one: that clears the input); both are
   dropped as before.
+  An input the app replaces while it has the focus keeps taking keys until the batch is applied. Those edits reach
+  `Core::input_changed` with the old id as any other, and are made in the input of the same commit that takes its focus;
+  `Core::event_target` then gives `onChange` that input and its text. Never from a password in a plain field.
+  After the batch no view takes keys until the new input has the focus. On Android `autoFocus` waits for the next layout,
+  so a key event that comes before gives the new input the focus first (`Mounter.focusReplacing`); when the app asked
+  for the focus more than once in the batch, nothing changes. `nsh-platform-android/tests/replaced-input/run.py` checks it
+  on a device or emulator. The software keyboard connects to the new input after that layout: any earlier, and the text
+  that follows ends the connection (`setText`), with more keys lost than in the wait.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The states of the view with the focus and of those around it.
+const FOCUS_IN: u16 = crate::tailwind::state::FOCUSED | crate::tailwind::state::FOCUS_WITHIN;
+
 impl<M: TextEngine> Core<M> {
     /// Puts loose run `child_id` in text block or span `parent` without a
     /// node when it is the only child there; false when it cannot.
@@ -618,7 +621,7 @@ impl<M: TextEngine> Core<M> {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
-        self.drag_inserted(parent, child, from);
+        self.drag_inserted(parent, child, old_parent);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -983,9 +986,11 @@ impl<M: TextEngine> Core<M> {
                 self.dirty_overlay_watch();
             }
         }
-        if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
-            // The focus left the views around it with it.
-            self.focus_moved = true;
+        // The views around a focus just reported do not show it yet.
+        if self.nodes[key as usize].states & FOCUS_IN != 0
+            || self.focus_moved && !self.window_ids.is_empty()
+        {
+            self.focus_taken_out(key, parent);
         }
         if self.nodes[parent as usize]
             .rare()
@@ -1305,7 +1310,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
-        let node = self.nodes.remove(key as usize);
+        let mut node = self.nodes.remove(key as usize);
         self.tab_beside.released(key, id);
         // Its children, orphaned below, keep what it kept.
         let kept_scheme = if self.taken_out_schemes.is_empty() {
@@ -1407,10 +1412,13 @@ impl<M: TextEngine> Core<M> {
         if around_anchor {
             self.forget_anchor_paths();
         }
-        if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
+        if node.states & (FOCUS_IN | input::AWAITS_FOCUS) != 0 {
             // The focus went with it, or is inside a child no longer in
             // it.
-            self.focus_moved = true;
+            self.focus_moved |= node.states & crate::tailwind::state::FOCUS_WITHIN != 0;
+            if let Some(input) = node.input.as_mut() {
+                self.note_replaced_input((key, id), input);
+            }
         }
         if let Some(layout) = node.layout {
             self.layout.remove(layout);

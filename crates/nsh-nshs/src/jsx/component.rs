@@ -43,6 +43,11 @@ impl Compiler<'_> {
     /// A component call with its props object.
     pub(super) fn component(&mut self, mut el: JsxElement, tag: &Tag, g: &mut Gen) -> String {
         let name = el.name.take().expect("an element");
+        let type_args = std::mem::take(&mut el.type_args);
+        // Whether nshs has `Comp<T>` as a value. Where it does not, the type
+        // arguments of a component not called directly are inferred.
+        let is_value = matches!(&name, JsxName::Ident(id)
+            if self.binding(&id.name) == Some(true) && self.functions.contains(&id.name));
         let callee = self.callee(tag, name, g);
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
@@ -114,22 +119,26 @@ impl Compiler<'_> {
             let value = one_or_array(&values);
             props.push(format!("get children() {{ return {value}; }}"));
         }
-        // No props: the component as it is (it may take no parameter).
-        if props.is_empty() && parts.is_empty() {
-            let bare = self.use_helper("bare");
-            return format!("{bare}({callee})");
-        }
         if !props.is_empty() {
             parts.push(format!("{{ {} }}", props.join(", ")));
+        }
+        let direct = parts.len() == 1 && !function_source;
+        let callee = match direct || is_value {
+            true => g.instantiate(callee, type_args),
+            false => callee,
+        };
+        // No props: the component as it is (it may take no parameter).
+        if parts.is_empty() {
+            let bare = self.use_helper("bare");
+            return format!("{bare}({callee})");
         }
         // The component called directly (in a function the helper runs
         // untracked), so a generic one's type arguments are inferred from
         // the props; with spreads, by `merge`, which takes the component
         // first (its props type is then the literal parts').
         let component = self.use_helper("component");
-        if parts.len() == 1 && !function_source {
-            let props = parts.pop().expect("one");
-            return format!("{component}(() => {callee}({props}))");
+        if direct {
+            return format!("{component}(() => {callee}({}))", parts[0]);
         }
         let merge = self.use_helper("merge");
         format!("{component}(() => {merge}({callee}, {}))", parts.join(", "))

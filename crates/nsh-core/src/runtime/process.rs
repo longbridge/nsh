@@ -447,6 +447,14 @@ mod native {
     /// Output one VM holds in flight, and what `run` captures per stream
     /// (and the longest line `lines: true` delivers).
     const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+    /// The most a reader takes once its child has exited: what a full pipe
+    /// holds (1 MiB, the largest a Linux process may make its own), so a
+    /// process outside the tree that goes on writing does not hold the exit
+    /// back.
+    const PIPE_BYTES: usize = 1024 * 1024;
+    /// The longest an exit waits for a VM to take the child's last output. The
+    /// room is the whole VM's, and another child may keep it full.
+    const LAST_OUTPUT: Duration = Duration::from_secs(10);
     const MAX_CHILDREN: usize = 32;
     /// The [`crate::element::Quotas`] kind children count under.
     const CHILDREN: &str = "process.children";
@@ -903,6 +911,8 @@ mod native {
             queued: children.inner.queued.clone(),
             stopped: children.inner.stopped.clone(),
             unreadable: Arc::new(AtomicBool::new(false)),
+            waiting: AtomicUsize::new(0),
+            exited: AtomicBool::new(false),
         };
         let queued_input = Arc::new(AtomicUsize::new(0));
         let worker_input = queued_input.clone();
@@ -1223,21 +1233,36 @@ mod native {
         queued: Arc<AtomicUsize>,
         stopped: Arc<AtomicBool>,
         unreadable: Arc<AtomicBool>,
+        /// The readers waiting for the VM to take output.
+        waiting: AtomicUsize,
+        /// Set once the child has exited: its last output is in the pipes.
+        exited: AtomicBool,
     }
 
     impl Mailbox {
         /// Queues output, waiting while the VM already holds [`QUEUE_BYTES`].
         fn output(&self, stderr: bool, chunk: String) -> bool {
             let len = chunk.len();
-            loop {
+            let mut waits = false;
+            let room = loop {
                 if self.stopped.load(Ordering::Acquire) {
-                    return false;
+                    break false;
                 }
                 if self.queued.fetch_add(len, Ordering::AcqRel) + len <= QUEUE_BYTES {
-                    break;
+                    break true;
                 }
                 self.queued.fetch_sub(len, Ordering::AcqRel);
+                if !waits {
+                    waits = true;
+                    self.waiting.fetch_add(1, Ordering::AcqRel);
+                }
                 thread::sleep(Duration::from_millis(5));
+            };
+            if waits {
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
+            if !room {
+                return false;
             }
             if self.tx.send(Event::Output(stderr, chunk)).is_err() {
                 self.queued.fetch_sub(len, Ordering::AcqRel);
@@ -1314,13 +1339,18 @@ mod native {
         }
         let mut buffer = [0; 4096];
         let mut pending = Vec::new();
+        let mut after_exit = 0;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if after_exit >= PIPE_BYTES || stop.load(Ordering::Acquire) {
                 break;
             }
+            let exited = mailbox.exited.load(Ordering::Acquire);
             match pipe.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if exited {
+                        after_exit += n;
+                    }
                     pending.extend_from_slice(&buffer[..n]);
                     loop {
                         match std::str::from_utf8(&pending) {
@@ -1836,12 +1866,19 @@ mod native {
         // not keep inherited pipe handles (and therefore VM teardown) alive
         // forever. The output of a VM being torn down goes nowhere and is not
         // waited for.
-        let drain_until = Instant::now() + Duration::from_millis(100);
+        mailbox.exited.store(true, Ordering::Release);
+        let drain = Duration::from_millis(100);
+        let mut drain_until = Instant::now() + drain;
+        let give_up = Instant::now() + LAST_OUTPUT;
         while !(writer.is_finished() && out.is_finished() && err.is_finished())
             && Instant::now() < drain_until
             && !mailbox.stopped.load(Ordering::Acquire)
         {
             thread::sleep(Duration::from_millis(5));
+            // A reader that waits for a busy VM still has output to hand over.
+            if mailbox.waiting.load(Ordering::Acquire) != 0 {
+                drain_until = (Instant::now() + drain).min(give_up);
+            }
         }
         io_stop.store(true, Ordering::Release);
         join_by(
