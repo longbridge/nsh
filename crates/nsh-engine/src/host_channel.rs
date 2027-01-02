@@ -546,25 +546,38 @@ impl Drop for HostAttachment {
     fn drop(&mut self) {
         let (discarded, engine) = {
             let mut inner = self.channel.lock();
-            if !inner.engine.as_ref().is_some_and(|(id, _)| *id == self.id) {
-                return;
-            }
-            let engine = inner.engine.take();
-            // Detach and drain under the same lock as `send`: every event
-            // either waits here or is kept by `send` for the next app. The
-            // events of its calls' senders (`Message::CallerEvent`) were for
-            // this app alone: they go with the rest.
+            let engine = inner.engine.take_if(|(id, _)| *id == self.id);
+            // Detach if still current, then drain under the same lock as `send`:
+            // forward to any live replacement, or keep in `pending` ahead of newer
+            // queued events. `Message::CallerEvent` stays isolated and goes with
+            // the rest.
             let mut messages = std::mem::take(&mut self.kept);
             messages.extend(self.rx.try_iter());
+            let mut recovered = Vec::new();
             for message in &mut messages {
-                if let Message::HostEvent(name, data) = message
-                    && let Some((dropped, _)) = inner
-                        .pending
-                        .push(std::mem::take(name), std::mem::take(data))
-                {
-                    log::warn!(
-                        "nsh/host: the app stopped; the oldest kept event (\"{dropped}\") was dropped"
-                    );
+                let Message::HostEvent(name, data) = message else {
+                    continue;
+                };
+                let (name, data) = (std::mem::take(name), std::mem::take(data));
+                match &inner.engine {
+                    Some((_, current)) => {
+                        if let Err(SendError(Message::HostEvent(name, data))) =
+                            current.tx.send(Message::HostEvent(name, data))
+                        {
+                            recovered.push((name, data));
+                        }
+                    }
+                    None => recovered.push((name, data)),
+                }
+            }
+            if !recovered.is_empty() {
+                let existing = inner.pending.take_all();
+                for (name, data) in recovered.into_iter().chain(existing) {
+                    if let Some((dropped, _)) = inner.pending.push(name, data) {
+                        log::warn!(
+                            "nsh/host: the app stopped; the oldest kept event (\"{dropped}\") was dropped"
+                        );
+                    }
                 }
             }
             (messages, engine)
@@ -1365,5 +1378,104 @@ mod tests {
             Message::HostEvent(name, data) if name == "open" && data == json!(1)
         ));
         drop(current);
+    }
+
+    fn attach_pair(channel: &HostChannel) -> (Sender<Message>, Receiver<Message>, HostAttachment) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let attachment = channel.attach(tx.clone(), rx.clone());
+        (tx, rx, attachment)
+    }
+
+    fn open_events(rx: &Receiver<Message>) -> Vec<JsonValue> {
+        rx.try_iter()
+            .map(|msg| match msg {
+                Message::HostEvent(name, data) if name == "open" => data,
+                _ => panic!("expected only \"open\" HostEvent messages"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_replaced_attachment_forwards_buffered_host_events_to_its_replacement() {
+        let channel = HostChannel::new();
+        let (old_tx, _, mut old) = attach_pair(&channel);
+        old.keep(Message::HostEvent("open".into(), json!(1)));
+        channel.send("open", json!(2)).unwrap();
+        let old_sender = call_from(&channel, &old_tx).sender();
+        assert_eq!(old_sender.send("progress", json!(99)), Ok(true));
+        let (tx2, rx2, _current) = attach_pair(&channel);
+        drop(old);
+        assert_eq!(open_events(&rx2), [json!(1), json!(2)]);
+        assert!(!call_from(&channel, &tx2).sender().is_closed());
+    }
+
+    #[test]
+    fn a_replaced_attachment_keeps_events_when_its_replacement_already_detached() {
+        let channel = HostChannel::new();
+        let (old_tx, _, mut old) = attach_pair(&channel);
+        old.keep(Message::HostEvent("open".into(), json!(1)));
+        channel.send("open", json!(2)).unwrap();
+        let old_sender = call_from(&channel, &old_tx).sender();
+        assert_eq!(old_sender.send("progress", json!(99)), Ok(true));
+        let (_, _, mid) = attach_pair(&channel);
+        channel.send("open", json!(3)).unwrap();
+        drop(mid);
+        channel.send("open", json!(4)).unwrap();
+        drop(old);
+        let (_, next_rx, _next) = attach_pair(&channel);
+        assert_eq!(open_events(&next_rx), [1, 2, 3, 4].map(|i| json!(i)));
+
+        let limit = nsh_core::host_channel::MAX_QUEUED_EVENTS;
+        let (_, _, old) = attach_pair(&channel);
+        channel.send("open", json!(0)).unwrap();
+        drop(attach_pair(&channel));
+        for id in 1..=limit {
+            channel.send("open", json!(id)).unwrap();
+        }
+        drop(old);
+        let kept = channel.lock().pending.take("open");
+        assert_eq!(kept.len(), limit);
+        assert_eq!((&kept[0], &kept[limit - 1]), (&json!(1), &json!(limit)));
+    }
+
+    #[test]
+    fn attachment_drop_falls_back_to_pending_and_drops_non_host_messages_outside_lock() {
+        struct DropLocks(HostChannel, Arc<AtomicBool>);
+        impl Drop for DropLocks {
+            fn drop(&mut self) {
+                let _ = self.0.params();
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        fn push_guard(channel: &HostChannel, tx: &Sender<Message>) -> Arc<AtomicBool> {
+            let ok = Arc::new(AtomicBool::new(false));
+            let g = DropLocks(channel.clone(), ok.clone());
+            tx.send(Message::TrayMenu(0, Box::new(move || drop(g))))
+                .unwrap();
+            ok
+        }
+
+        let channel = HostChannel::new();
+        let (tx, _, mut current) = attach_pair(&channel);
+        let dropped = push_guard(&channel, &tx);
+        current.keep(Message::HostEvent("open".into(), json!(1)));
+        channel.send("open", json!(2)).unwrap();
+        drop(current);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(channel.lock().pending.take("open"), [json!(1), json!(2)]);
+
+        let (old_tx, _, mut old) = attach_pair(&channel);
+        let dropped = push_guard(&channel, &old_tx);
+        old.keep(Message::HostEvent("open".into(), json!(3)));
+        channel.send("open", json!(4)).unwrap();
+        let (closed_tx, closed_rx) = crossbeam_channel::unbounded();
+        drop(closed_rx);
+        let _replacement = channel.attach(closed_tx.clone(), crossbeam_channel::unbounded().1);
+        channel.send("open", json!(5)).unwrap();
+        drop(old);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!call_from(&channel, &closed_tx).sender().is_closed());
+        let pending = channel.lock().pending.take("open");
+        assert_eq!(pending, [json!(3), json!(4), json!(5)]);
     }
 }
