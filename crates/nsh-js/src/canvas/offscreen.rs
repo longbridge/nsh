@@ -348,8 +348,8 @@ pub(super) struct Reuse {
     identity: bool,
     /// A clip is set.
     clipped: bool,
-    /// `identity` and `clipped` of each open `save`.
-    saved: Vec<(bool, bool)>,
+    /// `(identity, clipped, undo_mark)` of each open `save`.
+    saved: Vec<(bool, bool, usize)>,
     /// The current path's operations since its `beginPath`.
     path: Vec<Rec>,
     /// Every operation of `path` was added under the identity transform.
@@ -357,6 +357,9 @@ pub(super) struct Reuse {
     /// Each property's last operation that took effect (as recorded), by
     /// code.
     properties: Vec<(i32, Vec<Rec>)>,
+    /// Property state before the first change to a code in an open `save`
+    /// frame (`None`: unset before that frame), unwound on `restore`.
+    undo: Vec<(i32, Option<Vec<Rec>>)>,
 }
 
 impl Reuse {
@@ -370,6 +373,7 @@ impl Reuse {
             path: Vec::new(),
             path_exact: true,
             properties: Vec::new(),
+            undo: Vec::new(),
         }
     }
 }
@@ -413,11 +417,20 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
     let code = *code as i32;
     let args = &r.out[start + 1..];
     match code {
-        CV_SAVE => t.saved.push((t.identity, t.clipped)),
+        CV_SAVE => t.saved.push((t.identity, t.clipped, t.undo.len())),
         CV_RESTORE => {
-            if let Some((identity, clipped)) = t.saved.pop() {
+            if let Some((identity, clipped, mark)) = t.saved.pop() {
                 t.identity = identity;
                 t.clipped = clipped;
+                for (code, prev) in t.undo.drain(mark..).rev() {
+                    match prev {
+                        Some(op) => match t.properties.iter_mut().find(|(c, _)| *c == code) {
+                            Some(slot) => slot.1 = op,
+                            None => t.properties.push((code, op)),
+                        },
+                        None => t.properties.retain(|(c, _)| *c != code),
+                    }
+                }
             }
         }
         CV_TRANSLATE => t.identity &= constants(args) == Some([0.0, 0.0]),
@@ -443,9 +456,23 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
             let effective = decode(&RecList(op.clone()), 0, len).is_ok_and(|d| d.ops.len() == 1);
             if effective {
                 let op = Rc::unwrap_or_clone(op);
+                let record_undo = t
+                    .saved
+                    .last()
+                    .is_some_and(|&(_, _, mark)| !t.undo[mark..].iter().any(|(c, _)| *c == code));
                 match t.properties.iter_mut().find(|(c, _)| *c == code) {
-                    Some(slot) => slot.1 = op,
-                    None => t.properties.push((code, op)),
+                    Some(slot) => {
+                        let prev = std::mem::replace(&mut slot.1, op);
+                        if record_undo {
+                            t.undo.push((code, Some(prev)));
+                        }
+                    }
+                    None => {
+                        if record_undo {
+                            t.undo.push((code, None));
+                        }
+                        t.properties.push((code, op));
+                    }
                 }
             }
         }
@@ -464,6 +491,7 @@ pub(super) fn recorded(cx: *mut JsContext, r: &mut Recording, start: usize) {
             if !covers || !t.identity || t.clipped || !t.saved.is_empty() {
                 return;
             }
+            debug_assert!(t.undo.is_empty());
             if !t.path.is_empty() && !t.path_exact {
                 return;
             }
@@ -497,5 +525,99 @@ pub(super) fn constructor_function(cx: *mut JsContext) -> JsValue {
             qjs::JS_SetConstructor(cx, func, proto);
         }
         func
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Color, Op,
+        canvas::{CanvasOp, Num, Paint},
+        geometry::Points,
+    };
+
+    use crate::Host;
+
+    fn render_ops(source: &str) -> Vec<Vec<CanvasOp>> {
+        let host = Host::new().unwrap();
+        host.eval_source(source).unwrap();
+        host.take_ops()
+            .ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::RenderCanvas { request, .. } => Some(request.drawing.ops),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reuse_restores_properties_across_clear_rect() {
+        let drawings = render_ops(
+            r#"
+            import { OffscreenCanvas, createAnimatedValue } from "nsh";
+            const canvas = new OffscreenCanvas(100, 100), cx = canvas.getContext("2d");
+            cx.fillStyle = "blue"; cx.lineWidth = 2; cx.setLineDash([4, 2]);
+            cx.save();
+            cx.fillStyle = "red"; cx.lineWidth = 40; cx.setLineDash([1]);
+            cx.globalAlpha = 0.25; cx.globalCompositeOperation = "destination-out";
+            cx.fillRect(0, 0, 100, 100);
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.beginPath(); cx.moveTo(0, 50); cx.lineTo(100, 50);
+            if (cx.isPointInStroke(50, 60)) throw Error("leaked lineWidth after restore");
+            cx.save(); cx.strokeStyle = createAnimatedValue(0); cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.fillRect(0, 0, 10, 10);
+            canvas.convertToBlob();
+            "#,
+        );
+        assert_eq!(drawings.len(), 1);
+        let (ops, blue) = (&drawings[0], Paint::Color(Color::parse("blue").unwrap()));
+        assert!(!ops.iter().any(|op| matches!(op, CanvasOp::ClearRect(_))));
+        assert!(ops.contains(&CanvasOp::FillStyle(blue)));
+        assert!(ops.contains(&CanvasOp::LineWidth(Num::Const(2.0))));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            CanvasOp::LineDash(d) if d.as_ref() == [Points(4.0), Points(2.0)]
+        )));
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            CanvasOp::GlobalAlpha(_) | CanvasOp::Composite(_) | CanvasOp::StrokeStyle(_)
+        )));
+    }
+
+    #[test]
+    fn reuse_unwinds_nested_saves_and_extra_restore() {
+        let drawings = render_ops(
+            r#"
+            import { OffscreenCanvas } from "nsh";
+            const canvas = new OffscreenCanvas(100, 100), cx = canvas.getContext("2d");
+            cx.fillStyle = "blue";
+            cx.save(); cx.fillStyle = "green"; cx.globalAlpha = 0.5;
+            cx.save(); cx.fillStyle = "red"; cx.fillStyle = "yellow"; cx.globalAlpha = 0.2; cx.lineWidth = 8;
+            cx.restore();
+            cx.clearRect(0, 0, 100, 100);
+            cx.lineWidth = 4;
+            cx.restore(); cx.restore();
+            cx.clearRect(0, 0, 100, 100); cx.fillRect(0, 0, 10, 10); canvas.convertToBlob();
+            cx.save(); cx.fillStyle = "red"; cx.restore();
+            cx.clearRect(0, 0, 100, 100); cx.fillRect(0, 0, 10, 10); canvas.convertToBlob();
+            "#,
+        );
+        assert_eq!(drawings.len(), 2);
+        let blue = Paint::Color(Color::parse("blue").unwrap());
+        for ops in &drawings {
+            assert!(!ops.iter().any(|op| matches!(op, CanvasOp::ClearRect(_))));
+            let fills: Vec<_> = ops
+                .iter()
+                .filter(|op| matches!(op, CanvasOp::FillStyle(_)))
+                .collect();
+            assert_eq!(fills, [&CanvasOp::FillStyle(blue.clone())]);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, CanvasOp::GlobalAlpha(_) | CanvasOp::LineWidth(_)))
+            );
+        }
     }
 }
