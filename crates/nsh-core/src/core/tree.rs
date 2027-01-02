@@ -1252,7 +1252,11 @@ impl<M: TextEngine> Core<M> {
         }
         match self.nodes[key as usize].kind {
             Kind::Modal => self.forget_js_window(id),
-            Kind::Input => self.note_replaced_input(key),
+            Kind::Input
+                if !self.replacements.is_empty() || self.focus.is_some_and(|f| f.0 == key) =>
+            {
+                self.note_replaced_input(key);
+            }
             _ => {}
         }
         // What the core made for its `tooltip` goes first, out of it.

@@ -2830,6 +2830,9 @@ pub struct Core<M: TextEngine> {
     /// Inputs released with the focus, until the ones made in their place
     /// have it (`input::Replacement`).
     replacements: Vec<input::Replacement>,
+    /// A focus was reported since: they are forgotten where they are read
+    /// next, so that a focus move costs no more.
+    replacements_over: bool,
     /// The focus and the views around it, innermost first: the views in
     /// `focus-within` (`classes::update_focus_within`).
     focus_chain: Vec<(Key, NodeId)>,

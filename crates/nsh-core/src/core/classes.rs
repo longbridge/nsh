@@ -726,9 +726,10 @@ impl<M: TextEngine> Core<M> {
         if focused {
             self.focus = (key != self.root).then_some((key, id));
             // Nothing is typed any more in an input the app replaced.
-            self.replacements.clear();
-            if self.nodes[key as usize].kind == Kind::Input {
-                self.focus_window = self.window_of(key);
+            self.replacements_over = true;
+            self.focus_window = crate::ROOT_ID;
+            if !self.window_ids.is_empty() {
+                self.note_focus_window(key);
             }
             self.focus_visible = self.focus_shows(key);
             // The focus a dialog gave its first control as it opened: no

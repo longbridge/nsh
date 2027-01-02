@@ -369,6 +369,7 @@ impl<M: TextEngine> Core<M> {
     /// for the one that takes its focus in this commit
     /// ([`Self::replaced_input_changed`]).
     pub(super) fn note_replaced_input(&mut self, key: Key) {
+        self.forget_replaced_inputs();
         let id = self.nodes[key as usize].id;
         // One made in another's place whose focus is not reported yet counts.
         let waited_for = self.replacements.iter().find(|r| r.new == Some(id));
@@ -394,11 +395,12 @@ impl<M: TextEngine> Core<M> {
         let unsent = input.typed.as_ref().is_some_and(|typed| typed.unsent);
         input.value_sent();
         let value = std::mem::take(&mut input.value);
-        let typed = input.typed.take().unwrap_or_default();
-        let composing = input.composing.is_some() || typed.composing;
-        let mut shows: Vec<_> = (typed.replaced.into_iter())
-            .map(|r| (r.serial, r.text))
-            .collect();
+        let mut composing = input.composing.is_some();
+        let mut shows = Vec::new();
+        if let Some(typed) = input.typed.take() {
+            composing |= typed.composing;
+            shows.extend(typed.replaced.into_iter().map(|r| (r.serial, r.text)));
+        }
         if shows.iter().all(|(serial, _)| *serial != input.serial) {
             // What the platform shows was not kept.
             if unsent {
@@ -421,9 +423,28 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
+    /// The window of `key`, which takes the focus. Apart from the report:
+    /// most apps have no window of their own, and a focus move costs them
+    /// nothing for it.
+    #[cold]
+    pub(super) fn note_focus_window(&mut self, key: Key) {
+        if self.nodes[key as usize].kind == Kind::Input {
+            self.focus_window = self.window_of(key);
+        }
+    }
+
+    /// Forgets the inputs replaced before the last focus the platform
+    /// reported: nothing is typed in them any more.
+    fn forget_replaced_inputs(&mut self) {
+        if std::mem::take(&mut self.replacements_over) {
+            self.replacements.clear();
+        }
+    }
+
     /// The commit is made: pairs the inputs it released with the one it made
     /// that takes their focus. Without one, what is typed in them is dropped.
     pub(super) fn pair_replaced_inputs(&mut self) {
+        self.forget_replaced_inputs();
         if self.replacements.iter().all(|r| r.new.is_some()) {
             return;
         }
@@ -470,6 +491,10 @@ impl<M: TextEngine> Core<M> {
         text: &str,
         count: u32,
     ) -> Option<(NodeId, String, u32)> {
+        if self.replacements.is_empty() {
+            return None;
+        }
+        self.forget_replaced_inputs();
         let at = self.replacements.iter().position(|r| r.old == id)?;
         // Ids come round: this one is another view's now.
         if self.key(id).is_ok() {

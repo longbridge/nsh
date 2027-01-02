@@ -209,6 +209,7 @@ impl<M: TextEngine> Core<M> {
             focus_moved: false,
             focus_window: crate::ROOT_ID,
             replacements: Vec::new(),
+            replacements_over: false,
             blur_held: false,
             disabled_focus: false,
             blur_told: None,

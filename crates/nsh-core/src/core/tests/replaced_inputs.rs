@@ -233,7 +233,7 @@ fn a_late_edit_of_a_password_goes_to_no_plain_field() {
 #[test]
 fn a_late_edit_stays_in_its_window() {
     // As JS removes a view: out of its parent first, released at the end.
-    for (there, moved) in [(true, Some("12")), (false, None)] {
+    let stays = |there: bool, reported_before: bool| {
         let mut c = core();
         let (id, tag) = (4, Tag::Modal);
         c.apply(Op::Create { id, tag }).unwrap();
@@ -247,7 +247,10 @@ fn a_late_edit_stays_in_its_window() {
         make(&mut c, 2, 4, vec![value("1")]);
         c.commit().unwrap();
         c.set_states(2, FOCUSED);
-        c.commit();
+        // Else the focus and the replacement come in one turn.
+        if reported_before {
+            c.commit();
+        }
         c.apply(Op::Remove {
             parent: 4,
             child: 2,
@@ -257,6 +260,10 @@ fn a_late_edit_stays_in_its_window() {
         make(&mut c, 3, parent, vec![value("1"), Prop::AutoFocus(true)]);
         c.apply(Op::Release { id: 2 }).unwrap();
         c.commit().unwrap();
-        assert_eq!(late(&mut c, "12").as_deref(), moved);
+        late(&mut c, "12")
+    };
+    for reported_before in [true, false] {
+        assert_eq!(stays(true, reported_before).as_deref(), Some("12"));
+        assert_eq!(stays(false, reported_before), None);
     }
 }
