@@ -947,8 +947,10 @@ end of the command (`stop_all`), whatever a timed-out test still holds. A test's
 over by the next one. `--headless` implies `--background`, and does not
 go with `--foreground` or `--attach`.
 
-**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
-simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+**Time limits.** A test's 30 s do not count the time its apps take to build and `StartHost` takes (`run.rs` `Starts`).
+On nshs the first `open` of an entry compiles the whole app, after the test files that compile theirs (`nshs.rs` `once`),
+which alone can take longer on a small machine. So can launching an app in a simulator that just booted, and a start has
+limits of its own (`LAUNCH`, `CONNECT`); a build has none.
 
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps

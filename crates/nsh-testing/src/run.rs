@@ -998,7 +998,7 @@ pub(crate) struct Session {
     /// started, on a host `None`. What `performance.now()` reads in the
     /// test file ([`Session::performance_now`]).
     clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
-    /// The time platform hosts took to start.
+    /// The time apps took to build and platform hosts to start.
     starts: Starts,
     events: Sender<Event>,
     /// The file's top level ended and its tests run: before, an
@@ -1007,9 +1007,10 @@ pub(crate) struct Session {
     running: AtomicBool,
 }
 
-/// The time spent starting platform hosts, which is not the test's: how long
-/// a simulator takes to launch an app says nothing of the app, and a start
-/// has a limit of its own ([`StartHost`]).
+/// The time spent building apps and starting platform hosts, which is not the
+/// test's. How long an app takes to compile (on nshs, its turn to compile
+/// too) or a simulator to launch it says nothing of the app, and a start has
+/// a limit of its own ([`StartHost`]); a build has none.
 #[derive(Default)]
 struct Starts(Mutex<StartTimes>);
 
@@ -1022,22 +1023,31 @@ struct StartTimes {
 }
 
 impl Starts {
-    /// Runs `start`, a host's.
+    /// Runs `start`, an app's build or a host's start.
     fn time<T>(&self, start: impl FnOnce() -> T) -> T {
+        /// Ends the start it counts, one that panicked too: counted on, no
+        /// test of the file would run out of time again.
+        struct Ends<'a>(&'a Starts);
+
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                let mut times = self.0.times();
+                if let Some((count, since)) = times.under_way {
+                    times.under_way = (count > 1).then_some((count - 1, since));
+                    if times.under_way.is_none() {
+                        times.past += since.elapsed();
+                    }
+                }
+            }
+        }
+
         {
             let mut times = self.times();
             let (count, since) = times.under_way.unwrap_or((0, Instant::now()));
             times.under_way = Some((count + 1, since));
         }
-        let result = start();
-        let mut times = self.times();
-        if let Some((count, since)) = times.under_way {
-            times.under_way = (count > 1).then_some((count - 1, since));
-            if times.under_way.is_none() {
-                times.past += since.elapsed();
-            }
-        }
-        result
+        let _ends = Ends(self);
+        start()
     }
 
     /// The time so far, the starts under way included.
@@ -1080,7 +1090,7 @@ impl Session {
         // A bundle's assets are named from its app's directory (an entry
         // below it, `tests/SubApp.tsx`, too); a Rust root's files are its
         // crates', by name.
-        let (app, dir) = match self.build(&path)? {
+        let (app, dir) = match self.starts.time(|| self.build(&path))? {
             Built::Js {
                 bundle,
                 source_map,
@@ -1940,7 +1950,7 @@ impl Closed {
 }
 
 /// Calls `body`, `what` (the test, a hook), bounded by `timeout` without the
-/// time hosts took to start meanwhile; the screen of the failure is the
+/// time builds and hosts' starts took meanwhile; the screen of the failure is the
 /// caller's.
 async fn run(
     body: &Callback,
