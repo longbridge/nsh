@@ -44,7 +44,7 @@
 //! expressions are moved into the holes: they keep their spans (the source
 //! map points at them), generated nodes take their JSX element's.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use oxc::{
     allocator::{Allocator, TakeIn},
@@ -195,6 +195,7 @@ pub(crate) fn transform<'a>(
         errors: Vec::new(),
         used: [false; HELPERS.len()],
         vars: Cell::new(0),
+        this_seen: Rc::default(),
         components: &modules.components,
         primitives: imported_primitives(program),
         templates: Vec::new(),
@@ -633,11 +634,13 @@ struct Gen<'a> {
     accessors: usize,
     /// The functions they call for what reads `this` ([`Self::hoist`]).
     hoisted: Vec<String>,
+    /// [`Compiler::this_seen`].
+    this_seen: Rc<Cell<bool>>,
 }
 
 impl<'a> Gen<'a> {
     fn hole(&mut self, e: Expression<'a>) -> String {
-        let hoist = self.accessors > 0 && reads_this(&e);
+        let hoist = self.accessors > 0 && self.this_seen.get() && reads_this(&e);
         self.holes.push(e);
         let hole = format!("{HOLE}{}", self.holes.len() - 1);
         if hoist { self.hoist(&hole) } else { hole }
@@ -688,6 +691,9 @@ struct Compiler<'a, 's> {
     errors: Vec<OxcDiagnostic>,
     used: [bool; HELPERS.len()],
     vars: Cell<usize>,
+    /// Whether an expression visited so far reads `this`, `super` or
+    /// `arguments`: in a module without them none is looked for again.
+    this_seen: Rc<Cell<bool>>,
     /// The UI sets' components (export, module), for hints.
     components: &'s [(String, String)],
     /// The primitives the module imports, by local name.
@@ -721,6 +727,20 @@ impl<'a> VisitMut<'a> for Compiler<'a, '_> {
         self.scopes.pop();
     }
 
+    fn visit_this_expression(&mut self, _: &mut oxc::ast::ast::ThisExpression) {
+        self.this_seen.set(true);
+    }
+
+    fn visit_super(&mut self, _: &mut oxc::ast::ast::Super) {
+        self.this_seen.set(true);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &mut oxc::ast::ast::IdentifierReference<'a>) {
+        if id.name == "arguments" {
+            self.this_seen.set(true);
+        }
+    }
+
     fn visit_expression(&mut self, e: &mut Expression<'a>) {
         if let Some(path) = self.meta_path
             && is_import_meta_url(e)
@@ -736,7 +756,10 @@ impl<'a> VisitMut<'a> for Compiler<'a, '_> {
         } else if matches!(e, Expression::JSXElement(_) | Expression::JSXFragment(_)) {
             let span = e.span();
             let jsx = e.take_in(&AstBuilder::new(self.allocator));
-            let mut g = Gen::default();
+            let mut g = Gen {
+                this_seen: self.this_seen.clone(),
+                ..Gen::default()
+            };
             let text = match jsx {
                 Expression::JSXElement(el) => self.element(el.unbox(), &mut g),
                 Expression::JSXFragment(f) => self.fragment(f.unbox(), &mut g),
