@@ -95,6 +95,12 @@ impl<M: crate::TextEngine> Core<M> {
                 player.settings = *settings;
                 return true;
             }
+            AudioCommand::Pause { .. } => {
+                if pause_queued(&mut player.queued, id) {
+                    player.sink.send(AudioEvent::Paused);
+                }
+                return true;
+            }
             AudioCommand::Seek { .. }
                 if matches!(player.queued.last(), Some(AudioCommand::Seek { .. })) =>
             {
@@ -160,5 +166,47 @@ impl<M: crate::TextEngine> Core<M> {
     /// Player `id` closed: its file goes.
     pub(super) fn release_audio(&mut self, id: u32) {
         self.audio_players.0.remove(&id);
+    }
+}
+
+/// Replaces any queued `Resume` with `Preload` (deduplicating adjacent
+/// commands) without enqueuing `Pause`; returns whether a `Resume` was
+/// cancelled.
+fn pause_queued(queued: &mut Vec<AudioCommand>, id: u32) -> bool {
+    let mut was_resuming = false;
+    for command in queued.iter_mut() {
+        if matches!(command, AudioCommand::Resume { .. }) {
+            was_resuming = true;
+            *command = AudioCommand::Preload { id };
+        }
+    }
+    queued.dedup();
+    was_resuming
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn pause_queued_turns_resume_into_deduped_preload() {
+        let mut q = vec![
+            AudioCommand::Preload { id: 7 },
+            AudioCommand::Resume { id: 7 },
+        ];
+        assert!(pause_queued(&mut q, 7));
+        assert_eq!(q, vec![AudioCommand::Preload { id: 7 }]);
+        assert!(!pause_queued(&mut q, 7));
+        assert_eq!(q, vec![AudioCommand::Preload { id: 7 }]);
+
+        let seek = AudioCommand::Seek {
+            id: 7,
+            position: Duration::from_secs(2),
+        };
+        let mut q = vec![seek.clone(), AudioCommand::Resume { id: 7 }];
+        assert!(pause_queued(&mut q, 7));
+        assert_eq!(q, vec![seek, AudioCommand::Preload { id: 7 }]);
     }
 }
