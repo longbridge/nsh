@@ -73,6 +73,14 @@ fn main() {
                 println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
             }
         }
+        if std::env::var_os("CARGO_FEATURE_UPDATER").is_some() {
+            let alias = "nsh_feature_updater=nsh_have_feature_updater";
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/ALTERNATENAME:{alias}");
+            } else {
+                println!("cargo:rustc-link-arg-bins=-Wl,-Xlink=-alternatename:{alias}");
+            }
+        }
         for extra in ["camera", "location", "photos", "push", "share", "speech"] {
             let alias = format!("nsh_part_extra_{extra}=nsh_have_extra_{extra}");
             if msvc {

@@ -49,9 +49,9 @@ sound = ["nsh-platform-linux/sound"]
 # WebP images decoded by the runtime (image-webp); without it only GDK
 # reads one, with the system's gdk-pixbuf loader.
 webp = ["nsh-platform-linux/webp"]
-# Route `zlib`, `crypto`, `shader`, `websocket`, `highlight`, `math` and
-# `nsh-extra` through Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
-link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, `highlight`, `math`,
+# `updater` and `nsh-extra` through Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-core/updater-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true

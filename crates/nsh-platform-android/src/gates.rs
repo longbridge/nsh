@@ -2,11 +2,13 @@
 //!
 //! The prebuilt release library reaches each part of `nsh/base` but the core,
 //! the standard modules `zlib` and `crypto`, shaders, the WebSocket client,
-//! highlighted code and formulas only through an external symbol the linker resolves: this crate's
-//! [`build.rs`](../build.rs) points every gate at its part, and `nsh package`
-//! links the same objects again with the gates of what an app does not use
-//! pointed at an empty function. The linker then drops that code, as if the
-//! library were compiled without it.
+//! highlighted code, formulas and the updater only through an external symbol
+//! the linker resolves: this crate's [`build.rs`](../build.rs) points every
+//! gate at its part, and `nsh package` links the same objects again with the
+//! gates of what an app does not use pointed at an empty function. The linker
+//! then drops that code, as if the library were compiled without it. The
+//! updater's gate is a table, not a function, and nsh-core has both
+//! (`runtime::updater`).
 
 /// Turns on the modules and features this link has, before anything asks for
 /// them (`JNI_OnLoad`).

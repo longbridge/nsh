@@ -61,6 +61,11 @@ fn main() {
                 "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_{name},_nsh_feature_{name}"
             );
         }
+        if std::env::var_os("CARGO_FEATURE_UPDATER").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_updater,_nsh_feature_updater"
+            );
+        }
         for extra in ["camera", "location", "photos", "push", "share", "speech"] {
             println!(
                 "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_extra_{extra},_nsh_part_extra_{extra}"

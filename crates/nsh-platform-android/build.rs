@@ -72,6 +72,7 @@ fn link_gates() {
         ("websocket", "WEBSOCKET"),
         ("highlight", "HIGHLIGHT"),
         ("math", "MATH"),
+        ("updater", "UPDATER"),
     ] {
         if feature(needs) {
             gate(

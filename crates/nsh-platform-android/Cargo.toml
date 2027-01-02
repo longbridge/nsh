@@ -64,7 +64,7 @@ updater = ["nsh-core/updater", "nsh-engine/updater"]
 svg = ["nsh-core/svg"]
 # Reach the parts `nsh package` can leave out through link kit gates
 # (`src/gates.rs`): `cargo xtask dist` builds the release library with it.
-link-gates = ["js", "dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates"]
+link-gates = ["js", "dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-core/updater-gate", "nsh-engine/link-gates"]
 
 [dependencies]
 log.workspace = true
