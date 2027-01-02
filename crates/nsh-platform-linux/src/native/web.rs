@@ -809,14 +809,10 @@ fn load_changed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
         }
         // WebKit may take the page from the history as it was: it runs no
         // script then, and has not heard of a change made meanwhile. Any
-        // other page has: it does not look at its styles again.
+        // other page has: this does nothing there.
         LoadEvent::Committed => {
             if let Some(scrolls) = shared.scrolls.get() {
-                let script = webview::scroll_script(scrolls);
-                web.evaluate_javascript(
-                    &format!("if ((document.nshNoScroll?.scrolls ?? true) !== {scrolls}) {script}"),
-                    |_| {},
-                );
+                web.evaluate_javascript(&webview::scroll_script(scrolls), |_| {});
             }
         }
         // A failed navigation finishes too: it was reported as an error.
@@ -1707,7 +1703,7 @@ mod tests {
                         assert_eq!(ask(&fixed, STYLES), held, "{style}: {set}");
                     }
                     // The script looks at the page more than once.
-                    for scrolls in [false, true] {
+                    for scrolls in [true, false, true] {
                         fixed.evaluate_javascript(&webview::scroll_script(scrolls), |_| {});
                     }
                     assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}: {set}");

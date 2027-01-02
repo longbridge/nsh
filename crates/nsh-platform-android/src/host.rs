@@ -1332,6 +1332,17 @@ extern "system" fn Java_com_longbridge_nsh_Native_allowsWebMedia(
     access.allows_web_media(media).into()
 }
 
+/// The script of a web view's `scrollable`.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_scrollScript<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    scrolls: jboolean,
+) -> JString<'local> {
+    env.new_string(nsh_core::webview::scroll_script(scrolls != 0))
+        .unwrap_or_else(|_| JString::from(JObject::null()))
+}
+
 /// The URL a media load redirected from `base` to `location` goes on to, or
 /// null if the running app may not load it.
 #[unsafe(no_mangle)]

@@ -228,7 +228,7 @@ final class WebBox extends WidgetBox {
                 awaitingPage = false;
             }
             // Every touch reaches the page, also with `scrollable={false}`, which only stops its viewport
-            // scrolling ({@link #NO_SCROLL}): its own drag handlers hear the moves until an enclosing scroll
+            // scrolling ({@link #applyNoScroll}): its own drag handlers hear the moves until an enclosing scroll
             // view takes a drag the page left, and then a `touchcancel`.
             return false;
         });
@@ -349,27 +349,13 @@ final class WebBox extends WidgetBox {
     }
 
     /**
-     * {@code scrollable={false}}: a style keeps the page's viewport from scrolling ({@code overflow: hidden} on
-     * its root element) while its scripts still may and its inner scrollable elements still scroll, as on iOS
-     * (a {@code UIScrollView} with scrolling off), Windows and Linux. Applied as each document starts and when
-     * the prop changes; {@code scrollable} turned back on removes it.
+     * {@code scrollable={false}}: a script in the page keeps its viewport from scrolling while its own scripts still
+     * may and its inner scrollable elements still scroll, as on iOS (a {@code UIScrollView} with scrolling off),
+     * Windows and Linux ({@link Native#scrollScript}). Run as each document starts and when the prop changes;
+     * {@code scrollable} turned back on undoes it.
      */
-    private static String noScroll(boolean scrollable) {
-        return "(function () { var on = " + scrollable + "; var id = 'nsh-no-scroll';"
-                + " function apply() { var s = document.getElementById(id);"
-                + " if (on) { if (s) s.remove(); return; }"
-                + " if (!s && document.documentElement) { s = document.createElement('style'); s.id = id;"
-                + " s.textContent = 'html { overflow: hidden !important; }';"
-                + " document.documentElement.appendChild(s); } }"
-                + " if (document.documentElement) apply();"
-                + " else document.addEventListener('readystatechange', apply, { once: true }); })();";
-    }
-
-    private static final String NO_SCROLL = noScroll(false);
-
-    /** Puts the {@link #NO_SCROLL} style in the current document when the page does not scroll. */
     private void applyNoScroll(WebView view) {
-        if (!scrollable) view.evaluateJavascript(NO_SCROLL, null);
+        if (!scrollable) view.evaluateJavascript(Native.scrollScript(false), null);
     }
 
     /** Lets captures sample the page without replaying its functor at another viewport size ({@link WebLayer}). */
@@ -979,7 +965,9 @@ final class WebBox extends WidgetBox {
         this.injectedBefore = injectedBefore;
         if (beforeChanged) setStartScript();
         // The page shown takes the change now; pages loaded later as they start.
-        if (this.source != null && scrollable != this.scrollable) web.evaluateJavascript(noScroll(scrollable), null);
+        if (this.source != null && scrollable != this.scrollable) {
+            web.evaluateJavascript(Native.scrollScript(scrollable), null);
+        }
         this.scrollable = scrollable;
         this.javaScriptEnabled = javaScriptEnabled;
         if (this.source == null) {
