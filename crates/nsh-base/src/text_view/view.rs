@@ -1443,6 +1443,33 @@ impl Cx {
         self.parts(el, &[part])
     }
 
+    /// Whether the app gives one of `parts` classes or a style.
+    fn has_styles(&self, parts: &[Part]) -> bool {
+        parts.iter().any(|p| {
+            self.classes.get(*p).is_some() || self.styles.get(*p).is_some() || self.typed.has(*p)
+        })
+    }
+
+    /// Whether what the app gives `parts` is fills and nothing else.
+    fn only_fills(&self, parts: &[Part]) -> bool {
+        use nsh_core::{StyleDecl, StyleKey};
+        parts.iter().all(|p| {
+            let classes = self.classes.get(*p).map_or("", SharedString::as_ref);
+            let mut classes = classes.split_whitespace();
+            let style = self.styles.get(*p);
+            !self.typed.has(*p)
+                && classes.all(|class| {
+                    let (variants, utility) = class.rsplit_once(':').unwrap_or(("", class));
+                    // A variant may name what is in the view.
+                    utility.starts_with("bg-") && !variants.contains(['*', '['])
+                })
+                && style.is_none_or(|style| {
+                    let fill = |d: &_| matches!(d, StyleDecl::Set(StyleKey::BackgroundColor, _));
+                    !style.is_typed() && style.decls().iter().all(fill)
+                })
+        })
+    }
+
     /// `el` with the classes and styles of `parts`, in order.
     fn parts<E: Element>(&self, mut el: E, parts: &[Part]) -> E {
         if !self.typed.is_empty() {
@@ -1484,9 +1511,9 @@ impl Cx {
 
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
-        let mut el = text("")
-            .when(self.selectable, |t| t.select_text())
-            .children(self.inlines(content, key));
+        let mut el = self
+            .span(content, key)
+            .when(self.selectable, |t| t.select_text());
         let mut held = Vec::new();
         Self::match_indices(content, &mut held);
         if !held.is_empty() {
@@ -2216,9 +2243,7 @@ impl Cx {
                     } else {
                         String::new()
                     };
-                    text("")
-                        .when(!marker.is_empty(), |t| t.child(text(marker)))
-                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                    cx.span_after(marker, content, &format!("{key}.{}.0", from + i))
                         .when(cx.selectable, |t| t.select_text())
                 });
                 vec![
@@ -2714,31 +2739,34 @@ impl Cx {
             })
             .unzip();
         let tracks = grid_tracks(&floors, &widths);
-        let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
+        // Screen readers find a cell's header by counting the cells before
+        // it, and a role cannot say that one of them spans columns: they
+        // would name the wrong header, so such a table has none.
+        let spans = std::iter::once(&table.head)
+            .chain(&table.rows)
+            .flatten()
+            .any(|cell| cell.span() > 1);
+        let style = Self::row_style(tracks);
+        let mut grid = Vec::with_capacity(last_row + 1);
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
         for (r, cells) in rows.enumerate().skip(headless) {
-            let line = i16::try_from(r + 1 - headless).unwrap_or(i16::MAX);
-            grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
             let placed = super::document::placed_cells(cells, columns);
-            grid.extend(placed.into_iter().map(|(c, span, content)| {
+            let cells = placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
                 let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
-                self.grid_cell(r, line, c, span)
+                self.grid_cell(r, c, span)
+                    .when(spans, |v| self.table_role(v, AccessibilityRole::Cell))
                     .child(content)
-                    .into_element()
-            }));
+            });
+            grid.push(self.grid_row(r, style.clone()).children(cells));
         }
-        let actions = self.table_actions(table, key);
-        self.grid_frame(
-            tracks,
-            Length::from(rems(floors.iter().sum())),
-            actions,
-            grid,
-        )
+        let minimum = Length::from(rems(floors.iter().sum()));
+        let grid = self.grid_frame(minimum).children(grid);
+        self.table_frame(grid, self.table_actions(table, key))
     }
 
     /// Keep the grid and the cells of completed Markdown rows mounted while
@@ -2768,10 +2796,12 @@ impl Cx {
         let widths = computed(move || {
             projection.with(|rows| rows.last().map(|r| r.widths.clone()).unwrap_or_default())
         });
-        // Rows in fixed blocks, each its own grid on the same tracks: a
-        // change in the row being written lays out its block only, and the
-        // settled blocks answer from the layout cache. One grid of every
-        // row re-ran grid placement over all of them on each update.
+        let style = Self::row_style(computed(move || {
+            floors.with(|f| widths.with(|w| grid_tracks(f, w)))
+        }));
+        // Rows in fixed blocks: a change in the row being written lays out
+        // its block only, and the settled blocks answer from the layout
+        // cache.
         let chunks = computed(move || {
             projection.with(|rows| {
                 rows.chunks(GRID_CHUNK)
@@ -2784,7 +2814,9 @@ impl Cx {
             })
         });
         let key = row.with_untracked(|r| r.index.to_string());
-        let cx = self.clone();
+        // One for all the cells: with every part's classes and styles in it,
+        // a copy is 6 KB.
+        let cx = Rc::new(self.clone());
         cx.line.set(TABLE_SIZE * TABLE_LINE);
         let blocks = each(
             chunks,
@@ -2793,59 +2825,43 @@ impl Cx {
                 let cx = cx.clone();
                 let key = key.clone();
                 let align = align.clone();
+                let style = style.clone();
                 let rows = each(
                     move || chunk.with(|c| c.rows.clone()),
                     |r| r.index,
                     move |item, _| {
                         let r = item.with_untracked(|r| r.index);
-                        let line = i16::try_from(r % GRID_CHUNK + 1).unwrap_or(i16::MAX);
-                        let mut cells = Vec::with_capacity(columns + 1);
-                        cells.push(cx.grid_row_background(r, line));
-                        for c in 0..columns {
-                            let cx = cx.clone();
+                        let cells = (0..columns).map(|c| {
                             let text_key = format!("{key}.{r}.{c}");
                             let alignment = align.get(c).copied().unwrap_or_default();
-                            let cell = cx.grid_cell(r, line, c, 1);
-                            cells.push(
-                                cell.child(dynamic(move || {
-                                    item.with(|record| {
-                                        let end = record.tail && c + 1 == columns;
-                                        if end {
-                                            cx.caret_placed.set(false);
-                                        }
-                                        cx.grid_content(
-                                            record
-                                                .cells
-                                                .get(c)
-                                                .map_or(&[], |cell| cell.content.as_slice()),
-                                            &text_key,
-                                            end,
-                                            alignment,
-                                        )
-                                    })
-                                }))
-                                .into_element(),
-                            );
-                        }
-                        cells
+                            let cell = cx.grid_cell(r, c, 1);
+                            let cx = cx.clone();
+                            cell.child(dynamic(move || {
+                                item.with(|record| {
+                                    let end = record.tail && c + 1 == columns;
+                                    if end {
+                                        cx.caret_placed.set(false);
+                                    }
+                                    cx.grid_content(
+                                        record
+                                            .cells
+                                            .get(c)
+                                            .map_or(&[], |cell| cell.content.as_slice()),
+                                        &text_key,
+                                        end,
+                                        alignment,
+                                    )
+                                })
+                            }))
+                        });
+                        cx.grid_row(r, style.clone()).children(cells)
                     },
                 );
-                view()
-                    .grid()
-                    .grid_template_columns(move || {
-                        floors.with(|f| widths.with(|w| grid_tracks(f, w)))
-                    })
-                    .child(rows)
+                view().flex_col().child(rows)
             },
         );
-        let frame = view()
-            .flex_col()
-            .w_full()
-            .min_w(move || Length::from(rems(floors.with(|f| f.iter().sum()))))
-            .border_t_1()
-            .border_l_1()
-            .border_color(move || theme().border);
-        let grid = self.table_frame(self.part(frame, Part::TableGrid).child(blocks), None);
+        let minimum = move || Length::from(rems(floors.with(|f| f.iter().sum())));
+        let grid = self.table_frame(self.grid_frame(minimum).child(blocks), None);
         if self.caret.is_none() {
             return grid;
         }
@@ -2952,21 +2968,58 @@ impl Cx {
         self.list_column(ordered).child(rows).into_element()
     }
 
-    fn grid_row_background(&self, r: usize, line: i16) -> AnyElement {
-        let head = r == 0;
-        let parts: &[Part] = if head {
-            &[Part::TableRow, Part::TableHead]
-        } else {
-            &[Part::TableRow]
-        };
-        self.parts(
-            view()
-                .row_start(line)
-                .col_span_full()
-                .when(head, |v| v.bg(move || theme().muted)),
-            parts,
-        )
-        .into_element()
+    /// The parts of row `r` of a table.
+    fn row_parts(r: usize) -> &'static [Part] {
+        match r {
+            0 => &[Part::TableRow, Part::TableHead],
+            _ => &[Part::TableRow],
+        }
+    }
+
+    /// `el`, a row or a cell, with its `role`. None on iOS: VoiceOver stops
+    /// at the texts in it, and reads no role of a view around them.
+    fn table_role(&self, el: View, role: AccessibilityRole) -> View {
+        el.when(self.rows.os != Os::Ios, |el| el.role(role))
+    }
+
+    /// The style of the rows of a table, each a grid of its own on the
+    /// table's `tracks`. Every row is as wide as the table and the tracks'
+    /// widths do not depend on the cells, so the columns line up across
+    /// rows, also past a cell that spans some.
+    fn row_style(tracks: impl IntoReactive<SharedString>) -> StyleRefinement {
+        StyleRefinement::default()
+            .grid()
+            .grid_template_columns(tracks)
+            // As high as `auto`, which lays every cell out a second time
+            // for its max-content height: at a given width the same.
+            .grid_template_rows("min-content")
+    }
+
+    /// Whether row `r` of a table has a view behind its cells for what the
+    /// app gives it (padding, lines, a text color), to keep it off them: a
+    /// fill is the row's own.
+    fn row_has_back(&self, r: usize) -> bool {
+        let parts = Self::row_parts(r);
+        self.has_styles(parts) && !self.only_fills(parts)
+    }
+
+    /// Row `r` of a table with the [`Self::row_style`] of its rows, a view so
+    /// that screen readers know it as a row.
+    fn grid_row(&self, r: usize, style: StyleRefinement) -> View {
+        let parts = Self::row_parts(r);
+        let mut row = self.table_role(view(), AccessibilityRole::Row);
+        *row.style() = style;
+        // For its cells to take.
+        let row = row.when(r == 0, |v| {
+            v.text_size(px(CODE_SIZE))
+                .text_color(move || theme().muted_foreground)
+        });
+        let muted = |v: View| v.when(r == 0, |v| v.bg(move || theme().muted));
+        if !self.row_has_back(r) {
+            return self.parts(muted(row), parts);
+        }
+        let back = view().row_start(1).col_span_full();
+        row.child(self.parts(muted(back), parts))
     }
 
     fn grid_content(
@@ -2993,52 +3046,54 @@ impl Cx {
         }
     }
 
-    fn grid_cell(&self, r: usize, line: i16, c: usize, span: usize) -> View {
-        let head = r == 0;
-        let cell_parts: &[Part] = if head {
-            &[Part::TableCell, Part::TableHeaderCell]
+    fn grid_cell(&self, r: usize, c: usize, span: usize) -> View {
+        nsh_core::pooled_thread_local! {
+            /// What all cells share: each would keep a copy of its own as
+            /// long as it is shown. A cell draws its right and bottom lines,
+            /// the view around the rows the top and left ones: no line is
+            /// drawn twice.
+            static STYLE: StyleRefinement = StyleRefinement::default()
+                .py(px(8.0))
+                .px(px(12.0))
+                .border_r_1()
+                .border_b_1()
+                .border_color(move || theme().border);
+        }
+        let (role, cell_parts): (_, &[Part]) = if r == 0 {
+            (
+                AccessibilityRole::ColumnHeader,
+                &[Part::TableCell, Part::TableHeaderCell],
+            )
         } else {
-            &[Part::TableCell]
+            (AccessibilityRole::Cell, &[Part::TableCell])
         };
-        // On the cell, so its classes can set another weight. Each
-        // cell draws its right and bottom lines, the grid the top
-        // and left ones: no line is drawn twice.
-        let cell = view()
-            .row_start(line)
+        // A cell takes its row's next place by itself. One that spans
+        // columns is placed, as are those of a row with a view behind them,
+        // which has all the places.
+        let placed = span > 1 || self.row_has_back(r);
+        let mut cell = self.table_role(view(), role);
+        *cell.style() = STYLE.with(Clone::clone);
+        let cell = cell.when(placed, |v| {
             // Start and end lines: a span would replace the start.
-            .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
-            .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
-            .py(px(8.0))
-            .px(px(12.0))
-            .border_r_1()
-            .border_b_1()
-            .border_color(move || theme().border)
-            .when(head, |v| {
-                v.text_size(px(CODE_SIZE))
-                    .text_color(move || theme().muted_foreground)
-            });
+            v.row_start(1)
+                .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
+                .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
+        });
         self.parts(cell, cell_parts)
     }
 
-    fn grid_frame(
-        &self,
-        tracks: impl IntoReactive<SharedString>,
-        minimum: impl IntoReactive<Length>,
-        actions: Option<View>,
-        grid: Vec<AnyElement>,
-    ) -> AnyElement {
-        // As wide as the view, never narrower than the floors: past them,
-        // the scroll view moves it.
+    /// The view around a table's rows: as wide as the view, never narrower
+    /// than `minimum` (the columns' floors): past them, the scroll view
+    /// moves it.
+    fn grid_frame(&self, minimum: impl IntoReactive<Length>) -> View {
         let frame = view()
-            .grid()
-            .grid_template_columns(tracks)
+            .flex_col()
             .w_full()
             .min_w(minimum)
             .border_t_1()
             .border_l_1()
             .border_color(move || theme().border);
-        let grid = self.part(frame, Part::TableGrid).children(grid);
-        self.table_frame(grid, actions)
+        self.part(frame, Part::TableGrid)
     }
 
     /// The table around a grid: text size, the actions, the scroll view.
@@ -3047,16 +3102,22 @@ impl Cx {
             .flex_col()
             .text_size(px(TABLE_SIZE))
             .line_height(px(TABLE_SIZE * TABLE_LINE));
-        self.part(table, Part::Table)
-            .child(actions)
-            .child(
-                self.part(
-                    scroll().horizontal().scrollbar(self.table_scrollbar.get()),
-                    Part::TableScroll,
-                )
-                .child(grid),
+        let table = self.part(table, Part::Table);
+        let cells = self
+            .part(
+                scroll().horizontal().scrollbar(self.table_scrollbar.get()),
+                Part::TableScroll,
             )
-            .into_element()
+            .child(grid);
+        // The role goes around the scroll view, as `DataTable`'s: VoiceOver
+        // on macOS leaves a table inside one after its first cell. The app's
+        // actions are not in the table.
+        let role = AccessibilityRole::Table;
+        match actions {
+            None => table.role(role).child(cells),
+            Some(actions) => table.child(actions).child(view().role(role).child(cells)),
+        }
+        .into_element()
     }
 
     fn details(
@@ -3134,28 +3195,27 @@ impl Cx {
             .into_element()
     }
 
-    /// The spans of `content`.
-    fn inlines(&self, content: &[Inline], key: &str) -> Vec<AnyElement> {
-        content
-            .iter()
-            .enumerate()
-            .map(|(i, inline)| self.inline(inline, &format!("{key}.{i}")))
-            .collect()
+    /// A text of `content`.
+    fn span(&self, content: &[Inline], key: &str) -> Text {
+        self.span_after(String::new(), content, key)
     }
 
-    fn span(&self, content: &[Inline], key: &str) -> Text {
-        text("").children(self.inlines(content, key))
+    /// A text of `content` after `lead`. Plain text at its start is the
+    /// text's own, not an element in it: most paragraphs are nothing else.
+    fn span_after(&self, mut lead: String, content: &[Inline], key: &str) -> Text {
+        let rest = match content {
+            [Inline::Text { text }, ..] => {
+                lead.push_str(text);
+                1
+            }
+            _ => 0,
+        };
+        let inlines = content.iter().enumerate().skip(rest);
+        text(lead).children(inlines.map(|(i, inline)| self.inline(inline, &format!("{key}.{i}"))))
     }
 
     fn footnote_matches(&self) -> Matches {
-        if [Part::SearchMatch, Part::CurrentSearchMatch]
-            .into_iter()
-            .any(|part| {
-                self.typed.has(part)
-                    || self.classes.get(part).is_some()
-                    || self.styles.get(part).is_some()
-            })
-        {
+        if self.has_styles(&[Part::SearchMatch, Part::CurrentSearchMatch]) {
             Matches::StyledFootnote(Rc::new(self.clone()))
         } else {
             Matches::Footnote

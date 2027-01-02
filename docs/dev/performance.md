@@ -4,6 +4,38 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+`TextView` tables with a grid per row (`nsh-base` `text_view/view.rs`, 2027-01-02, against `35f0446f0`). Each row
+became a grid of its own, for its element in the accessibility tree, in place of the view that drew its background.
+These pay for the grids and the roles: the row track is `min-content` (`auto` lays each cell out twice), a cell has grid
+lines only where it is not its row's next one, all cells share one style and all rows of a table another, plain text at
+the start of a paragraph is the text's own, a row that the app only fills has no view behind its cells, and the cells of
+a table being written share one `Cx` (5,848 bytes). Text measured by `ApproxTextEngine`, run as macOS, Linux x86-64,
+release without LTO, 16 codegen units. Instructions are callgrind's, for 300 rows (200 when written), peaks for 600 (400);
+"other widths" are 60 of them in instructions, and the peak of one above what is kept:
+
+| Case | Instructions, millions | Change | Peak allocated, MB | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 60 tables of two rows and a header: open | 200.6 → 198.2 | −1.2% | 10.4 → 11.6 | +11.6% |
+| The same: other widths | 1,828 → 1,664 | −8.9% | 0.37 → 0.28 | −24.7% |
+| One table: open | 266.0 → 236.0 | −11.3% | 40.4 → 29.5 | −26.9% |
+| The same: other widths | 1,545 → 1,145 | −25.9% | 1.70 → 0.31 | −81.6% |
+| `tableRow` with `bg-…`: open | 268.2 → 237.8 | −11.3% | 41.5 → 29.8 | −28.1% |
+| The same: other widths | 1,547 → 1,145 | −26.0% | 1.70 → 0.31 | −81.6% |
+| `tableRow` with a fill, padding and a line: open | 271.8 → 256.8 | −5.5% | 42.0 → 33.0 | −21.3% |
+| The same: other widths | 1,551 → 1,320 | −14.9% | 1.70 → 0.42 | −75.4% |
+| One table of HTML: open | 209.8 → 182.2 | −13.2% | 36.8 → 26.0 | −29.5% |
+| The same: other widths | 3,250 → 2,888 | −11.1% | 1.12 → 0.80 | −28.6% |
+| Written 24 bytes at a time, the columns change | 1,227 → 803.5 | −34.5% | 24.9 → 17.1 | −31.1% |
+| The same, the columns stay | 718.8 → 456.6 | −36.5% | 23.8 → 15.3 | −35.7% |
+| The same, with a caret | 759.4 → 477.7 | −37.1% | 24.0 → 15.5 | −35.4% |
+
+The peak of opening many small tables is the batch's: it has a `ViewProps` for each row and cell (60 tables: 7,883 →
+8,843 mount items), and while its `Vec` doubles, here at 8,192, both halves are allocated. With 50 and 65 tables the peak
+is 1.8% and 1.6% below. In a window on macOS (arm64, release, CPU time of the process, medians of nine runs by turns),
+opening 1,000 rows took 672 → 208 ms and 134.9 → 114.5 MB at its peak; 40 window widths with 300 rows 396 → 388 ms;
+writing 400 rows 2,318 → 2,285 ms and 67.0 → 58.2 MB; opening 60 tables of two rows 43 → 43 ms and 30.1 → 29.8 MB, and
+40 window widths with them 324 → 334 ms, where a second `main` took 332.
+
 Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
 ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
 positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.

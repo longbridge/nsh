@@ -279,8 +279,8 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 | `mathBlock` | `MathBlock` | Formula blocks, typeset and centered when there is no `renderMath`. |
 | `table` | `Table` | Tables: `renderTableActions`' content, then the scroll view of the cells. |
 | `tableScroll` | `TableScroll` | The horizontal scroll view of a table's cells: columns fit their content when there is room, wrap down to a floor when the view is narrower, and past that the table scrolls. |
-| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. While a table streams in, its rows sit in blocks inside this view, so grid settings such as `gap` do not apply to them; style lines through `tableCell`. |
-| `tableRow` | `TableRow` | Every row of a table: a view behind its cells, for backgrounds and borders (text styles go on `tableCell`). |
+| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. Each row is a grid of its own inside this view, so grid settings such as `gap` do not apply to the cells; style lines through `tableCell`. |
+| `tableRow` | `TableRow` | Every row of a table, for backgrounds and borders (text styles go on `tableCell`). With nothing but `bg-…` classes, variants read the row: `even:bg-muted` stripes a table, `hover:bg-muted` colors the row under the pointer. Anything else is drawn by a view behind the row's cells, and the variants read that view. |
 | `tableHead` | `TableHead` | The header row, after `tableRow`. |
 | `tableCell` | `TableCell` | Every cell. |
 | `tableHeaderCell` | `TableHeaderCell` | The header row's cells (smaller, muted), after `tableCell`. |
@@ -1102,7 +1102,10 @@ parts with [`TextViewParts`](#typed-part-styles).
 
 Screen readers read the document in order, text by text. `TextView` gives the structure its roles: headings are
 headers, links are links (their title is the hint), task markers are checkboxes with their checked state, a
-disclosure's summary is a button that says whether it is expanded, and images are read by their alt text.
+disclosure's summary is a button that says whether it is expanded, and images are read by their alt text. Tables are
+tables with rows, column headers and cells, except in a terminal: a screen reader reads a cell with its column's
+header. An HTML table with cells that span columns has rows and cells, without headers. On iOS VoiceOver reads the
+texts of a table in order, without rows and headers.
 Search matches are drawn only: no platform's text exposes a span's background to assistive technologies, so a find
 bar should say the count and the current match itself (an announcement, its label).
 

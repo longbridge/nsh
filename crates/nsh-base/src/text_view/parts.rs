@@ -181,8 +181,8 @@ parts! {
     table_scroll => TableScroll,
     /// The grid of a table's cells, in its scroll view. It draws the
     /// table's top and left lines, each cell its right and bottom ones.
-    /// While a table streams in, its rows sit in blocks inside this view,
-    /// so grid settings such as `gap` do not reach them.
+    /// Each row is a grid of its own inside this view, so grid settings
+    /// such as `gap` do not reach the cells.
     table_grid => TableGrid,
     /// The header row of a table, after `tableRow`.
     table_head => TableHead,
