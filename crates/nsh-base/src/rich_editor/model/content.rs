@@ -90,11 +90,27 @@ impl ContentMatch {
         start: usize,
         end: usize,
     ) -> Option<ContentMatch> {
-        let mut cur = self.clone();
-        for i in start..end.min(fragment.child_count()) {
-            cur = cur.match_type(fragment.child(i).ty())?;
+        // Only the last state is made into a `ContentMatch`.
+        let nodes = fragment.nodes();
+        let end = end.min(nodes.len());
+        let mut state = self.state;
+        // The type that leads from `state` back to it: a run of texts is
+        // looked up once.
+        let mut repeated = None;
+        for child in nodes.get(start..end).unwrap_or_default() {
+            let ty = child.ty();
+            if ty.schema != self.schema {
+                return None;
+            }
+            if repeated == Some(ty.index) {
+                continue;
+            }
+            let next = &self.schema.0.matches[state].next;
+            let after = next.iter().find(|&&(t, _)| t == ty.index)?.1;
+            repeated = (after == state).then_some(ty.index);
+            state = after;
         }
-        Some(cur)
+        Some(self.at(state))
     }
 
     /// Whether what may come next is inline.

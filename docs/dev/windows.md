@@ -390,9 +390,9 @@ type nothing (Return, Escape, Tab, arrows, function keys) keep their bindings.
 presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab — the same traversal as fields, in
 the newest dialog of the window the input is in — a click (the view or its nearest focusable ancestor), `ref.focus()`
 / `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space, a plain text, a disabled control)
-leaves the focus on the view or link that has it, as a dialog's background and a static text do, and ends the editing of
-a field; one on a text to select takes it from a view, as a read-only edit control does, but not from a field. While it has it, every
-`WM_KEYDOWN` / `WM_KEYUP` becomes a
+leaves the focus on the view, link or field that has it, as a dialog's background and a static text do, unless the field is in a popup and the click beside it (`beside_popup_of`); one on a text to select takes it from a view, as a read-only edit control does, but not from a field.
+In a window that is not `focusable` (an overlay, a submenu) all of these only set the focus of that window: the
+keyboard stays in the window that has it. While a view has it, every `WM_KEYDOWN` / `WM_KEYUP` becomes a
 `nsh_core::KeyEvent` (`KeyDown` / `KeyUp`) dispatched at that view, which the engine bubbles to enabled listening
 ancestors within the same window:
 
@@ -818,9 +818,9 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
 - **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); color emoji come from COLR fonts only (Segoe UI Emoji is
   one); small caps are not synthesized (only fonts with the `smcp` feature have them).
 - **Text inputs**: Tab moves between the focus stops of the window (text fields and focusable custom views);
-  keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. Clicking outside a
-  field ends its editing (as on macOS and Linux; a click on another field or on a focusable view moves the focus
-  there).
+  keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. A click on
+  another field, a control or a focusable view moves the focus there; one on blank space leaves the field editing (as
+  on macOS and Linux).
 - **Hardware keys on custom views**: a focused custom view hears key downs, repeats and ups with the layout's
   logical key and the scan code's DOM `code`; a dead key's composition is not in the event (the
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's

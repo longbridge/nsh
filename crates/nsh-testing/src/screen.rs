@@ -23,7 +23,14 @@ use nsh_core::{
     platform::Os,
 };
 
-use crate::selector::{Matcher, Selector, TextMatch};
+use crate::{
+    bound::Ends,
+    selector::{Matcher, Selector, TextMatch},
+};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
@@ -514,6 +521,8 @@ struct View {
     animated_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
     opacity: Option<f32>,
+    /// Whether animated values are bound to it.
+    bound: bool,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
     /// Its border widths (top, right, bottom, left).
@@ -545,6 +554,8 @@ struct View {
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
+    /// An overlay placed beside an anchor (`ViewProps::overlay_anchor`).
+    anchored: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
@@ -1039,6 +1050,9 @@ impl Screen {
                     self.resized.push(*id);
                 }
             }
+            MountItem::AnimationBindings { id, bindings } => {
+                self.nodes.entry(*id).or_default().bound = !bindings.is_empty();
+            }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
@@ -1102,6 +1116,7 @@ impl Screen {
                 view.screen_order = props.screen_order;
                 view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
+                view.anchored = props.overlay_anchor.is_some();
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -1159,8 +1174,9 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && *count >= input.count
+                    && *count & EDITS >= input.count & EDITS
                 {
+                    input.count = *count;
                     // A new value puts the caret at its end.
                     if input.text != *text {
                         input.selection = None;
@@ -1593,15 +1609,18 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |_| Ends::new())?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    /// The values animated values end at win over the style's: `ends` gives
+    /// them for the view and those around it that are bound, if any is.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
+        ends: impl FnOnce(&[NodeId]) -> Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1610,21 +1629,41 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        let opacity = view.and_then(|v| v.opacity).unwrap_or(1.0);
+        let parent = |id: &NodeId| self.nodes.get(id).and_then(|v| v.parent);
+        let views: Vec<NodeId> = std::iter::successors(Some(id), parent)
+            .filter(|id| self.nodes.get(id).is_some_and(|v| v.bound))
+            .collect();
+        let bound = if views.is_empty() {
+            Ends::new()
+        } else {
+            ends(&views)
+        };
+        let opacity_of = |id: NodeId, v: &View| {
+            let animated = bound.get(&id).and_then(|b| b.opacity);
+            animated.or(v.opacity).unwrap_or(1.0)
+        };
+        let own = bound.get(&id).copied().unwrap_or_default();
+        let opacity = view.map_or(1.0, |v| opacity_of(id, v));
         let mut effective = opacity;
         let mut parent = view.and_then(|v| v.parent);
         while let Some(p) = parent {
             let Some(v) = self.nodes.get(&p) else { break };
-            effective *= v.opacity.unwrap_or(1.0);
+            effective *= opacity_of(p, v);
             parent = v.parent;
         }
         let style = ViewStyle {
-            background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
+            background_color: own
+                .background
+                .map(|c| c.0)
+                .or(view.map(|v| v.background))
+                .filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
-            border_colors: view.map_or([0; 4], |v| v.border_colors),
+            border_colors: own
+                .border_color
+                .map_or_else(|| view.map_or([0; 4], |v| v.border_colors), |c| [c.0; 4]),
         };
         let shadows = view
             .and_then(|v| v.effects.as_ref())
@@ -5005,9 +5044,19 @@ impl Screen {
         })
     }
 
-    /// On Windows the stop under the pointer takes the focus before
-    /// PressDown. It may be inside the view that hears the press.
-    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+    /// What has the focus after a press at `at` on a desktop, before
+    /// PressDown. On Windows and Linux the stop under the pointer takes it,
+    /// which may be inside the view that hears the press; on macOS only a
+    /// `focusable` view not around a control. A press on anything else
+    /// leaves it where it is, in a field too, unless the field is in a
+    /// popup (an anchored overlay) and the press beside it. A text to select takes it from a
+    /// view, and leaves a field editing.
+    pub(crate) fn desktop_press_focus(
+        &self,
+        view: NodeId,
+        at: Point<Points>,
+        controls: bool,
+    ) -> Option<NodeId> {
         let hit = self.hit_pointer_for(view, at);
         // A press can still reach a scrolled-out target. Never focus an
         // unrelated view at its laid-out center.
@@ -5021,13 +5070,43 @@ impl Screen {
         }
         self.window_chain(hit)
             .into_iter()
+            .take_while(|&id| controls || !self.hears(id, EventKind::Press))
             .find(|&id| {
                 self.span(id).is_none()
                     && self.is_tab_stop(id)
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or(focus.view)
+            .or_else(|| {
+                let field = focus.input;
+                if self.selects_text(hit) {
+                    return field;
+                }
+                let popup = field.and_then(|field| {
+                    self.window_chain(field)
+                        .into_iter()
+                        .find(|id| self.nodes.get(id).is_some_and(|v| v.anchored))
+                });
+                field
+                    .filter(|_| popup.is_none_or(|popup| self.within(hit, popup)))
+                    .or(focus.view)
+            })
+    }
+
+    /// Whether a mouse press on `id` starts a text selection: it is on a text
+    /// to select, and on no control or link in it.
+    fn selects_text(&self, id: NodeId) -> bool {
+        let own = self
+            .nodes
+            .get(&id)
+            .and_then(|v| v.attributed.as_ref())
+            .is_some_and(|t| t.selectable == Some(true));
+        (own || self.selection_area(id).is_some())
+            && !self.disabled_from(id, None)
+            && !self
+                .window_chain(id)
+                .into_iter()
+                .any(|id| self.hears(id, EventKind::Press))
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -5369,6 +5448,22 @@ fn unproject(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
         return None;
     }
     Some(Point::new(Points((lx / w) as f32), Points((ly / w) as f32)))
+}
+
+/// The answer to a `SceneQuery::Pick` from a host or a remote scene.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn from_protocol_pick(value: &serde_json::Value) -> Result<Pick, String> {
+    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::One(id as NodeId));
+    }
+    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::Many(n as usize));
+    }
+    match value.as_str() {
+        Some("none") => Ok(Pick::None),
+        Some("disabled") => Ok(Pick::Disabled),
+        _ => Err(format!("the host answered oddly: {value}")),
+    }
 }
 
 /// A [`ViewLayout`] as the test protocol carries it.
