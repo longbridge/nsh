@@ -248,14 +248,15 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     Tree { source: text, root }
 }
 
-/// Whether a line of `text` starts with a closing tag that has more right
-/// after it, on the line or the next one: what [`split_closing_tags`]
-/// splits. Most texts have none, and their tree is not walked for it.
+/// Whether `text` has an opening tag, and a line that starts with a closing
+/// one with more right after it, on the line or the next one: what
+/// [`split_closing_tags`] splits. Most texts have none, and their tree is not
+/// walked for it.
 fn closes_above_other_html(text: &str) -> bool {
     // The markers of a quote or an item may come before the tag.
     let marker =
         |c: char| c.is_ascii_digit() || matches!(c, ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')');
-    text.match_indices("</").any(|(at, _)| {
+    let closes = |at: usize| {
         let before = text[..at].trim_end_matches(marker);
         if !before.is_empty() && !before.ends_with('\n') {
             return false;
@@ -267,7 +268,18 @@ fn closes_above_other_html(text: &str) -> bool {
         line.split_once('>').is_some_and(|(_, rest)| {
             !rest.trim().is_empty() || lines.next().is_some_and(|below| !blank(below))
         })
-    })
+    };
+    let Some(first) = text.find('<') else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    let closing = |at: usize| bytes[at] == b'<' && bytes.get(at + 1) == Some(&b'/');
+    if !(first..bytes.len()).any(|at| closing(at) && closes(at)) {
+        return false;
+    }
+    // Counted to the end: that takes many bytes at a time, a search does not.
+    let pairs = bytes[first..].iter().zip(&bytes[first + 1..]);
+    pairs.filter(|&(&a, &b)| a == b'<' && b != b'/').count() > 0
 }
 
 /// Splits each block of HTML under `root` that starts with closing tags into
@@ -284,24 +296,26 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
         let Some(children) = node.children_mut() else {
             continue;
         };
-        if children.iter().any(|child| matches!(child, Node::Html(_))) {
-            // Closing tags with no opening one before or beside them close
-            // nothing.
-            let mut opened = false;
-            for child in std::mem::take(children) {
-                let parts = match &child {
-                    Node::Html(html) => {
-                        let mut pairs = html.value.as_bytes().windows(2);
-                        opened = opened || pairs.any(|p| p[0] == b'<' && p[1] != b'/');
-                        opened
-                            .then(|| closing_tags_apart(parser, source, html))
-                            .flatten()
+        // Closing tags with no opening one before or beside them close
+        // nothing.
+        let mut opened = false;
+        let first = children.iter().position(|child| {
+            let Node::Html(html) = child else {
+                return false;
+            };
+            let mut pairs = html.value.as_bytes().windows(2);
+            opened = opened || pairs.any(|p| p[0] == b'<' && p[1] != b'/');
+            opened && closes_above_more(&html.value)
+        });
+        if let Some(first) = first {
+            let rest = children.split_off(first);
+            children.reserve(rest.len() * 2);
+            for child in rest {
+                match child {
+                    Node::Html(html) if closes_above_more(&html.value) => {
+                        push_closing_tags_apart(parser, source, html, children);
                     }
-                    _ => None,
-                };
-                match parts {
-                    Some(parts) => children.extend(parts),
-                    None => children.push(child),
+                    child => children.push(child),
                 }
             }
         }
@@ -309,19 +323,48 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
     }
 }
 
-/// The closing tags `html` starts with and what follows them, each a node at
-/// its place in `source`; `None` when there is nothing to split.
-fn closing_tags_apart(parser: &Parser, source: &str, html: &mdast::Html) -> Option<Vec<Node>> {
-    closing_tag(parser, html.value.trim_start())?;
+/// Whether block of HTML `html` starts with a closing tag and goes on.
+fn closes_above_more(html: &str) -> bool {
+    html.trim_start().starts_with("</")
+        && html
+            .split_once('>')
+            .is_some_and(|(_, below)| !below.trim_start().is_empty())
+}
+
+/// Pushes the closing tags `html` starts with and what follows them, each a
+/// node at its place in `source`, or `html` as it is when there is nothing to
+/// split.
+fn push_closing_tags_apart(
+    parser: &Parser,
+    source: &str,
+    mut html: mdast::Html,
+    out: &mut Vec<Node>,
+) {
+    let first = out.len();
+    match push_closing_tags(parser, source, &html, out) {
+        Some(None) => return,
+        Some(Some((at, start))) if out.len() > first => {
+            html.value.drain(..at);
+            if let Some(position) = &mut html.position {
+                position.start = start;
+            }
+        }
+        _ => out.truncate(first),
+    }
+    out.push(Node::Html(html));
+}
+
+/// Pushes a node for each closing tag `html` starts with. Returns where in it
+/// and in `source` the rest starts, if there is one; `None` when its tags
+/// cannot be told apart.
+fn push_closing_tags(
+    parser: &Parser,
+    source: &str,
+    html: &mdast::Html,
+    out: &mut Vec<Node>,
+) -> Option<Option<(usize, Point)>> {
     let position = html.position.as_ref()?;
     let written = source.get(position.start.offset..position.end.offset)?;
-    let part = |value: &str, start: Point, end: Point| {
-        Node::Html(mdast::Html {
-            value: value.to_owned(),
-            position: Some(Position { start, end }),
-        })
-    };
-    let mut parts = Vec::new();
     let mut at = 0;
     let mut offset = position.start.offset;
     let lines = html.value.split('\n').zip(written.split('\n'));
@@ -336,22 +379,23 @@ fn closing_tags_apart(parser: &Parser, source: &str, html: &mdast::Html) -> Opti
             let column = if i == 0 { position.start.column } else { 1 };
             let start = Point::new(position.start.line + i, column + before, offset + before);
             let Some(tag) = closing_tag(parser, rest) else {
-                let rest = &html.value[at + line.len() - rest.len()..];
-                parts.push(part(rest, start, position.end.clone()));
-                return Some(parts);
+                return Some(Some((at + line.len() - rest.len(), start)));
             };
             let end = Point::new(
                 start.line,
                 start.column + tag.len(),
                 start.offset + tag.len(),
             );
-            parts.push(part(tag, start, end));
+            out.push(Node::Html(mdast::Html {
+                value: tag.to_owned(),
+                position: Some(Position { start, end }),
+            }));
             rest = rest[tag.len()..].trim_start();
         }
         at += line.len() + 1;
         offset += written.len() + 1;
     }
-    (parts.len() > 1).then_some(parts)
+    Some(None)
 }
 
 /// The closing tag of an element ([`is_element`]) that `html` starts with.
@@ -1079,19 +1123,22 @@ impl<'a> Converter<'a> {
         let Node::Html(close_node) = &nodes[close] else {
             return None;
         };
-        let mut element = html::blocks(
-            self.parser,
-            &format!("{}\n{}", open.value, close_node.value.trim()),
-        );
+        // The end of the text closes the element as its closing tag does,
+        // but not a tag that is itself cut off.
+        let mut element = match open.value.trim_end().ends_with('>') {
+            true => html::blocks(self.parser, &open.value),
+            false => html::blocks(
+                self.parser,
+                &format!("{}\n{}", open.value, close_node.value.trim()),
+            ),
+        };
         let children = match element.last_mut() {
             Some(Block::Details { children, .. })
             | Some(Block::Blockquote { children, .. })
             | Some(Block::Custom(CustomNode { children, .. })) => children,
             _ => return None,
         };
-        let mut inner = Vec::new();
-        self.blocks_into(&nodes[at + 1..close], &mut inner);
-        children.extend(inner);
+        self.blocks_into(&nodes[at + 1..close], children);
         if let Some(Block::Custom(node)) = element.last_mut()
             && node.content.is_empty()
         {
