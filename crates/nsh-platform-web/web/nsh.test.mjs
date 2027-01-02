@@ -2446,27 +2446,6 @@ test("a browser-cancelled pan reports cancellation rather than a release", () =>
   }
 });
 
-test("fingers numbered below zero, as on iOS Safari, stay apart", () => {
-  const { player } = fakePlayer();
-  const touches = [];
-  player.wasm.nsh_touch = (ptr, len) => {
-    const json = new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
-    touches.push(JSON.parse(json).points.map(({ id, changed }) => [id, changed]));
-  };
-  player.view = () => null;
-  const finger = (x) => ({ touchPath: [5], x, y: 0, pointerType: "touch" });
-  player.pointers = new Map([[-2125831240, finger(10)], [-2125831239, finger(90)], [7, finger(50)]]);
-  player.touchEvent(1, -2125831239);
-  player.pointers.delete(-2125831239);
-  player.touchEvent(2, -2125831240);
-  // Each a u32 of its own, the same from one event to the next.
-  const [a, b] = [2169136056, 2169136057];
-  assert.deepEqual(touches, [
-    [[a, false], [b, true], [7, false]],
-    [[a, true], [7, false]],
-  ]);
-});
-
 test("a touch end reports where it lifted, a cancel where it last was", (t) => {
   const savedGetSelection = Object.getOwnPropertyDescriptor(globalThis, "getSelection");
   t.after(() => {

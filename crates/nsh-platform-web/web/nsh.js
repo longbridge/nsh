@@ -18559,9 +18559,7 @@ class Player {
       const view = this.view(target);
       const [left, top] = view ? this.corner(view, p.layer) : [0, 0];
       points.push({
-        // Safari on iOS numbers fingers below zero: the same bits as the
-        // u32 the core takes, which would be 0 for all of them.
-        id: id >>> 0, target, path: p.touchPath,
+        id, target, path: p.touchPath,
         pageX: p.x, pageY: p.y,
         x: p.x - left,
         y: p.y - top,

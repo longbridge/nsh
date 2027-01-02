@@ -2242,6 +2242,12 @@ pub unsafe extern "C" fn nsh_canvas_image(
     })
 }
 
+/// The page's id of a finger as the core's. Safari on iOS numbers fingers below
+/// zero: this keeps the bits, where `as u32` alone makes each of them 0.
+fn finger_id(id: f64) -> u32 {
+    id as i64 as u32
+}
+
 /// Touches, as JSON `{ phase, time, points: [{ id, target, path, pageX,
 /// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced: [{
 /// pageX, pageY, pressure, tiltX, tiltY, time }] }] }` (`phase`: 0 start, 1 move, 2 end, 3
@@ -2272,7 +2278,7 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
                 .iter()
                 .map(|p| {
                     let mut touch = nsh_core::TouchPoint {
-                        id: f(p, "id") as u32,
+                        id: finger_id(f(p, "id")),
                         target: f(p, "target") as u32,
                         path: p
                             .get("path")
@@ -3013,6 +3019,21 @@ mod typed_key_tests {
         // Not while a field edits, nor a held key's repeat.
         assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
         assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
+}
+
+#[cfg(test)]
+mod finger_id_tests {
+    use super::finger_id;
+
+    #[test]
+    fn fingers_numbered_below_zero_stay_apart() {
+        // Two fingers on an iPhone.
+        assert_eq!(finger_id(-2125831240.0), 2169136056);
+        assert_eq!(finger_id(-2125831239.0), 2169136057);
+        for id in [0, 7, i32::MAX as u32, u32::MAX] {
+            assert_eq!(finger_id(id.into()), id);
+        }
     }
 }
 
