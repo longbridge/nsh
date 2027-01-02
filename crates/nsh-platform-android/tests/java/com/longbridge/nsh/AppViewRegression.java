@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 public final class AppViewRegression extends Instrumentation {
     /** How often the mini app said it still runs. */
     private static native int ticks();
+    private static native boolean proxyCalls();
 
     /** Starts the native regression on the instrumentation thread. */
     @Override public void onCreate(Bundle arguments) {
@@ -59,6 +60,8 @@ public final class AppViewRegression extends Instrumentation {
                 screen.compress(Bitmap.CompressFormat.PNG, 100, out);
             }
             if (ticks() == 0) throw new AssertionError("the mini app does not tick");
+
+            if (!proxyCalls()) throw new AssertionError("a failed proxy call must return null and leave the next call usable");
 
             // Dropping the AppView with its component stops the mini app.
             runOnMainSync(() -> host.surface.send("close", null));

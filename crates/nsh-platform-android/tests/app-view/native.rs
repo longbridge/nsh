@@ -13,7 +13,7 @@ use nsh::{
     jni::{
         JNIEnv,
         objects::{GlobalRef, JClass},
-        sys::jint,
+        sys::{jboolean, jint},
     },
 };
 use nsh_core::{
@@ -99,4 +99,40 @@ extern "system" fn Java_com_longbridge_nsh_AppViewRegression_ticks(
     _: JClass<'_>,
 ) -> jint {
     TICKS.load(Ordering::Relaxed) as jint
+}
+
+/// A Java caller of the app's Rust proxy must get null on either failure,
+/// and the same proxy must still answer the next call.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_AppViewRegression_proxyCalls(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jboolean {
+    let calls = AtomicUsize::new(0);
+    let proxy = nsh::proxy::implement(
+        &mut env,
+        &["java.util.concurrent.Callable"],
+        move |env, _, _| {
+            let value = env.new_global_ref(env.new_string("ok")?)?;
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            if call < 2 {
+                env.throw_new("java/lang/IllegalStateException", "from the proxy")?;
+                if call == 0 {
+                    panic!("handler panicked with a pending exception");
+                }
+            }
+            Ok(Some(value))
+        },
+    );
+    let Ok(proxy) = proxy else { return 0 };
+    for expect_null in [true, true, false] {
+        let result = env.call_method(proxy.as_obj(), "call", "()Ljava/lang/Object;", &[]);
+        if !result
+            .and_then(|value| value.l())
+            .is_ok_and(|value| value.is_null() == expect_null)
+        {
+            return 0;
+        }
+    }
+    1
 }
