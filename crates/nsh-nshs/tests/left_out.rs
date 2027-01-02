@@ -35,11 +35,11 @@ fn error(name: &str, source: &str) -> String {
 fn an_app_runs_without_the_parts_it_does_not_use() {
     let source = r#"
 import { mount, Text, View } from "nsh";
-import { Button, Editor, Menu, TextView, Toast } from "nsh/base";
+import { Button, Editor, Menu, TextView, ToastManager } from "nsh/base";
 
 // Nothing calls these.
 export const Unused = () => <View><Editor /><Menu><Text>m</Text></Menu><TextView>t</TextView></View>;
-export function unused(): void { Toast.show("t"); }
+export function unused(): unknown[] { return [TextView.parse("t"), new ToastManager()]; }
 
 mount(() => <View><Button onPress={() => {}}>Save</Button></View>);
 "#;
@@ -65,13 +65,23 @@ mount(() => <View><Editor /></View>);
         "function",
         r#"
 import { mount, View } from "nsh";
-import { Toast } from "nsh/base";
-Toast.show("t");
+import { TextView } from "nsh/base";
+TextView.parse("t");
 mount(() => <View />);
 "#,
     );
     assert!(
-        function.contains("Toast.show is not in this app"),
+        function.contains("TextView.parse is not in this app"),
         "{function}"
     );
+    let class = error(
+        "class",
+        r#"
+import { mount, View } from "nsh";
+import { ToastManager } from "nsh/base";
+new ToastManager();
+mount(() => <View />);
+"#,
+    );
+    assert!(class.contains("ToastManager is not in this app"), "{class}");
 }
