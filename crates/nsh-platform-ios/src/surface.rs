@@ -29,18 +29,18 @@ use objc2_foundation::{
     NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSValue,
 };
 use objc2_ui_kit::{
-    NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
-    UIApplicationDidEnterBackgroundNotification, UIApplicationState,
-    UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
-    UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
-    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardDidChangeFrameNotification, UIKeyboardDidShowNotification,
-    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
-    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPress, UIPressesEvent,
-    UIResponder, UISceneActivationState, UISceneDidActivateNotification,
-    UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
-    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
-    UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
+    NSLayoutConstraint, NSValueUIGeometryExtensions, UIApplication,
+    UIApplicationDidBecomeActiveNotification, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationState, UIApplicationWillEnterForegroundNotification,
+    UIApplicationWillResignActiveNotification, UIDevice, UIFocusAnimationCoordinator,
+    UIFocusUpdateContext, UIFont, UIFontTextStyleBody, UIKeyboardAnimationCurveUserInfoKey,
+    UIKeyboardAnimationDurationUserInfoKey, UIKeyboardDidChangeFrameNotification,
+    UIKeyboardDidShowNotification, UIKeyboardFrameEndUserInfoKey,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification,
+    UIKeyboardWillShowNotification, UIPress, UIPressesEvent, UIResponder, UISceneActivationState,
+    UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
+    UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UITraitCollection,
+    UITraitEnvironment, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
 
@@ -230,6 +230,11 @@ pub(crate) struct RootViewIvars {
     /// Where [`RootView::keyboard_guide`] reads the docked keyboard from
     /// ([`RootView::track_keyboard_guide`]).
     keyboard_guide: Cell<GuideSource>,
+    /// A hidden view on the keyboard layout guide, there while a finger can
+    /// move the keyboard ([`RootView::scroll_drag`]).
+    keyboard_edge: OnceCell<Retained<UIView>>,
+    /// Who moved the keyboard last ([`RootView::follow_keyboard`]).
+    keyboard_drag: Cell<KeyboardDrag>,
     /// What moves together with the keyboard ([`mark_keyboard`]), once one
     /// has shown.
     keyboard_marker: OnceCell<Retained<UIView>>,
@@ -310,9 +315,10 @@ define_class!(
                     .environment
                     .get()
                     .map(|env| (env.safe_area, env.reserved_regions));
-                if published.is_some_and(|(safe, reserved)| {
+                let regions_moved = published.is_some_and(|(safe, reserved)| {
                     safe != self.safe_area() || reserved != self.reserved_regions()
-                }) {
+                });
+                if !self.follow_keyboard() && regions_moved {
                     self.publish_environment();
                 }
                 return;
@@ -534,6 +540,8 @@ impl RootView {
             held_keyboard: Cell::new(None),
             keyboard_frame: Cell::new(None),
             keyboard_guide: Cell::new(GuideSource::Notified),
+            keyboard_edge: OnceCell::new(),
+            keyboard_drag: Cell::new(KeyboardDrag::None),
             keyboard_marker: OnceCell::new(),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
@@ -1278,6 +1286,12 @@ impl RootView {
             return;
         }
 
+        // UIKit announces a keyboard that was let go once it is on its way
+        // back, with the duration of one that opens: it is followed already.
+        if returned_already(self.end_keyboard_drag(), current, target) {
+            return;
+        }
+
         let keyboard = match target {
             None => Keyboard::Hidden,
             Some(inset) if duration == 0.0 => Keyboard::Shown(inset),
@@ -1318,6 +1332,112 @@ impl RootView {
             source.set(GuideSource::Made);
             let _ = self.keyboardLayoutGuide();
         }
+    }
+
+    /// A finger starts (`true`) or stops dragging a scroll view that moves
+    /// the keyboard along ([`KeyboardDismissMode::Interactive`]).
+    ///
+    /// The guide alone moves without a layout of this view: meanwhile a view
+    /// on it has UIKit lay this one out each time. Not for longer, as it makes
+    /// every layout cost more.
+    ///
+    /// [`KeyboardDismissMode::Interactive`]: nsh_core::KeyboardDismissMode::Interactive
+    pub(crate) fn scroll_drag(&self, starts: bool) {
+        let ivars = self.ivars();
+        if !starts {
+            // One that was moved is followed until UIKit says where it goes.
+            if ivars.keyboard_drag.get() == KeyboardDrag::Held {
+                self.end_keyboard_drag();
+            }
+            return;
+        }
+        if ivars.keyboard_drag.get() != KeyboardDrag::None
+            || ivars.keyboard_guide.get() != GuideSource::Followed
+            || ivars.keyboard.get().0 == Keyboard::Hidden
+        {
+            return;
+        }
+        ivars.keyboard_drag.set(KeyboardDrag::Held);
+        let edge = ivars.keyboard_edge.get_or_init(|| {
+            let edge = UIView::new(self.mtm());
+            edge.setHidden(true);
+            edge.setTranslatesAutoresizingMaskIntoConstraints(false);
+            edge
+        });
+        self.addSubview(edge);
+        let guide = self.keyboardLayoutGuide();
+        NSLayoutConstraint::activateConstraints(
+            &NSArray::from_retained_slice(&[
+                edge.topAnchor().constraintEqualToAnchor(&guide.topAnchor()),
+                edge.leadingAnchor()
+                    .constraintEqualToAnchor(&self.leadingAnchor()),
+                edge.widthAnchor().constraintEqualToConstant(0.0),
+                edge.heightAnchor().constraintEqualToConstant(0.0),
+            ]),
+            self.mtm(),
+        );
+    }
+
+    /// Ends [`Self::scroll_drag`]; how far it had come.
+    fn end_keyboard_drag(&self) -> KeyboardDrag {
+        let drag = self.ivars().keyboard_drag.replace(KeyboardDrag::None);
+        if drag != KeyboardDrag::None
+            && let Some(edge) = self.ivars().keyboard_edge.get()
+        {
+            // Its constraints go with it.
+            edge.removeFromSuperview();
+        }
+        drag
+    }
+
+    /// The view is laid out at the size it had, as it is for each step of a
+    /// finger that moves the keyboard ([`KeyboardDismissMode::Interactive`]):
+    /// UIKit posts no notification for those. True when what makes room for
+    /// the keyboard was told to move.
+    ///
+    /// [`KeyboardDismissMode::Interactive`]: nsh_core::KeyboardDismissMode::Interactive
+    fn follow_keyboard(&self) -> bool {
+        let ivars = self.ivars();
+        if ivars.keyboard_drag.get() == KeyboardDrag::None {
+            return false;
+        }
+        let duration = UIView::inheritedAnimationDuration(self.mtm());
+        if duration <= 0.0 {
+            let moved = self.reconcile_keyboard();
+            if moved {
+                ivars.keyboard_drag.set(KeyboardDrag::Dragged);
+            }
+            return moved;
+        }
+        // UIKit animates the keyboard. One that opens or goes away posts its
+        // notification inside the animation; one that was let go and comes
+        // back only after it, with another duration: take it from here.
+        if ivars.keyboard_drag.get() != KeyboardDrag::Dragged {
+            return false;
+        }
+        let inset = docked_guide_inset(
+            self.bounds(),
+            self.keyboard_guide(),
+            self.safeAreaInsets().bottom,
+        );
+        if inset <= ivars.keyboard.get().0.inset() {
+            return false;
+        }
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        ivars.keyboard_drag.set(KeyboardDrag::Returning);
+        self.publish_keyboard(
+            Keyboard::Transitioning {
+                inset,
+                until: start + duration,
+            },
+            crate::mount::KeyboardMotion {
+                // Not the keyboard's 7, a spring that takes its own time.
+                curve: 0,
+                duration,
+                start,
+                marker: Some(mark_keyboard(self, &ivars.keyboard_marker, self.mtm())),
+            },
+        )
     }
 
     fn reconcile_keyboard(&self) -> bool {
@@ -2267,6 +2387,26 @@ fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
     os_version(mtm).0 >= 26
 }
 
+/// A finger that moves the keyboard ([`RootView::scroll_drag`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyboardDrag {
+    /// No finger is on it.
+    None,
+    /// One drags a scroll view that can move it, and has not yet.
+    Held,
+    /// The guide moved without one.
+    Dragged,
+    /// Let go, it is on its way back up.
+    Returning,
+}
+
+/// Whether the keyboard notified to go to `target` (`None`: away) is on its
+/// way there since the finger let it go.
+fn returned_already(drag: KeyboardDrag, current: Keyboard, target: Option<f32>) -> bool {
+    drag == KeyboardDrag::Returning
+        && target.is_some_and(|target| (target - current.inset()).abs() < 0.5)
+}
+
 /// Where the docked keyboard is read from ([`RootView::keyboard_guide`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GuideSource {
@@ -2630,6 +2770,24 @@ mod tests {
 
         assert_eq!(lower.released(), Keyboard::Shown(308.0));
         assert_eq!(Keyboard::Hidden.released(), Keyboard::Hidden);
+    }
+
+    #[test]
+    fn a_keyboard_let_go_moves_back_once() {
+        let back = Keyboard::Transitioning {
+            inset: 328.0,
+            until: 1.0,
+        };
+        assert!(returned_already(KeyboardDrag::Returning, back, Some(328.0)));
+        // Another height, a keyboard that goes away, and one nobody dragged.
+        assert!(!returned_already(
+            KeyboardDrag::Returning,
+            back,
+            Some(390.0)
+        ));
+        assert!(!returned_already(KeyboardDrag::Returning, back, None));
+        assert!(!returned_already(KeyboardDrag::Dragged, back, Some(328.0)));
+        assert!(!returned_already(KeyboardDrag::None, back, Some(328.0)));
     }
 
     #[test]

@@ -22,14 +22,15 @@ use objc2_ui_kit::{
     UIControl, UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
     UIInteraction, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIPointerInteractionDelegate,
     UIRefreshControl, UIRotationGestureRecognizer, UIScrollView, UIScrollViewDelegate,
-    UITapGestureRecognizer, UITextField, UITextFieldDelegate, UITextView, UITextViewDelegate,
-    UITouch, UIView, UIWindow,
+    UIScrollViewKeyboardDismissMode, UITapGestureRecognizer, UITextField, UITextFieldDelegate,
+    UITextView, UITextViewDelegate, UITouch, UIView, UIWindow,
 };
 
 use crate::{
     input,
     mount::SharedMounter,
     press::{PressAt, PressRecognizer},
+    surface::RootView,
 };
 
 /// What waits for the mounter, in the order UIKit reported it.
@@ -696,6 +697,7 @@ define_class!(
             if scroll.isDecelerating() || self.takes_handoff_glide(scroll) {
                 self.scroll_event(scroll, EventKind::MomentumEnd);
             }
+            self.keyboard_drag(scroll, true);
             self.scroll_event(scroll, EventKind::ScrollDragStart);
         }
 
@@ -733,6 +735,7 @@ define_class!(
         fn scroll_view_did_end_dragging(&self, scroll: &UIScrollView, decelerate: bool) {
             let (id, offset) = (scroll.tag() as NodeId, scroll.contentOffset());
             self.with_mounter(move |m| m.drag_ended(id, offset));
+            self.keyboard_drag(scroll, false);
             self.scroll_event(scroll, EventKind::ScrollDragEnd);
             if decelerate {
                 self.scroll_event(scroll, EventKind::MomentumStart);
@@ -1358,6 +1361,24 @@ impl EventTarget {
     pub(crate) fn has_web(&self, id: NodeId, web: &UIView) -> bool {
         let mounter = self.ivars().mounter.get(self.mtm()).try_borrow();
         mounter.map_or(true, |m| m.as_ref().is_some_and(|m| m.has_web(id, web)))
+    }
+
+    /// A finger starts or stops dragging `scroll`, which may move the
+    /// keyboard along.
+    fn keyboard_drag(&self, scroll: &UIScrollView, starts: bool) {
+        if scroll.keyboardDismissMode() != UIScrollViewKeyboardDismissMode::Interactive {
+            return;
+        }
+        let id = scroll.tag() as NodeId;
+        self.with_mounter(move |m| {
+            if starts {
+                m.keyboard_dragged_by(id);
+            }
+            let root = m.ui_view(nsh_core::ROOT_ID);
+            if let Some(root) = root.as_deref().and_then(|r| r.downcast_ref::<RootView>()) {
+                root.scroll_drag(starts);
+            }
+        });
     }
 
     /// Runs `f` on the mounter. UIKit can call back synchronously while the
