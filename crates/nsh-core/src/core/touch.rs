@@ -143,9 +143,11 @@ impl<M: TextEngine> Core<M> {
                 state.gesture.update(touch);
                 // Until what it is held for has come, a finger that moves away
                 // or is joined by another is held for nothing.
-                let held = down == 1 && within_press_slop(state.began, state.gesture.position);
-                if !held && hold.get() != state.cancelled {
-                    hold.set(None);
+                if hold.get().is_some() && hold.get() != state.cancelled {
+                    let moved = !within_press_slop(state.began, state.gesture.position);
+                    if down != 1 || moved {
+                        hold.set(None);
+                    }
                 }
             }
             TouchPhase::End | TouchPhase::Cancel => {
