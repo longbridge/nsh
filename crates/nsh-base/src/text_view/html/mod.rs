@@ -641,7 +641,7 @@ impl<'p> Reader<'p> {
                 !header.is_empty() && header.iter().all(|&th| th)
             });
         rows.extend(foot);
-        let mut spanning = Vec::new();
+        let mut spanning = (Vec::new(), Vec::new());
         let mut rows = rows
             .into_iter()
             .map(|(row, below)| self.row(&row, below, &mut spanning, depth + 1));
@@ -707,7 +707,7 @@ impl<'p> Reader<'p> {
         &mut self,
         node: &Handle,
         below: usize,
-        spanning: &mut Vec<Spanning>,
+        (spanning, before): &mut (Vec<Spanning>, Vec<Spanning>),
         depth: usize,
     ) -> (Vec<TableCell>, Vec<ColumnAlign>) {
         let mut cells = Vec::new();
@@ -715,13 +715,14 @@ impl<'p> Reader<'p> {
         let mut column = 0;
         // The columns this row's cells find taken in the next one.
         let mut taken: usize = spanning.iter().filter(|s| s.rows > 1).map(|s| s.span).sum();
-        let mut above = mem::take(spanning).into_iter().peekable();
+        // Two buffers in turn: a row reads the last one's and fills its own.
+        mem::swap(spanning, before);
+        let mut above = before.drain(..).peekable();
         for cell in children(node) {
             if !matches!(element_name(&cell), Some("th" | "td")) {
                 continue;
             }
-            let span = attr(&cell, "colspan")
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            let span = number_attr(&cell, "colspan")
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
             while let Some(s) = above.next_if(|s| s.column <= column) {
@@ -742,7 +743,7 @@ impl<'p> Reader<'p> {
                 }
             }
             // `rowspan="0"` is the rest of the part.
-            let rows = match attr(&cell, "rowspan").and_then(|s| s.trim().parse::<usize>().ok()) {
+            let rows = match number_attr(&cell, "rowspan") {
                 Some(0) => below,
                 Some(n) => (n - 1).min(below),
                 None => 0,
@@ -1165,6 +1166,16 @@ fn attr(node: &Handle, name: &str) -> Option<String> {
         .iter()
         .find(|a| &*a.name.local == name)
         .map(|a| a.value.to_string())
+}
+
+/// The attribute `name` of an element as a number, where it is one.
+fn number_attr(node: &Handle, name: &str) -> Option<usize> {
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return None;
+    };
+    let attrs = attrs.borrow();
+    let attr = attrs.iter().find(|a| &*a.name.local == name)?;
+    attr.value.trim().parse().ok()
 }
 
 fn attributes(node: &Handle) -> BTreeMap<String, String> {
