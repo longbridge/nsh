@@ -101,7 +101,7 @@ fn run(file: &str, tests: usize) {
 
 #[test]
 fn an_input_follows_the_value_its_app_writes() {
-    run("App.test.tsx", 6);
+    run("App.test.tsx", 8);
 }
 
 /// So does an input in a component written in Rust, which is given its text

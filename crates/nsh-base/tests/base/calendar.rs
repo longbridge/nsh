@@ -1009,6 +1009,52 @@ fn right_to_left_left_is_the_next_month() {
 }
 
 #[test]
+fn horizontal_keys_follow_the_local_row_direction() {
+    #[component]
+    fn LocalCalendar() -> impl IntoElement {
+        let direction = signal(LayoutDirection::Rtl);
+        on_key("f2", move |_| direction.set(LayoutDirection::Ltr));
+        view().direction(move || direction.get()).child(
+            calendar()
+                .default_value(Date::from(d(2026, 10, 30)))
+                .item_class(ITEM_CLASS)
+                .render_item(|e: &CalendarEntry| text(item(e))),
+        )
+    }
+
+    for (toggle, tabs, start, next) in [
+        (None, 5, "10-30*^", "10-31^"),
+        (Some("text:M10/2026"), 3, "m10*^", "m11^"),
+        (Some("text:Y2026"), 5, "y2026*^", "y2027^"),
+    ] {
+        for surface_rtl in [false, true] {
+            let mut app = launch_in(nsh_testing::windowed_root::<LocalCalendar>(), surface_rtl);
+            if let Some(toggle) = toggle {
+                app.press(toggle).unwrap();
+            }
+            for _ in 0..tabs {
+                app.press_key("tab").unwrap();
+            }
+            see(&mut app, start);
+            app.press_key("left").unwrap();
+            see(&mut app, next);
+            app.press_key("f2").unwrap();
+            app.press_key("left").unwrap();
+            see(&mut app, start);
+            app.press_key("right").unwrap();
+            see(&mut app, next);
+            if let Some(toggle) = toggle {
+                app.press_key("enter").unwrap();
+                let month = if toggle == "text:M10/2026" { 11 } else { 10 };
+                see(&mut app, &format!("{month}-1^"));
+                app.press_key("right").unwrap();
+                see(&mut app, &format!("{month}-2^"));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_days_are_one_stop_whose_arrows_move_the_keyboard() {
     let mut app = start(HarnessProps {
         value: d(2026, 10, 30).into(),
