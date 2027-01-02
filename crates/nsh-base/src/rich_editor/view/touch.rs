@@ -37,6 +37,7 @@ use super::{
     render::parts,
 };
 use crate::{
+    autoscroll::{self, AutoScroll},
     rich_editor::state::{Affinity, AllSelection, NodeSelection, Selection, TextSelection},
     theme,
 };
@@ -123,6 +124,8 @@ struct Inner {
     /// The word a long press selected while its sweep may still extend
     /// the selection (armed from the long press to the finger's lift).
     sweep: Option<(usize, usize)>,
+    /// Where the long press that armed `sweep` landed, in the root view.
+    sweep_origin: Option<Point<Points>>,
     /// The last tap, in the root view, while a second one would make a
     /// double tap.
     last_tap: Option<Point<Points>>,
@@ -141,6 +144,8 @@ struct Inner {
     caret: Option<usize>,
     caret_drag: Option<CaretDrag>,
     caret_timer: Option<Spawned<()>>,
+    /// A touch selection sweep or handle drag scrolling past the viewport's edge.
+    autoscroll: AutoScroll,
 }
 
 impl Default for Inner {
@@ -149,6 +154,7 @@ impl Default for Inner {
             range: None,
             drag: None,
             sweep: None,
+            sweep_origin: None,
             last_tap: None,
             tap_timer: None,
             menu: Menu::Closed,
@@ -158,8 +164,17 @@ impl Default for Inner {
             caret: None,
             caret_drag: None,
             caret_timer: None,
+            autoscroll: AutoScroll::default(),
         }
     }
+}
+
+/// Which touch drag gesture is driving edge autoscroll.
+#[derive(Clone, Copy)]
+enum TouchDragKind {
+    Sweep,
+    Handle,
+    Caret,
 }
 
 /// The editor's touch selection. Cloned with the controller.
@@ -207,7 +222,9 @@ impl Touch {
         if let Some(task) = inner.caret_timer.take() {
             task.cancel();
         }
-        inner.caret_drag = None;
+        if inner.caret_drag.take().is_some() {
+            inner.autoscroll.stop();
+        }
         inner.caret.take().is_some()
     }
 
@@ -379,6 +396,8 @@ impl Rv {
                 inner.range = None;
                 inner.drag = None;
                 inner.sweep = None;
+                inner.sweep_origin = None;
+                inner.autoscroll.stop();
             }
             self.touch.bump();
         }
@@ -404,6 +423,8 @@ impl Rv {
             let mut inner = self.touch.inner.borrow_mut();
             inner.drag = None;
             inner.sweep = None;
+            inner.sweep_origin = None;
+            inner.autoscroll.stop();
             inner.menu
         };
         if matches!(menu, Menu::Selection(..)) {
@@ -540,9 +561,20 @@ impl Rv {
             self.touch.inner.borrow_mut().caret_drag = Some(drag);
             self.close_edit_menu();
         }
+        let scroll_y = self.scroll_y.get_untracked();
+        let scrolled = scroll_y - drag.scroll;
+        let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
+        let scrolling = self.follow_touch_edge(page, at.y - scroll_y, page.y - drag.origin.y);
+        self.caret_drag_at(page, !scrolling);
+    }
+
+    fn caret_drag_at(&self, page: Point<Points>, scroll: bool) {
+        let Some(drag) = self.touch.inner.borrow().caret_drag.filter(|d| d.moved) else {
+            return;
+        };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
         let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
-        let Some(Hit::Text(pos, side)) = self.hit(at) else {
+        let Some((pos, side)) = self.touch_hit_text(at) else {
             return;
         };
         let pos = self.geo.borrow().read_pos(pos);
@@ -557,10 +589,10 @@ impl Rv {
         // The handle follows the caret: noted before the selection moves,
         // so the change does not take the handle away.
         self.touch.inner.borrow_mut().caret = Some(pos);
-        // Near the viewport's edge the caret scrolls into view.
+        // Near the viewport's edge the caret scrolls into view when not autoscrolling.
         self.set_pointer_selection(
             TextSelection::with_affinity(head.clone(), head, side).into(),
-            true,
+            scroll,
         );
         self.touch.bump();
     }
@@ -570,7 +602,12 @@ impl Rv {
     /// line, a drag leaves the handle at the new caret. `lifted` is the
     /// touch's modifiers, `None` when the system took it.
     pub(crate) fn end_caret_drag(&self, lifted: Option<Modifiers>) {
-        let Some(drag) = self.touch.inner.borrow_mut().caret_drag.take() else {
+        let drag = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.autoscroll.stop();
+            inner.caret_drag.take()
+        };
+        let Some(drag) = drag else {
             return;
         };
         if self.touch.inner.borrow().caret.is_none() {
@@ -642,9 +679,11 @@ impl Rv {
         {
             let mut inner = self.touch.inner.borrow_mut();
             inner.sweep = word;
+            inner.sweep_origin = word.map(|_| page);
             inner.drag = None;
             inner.range = range;
             inner.menu_on_lift = true;
+            inner.autoscroll.stop();
         }
         self.touch.bump();
     }
@@ -691,8 +730,10 @@ impl Rv {
     pub(crate) fn touch_down(&self) {
         let mut inner = self.touch.inner.borrow_mut();
         inner.sweep = None;
+        inner.sweep_origin = None;
         inner.sweeping = false;
         inner.menu_on_lift = false;
+        inner.autoscroll.stop();
     }
 
     /// The finger lifted: the menu a long press left opens, unless the
@@ -722,6 +763,24 @@ impl Rv {
 
     /// The finger sweeping after a long press moved to `page`.
     pub(crate) fn sweep_to(&self, page: Point<Points>) {
+        let (word, origin) = {
+            let inner = self.touch.inner.borrow();
+            (inner.sweep, inner.sweep_origin)
+        };
+        if word.is_none() {
+            return;
+        }
+        let Some(shift) = self.page_shift() else {
+            return;
+        };
+        let scroll_y = self.scroll_y.get_untracked();
+        let at = page + shift;
+        let moved_y = origin.map_or(px(0.0), |o| page.y - o.y);
+        let scrolling = self.follow_touch_edge(page, at.y - scroll_y, moved_y);
+        self.sweep_at(page, !scrolling);
+    }
+
+    fn sweep_at(&self, page: Point<Points>, scroll: bool) {
         let Some(word) = self.touch.inner.borrow().sweep else {
             return;
         };
@@ -729,7 +788,7 @@ impl Rv {
             return;
         };
         let at = page + shift;
-        let Some(Hit::Text(pos, _)) = self.hit(at) else {
+        let Some(pos) = self.touch_hit_pos(at) else {
             return;
         };
         let state = self.session.state();
@@ -747,7 +806,7 @@ impl Rv {
             return;
         }
         let range = (selection.from(), selection.to());
-        self.set_pointer_selection(selection, true);
+        self.set_pointer_selection(selection, scroll);
         self.touch.inner.borrow_mut().range = Some(range);
         self.touch.bump();
     }
@@ -758,6 +817,8 @@ impl Rv {
         let swept = {
             let mut inner = self.touch.inner.borrow_mut();
             inner.sweeping = false;
+            inner.sweep_origin = None;
+            inner.autoscroll.stop();
             inner.sweep.take().is_some()
         };
         if swept {
@@ -837,9 +898,20 @@ impl Rv {
         let Some(drag) = self.touch.inner.borrow().drag else {
             return;
         };
+        let scroll_y = self.scroll_y.get_untracked();
+        let scrolled = scroll_y - drag.scroll;
+        let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
+        let scrolling = self.follow_touch_edge(page, at.y - scroll_y, page.y - drag.origin.y);
+        self.handle_drag_at(page, !scrolling);
+    }
+
+    fn handle_drag_at(&self, page: Point<Points>, scroll: bool) {
+        let Some(drag) = self.touch.inner.borrow().drag else {
+            return;
+        };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
         let at = drag.anchor + (page - drag.origin) + Point::new(px(0.0), scrolled);
-        let Some(Hit::Text(pos, _)) = self.hit(at) else {
+        let Some(pos) = self.touch_hit_pos(at) else {
             return;
         };
         // Past the other end the finger holds what became the other
@@ -857,8 +929,8 @@ impl Rv {
         if range.0 == range.1 || self.touch_range() == Some(range) {
             return;
         }
-        // Near the viewport's edge the dragged end scrolls into view.
-        self.set_pointer_selection(selection, true);
+        // Near the viewport's edge the dragged end scrolls into view when not autoscrolling.
+        self.set_pointer_selection(selection, scroll);
         let mut inner = self.touch.inner.borrow_mut();
         inner.range = Some(range);
         inner.drag = Some(drag);
@@ -868,11 +940,104 @@ impl Rv {
 
     /// The finger let the handle go: the edit menu opens again.
     pub(crate) fn end_handle_drag(&self) {
-        if self.touch.inner.borrow_mut().drag.take().is_none() {
+        let ended = {
+            let mut inner = self.touch.inner.borrow_mut();
+            inner.autoscroll.stop();
+            inner.drag.take().is_some()
+        };
+        if !ended {
             return;
         }
         self.touch.bump();
         self.open_edit_menu();
+    }
+
+    fn touch_hit_text(&self, at: Point<Points>) -> Option<(usize, Affinity)> {
+        let bottom = (self.content_height.get_untracked() - px(1.0)).max(px(0.0));
+        let clamped = Point::new(at.x, at.y.clamp(px(0.0), bottom));
+        match self.hit(at).or_else(|| self.hit(clamped))? {
+            Hit::Text(pos, side) => Some((pos, side)),
+            Hit::Node(_) => None,
+        }
+    }
+
+    fn touch_hit_pos(&self, at: Point<Points>) -> Option<usize> {
+        let bottom = (self.content_height.get_untracked() - px(1.0)).max(px(0.0));
+        let clamped = Point::new(at.x, at.y.clamp(px(0.0), bottom));
+        match self.hit(at).or_else(|| self.hit(clamped))? {
+            Hit::Text(pos, _) | Hit::Node(pos) => Some(pos),
+        }
+    }
+
+    /// Starts, updates, or stops touch edge autoscrolling when a drag's target
+    /// `y` (in viewport coordinates) nears or passes the top or bottom edge.
+    /// Returns whether edge autoscrolling is active.
+    fn follow_touch_edge(&self, page: Point<Points>, y: Points, moved_y: Points) -> bool {
+        let viewport = self.viewport.get_untracked();
+        let max = (self.content_height.get_untracked() - viewport.height).max(px(0.0));
+        if max <= px(0.0) {
+            self.touch.inner.borrow_mut().autoscroll.stop();
+            return false;
+        }
+        let mut dy = autoscroll::edge_speed(y, viewport.height, autoscroll::AUTOSCROLL_INNER_ZONE);
+        // Dragging purely sideways along a line that starts inside the edge
+        // zone should not pull the viewport away from that line.
+        if (dy < px(0.0) && y >= px(0.0) && moved_y >= px(-1.0))
+            || (dy > px(0.0) && y <= viewport.height && moved_y <= px(1.0))
+        {
+            dy = px(0.0);
+        }
+        let scroll_y = self.scroll_y.get_untracked();
+        if (dy < px(0.0) && scroll_y <= px(0.0)) || (dy > px(0.0) && scroll_y >= max) {
+            dy = px(0.0);
+        }
+        let mut inner = self.touch.inner.borrow_mut();
+        inner.autoscroll.page = page;
+        if dy.0 == 0.0 {
+            inner.autoscroll.stop();
+            return false;
+        }
+        inner.autoscroll.speed = Point::new(px(0.0), dy);
+        if inner.autoscroll.task.is_none() {
+            let rv = self.clone();
+            let period = Duration::from_millis(autoscroll::AUTOSCROLL_PERIOD_MS);
+            inner.autoscroll.task = Some(set_interval(period, move || rv.touch_autoscroll_tick()));
+        }
+        true
+    }
+
+    fn touch_autoscroll_tick(&self) {
+        let (kind, page, speed) = {
+            let mut inner = self.touch.inner.borrow_mut();
+            let kind = if inner.sweeping && inner.sweep.is_some() {
+                TouchDragKind::Sweep
+            } else if inner.drag.is_some() {
+                TouchDragKind::Handle
+            } else if inner.caret_drag.is_some_and(|d| d.moved) {
+                TouchDragKind::Caret
+            } else {
+                inner.autoscroll.stop();
+                return;
+            };
+            (kind, inner.autoscroll.page, inner.autoscroll.speed)
+        };
+        let max = (self.content_height.get_untracked() - self.viewport.get_untracked().height)
+            .max(px(0.0));
+        let from = self.scroll_y.get_untracked();
+        let to = (from + speed.y).clamp(px(0.0), max);
+        if to == from {
+            self.touch.inner.borrow_mut().autoscroll.stop();
+            return;
+        }
+        self.position_scroll_taken();
+        self.scroll_y.set(to);
+        self.scrolled.set(to);
+        self.scroll.scroll_to(Point::new(px(0.0), to), false);
+        match kind {
+            TouchDragKind::Sweep => self.sweep_at(page, false),
+            TouchDragKind::Handle => self.handle_drag_at(page, false),
+            TouchDragKind::Caret => self.caret_drag_at(page, false),
+        }
     }
 
     /// Opens the system's edit menu over the selection, or at the caret.
