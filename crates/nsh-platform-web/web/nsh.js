@@ -18390,6 +18390,9 @@ class Player {
     let texting = null;
     let textTimer = 0;
     let textOver = "";
+    // The element under the last drag of text that nothing there takes: the
+    // browser repeats `dragover` on it, and enters any other one first.
+    let noText = null;
     const textLeave = () => {
       clearTimeout(textTimer);
       textTimer = 0;
@@ -18399,7 +18402,9 @@ class Player {
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const trackText = (e, takes) => {
-      const el = takes ? textReceiver(e.target) : null;
+      const known = e.target === noText && e.type === "dragover";
+      const el = takes && !known ? textReceiver(e.target) : null;
+      noText = takes && !el ? e.target : null;
       if (el !== texting) {
         textLeave();
         texting = el;

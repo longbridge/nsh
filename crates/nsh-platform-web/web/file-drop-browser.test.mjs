@@ -175,6 +175,14 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
         target.append(editor);
         check(fire(editor, 'drop', linkText()) && list() === '2 drop', 'a link goes to the view around that takes links');
         sent.length = 0;
+        // A place that took no text is asked again once the drag enters it.
+        plain._events = new Set(['onPress']);
+        check(!fire(plain, 'dragenter', rich()) && !fire(plain, 'dragover', rich()) && !fire(plain, 'dragover', linkText()), 'no text there');
+        plain._events = new Set(['onTextDrop']);
+        check(fire(plain, 'dragenter', rich()) && fire(plain, 'dragover', rich()) && fire(plain, 'dragover', linkText()), 'the text is taken there now');
+        fire(plain, 'dragleave', rich());
+        plain._events = new Set(['onPress']);
+        sent.length = 0;
         check(fire(editor, 'drop', files()), 'files go to the view around that takes them');
         for (let i = 0; i < 500 && !sent.length; i++) await new Promise((r) => setTimeout(r, 20));
         check(list() === '2 drop', 'files are never text');
