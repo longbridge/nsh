@@ -10,10 +10,10 @@
 // toolbars, paginations, trees and checkable menu items (`"group"`,
 // `"region"`, `"navigation"`, `"tree"`, `"treeitem"`, `"menuitemcheckbox"`,
 // `"menuitemradio"`), of a text box (`"textbox"`), dialogs
-// (`"dialog"`, `"alertdialog"`) and a tab's content (`"tabpanel"`), and
+// (`"dialog"`, `"alertdialog"`) and a tab's content (`"tabpanel"`),
 // `accessibilityDescribedBy`: a field whose error line's text is its
-// description while the line is there, its own description after. Its
-// script checks each.
+// description while the line is there, its own description after, and a
+// slider's `accessibilityOrientation`. Its script checks each.
 import { Text, View, type ViewRef, signal } from "nsh";
 
 function App() {
@@ -100,6 +100,12 @@ function App() {
       <View testID="role-status" role="status" style={{ height: 4 }} />
       <View testID="role-splitter" role="splitter" style={{ height: 4 }} />
       <View testID="role-listitem" role="listitem" style={{ height: 4 }} />
+      <View
+        testID="orientation"
+        role="adjustable"
+        accessibilityOrientation="horizontal"
+        style={{ height: 4 }}
+      />
       <View testID="plain" style={{ height: 20 }} />
     </View>
   );

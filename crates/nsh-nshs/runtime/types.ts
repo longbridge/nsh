@@ -1056,6 +1056,8 @@ export interface HostProps {
   accessibilityActions?: { name: string; label?: string }[];
   /** The level of a heading (`role="header"`, 1 the top) or the depth of a tree item (`role="treeitem"`, 1 at the top) or of a list item (`role="listitem"`), there in place of the depth that the lists around it give; others than whole numbers from 1 are none. */
   accessibilityLevel?: number;
+  /** The axis the element runs along (ARIA's `aria-orientation`): a slider's (`role="adjustable"`), a splitter's, a tab list's, a toolbar's. Android keeps the system's back gesture off an enabled slider that is `"horizontal"` and off a splitter that is `"vertical"`, so that they can be dragged from the edge of the screen. */
+  accessibilityOrientation?: "horizontal" | "vertical";
   /** The element that is the active one while this element keeps the keyboard focus (ARIA's `aria-activedescendant`): a combo box's highlighted option, a list's cursor row. Screen readers read it as it changes. */
   accessibilityActiveDescendant?: ViewRef | null;
   /** The elements whose content this one controls, in declaration order (ARIA's `aria-controls`): a combo box's listbox, a disclosure button's direct rows. */

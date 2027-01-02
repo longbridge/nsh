@@ -4,6 +4,7 @@ import { Slider, type SliderProps } from "nsh/base";
 const left = signal(0);
 const right = signal(100);
 const tall = signal(50);
+const own = signal(0);
 const off = signal(false);
 
 const look: Partial<SliderProps> = {
@@ -15,7 +16,7 @@ const look: Partial<SliderProps> = {
 // What SliderBackGestureRegression.java drags, each thumb where the system's back gesture starts.
 mount(() => (
   <View style={{ flex: 1, backgroundColor: "#ffffff", paddingTop: 100, paddingHorizontal: 16, gap: 60 }}>
-    <Text>{`left ${left()} right ${right()} tall ${tall()} ${off() ? "off" : "on"}`}</Text>
+    <Text>{`left ${left()} right ${right()} tall ${tall()} own ${own()} ${off() ? "off" : "on"}`}</Text>
     <Slider value={left()} onChange={({ value }) => left.set(value as number)} accessibilityLabel="Left" disabled={off()} {...look} />
     <Slider value={right()} onChange={({ value }) => right.set(value as number)} accessibilityLabel="Right" {...look} />
     <Slider
@@ -27,6 +28,15 @@ mount(() => (
       style={{ height: 160, width: 24, marginLeft: -12 }}
       trackStyle={{ width: 24, height: 160, alignItems: "center" }}
       indicatorStyle={{ width: 4, height: 160, backgroundColor: "#cccccc" }}
+    />
+    {/* A slider the app draws itself, as wide as the screen. */}
+    <View
+      role="adjustable"
+      accessibilityLabel="Own"
+      accessibilityOrientation="horizontal"
+      onStartShouldSetResponder={() => true}
+      onResponderMove={(e) => own.set(Math.round(e.pageX))}
+      style={{ height: 24, marginHorizontal: -16, backgroundColor: "#0969da" }}
     />
     <View onPress={() => off.set(!off())} accessibilityLabel="Switch" style={{ alignSelf: "center", width: 80, height: 40, backgroundColor: "#dddddd" }} />
   </View>

@@ -164,6 +164,11 @@ public final class ScrollByTest {
         String onLayout = method(scrollBox, "onLayout(boolean, int, int, int, int);");
         check("ScrollBox.onLayout resets carry when rescale applies", onLayout.contains("ScrollBox$Carry.reset:()V"));
 
+        // The SDK's OverScroller is a stub on the JDK, so only which axis each view asks for shows here.
+        String glide = "\\s+\\d+: invokespecial[^\\n]*ScrollBox\\$Glide.\"<init>\"";
+        check("VScroll asks for a vertical Glide", java.util.regex.Pattern.compile("iconst_1" + glide).matcher(bytecode("ScrollBox$VScroll")).find());
+        check("HScroll asks for a horizontal Glide", java.util.regex.Pattern.compile("iconst_0" + glide).matcher(bytecode("ScrollBox$HScroll")).find());
+
         String zScroll = bytecode("ScrollBox$ZScroll");
         String computeScroll = method(zScroll, "computeScroll();");
         check("ZScroll.computeScroll applies glideShift X",

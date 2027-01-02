@@ -897,6 +897,11 @@ Things that were found the hard way. Read the section of the area you change bef
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
   plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
+- **Android, a list's rows as the keyboard opens**: the core leads them by what it scrolls the list
+  (`core/list_motion.rs`), but the scroll view, at its old height until the animation shrinks it, cannot scroll that far
+  yet. The rows stood lower by the whole keyboard first. `Mounter.startShort` takes what was missed back from where they
+  start to slide, and they rise as `ScrollBox.payOwed` pays it. What was missed is net of what the view paid of an older
+  debt in the same batch, as longer content lets it. `tests/keyboard-list/run.py` checks each frame (#9772).
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -1372,7 +1377,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
   that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
   once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
-  `startScroll` and duration), and any command stops the glide in flight.
+  `startScroll` and duration), and any command stops the glide in flight. The glide gives its scroller the axis the view
+  scrolls along, as some phones have another curve on each: an unbounded fling at 2000 px/s goes 388 px on X and 906 px
+  on Y on a Redmi 26020RN1AC (HyperOS 3.0.15), one at 3500 px/s 1165 px and 1760 px on an Honor BKQ-AN00 (Android 17).
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is

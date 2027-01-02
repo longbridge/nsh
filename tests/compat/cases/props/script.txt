@@ -441,6 +441,9 @@ prop id:role-tabpanel role tabpanel
 prop id:role-status role status
 prop id:role-splitter role splitter
 prop id:role-listitem role listitem
+# A slider that says which way it runs (nsh-compat's values.rs shows
+# `accessibilityOrientation` once it reads the field).
+prop id:orientation role adjustable
 covers [props] accessible
 covers [props] accessibilityHint
 covers [props] accessibilityDescription
