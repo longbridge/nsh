@@ -6,9 +6,9 @@
 //! An nshm from Git installs and updates where Git takes a bare repository
 //! only by name, and the app ships the files its TSX imports.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
-use crate::git_hook::git;
+use crate::{git_hook::git, test_program};
 
 struct Directory(std::path::PathBuf);
 impl Drop for Directory {
@@ -48,15 +48,13 @@ fn run(root: &Path, args: &[&str]) -> (std::process::Output, bool) {
     let probe = root.join("cargo-probe");
     let started = root.join("cargo-started");
     let _ = fs::remove_file(&started);
-    fs::write(
+    test_program::write(
         &probe,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
             started.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
         .args(args)
         .arg(root.join("app"))
@@ -93,8 +91,7 @@ fn a_tsx_nshm_published_as_a_crate_starts_no_cargo() {
     .unwrap();
     fs::write(app.join("tsconfig.json"), "{}").unwrap();
     let tsc = root.join("tsc");
-    fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(&tsc, "#!/bin/sh\nexit 0\n");
 
     let (output, cargo) = run(root, &["build"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -170,15 +167,13 @@ fn a_package_that_leaves_an_nshm_out_has_types_to_check_with() {
     // the package ends after its type check, before any runner is built.
     let tsc = root.join("tsc");
     let seen = root.join("tsconfig-seen");
-    fs::write(
+    test_program::write(
         &tsc,
-        format!(
+        &format!(
             "#!/bin/sh\ncp \"$2/.nsh/tsconfig.json\" '{}'\n",
             seen.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let package = || {
         let _ = fs::remove_file(&seen);
         let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
@@ -259,7 +254,7 @@ fn a_shared_web_build_preserves_the_native_workspace() {
     // Only an installed CLI shares builds. An empty, offline Cargo home lets
     // it prepare the workspace without compiling a web runtime.
     let cli = root.join("nsh");
-    fs::copy(env!("CARGO_BIN_EXE_nsh"), &cli).unwrap();
+    test_program::copy(env!("CARGO_BIN_EXE_nsh").as_ref(), &cli);
     let output = Command::new(cli)
         .current_dir(&app)
         .args(["test", "--target", "web"])

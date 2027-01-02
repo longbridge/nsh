@@ -6257,7 +6257,7 @@ mod tests {
             };
             at("Row 0") - at("id:list")
         };
-        for os in [Os::MacOs, Os::Ios, Os::Android] {
+        for os in [Os::MacOs, Os::Ios, Os::Android, Os::Web] {
             let mut app = start(os);
             // The content starts after the room before it, where offsets
             // count from.
@@ -6282,14 +6282,6 @@ mod tests {
             app.wait_for("Refreshes 1").unwrap();
             app.wait_for("List at -40").unwrap();
         }
-        // The browser host keeps no such room.
-        let mut app = start(Os::Web);
-        assert_eq!(first_row(&app), Point::default());
-        let error = app.scroll("id:card", px(80.0)).unwrap_err();
-        assert!(
-            error.contains("cannot scroll by 80: it is at 0 of 0"),
-            "{error}"
-        );
     }
 
     /// A page under a header that grows from 40 to 90 points.
@@ -6322,6 +6314,7 @@ mod tests {
             (Os::MacOs, -40.0, -90.0, 50.0),
             (Os::Ios, -40.0, -90.0, 100.0),
             (Os::Android, -40.0, -90.0, 50.0),
+            (Os::Web, -40.0, -90.0, 50.0),
         ] {
             let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
             config.environment.os = os;
@@ -6333,20 +6326,20 @@ mod tests {
                 assert_eq!(offset(app, "id:page"), px(y), "{os:?}");
                 assert!(app.shows(&format!("At {told}")), "{os:?}: {told}");
             };
-            // The phones tell of an offset the inset moves; elsewhere the
-            // next scroll does.
-            let phone = |moved: f32, last: f32| if os == Os::MacOs { last } else { moved };
-            at(&mut app, small, phone(small, 0.0));
+            // The phones and the web tell of an offset the inset moves;
+            // elsewhere the next scroll does.
+            let reports = |moved: f32, last: f32| if os == Os::MacOs { last } else { moved };
+            at(&mut app, small, reports(small, 0.0));
             // A page at its start stays there.
             app.press("Header").unwrap();
-            at(&mut app, grown, phone(grown, 0.0));
+            at(&mut app, grown, reports(grown, 0.0));
             app.press("Header").unwrap();
-            at(&mut app, small, phone(small, 0.0));
+            at(&mut app, small, reports(small, 0.0));
             app.scroll("id:page", px(140.0)).unwrap();
             let scrolled = small + 140.0;
             at(&mut app, scrolled, scrolled);
             app.press("Header").unwrap();
-            at(&mut app, then, phone(then, scrolled));
+            at(&mut app, then, reports(then, scrolled));
             app.press("Header").unwrap();
             at(&mut app, scrolled, scrolled);
         }
@@ -6393,7 +6386,7 @@ mod tests {
 
     #[test]
     fn a_hidden_title_stays_hidden_as_the_content_inset_grows() {
-        for os in [Os::MacOs, Os::Ios, Os::Android] {
+        for os in [Os::MacOs, Os::Ios, Os::Android, Os::Web] {
             let (mut app, hidden) = title_over_page(os);
             app.scroll("id:page", px(240.0)).unwrap();
             app.settle();
@@ -8102,6 +8095,123 @@ mod tests {
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().focused(), Some(note));
         assert_eq!(app.screen().key_focus(), None);
+    }
+
+    /// A form longer than its scroll view, with nothing to Tab to between
+    /// its first field and its last ones.
+    #[component]
+    fn LongForm() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view()
+            .flex_1()
+            .child(input().test_id("before"))
+            .child(when(show, || {
+                scroll()
+                    .test_id("form")
+                    .h(px(100.0))
+                    .child(input().test_id("first").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("middle").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("last").h(px(40.0)))
+            }))
+            .child(input().test_id("after"))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_a_form_that_are_not_made_yet() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut config = EngineConfig::new(crate::windowed_root::<LongForm>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // As the desktop platforms run.
+            app.engine.control().set_content_culling(true);
+            app.press_key("f1").unwrap();
+            app.wait_for("id:first").unwrap();
+            let order = ["before", "first", "middle", "last", "after"];
+            let mut walk = |key: &str, to: &str| {
+                app.press_key(key).unwrap();
+                let at = Selector::parse(&format!("id:{to}")).unwrap();
+                let focused = app.screen().focused().map(crate::screen::Pick::One);
+                assert_eq!(
+                    focused,
+                    Some(app.screen().view(&at)),
+                    "{os:?} {key} to {to}"
+                );
+            };
+            for to in order {
+                walk("tab", to);
+            }
+            for to in order.iter().rev().skip(1) {
+                walk("shift+tab", to);
+            }
+        }
+    }
+
+    /// Fields far down in the rows of an `each`, in a scroll view in another,
+    /// and after them.
+    #[component]
+    fn LongFormOfRows() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view().flex_1().child(when(show, || {
+            scroll()
+                .h(px(100.0))
+                .child(input().test_id("first").h(px(40.0)))
+                .child(view().h(px(3000.0)))
+                .child(view().child(each(
+                    || (0..40).collect::<Vec<u32>>(),
+                    |i| *i,
+                    |i, _| {
+                        view().h(px(500.0)).child(
+                            input()
+                                .test_id(&format!("row{}", i.get()))
+                                .h(px(40.0))
+                                .mt(px(400.0)),
+                        )
+                    },
+                )))
+                .child(
+                    scroll()
+                        .h(px(90.0))
+                        .child(view().h(px(900.0)))
+                        .child(input().test_id("nested").h(px(40.0))),
+                )
+                .child(view().h(px(3000.0)))
+                .child(input().test_id("last").h(px(40.0)))
+        }))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_rows_that_are_not_rendered_yet() {
+        let mut config = EngineConfig::new(crate::windowed_root::<LongFormOfRows>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.engine.control().set_content_culling(true);
+        app.press_key("f1").unwrap();
+        app.wait_for("id:first").unwrap();
+        let mut walk = |key: &str, to: &str| {
+            app.press_key(key).unwrap();
+            let at = Selector::parse(&format!("id:{to}")).unwrap();
+            let focused = app.screen().focused().map(crate::screen::Pick::One);
+            assert_eq!(focused, Some(app.screen().view(&at)), "{key} to {to}");
+        };
+        let rows: Vec<String> = (0..40).map(|i| format!("row{i}")).collect();
+        let order: Vec<&str> = std::iter::once("first")
+            .chain(rows.iter().map(String::as_str))
+            .chain(["nested", "last"])
+            .collect();
+        for to in &order {
+            walk("tab", to);
+        }
+        for to in order.iter().rev().skip(1) {
+            walk("shift+tab", to);
+        }
     }
 
     /// A list of 200 rows of its own, each a button showing its row.

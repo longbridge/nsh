@@ -897,6 +897,11 @@ Things that were found the hard way. Read the section of the area you change bef
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
   plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
+- **Android, a list's rows as the keyboard opens**: the core leads them by what it scrolls the list
+  (`core/list_motion.rs`), but the scroll view, at its old height until the animation shrinks it, cannot scroll that far
+  yet. The rows stood lower by the whole keyboard first. `Mounter.startShort` takes what was missed back from where they
+  start to slide, and they rise as `ScrollBox.payOwed` pays it. What was missed is net of what the view paid of an older
+  debt in the same batch, as longer content lets it. `tests/keyboard-list/run.py` checks each frame (#9772).
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -1239,6 +1244,11 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+  A focused input the app empties (a message sent) is emptied as an edit too (`InputBox.empty`): `setText` makes Android
+  start the keyboard's connection again, and the keys sent to the old one until the keyboard hears of it are dropped. An
+  edit keeps what `setText` forgets, so `InputBox` removes the styles of the text that went, and restores the saved state
+  of an untouched field, the one public way to forget the undo history. A screen reader would hear the user delete the
+  text, so that event is made the one `setText` sends.
 - **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
   Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
   commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
@@ -1372,7 +1382,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
   that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
   once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
-  `startScroll` and duration), and any command stops the glide in flight.
+  `startScroll` and duration), and any command stops the glide in flight. The glide gives its scroller the axis the view
+  scrolls along, as some phones have another curve on each: an unbounded fling at 2000 px/s goes 388 px on X and 906 px
+  on Y on a Redmi 26020RN1AC (HyperOS 3.0.15), one at 3500 px/s 1165 px and 1760 px on an Honor BKQ-AN00 (Android 17).
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
@@ -1678,6 +1690,14 @@ Things that were found the hard way. Read the section of the area you change bef
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
   own, which AppKit leaves alone.
+- **Core Graphics takes a shadow's offset and blur in the context's base space**, which no transform reaches: points, y down,
+  in the context of a layer with flipped contents (a view's) and in UIKit's; points, y up, in another layer's; pixels, y up, in a
+  bitmap context. A fixed sign or scale is wrong in one of them: pass the transform to the base space along with the context
+  (`text::paint`, `canvas.rs`), and compare the pictures of each.
+- **Apple, a text layer's space is its view's, and its origin may be negative**: a text with a shadow draws in a layer
+  larger than its view (`text_shadow.rs`), whose `bounds.origin` is then negative. On macOS its anchor point keeps its
+  `position` at the view's origin. Use its `bounds`, never `0..size`, and draw it again when that origin moves: a kept
+  picture is pinned to the layer's top left.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window

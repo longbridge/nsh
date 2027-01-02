@@ -114,7 +114,7 @@ Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the bro
 | `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | A mouse wheel scrolls with momentum: a notch moves at once and eases to rest, a fast run goes farther by the notch and coasts on a little once it stops, and turning back stops it. In place of `smoothWheel`'s glide, on the same platforms (not while the system reduces motion). Trackpads are unchanged. |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | How far a mouse wheel's line scrolls, in points; 0 keeps the platform's (10 on macOS, 16 on Windows, a length after the view's on Linux). 40 is what Chrome and Safari scroll a line on macOS. The desktops. |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | The scroll indicator shows. |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. On macOS, Windows and Linux a view that gets the keyboard focus scrolls clear of it. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. On macOS, Windows, Linux and the web a view that gets the keyboard focus scrolls clear of it. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges. |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
@@ -364,7 +364,7 @@ A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps
 | `onScrollDragEnd` | `.on_scroll_drag_end(..)` | `{ offset }` | The user lifted the finger. |
 | `onMomentumStart` | `.on_momentum_start(..)` | `{ offset }` | The glide after a fling started. |
 | `onMomentumEnd` | `.on_momentum_end(..)` | `{ offset }` | The glide ended (also when a new drag catches it). |
-| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (on iOS only the animated ones). |
+| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed or they stopped a scroll under way (on iOS only the animated ones). |
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
 
@@ -720,7 +720,7 @@ with the layout of the update it goes out with. `vertical` places the view along
 default for `horizontal`), which leaves a view in full view, or one covering the viewport, where it is and otherwise
 brings the edge it is past to that edge of the viewport (a view longer than the viewport: its other edge to the
 viewport's other edge). For `"nearest"` the viewport is what the scroll view's `contentInset` leaves of it, so the view
-shows clear of bars that float there (not on the web). `"start"` and `"end"` are physical: top and bottom
+shows clear of bars that float there. `"start"` and `"end"` are physical: top and bottom
 along vertical scroll views, left and right along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
 sent to it before put it, reported or not, and stops at its content's ends, past them by its `contentInset`. The view
 is placed from the layout, as `measure()` places it, so transforms (animations included) are not taken into account,

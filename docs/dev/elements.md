@@ -85,6 +85,11 @@ away from all scroll edges needs no new scan while the pointer and views stay pu
 and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
 tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
 and both hits and positions use the layout box.
+The source may leave the tree and be released meanwhile: the drag keeps the value and goes on. When a JS element is
+released is up to its engine's collector, so nothing an app sees may follow from it: what ends a drag, and who hears a
+leave, goes by what is in the tree (`Core::in_tree`). So a backend whose pressed view is removed ends what the press
+does to the views that go (the press itself, a pan, a scroll, a pinch), but goes on reporting its touches until the
+release; only when the window or dialog they began in goes does it cancel them.
 While a drag goes on, the core binds Escape in its window with every combination of modifiers, over the app's,
 the views' and the overlays' bindings.
 
@@ -293,7 +298,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scroll views) and kept from the pinch's start to its end (`input::WheelLatch`, one per surface): macOS
   `magnifyWithEvent:` (`input.rs` `pinch_event`), Linux GDK's touchpad pinch (its absolute scale turned into changes),
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
-  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
+  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`; iOS Safari sends them for two fingers on the screen too, which
+  raise none). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
 - **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
   `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
@@ -401,9 +407,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
   ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
-  `Command::FocusInPlace`: a menu item the pointer moves onto, a field a component passes a press on to) leaves the
-  scroll views where they are, as a click's does: the view is where the pointer is, and scrolling it would put another
-  one under a still pointer.
+  `Command::FocusInPlace`: a menu item the pointer moves onto, a slider's thumb a press on its track moves, a field a
+  component passes a press on to) leaves the scroll views where they are, as a click's does: the view is where the pointer
+  is, and scrolling it would put another one under a still pointer. `focus_in_place` goes nowhere from inside a
+  `focusable={false}` or disabled view, as a click does (`Core::refuses_pointer_focus`).
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -598,9 +605,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
-  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
-  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
-  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
+  The exception is an enabled `Adjustable` with a horizontal orientation (the thumb of a horizontal `Slider`, a slider
+  the app draws itself with `accessibilityOrientation`), which keeps the gesture off itself as a `SeekBar`'s thumb does
+  (`Box.java` `keepsEdgeSwipe`): the system decides as the finger goes down, before a responder is granted.
+  `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`
@@ -625,7 +633,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   style it; a slot's element keeps the app's beside the component's states),
   `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
   beside the component's states);
-  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
+  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth); `accessibilityOrientation`
+  (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
@@ -693,6 +702,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
   to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
+  For a splitter with no explicit maximum, the Windows provider reserves at least one more
+  `SmallChange` above the current size. Each of the 20 intervals spans at least 10 points,
+  the step of a dock or panel handle. The component enforces the space available at the time of the action.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
@@ -808,7 +820,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `window.windowScene`, its `activationState` read when the view moves to a window), UIApplication's
   (`didBecomeActive` / `willResignActive` / `didEnterBackground` / `willEnterForeground`) while it is in no window
   with a scene, by the notification: the scene and `applicationState` still say active during `willDeactivate` /
-  `willResignActive`; Android from `NshView`'s activity: resumed is `active`, paused or started again
+  `willResignActive`. An app extension (`.appex`) may not use `sharedApplication`: its window has a scene as well
+  (`_UIHostedWindowScene`), and while a surface is in none the state is what UIApplication's notifications, which UIKit
+  posts there too, said last, `background` before the first; Android from `NshView`'s activity: resumed is `active`, paused or started again
   `inactive`, stopped `background`, through one `ActivityLifecycleCallbacks` per application, registered by the first
   view attached and kept, which remembers each activity's last state: a view attached again starts from it). The change reaches JS through the engine's thread, and iOS may suspend the
   process seconds after `didEnterBackground` (Android's `onStop` is looser): `background` is for pausing work, and
@@ -840,6 +854,20 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Tab of its own.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
+  A dropped value is not lost: the count also names the last value the platform took (`nsh-core/src/input_count.rs`), so
+  `Core::input_changed` knows when an edit was made on a text the app had replaced. It makes the edit on the app's text,
+  sends that, and `Core::event_target` gives it to `onChange`: a box emptied as it sends keeps only what was typed since. A platform must take
+  the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
+  echo, and one set while an input method composes is an answer to it (not an empty one: that clears the input); both are
+  dropped as before.
+  An input the app replaces while it has the focus keeps taking keys until the batch is applied. Those edits reach
+  `Core::input_changed` with the old id as any other, and are made in the input of the same commit that takes its focus;
+  `Core::event_target` then gives `onChange` that input and its text. Never from a password in a plain field.
+  After the batch no view takes keys until the new input has the focus. On Android `autoFocus` waits for the next layout,
+  so a key event that comes before gives the new input the focus first (`Mounter.focusReplacing`); when the app asked
+  for the focus more than once in the batch, nothing changes. `nsh-platform-android/tests/replaced-input/run.py` checks it
+  on a device or emulator. The software keyboard connects to the new input after that layout: any earlier, and the text
+  that follows ends the connection (`setText`), with more keys lost than in the wait.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

@@ -180,12 +180,15 @@ thread_local! {
 
 /// Whether a selectable text in the window `root` has a selection.
 pub(crate) fn selects_in(root: Option<&gtk::Root>) -> bool {
-    SELECTING.with_borrow(|texts| {
-        texts
-            .iter()
-            .filter_map(glib::WeakRef::upgrade)
-            .any(|text| text.root().as_ref() == root)
-    })
+    SELECTING
+        .try_with(|texts| {
+            texts
+                .borrow()
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .any(|text| text.root().as_ref() == root)
+        })
+        .unwrap_or(false)
 }
 
 /// [`font_description`] on the main thread, with the desktop's UI family.
@@ -646,13 +649,24 @@ fn single_spaces(text: &str) -> bool {
         .any(|(a, b)| a.is_whitespace() && b.is_whitespace())
 }
 
-/// A paragraph of left-to-right text, without attachments, tabs, soft
-/// hyphens or indent, shaped once without a width: wrapping it at another
-/// width only chooses where its lines break, as its glyphs and their
-/// advances do not change, so it skips Pango's itemizing and shaping of the
-/// whole text for each width. Its runs may be in several fonts and sizes:
-/// each run's box around the baseline does not depend on the line it lands
-/// on either, so a line's box is the union of its runs' boxes.
+/// Whether [`Reflow`] may take text with `c`: one paragraph, in scripts that
+/// run left to right, share the roman baseline and break at no letters.
+fn may_reflow(c: char) -> bool {
+    matches!(c, '\0'..='\u{58F}' | '\u{1C80}'..='\u{1C8F}' | '\u{1D00}'..='\u{2027}'
+        | '\u{202F}'..='\u{2BFF}' | '\u{2C60}'..='\u{2C7F}' | '\u{A720}'..='\u{A7FF}'
+        | '\u{E000}'..='\u{F8FF}' | '\u{FB00}'..='\u{FB06}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FFFC}' | '\u{1D400}'..='\u{1D7FF}' | '\u{1F000}'..='\u{1FAFF}')
+        && !matches!(c, '\n' | '\r')
+}
+
+/// A paragraph of left-to-right text, without tabs, soft hyphens or indent,
+/// shaped once without a width: wrapping it at another width only chooses
+/// where its lines break, as its glyphs and their advances do not change,
+/// so it skips Pango's itemizing and shaping of the whole text for each
+/// width. Its runs may be in several fonts and sizes: each run's box around
+/// the baseline does not depend on the line it lands on either, so a line's
+/// box is the union of its runs' boxes. An attachment is a run of its own,
+/// as wide and tall as Pango was told (its shape).
 struct Reflow {
     /// The runs in text order.
     runs: Vec<ReflowRun>,
@@ -681,6 +695,8 @@ struct ReflowRun {
     below: i32,
     /// How far its baseline is above the line's (points).
     shift: f32,
+    /// Which of [`Prepared::attachments`] it holds the place of.
+    attachment: Option<u32>,
 }
 
 /// A line broken from a [`Reflow`].
@@ -1516,9 +1532,11 @@ impl PangoTextEngine {
     /// change shapes it once on a single line), and returns how many there
     /// are. The lines' buffer is reused from width to width.
     fn reflow_lines(&self, p: &Prepared, width: i32) -> Option<usize> {
-        if width < 0 {
+        if width < 0 && !matches!(p.reflow.get(), Some(Some(_))) {
             return None;
         }
+        // Without a width, all of it is one line.
+        let width = if width < 0 { i32::MAX } else { width };
         if let Some(r) = p.reflowed.borrow().as_ref()
             && r.width == width
         {
@@ -1527,6 +1545,13 @@ impl PangoTextEngine {
         let layout = &p.layout;
         if p.reflow.get().is_none() && (layout.width() < 0 || layout.width() == width) {
             // Not yet resized: Pango's own layout serves this width.
+            return None;
+        }
+        if p.reflow.get().is_none()
+            && !p.attachments.is_empty()
+            && (p.same_breaks.get()).is_some_and(|(from, until)| (from..until).contains(&width))
+        {
+            // The layout still breaks the same: nothing to shape for it.
             return None;
         }
         let reflow = p.reflow.get_or_init(|| self.make_reflow(p)).as_ref()?;
@@ -1553,7 +1578,6 @@ impl PangoTextEngine {
             || p.tight
             || p.flush != 0.0
             || p.paragraphs.is_some()
-            || !p.attachments.is_empty()
             || layout.is_justify()
             || layout.indent() != 0
             || layout.alignment() != pango::Alignment::Left
@@ -1561,7 +1585,16 @@ impl PangoTextEngine {
         {
             return None;
         }
+        // Turned down here rather than once shaped, as its lines may be ones
+        // the layout keeps or Pango breaks again at the cost of one shaping.
+        // Pango hangs the space before an attachment without width.
+        if (p.attachment_extents.iter()).any(|&(_, width)| to_pango(width) <= 0) {
+            return None;
+        }
         let text = layout.text();
+        if !p.attachments.is_empty() && !text.chars().all(may_reflow) {
+            return None;
+        }
         // Runs of whitespace (and whitespace at the end) break as Pango
         // measures them, not as one hanging space: left to Pango.
         if text.is_empty() || text.contains(['\t', '\u{AD}']) || !single_spaces(&text) {
@@ -1608,7 +1641,7 @@ impl PangoTextEngine {
             {
                 return None;
             }
-            let (mut rise, mut line_height) = (0, 0);
+            let (mut rise, mut line_height, mut shape) = (0, 0, false);
             for attr in analysis.extra_attrs() {
                 match attr.type_() {
                     pango::AttrType::Rise => rise += attr.downcast_ref::<pango::AttrInt>()?.value(),
@@ -1617,8 +1650,8 @@ impl PangoTextEngine {
                     }
                     pango::AttrType::LineHeight
                     | pango::AttrType::BaselineShift
-                    | pango::AttrType::Shape
                     | pango::AttrType::LetterSpacing => return None,
+                    pango::AttrType::Shape => shape = true,
                     _ => {}
                 }
             }
@@ -1644,11 +1677,22 @@ impl PangoTextEngine {
             }
             let offset = item.offset();
             let gs = run.glyph_string();
+            let attachment = if shape {
+                // In text order, as the runs of left-to-right text are.
+                let at = |&(b, _): &(u32, f32)| b as i32;
+                let i = p.attachments.binary_search_by_key(&offset, at).ok()?;
+                if gs.glyph_info().len() != 1 {
+                    return None;
+                }
+                Some(i as u32)
+            } else {
+                None
+            };
             for (g, &cluster) in gs.glyph_info().iter().zip(gs.log_clusters()) {
                 let geometry = g.geometry();
                 // SAFETY: as in `layout`.
                 let attr = unsafe { (*g.as_ptr()).attr.is_cluster_start } & VIS_ATTRS;
-                if (g.glyph() == GLYPH_EMPTY && geometry.width() != 0)
+                if (g.glyph() == GLYPH_EMPTY && geometry.width() != 0 && !shape)
                     || (g.glyph() != GLYPH_EMPTY && g.glyph() & GLYPH_UNKNOWN_FLAG != 0)
                 {
                     return None;
@@ -1684,6 +1728,7 @@ impl PangoTextEngine {
                 above: -y,
                 below: y + height,
                 shift: p.shift_at(offset),
+                attachment,
             });
             if !iter.next_run() {
                 break;
@@ -1737,6 +1782,11 @@ impl PangoTextEngine {
             }
         }
         let total = glyphs.iter().map(|g| g.0.width).sum::<i32>();
+        glyphs.shrink_to_fit();
+        breaks.shrink_to_fit();
+        // Nothing reads the line Pango shaped any more, which takes several
+        // times the memory of what is kept of it here.
+        layout.context_changed();
         Some(Reflow {
             runs,
             glyphs,
@@ -2285,7 +2335,9 @@ impl TextEngine for PangoTextEngine {
         let base_size = from_pango(layout.font_description().map_or(0, |d| d.size()));
         // Lines Pango did not align in the box (no width) move as a block;
         // lines it aligned in the box with the slack move back.
-        let dx = if layout.width() < 0 {
+        let dx = if prepared.flush == 0.0 {
+            0.0
+        } else if layout.width() < 0 {
             let (_, logical) = layout.extents();
             let mut widest = logical.width();
             if prepared.tight {
@@ -2331,9 +2383,21 @@ impl TextEngine for PangoTextEngine {
                 }
                 let (mut x, mut em, mut cap_x) = (0i32, 0.0f32, None);
                 let (mut j, mut from) = (k, g0);
+                // The runs from here on may take the next one's glyphs: none
+                // before an attachment.
+                let mut joined = first;
                 while from < g1 {
                     let run = &reflow.runs[j];
                     let to = run.end.min(g1);
+                    if let Some(i) = run.attachment {
+                        let i = i as usize;
+                        out.attachments[i] =
+                            Some((from_pango(x), baseline - prepared.attachments[i].1));
+                        x += reflow.glyphs[from as usize].0.width;
+                        (j, from) = (j + 1, to);
+                        joined = out.runs.len();
+                        continue;
+                    }
                     let mut glyphs: Vec<Glyph> = reflow.glyphs[from as usize..to as usize]
                         .iter()
                         .map(|&(g, b)| Glyph {
@@ -2356,7 +2420,7 @@ impl TextEngine for PangoTextEngine {
                         em = font.size;
                         cap_x = Some(font.cap_x);
                     }
-                    match out.runs[first..].last_mut() {
+                    match out.runs[joined..].last_mut() {
                         // Pango's runs, merged where the font goes on.
                         Some(last)
                             if Arc::ptr_eq(&last.font, font) && last.baseline == baseline =>
@@ -2401,8 +2465,12 @@ impl TextEngine for PangoTextEngine {
                 top += height;
             }
         }
-        let mut iter = layout.iter();
-        for n in 0..if fast.is_some() { 0 } else { shown } {
+        // Not asked for its lines otherwise: it would shape them again.
+        let mut iter = fast.is_none().then(|| layout.iter());
+        for n in 0..shown {
+            let Some(iter) = &mut iter else {
+                break;
+            };
             if n > 0 && !iter.next_line() {
                 break;
             }
@@ -2685,6 +2753,14 @@ static PANGO_GET_METRICS: OnceLock<Option<GetMetrics>> = OnceLock::new();
 /// some kept a width of 0, and those characters had no room and no
 /// background. [`get_metrics`] adds the width that is missing.
 ///
+/// It also keeps that width from Pango's line breaking, which measures a
+/// break again within three times it of the edge, and then counts a space
+/// kerned to the next letter ("AV AV") as if it were not. By the same flag
+/// the width was 0 or not by what had been laid out before, so a text broke
+/// at one of two places. At 0 a line takes each word whose ink fits, as
+/// [`Reflow`] and [`Prepared::same_breaks`] compute. (Only ink exactly as
+/// wide as the line still does not fit for Pango before a kerned space.)
+///
 /// PangoFT2's fonts, which only the engines use, take the method from
 /// `PangoFcFont`; pangocairo's, the main thread's, have their own.
 fn keep_missing_glyphs_wide() {
@@ -2713,21 +2789,48 @@ unsafe extern "C" fn get_metrics(
     };
     // SAFETY: the arguments are the caller's.
     let metrics = unsafe { pango(font, language) };
-    // Without a language: asked for a missing glyph's width.
-    if language.is_null() {
-        // SAFETY: the metrics are the ones the font keeps, and an engine's
-        // fonts are used on its thread alone. No reference to them is held
-        // while the width is measured, which reads them again.
-        unsafe {
-            if !metrics.is_null()
-                && (*metrics).approximate_char_width == 0
-                && let Some(width) = average_char_width(&glib::translate::from_glib_none(font))
-            {
-                (*metrics).approximate_char_width = width;
+    if metrics.is_null() {
+        return metrics;
+    }
+    // SAFETY: the metrics are the ones the font keeps, and an engine's
+    // fonts are used on its thread alone. Pango reads what it asked for
+    // before it asks again.
+    unsafe {
+        if language.is_null() {
+            if (*metrics).approximate_char_width == 0 {
+                add_missing_width(font, metrics);
             }
+        } else if (*metrics).approximate_char_width != 0 {
+            (*metrics).approximate_digit_width = (*metrics).approximate_char_width;
+            (*metrics).approximate_char_width = 0;
         }
     }
     metrics
+}
+
+/// Gives `metrics`, `font`'s own, the width of a missing glyph, which was
+/// asked for without a language. While it is 0 for line breaking, they keep
+/// it as the width of a digit, which no engine reads (0: not measured yet).
+///
+/// # Safety
+///
+/// Both are valid, and used on this thread alone.
+#[cold]
+unsafe fn add_missing_width(
+    font: *mut pango::ffi::PangoFont,
+    metrics: *mut pango::ffi::PangoFontMetrics,
+) {
+    // SAFETY: the caller's. No reference to the metrics is held while the
+    // width is measured, which reads them again.
+    unsafe {
+        let width = match (*metrics).approximate_digit_width {
+            0 => average_char_width(&glib::translate::from_glib_none(font)),
+            kept => Some(kept),
+        };
+        if let Some(width) = width {
+            (*metrics).approximate_char_width = width;
+        }
+    }
 }
 
 /// The average character width of `font` as `pango_fc_font_get_metrics`
@@ -4165,7 +4268,8 @@ impl Selection {
             window.remove_controller(&controller);
             window.disconnect(handler);
         }
-        SELECTING.with_borrow_mut(|texts| {
+        let _ = SELECTING.try_with(|texts| {
+            let mut texts = texts.borrow_mut();
             texts.retain(|text| text.upgrade().is_some_and(|text| text != *view));
             if on {
                 texts.push(view.downgrade());
@@ -5221,6 +5325,151 @@ mod tests {
         assert_eq!(engine.measure(&engine.prepare(&nested), None).width, normal);
     }
 
+    /// Text with padded spans and inline views is broken again at each width
+    /// from glyphs shaped once, as plain text is.
+    #[test]
+    fn attachments_reflow_as_fresh() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let size = |s: f32, l: f32| ResolvedTextStyle {
+            font_size: Points(s),
+            line_height: Points(l),
+            ..Default::default()
+        };
+        for (style, code) in [
+            (size(14.0, 0.0), size(13.0, 0.0)),
+            (size(14.0, 22.0), size(13.0, 22.0)),
+            (size(14.0, 20.0), size(18.0, 24.0)),
+        ] {
+            for (pad, height) in [("\u{fffc}", 0.0), ("\u{2060}", 0.0), ("\u{fffc}", 31.0)] {
+                let mut t = AttributedText::default();
+                for i in 0..8u32 {
+                    t.push("Put the non", style);
+                    for (j, s) in [
+                        format!("{pad}\u{2060}"),
+                        "bc".into(),
+                        format!("\u{2060}{pad}"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let at = t.text.encode_utf16().count() as u32 + u32::from(j == 2);
+                        t.push(s, code);
+                        if j != 1 {
+                            t.attachments.push(nsh_core::TextAttachment {
+                                index: at,
+                                width: Points(4.0 + i as f32),
+                                height: Points(height),
+                            });
+                        }
+                    }
+                    t.push("-like word here ", style);
+                }
+                t.push("end", style);
+                assert_kept_breaks_as_fresh(&engine, &t, Some(120.0..390.0));
+            }
+        }
+    }
+
+    /// Words that start with a letter the space before them is kerned to
+    /// ("AV AV") break at the same widths afresh and from the glyphs a kept
+    /// text was shaped to. With a locale of its own a text's font has an
+    /// average character width, which Pango's line breaking must not read
+    /// ([`keep_missing_glyphs_wide`]).
+    #[test]
+    fn kerned_spaces_break_as_fresh() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let ends = |p: &Prepared, w: f32| {
+            let size = Size::new(Points(w), engine.measure(p, Some(Points(w))).height);
+            let layout = engine.layout(p, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let lines = layout.lines.iter();
+            lines.map(|l| l.info.end).collect::<Vec<_>>()
+        };
+        for (size, height, locale) in [
+            (14.0, 0.0, None),
+            (18.0, 24.0, None),
+            (14.0, 0.0, Some("en")),
+            (14.0, 22.0, Some("el")),
+            (18.0, 24.0, Some("en")),
+        ] {
+            let style = ResolvedTextStyle {
+                font_size: Points(size),
+                line_height: Points(height),
+                ..Default::default()
+            };
+            let mut t = AttributedText {
+                locale: locale.and_then(nsh_core::platform::Locale::parse),
+                ..Default::default()
+            };
+            for i in 0..40 {
+                let words = ["AV ", "To ", "We ", "Ty ", "AV ", "a ", "Yes "];
+                t.push(words[i % words.len()], style);
+            }
+            let mut inline = t.clone();
+            inline.attachments.push(nsh_core::TextAttachment {
+                index: t.text.encode_utf16().count() as u32,
+                width: Points(6.0),
+                height: Points(0.0),
+            });
+            inline.push("\u{fffc} AV To", style);
+            for t in [t, inline] {
+                let kept = engine.prepare(&t);
+                for i in 0..1000 {
+                    let w = 400.0 - i as f32 * 0.36;
+                    let lines = ends(&kept, w);
+                    // A hair wider, for a line exactly as wide as its ink.
+                    let same = [w, w + 0.004]
+                        .iter()
+                        .any(|&w| ends(&engine.prepare(&t), w) == lines);
+                    assert!(same, "{:?} {size} {height} {locale:?} at {w}", t.text);
+                }
+                assert!(kept.reflowed.borrow().is_some(), "{:?}", t.text);
+            }
+        }
+    }
+
+    /// A paragraph with attachments is not shaped once more where that
+    /// gains nothing, and not broken from its glyphs where Pango breaks it
+    /// by another rule.
+    #[test]
+    fn attachments_reflow_only_where_it_pays() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let text = |before: &str, after: &str, width: f32| {
+            let mut t = AttributedText::default();
+            t.push(before, ResolvedTextStyle::default());
+            t.attachments.push(nsh_core::TextAttachment {
+                index: before.encode_utf16().count() as u32,
+                width: Points(width),
+                height: Points(20.0),
+            });
+            t.push(&format!("\u{fffc}{after}"), ResolvedTextStyle::default());
+            t
+        };
+        let reflows = |t: &AttributedText, widths: [f32; 2]| {
+            let p = engine.prepare(t);
+            for w in widths {
+                engine.measure(&p, Some(Points(w)));
+            }
+            p.reflow.get().map(|r| r.is_some())
+        };
+        let words = "some words that wrap";
+        assert_eq!(
+            reflows(&text("with ", words, 8.0), [120.0, 60.0]),
+            Some(true)
+        );
+        // The same lines: the layout is kept, and nothing is shaped.
+        assert_eq!(reflows(&text("with ", words, 8.0), [900.0, 800.0]), None);
+        for t in [
+            text("with\n", words, 8.0),
+            text("\u{8bf7} ", words, 8.0),
+            text("\u{ff76}\u{3105} ", words, 8.0),
+            text("with ", words, 0.0),
+        ] {
+            assert_eq!(reflows(&t, [120.0, 60.0]), Some(false), "{:?}", t.text);
+        }
+        assert_kept_breaks_as_fresh(&engine, &text("word ", "", 0.0), None);
+    }
+
     /// Sweeps `t` from 400pt down to 35pt and back up in sub-point steps,
     /// keeping one prepared text across every width, and checks that at
     /// each width it measures and lays out exactly as a text prepared
@@ -5250,6 +5499,11 @@ mod tests {
                 lb.downcast::<LinuxLayout>().unwrap(),
             );
             assert_eq!(ka.lines.len(), kb.lines.len(), "{s:?} at {w}");
+            for (x, y) in ka.attachments.iter().zip(&kb.attachments) {
+                let ((a, b), (c, d)) = (x.expect("shown"), y.expect("shown"));
+                let near = (a - c).abs() < 0.01 && (b - d).abs() < 0.01;
+                assert!(near, "{s:?} at {w}: {x:?} {y:?}");
+            }
             for (x, y) in ka.lines.iter().zip(&kb.lines) {
                 let (i, j) = (&x.info, &y.info);
                 assert_eq!((i.start, i.end), (j.start, j.end), "{s:?} at {w}");
@@ -5284,6 +5538,9 @@ mod tests {
                 "{s:?} at {w}: {a:?} {b:?}"
             );
         }
+        // And without a width, which the glyphs kept answer too.
+        let fresh = engine.measure(&engine.prepare(t), None);
+        assert_eq!(engine.measure(&kept, None), fresh, "{s:?}");
     }
 
     /// A wrapped layout kept across a width change (its lines break the

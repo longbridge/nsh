@@ -16,7 +16,6 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
-    platform::Os,
     props::EdgeInsets,
     tailwind::state,
     text::TextEngine,
@@ -1437,7 +1436,7 @@ impl<M: TextEngine> Core<M> {
     /// not add its ancestors': modals, input accessories and the header
     /// items a native header places. A screen's drawn `header` slot (no
     /// native header, as on desktop) is a view in its screen.
-    fn own_root_view(&self, key: Key) -> bool {
+    pub(super) fn own_root_view(&self, key: Key) -> bool {
         self.is_own_root_view(&self.nodes[key as usize])
     }
 
@@ -1978,11 +1977,7 @@ impl<M: TextEngine> Core<M> {
                     let settle = |to: f32, at: f32, (least, most): (f32, f32)| {
                         if to == at { at } else { to.clamp(least, most) }
                     };
-                    // The browser host keeps no room for the insets.
-                    let clear = match self.components.environment.os {
-                        Os::Web => Default::default(),
-                        _ => inset,
-                    };
+                    let clear = inset;
                     let to = if scroll.horizontal {
                         let (at, align) = (offset.0, options.horizontal);
                         let clear = (clear.left, clear.right);
@@ -2357,7 +2352,7 @@ mod tests {
         use StyleValue::Str;
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
         const LAST: NodeId = 41;
-        let moved = |id: NodeId| id % 7 == 0;
+        let moved = |id: NodeId| id.is_multiple_of(7);
         for id in 2..=LAST {
             let tag = if id == 20 { Tag::Scroll } else { Tag::View };
             c.apply(Op::Create { id, tag }).unwrap();

@@ -2241,18 +2241,38 @@ fn KeyRange() -> impl IntoElement {
         .child(text(move || format!("Chosen {}", chosen.get())))
 }
 
+fn selected_cells(app: &Headless) -> Vec<String> {
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .unwrap();
+    let mut cells: Vec<_> = grid
+        .children
+        .into_iter()
+        .flat_map(|row| row.children)
+        .filter(|cell| cell.role == Some(AccessibilityRole::Cell) && cell.selected)
+        .map(|cell| cell.name)
+        .collect();
+    cells.sort_unstable();
+    cells
+}
+
 #[test]
 fn shift_and_the_arrows_grow_and_shrink_a_range_in_display_order() {
     let mut app = start::<KeyRange>();
     app.press("text:b0").unwrap();
     app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    assert_eq!(selected_cells(&app), ["b0"]);
     app.press_key("shift+down").unwrap();
     app.wait_for("Chosen range 0,1 to 1,1").unwrap();
+    assert_eq!(selected_cells(&app), ["b0", "b1"]);
     // Right of `b` is `c`, then `a`, fixed to the right.
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,2").unwrap();
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,0").unwrap();
+    assert_eq!(selected_cells(&app), ["a0", "a1", "b0", "b1", "c0", "c1"]);
     // The last column: the end stays.
     app.press_key("shift+right").unwrap();
     app.wait_for("Chosen range 0,1 to 1,0").unwrap();
@@ -2262,8 +2282,10 @@ fn shift_and_the_arrows_grow_and_shrink_a_range_in_display_order() {
     app.press_key("shift+up").unwrap();
     app.press_key("shift+left").unwrap();
     app.wait_for("Chosen range 0,1 to 0,2").unwrap();
+    assert_eq!(selected_cells(&app), ["b0", "c0"]);
     app.press_key("shift+left").unwrap();
     app.wait_for("Chosen cell Some(0),Some(1)").unwrap();
+    assert_eq!(selected_cells(&app), ["b0"]);
     // Shift+End and Shift+Home move the end along the row.
     app.press_key("shift+end").unwrap();
     app.wait_for("Chosen range 0,1 to 0,0").unwrap();
@@ -5458,6 +5480,22 @@ fn RangeAutoScrollTable() -> impl IntoElement {
 }
 
 #[test]
+fn recycled_cells_report_the_selection_of_their_current_rows() {
+    let mut app = start::<RangeAutoScrollTable>();
+    app.press("text:r0").unwrap();
+    app.press_key("shift+down").unwrap();
+    assert_eq!(selected_cells(&app), ["r0", "r1"]);
+    app.scroll("role:grid", px(1200.0)).unwrap();
+    assert!(!app.shows("r0"));
+    assert!(selected_cells(&app).is_empty());
+    app.press_key("f8").unwrap();
+    app.wait_for("r0").unwrap();
+    assert_eq!(selected_cells(&app), ["r0", "r1"]);
+    app.press_key("escape").unwrap();
+    assert!(selected_cells(&app).is_empty());
+}
+
+#[test]
 fn ending_a_range_drag_cancels_its_auto_scroll_interval() {
     use nsh_testing::DragOptions;
 
@@ -5537,4 +5575,205 @@ fn ending_a_range_drag_cancels_its_auto_scroll_interval() {
         (later_step - first_step).abs() < 1.0,
         "leaked intervals compounded auto-scroll step: first={first_step}, later={later_step}"
     );
+}
+
+#[component]
+fn TableInDialog() -> impl IntoElement {
+    let open = signal(true);
+    let cancels = signal(0_u32);
+    let selected = signal(None::<u32>);
+    let focuses = signal(0_u32);
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f5", move |_| {
+        if let Some(api) = table.api::<DataTableApi>() {
+            api.focus();
+        }
+    });
+    on_key("f6", move |_| open.set(true));
+    view()
+        .child(text(move || {
+            format!(
+                "Open {} cancels {} focuses {} selected {:?}",
+                open.get(),
+                cancels.get(),
+                focuses.get(),
+                selected.get()
+            )
+        }))
+        .child(when(open, move || {
+            let area = element_ref();
+            area.on_focus_in(move || focuses.update(|n| *n += 1));
+            dialog()
+                .label("Table dialog")
+                .close_on_escape(true)
+                .on_cancel(move || {
+                    cancels.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(
+                    view().element_ref(&area).child(
+                        data_table()
+                            .component_ref(&table)
+                            .w(px(300.0))
+                            .h(px(160.0))
+                            .columns(vec![column("symbol")])
+                            .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                            .on_selection_change(move |s: &Option<DataTableSelection>| {
+                                selected.set(s.and_then(|s| s.row));
+                            }),
+                    ),
+                )
+        }))
+}
+
+#[test]
+fn escape_on_an_unselected_table_closes_an_enclosing_dialog() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<TableInDialog>(),
+    ));
+    app.wait_for("AAPL").unwrap();
+
+    // Selecting a row then pressing Escape once clears the selection without
+    // closing the dialog; a second Escape passes on and closes it.
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Open true cancels 0 focuses 1 selected Some(0)")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open true cancels 0 focuses 1 selected None")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 1 focuses 1 selected None")
+        .unwrap();
+
+    // Focusing an unselected table inside a dialog lets the first Escape close
+    // the dialog directly.
+    app.press_key("f6").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.press_key("f5").unwrap();
+    app.wait_for("Open true cancels 1 focuses 2 selected None")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 2 focuses 2 selected None")
+        .unwrap();
+}
+
+#[component]
+fn TableWithOuterEscape() -> impl IntoElement {
+    let outer = signal(0_u32);
+    let within = signal(false);
+    let selected = signal(None::<u32>);
+    let area = element_ref();
+    area.on_focus_in(move || within.set(true));
+    area.on_focus_out(move || within.set(false));
+    on_key("escape", move |_| outer.update(|n| *n += 1));
+    view()
+        .child(
+            view().element_ref(&area).child(
+                data_table()
+                    .h(px(160.0))
+                    .columns(vec![column("symbol")])
+                    .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                    .on_selection_change(move |s: &Option<DataTableSelection>| {
+                        selected.set(s.and_then(|s| s.row));
+                    }),
+            ),
+        )
+        .child(text(move || {
+            format!(
+                "Outer {} within {} selected {:?}",
+                outer.get(),
+                within.get(),
+                selected.get()
+            )
+        }))
+}
+
+#[test]
+fn unused_escape_passes_to_outer_bindings_and_still_blurs_the_table() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        TableWithOuterEscape,
+    >()));
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Outer 0 within true selected Some(0)")
+        .unwrap();
+
+    // First Escape clears the table's selection without firing the outer binding.
+    app.press_key("escape").unwrap();
+    app.wait_for("Outer 0 within true selected None").unwrap();
+
+    // Second Escape passes on to the outer binding AND blurs the table so
+    // `focus-within:` drops and arrow keys stop acting on it.
+    app.press_key("escape").unwrap();
+    app.wait_for("Outer 1 within false selected None").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Outer 1 within false selected None").unwrap();
+}
+
+#[component]
+fn DialogOverTable() -> impl IntoElement {
+    let open = signal(false);
+    let cancels = signal(0_u32);
+    let selected = signal(None::<u32>);
+    on_key("f5", move |_| open.set(true));
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("symbol"), column("last")])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("symbol", ["AAPL", "MSFT"])
+                        .texts("last", ["231.5", "412.0"]),
+                )
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selected.set(s.and_then(|s| s.row));
+                }),
+        )
+        .child(when(open, move || {
+            dialog()
+                .label("Covering")
+                .close_on_escape(true)
+                .on_cancel(move || {
+                    cancels.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(view().child(text("Covering dialog")))
+        }))
+        .child(text(move || {
+            format!(
+                "Open {} cancels {} selected {:?}",
+                open.get(),
+                cancels.get(),
+                selected.get()
+            )
+        }))
+}
+
+#[test]
+fn a_covering_dialog_suppresses_a_focused_tables_keys() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DialogOverTable,
+    >()));
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Open false cancels 0 selected Some(0)")
+        .unwrap();
+
+    // Open a dialog over the focused table: the table's `for_focus` bindings
+    // must not mutate selection, copy, or swallow Escape while covered.
+    app.press_key("f5").unwrap();
+    app.wait_for("Covering dialog").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Open true cancels 0 selected Some(0)")
+        .unwrap();
+    app.set_clipboard(None);
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 1 selected Some(0)")
+        .unwrap();
+
+    // Once the covering dialog closes, the table's bindings resume.
+    app.press_key("down").unwrap();
+    app.wait_for("Open false cancels 1 selected Some(1)")
+        .unwrap();
 }

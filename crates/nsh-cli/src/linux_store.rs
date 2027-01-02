@@ -1262,7 +1262,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn app_run_starts_the_app_whatever_its_id() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::temp::dir("app-run").unwrap();
         let store = StoreConfig::default();
         for id in ODD_IDS {
@@ -1277,8 +1276,7 @@ mod tests {
                     "#!/bin/sh\necho \"started $1\"\n".to_owned(),
                 ),
             ] {
-                fs::write(&file, text).unwrap();
-                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+                crate::test_program::write(&file, &text);
             }
             let output = Command::new("/bin/sh")
                 .arg(root.join("AppRun"))

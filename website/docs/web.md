@@ -161,7 +161,7 @@ page and files named after their content.
 | `nsh.<digest>.wasm` | The Rust engine, layout and components, plus a Rust app’s own crate. TSX runs in browser JavaScript; packaging links it with only the components and standard modules the app's first screen imports. |
 | `nsh-<name>.<digest>.wasm` | Components, standard modules and shaders the app uses beyond its first screen: downloaded in the background after it shows |
 | `<file>.br`, `<file>.gz` | Each file compressed ahead of time, for hosts that send precompressed files |
-| `nsh-syntaxes.<digest>.bin` | The syntaxes code is highlighted with (bat's set: 0.92 MB, 0.8 MB with brotli), downloaded the first time a code block, an `Editor` or a `DiffView` shows code in a language |
+| `nsh-syntaxes.<digest>.bin` | The syntaxes code is highlighted with (bat's set: 0.98 MB, 0.86 MB with brotli), downloaded the first time a code block, an `Editor` or a `DiffView` shows code in a language |
 | `nsh-bindgen.<digest>.js` | The wasm-bindgen glue of an app whose crates call [browser APIs from Rust](#browser-apis-from-rust), minified |
 | `snippets.<digest>/<crate>-<hash>/…` | The JS of those crates that the glue imports (`inline_js`, `module = "/js/…"`), under the paths wasm-bindgen gives it |
 | `app.<digest>.js` | The compiled TSX entry as an ES module, loaded by the browser. |

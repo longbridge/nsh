@@ -50,6 +50,7 @@ pub(crate) struct Target {
     node: Cell<NodeId>,
     executor: Weak<Executor>,
     watches_direction: Cell<bool>,
+    watches_relations: Cell<bool>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -60,6 +61,7 @@ impl RefTarget {
     pub(crate) fn attach(&self, node: NodeId) {
         if self.0.node.replace(node) != node {
             self.direction_changed();
+            self.relations_changed();
         }
     }
 
@@ -68,6 +70,7 @@ impl RefTarget {
         if self.0.node.get() == node {
             self.0.node.set(0);
             self.direction_changed();
+            self.relations_changed();
         }
     }
 
@@ -75,11 +78,23 @@ impl RefTarget {
         Some(self.0.node.get()).filter(|&node| node != 0)
     }
 
+    pub(crate) fn watch_relations(&self) {
+        self.0.watches_relations.set(true);
+    }
+
     fn direction_changed(&self) {
         if self.0.watches_direction.get()
             && let Some(executor) = self.0.executor.upgrade()
         {
             executor.watches.borrow_mut().directions_dirty = true;
+        }
+    }
+
+    fn relations_changed(&self) {
+        if self.0.watches_relations.get()
+            && let Some(executor) = self.0.executor.upgrade()
+        {
+            executor.watches.borrow_mut().relations_dirty = true;
         }
     }
 }
@@ -118,6 +133,7 @@ impl FollowTarget {
             node: Cell::new(node),
             executor: Weak::new(),
             watches_direction: Cell::new(false),
+            watches_relations: Cell::new(false),
         })))
     }
 }
@@ -357,6 +373,12 @@ impl ElementTarget {
             Named::Ref(target) => Some(target.0.node.get()).filter(|&n| n != 0),
         }
     }
+
+    pub(crate) fn watch_relations(&self) {
+        if let Named::Ref(target) = &self.0 {
+            target.watch_relations();
+        }
+    }
 }
 
 /// The scroll view a view floats over and the edge of it the view sits
@@ -391,6 +413,7 @@ impl ElementRef {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
             watches_direction: Cell::new(false),
+            watches_relations: Cell::new(false),
         })))
     }
 
@@ -518,10 +541,12 @@ impl ElementRef {
         self.send(Command::Focus);
     }
 
-    /// [`Self::focus`] for a view the pointer moved onto, without
+    /// [`Self::focus`] for a view the pointer gives it to (a menu's item it
+    /// moved onto, a slider's thumb its track's press moves), without
     /// scrolling it into view: it is where the pointer is, and a list
     /// scrolled under a still pointer would otherwise go on scrolling as
-    /// the pointer meets the next row (a menu's items).
+    /// the pointer meets the next row. A `focusable(false)` view around it
+    /// keeps the focus where it is, as for a press on the view itself.
     #[doc(hidden)]
     pub fn focus_in_place(&self) {
         self.send(Command::FocusInPlace);

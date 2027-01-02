@@ -99,53 +99,37 @@ pub fn decode<L: HostList<Item: HostInput>>(
     let mut rec = Recording::default();
     let mut r = OpReader::new(list, start, end);
     while r.more() {
-        let code = r.code()?;
-        // `currentColor` is the canvas view's text color (as a browser's
-        // canvas takes its element's `color`), filled in as the view's
-        // style resolves and again when it changes.
-        if (code == CV_FILL_STYLE || code == CV_STROKE_STYLE)
-            && r.peek()
-                .and_then(|v| v.as_string())
-                .is_some_and(|s| crate::css::is_current_color(&s))
-        {
-            r.arg()?;
-            let at = rec.drawing.ops.len() as u32;
-            let (op, view) = if code == CV_FILL_STYLE {
-                (
-                    CanvasOp::FillStyle(Paint::Color(Color::BLACK)),
-                    ViewPaint::FillCurrentColor,
-                )
-            } else {
-                (
-                    CanvasOp::StrokeStyle(Paint::Color(Color::BLACK)),
-                    ViewPaint::StrokeCurrentColor,
-                )
-            };
-            rec.drawing.ops.push(op);
-            rec.drawing.view_paints.push((at, view));
-            continue;
-        }
+        let Some(code) = r.arg()?.as_number() else {
+            return Err(OpsError::NotAnOperation);
+        };
+        let code = code as i32;
+        let start = r.pos();
         match CanvasOp::decode(code, &mut r, &mut rec)? {
             Some(Some(op)) => rec.drawing.ops.push(op),
-            Some(None) => {}
+            Some(None) => continue,
             None => return Err(OpsError::Unknown(code)),
+        }
+        if !r.finite(start) {
+            rec.drawing.ops.pop();
         }
     }
     Ok(rec.drawing)
 }
 
 /// A constant, or an animated value the canvas reads while it draws (a slot
-/// of the drawing); anything else (an animated value past the most a
-/// drawing reads among them) is 0.
+/// of the drawing). A constant that is not finite drops the operation, as
+/// in HTML Canvas: a line goes on to the point after a gap in a chart's
+/// data. Anything else (`null`, an animated value past the most a drawing
+/// reads) is 0.
 impl OpArg<Recording> for Num {
-    #[inline]
+    #[inline(always)]
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         rec: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let v = r.arg()?;
         if let Some(n) = v.as_number() {
-            return Ok(Some(Num::Const(n as f32)));
+            return Ok(Some(Num::Const(r.number(n))));
         }
         Ok(Some(
             match v.animated_node().and_then(|node| rec.slot(node)) {
@@ -189,10 +173,14 @@ impl OpArg<Recording> for Option<Path> {
                 }
                 continue;
             }
+            let start = path.pos();
             match PathOp::decode(code, &mut path, rec)? {
                 Some(Some(op)) => ops.push(op),
-                Some(None) => {}
+                Some(None) => continue,
                 None => return Err(OpsError::Misplaced(code)),
+            }
+            if !path.finite(start) {
+                ops.pop();
             }
         }
         Ok(Some(Some(ops.into())))
@@ -297,7 +285,8 @@ impl OpArg<Recording> for CanvasImage {
     }
 }
 
-/// `drawImage`'s source rectangle `[sx, sy, sw, sh]`, or the whole image.
+/// `drawImage`'s source rectangle `[sx, sy, sw, sh]`, or the whole image; a
+/// number that is not finite drops the operation.
 impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
@@ -309,6 +298,9 @@ impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
         let mut out = [0f32; 4];
         for (i, o) in out.iter_mut().enumerate().take(v.len()) {
             *o = v.item(i).and_then(|n| n.as_number()).unwrap_or(0.0) as f32;
+        }
+        if out.iter().any(|n| !n.is_finite()) {
+            return Ok(None);
         }
         let [x, y, w, h] = out.map(ScaledPixels);
         Ok(Some(Some(Bounds {
@@ -385,6 +377,81 @@ named!(
     CanvasTextAlign,
     CanvasTextBaseline
 );
+
+/// `drawImage(image, [sx, sy, sw, sh,] dx, dy, dw, dh)`: recorded without a
+/// size, its `dw` and `dh` are NaN, the image's own, and stay so.
+#[inline(never)]
+pub(crate) fn draw_image<L: HostList<Item: HostInput>>(
+    r: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    let image = CanvasImage::read(r, rec)?;
+    let source = Option::<Bounds<ScaledPixels>>::read(r, rec)?;
+    let origin = <[Num; 2]>::read(r, rec)?;
+    let mut side = || -> Result<Option<Num>, OpsError> {
+        if r.peek()
+            .and_then(|v| v.as_number())
+            .is_some_and(f64::is_nan)
+        {
+            r.arg()?;
+            return Ok(Some(Num::Const(f32::NAN)));
+        }
+        Num::read(r, rec)
+    };
+    let size = (side()?, side()?);
+    Ok(match (image, source, origin, size) {
+        (Some(image), Some(source), Some([x, y]), (Some(w), Some(h))) => {
+            Some(CanvasOp::DrawImage {
+                image,
+                source,
+                dest: [x, y, w, h],
+            })
+        }
+        _ => None,
+    })
+}
+
+/// `fillStyle = paint`.
+#[inline(never)]
+pub(crate) fn fill_style<L: HostList<Item: HostInput>>(
+    r: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    style_paint(r, rec, CanvasOp::FillStyle, ViewPaint::FillCurrentColor)
+}
+
+/// `strokeStyle = paint`.
+#[inline(never)]
+pub(crate) fn stroke_style<L: HostList<Item: HostInput>>(
+    r: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    style_paint(r, rec, CanvasOp::StrokeStyle, ViewPaint::StrokeCurrentColor)
+}
+
+/// A paint of the drawing's state, as `op`. `currentColor` is the canvas
+/// view's text color (as a browser's canvas takes its element's `color`),
+/// filled in as the view's style resolves and again when it changes: it is
+/// recorded here, with its place in the drawing.
+#[inline(always)]
+fn style_paint<L: HostList<Item: HostInput>>(
+    r: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+    op: impl Fn(Paint) -> CanvasOp,
+    current: ViewPaint,
+) -> Result<Option<CanvasOp>, OpsError> {
+    let Some(s) = r.peek().and_then(|v| v.as_string()) else {
+        return Ok(Paint::read(r, rec)?.map(op));
+    };
+    r.skip();
+    if crate::css::is_current_color(&s) {
+        let at = rec.drawing.ops.len() as u32;
+        rec.drawing.ops.push(op(Paint::Color(Color::BLACK)));
+        rec.drawing.view_paints.push((at, current));
+        return Ok(None);
+    }
+    Ok(Color::parse(&s).map(|c| op(Paint::Color(c))))
+}
 
 /// `setLineDash(segments)`: lists with negative or non-finite entries are
 /// ignored, as in canvas; an odd count is repeated.

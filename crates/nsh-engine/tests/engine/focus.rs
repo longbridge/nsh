@@ -376,6 +376,147 @@ fn a_view_put_back_hears_its_blur_without_a_new_focused_state() {
     until_log(&rx, "log focus|blur|focus|blur");
 }
 
+const GONE: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+
+const log = signal<string[]>([]);
+const note = (s: string) => log.update((l) => [...l, s]);
+const shown = signal(true);
+let box: ViewRef | undefined;
+
+interface Hears { onBlur: () => void; onPress: () => void; onFocusOut: () => void }
+
+function hears(name: string): Hears {
+  return {
+    onBlur: () => note(name + " blur"),
+    onPress: () => note(name + " press"),
+    onFocusOut: () => note(name + " out"),
+  };
+}
+
+function Spread(props: Hears) {
+  return <View testID="spread" focusable {...props} />;
+}
+
+function Held() {
+  let view: ViewRef | undefined;
+  return (
+    <View
+      testID="held"
+      focusable
+      ref={(v) => { view = v; }}
+      onBlur={() => note(view === undefined ? "held none" : "held blur")}
+      onPress={() => note("held press")}
+    />
+  );
+}
+
+const turns = signal(0);
+
+/** Made once and shown again and again: an effect sets its `onBlur` again
+ * while it is away. */
+function Kept() {
+  const blurred = () => note("kept blur");
+  const view = (
+    <View
+      testID="kept"
+      focusable
+      onBlur={turns() > 0 ? () => note("kept blur") : blurred}
+      onPress={() => note("kept press")}
+    />
+  );
+  return <View>{shown() ? view : null}</View>;
+}
+
+function App() {
+  return (
+    <View>
+      <Kept />
+      <View>
+        {shown() ? <View testID="plain" focusable onBlur={() => note("plain blur")} onPress={() => note("plain press")} onFocusOut={() => note("plain out")} /> : null}
+      </View>
+      <If when={shown()}>
+        <View testID="branch" focusable onBlur={() => note("branch blur")} onPress={() => note("branch press")} />
+      </If>
+      <If when={shown()}><Spread {...hears("spread")} /></If>
+      <If when={shown()}><Held /></If>
+      <View>
+        {shown() ? <View testID="ios" focusable ios={{ onBlur: () => note("ios blur"), onPress: () => note("ios press") }} /> : null}
+      </View>
+      <View>
+        {shown() ? <View ref={(v) => { box = v; }}><View testID="inside" focusable onBlur={() => note(box === undefined ? "inside none" : "inside blur")} onPress={() => note("inside press")} /></View> : null}
+      </View>
+      <View testID="toggle" onPress={() => { shown.set(!shown()); turns.set(turns() + 1); }} />
+      <View testID="mark" onPress={() => note("mark")} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A focused view that goes for good (what made it is gone and the app holds
+/// no `ref` of it) hears no blur of its removal, nor an event the platform
+/// sent before it knew: its handlers may read what went with it.
+#[test]
+fn a_view_gone_for_good_hears_nothing_more() {
+    for name in ["plain", "branch", "spread", "ios"] {
+        let (engine, rx) = start_with(GONE, &format!("gone-{name}"));
+        let first = until_log(&rx, "log ");
+        let id = |wanted| test_id(&first, wanted);
+        let (view, toggle, mark) = (id(name), id("toggle"), id("mark"));
+        let control = engine.control();
+        let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+        // In the tree, it hears its events.
+        send(view, EventKind::Press);
+        until_log(&rx, &format!("log {name} press"));
+        control.set_states(view, state::FOCUSED);
+        send(view, EventKind::Focus);
+        send(toggle, EventKind::Press);
+        send(view, EventKind::Blur);
+        send(view, EventKind::Press);
+        send(mark, EventKind::Press);
+        until_log(&rx, &format!("log {name} press|mark"));
+    }
+}
+
+/// One whose `ref` the app holds is the app's still, and so is what is in it:
+/// they hear theirs.
+#[test]
+fn a_removed_view_the_app_holds_by_its_ref_hears_its_blur() {
+    for name in ["held", "inside"] {
+        let (engine, rx) = start_with(GONE, &format!("gone-{name}"));
+        let first = until_log(&rx, "log ");
+        let (view, toggle) = (test_id(&first, name), test_id(&first, "toggle"));
+        let control = engine.control();
+        let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+        control.set_states(view, state::FOCUSED);
+        send(view, EventKind::Focus);
+        send(toggle, EventKind::Press);
+        until_log(&rx, &format!("log {name} blur"));
+        send(view, EventKind::Press);
+        until_log(&rx, &format!("log {name} blur|{name} press"));
+    }
+}
+
+/// Nor is a view the app made once gone while it does not show it.
+#[test]
+fn a_view_made_once_hears_its_blur_while_it_is_away() {
+    let (engine, rx) = start_with(GONE, "gone-kept");
+    let first = until_log(&rx, "log ");
+    let (view, toggle) = (test_id(&first, "kept"), test_id(&first, "toggle"));
+    let control = engine.control();
+    let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+    control.set_states(view, state::FOCUSED);
+    send(view, EventKind::Focus);
+    send(toggle, EventKind::Press);
+    until_log(&rx, "log kept blur");
+    send(toggle, EventKind::Press);
+    send(toggle, EventKind::Press);
+    send(view, EventKind::Press);
+    until_log(&rx, "log kept blur|kept press");
+}
+
 const FOCUS_ON_LAYOUT: &str = r#"import { type InputRef, mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 

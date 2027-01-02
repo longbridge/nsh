@@ -91,12 +91,18 @@ impl TerminalRun {
 pub struct TerminalLine {
     /// Its runs, left to right; trailing default cells may be left out.
     pub runs: Vec<TerminalRun>,
+    /// It is the rest of the line before, which was wider than the screen:
+    /// a copy joins the two. NSH's own emulator tells.
+    pub(crate) continues: bool,
 }
 
 impl TerminalLine {
     /// A line of `runs`.
     pub fn new(runs: Vec<TerminalRun>) -> Self {
-        Self { runs }
+        Self {
+            runs,
+            continues: false,
+        }
     }
 
     /// Its text.

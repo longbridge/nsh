@@ -25,18 +25,22 @@ test("the keymap hears undo, redo and select all", async () => {
   expect(app.texts()).toContain("log: mod+z mod+shift+z mod+a");
 });
 
-test("a press on a button leaves the input editing, and a row that dismisses the keyboard takes the keys", async () => {
+test("a press on a button leaves the input editing but in a browser, and a row that dismisses the keyboard takes the keys", async () => {
   const app = await open("./fixtures/smoke-press-blur.tsx", desktop);
+  // In a browser a press outside a field ends its editing, as on any page: the
+  // key after it is the shortcut's.
+  const web = app.count("id:web") > 0;
+  const [typed, shortcuts] = web ? ["a", 1] : ["ak", 0];
   await app.type("id:field", "a");
   await app.press("id:button");
   await app.keyboard.press("k");
-  await app.waitFor("text:/shortcut: 0/");
-  expect(app.value("id:field")).toBe("ak");
+  await app.waitFor(`text:/shortcut: ${shortcuts}/`);
+  expect(app.value("id:field")).toBe(typed);
   await app.press("id:row");
   await app.waitFor("text:/rows: 1/");
   await app.keyboard.press("k");
-  await app.waitFor("text:/shortcut: 1/");
-  expect(app.value("id:field")).toBe("ak");
+  await app.waitFor(`text:/shortcut: ${shortcuts + 1}/`);
+  expect(app.value("id:field")).toBe(typed);
 });
 
 test("Tab reaches the links in a text and Return presses them", async () => {

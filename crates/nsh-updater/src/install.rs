@@ -128,6 +128,9 @@ pub struct Installation {
     root: PathBuf,
     /// The executable, under `root`.
     executable: PathBuf,
+    /// The configuration it was found by, which names its version; `None`
+    /// for a plain directory ([`Installation::directory`]).
+    config: Option<Vec<u8>>,
 }
 
 impl Installation {
@@ -155,10 +158,11 @@ impl Installation {
         let installation = Installation {
             root: root.to_owned(),
             executable: executable.strip_prefix(root).ok()?.to_owned(),
+            config: Some(config.to_owned()),
         };
-        let holds_config = fs::read(resources(root).join("assets").join(crate::CONFIG_ASSET))
-            .is_ok_and(|held| held == config);
-        (holds_config && package_text(root, "id").as_deref() == Some(id)).then_some(installation)
+        (installation.is_unchanged().unwrap_or(false)
+            && package_text(root, "id").as_deref() == Some(id))
+        .then_some(installation)
     }
 
     /// A directory replaced as a whole, `executable` under it: an archive
@@ -168,7 +172,25 @@ impl Installation {
         Some(Installation {
             root: root.to_owned(),
             executable: executable.strip_prefix(root).ok()?.to_owned(),
+            config: None,
         })
+    }
+
+    /// Whether the app on disk still holds the configuration it was found by:
+    /// not once another process or an installer put another version there,
+    /// or one without a configuration. Fails when the app is no longer there.
+    fn is_unchanged(&self) -> std::io::Result<bool> {
+        let Some(config) = &self.config else {
+            return Ok(true);
+        };
+        let held = resources(&self.root)
+            .join("assets")
+            .join(crate::CONFIG_ASSET);
+        match fs::read(held) {
+            Ok(held) => Ok(held == *config),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.root.exists() => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the user can replace the app: `false` under a directory only
@@ -375,8 +397,9 @@ impl Staged {
     /// [`Installation::install`] does: on Linux two renames, on macOS the
     /// `.app`'s `Contents` (two renames of the bundle when it takes a new
     /// name), on Windows the entries of the directory. Fails, leaving the
-    /// installed app as it was, when either moved meanwhile (another
-    /// update, the user moving the app). Returns the new app's executable,
+    /// installed app as it was, when either moved meanwhile, or when the
+    /// app on disk is no longer the version the update was found for
+    /// (another process or an installer updated it). Returns the new app's executable,
     /// the one to restart. The running app is left as it is.
     ///
     /// Borrows `self` so a caller can retry when Windows reports
@@ -387,7 +410,15 @@ impl Staged {
     /// or when `self` is dropped.
     pub fn finish(&self) -> Result<PathBuf, Error> {
         let result = (|| {
-            let Installation { root, executable } = &self.installation;
+            let Installation {
+                root, executable, ..
+            } = &self.installation;
+            let unchanged = self.installation.is_unchanged();
+            if !unchanged.map_err(|e| rename_error(root, e))? {
+                return Err(Error::Install(
+                    "the installed app changed since the update was found".into(),
+                ));
+            }
             if self.target != *root {
                 // The next run, under the new name, would not know these.
                 self.installation.remove_leftovers();
@@ -2975,6 +3006,48 @@ mod tests {
         let staged = installation.stage_verified(&archive, &crate::sha256(&bytes), None);
         staged.unwrap().finish().unwrap();
         assert_eq!(version(&root), "2.0.0");
+    }
+
+    /// An update found or staged before something else updated the app is
+    /// refused: finishing it would put the older version back.
+    #[test]
+    fn an_update_does_not_replace_an_app_changed_meanwhile() {
+        let dir = TempDir::new();
+        // Each version has its own configuration, as `nsh package` writes it.
+        let config = |version: &str| format!("{{\"version\":\"{version}\"}}").into_bytes();
+        let app = |at: &Path, version: &str| {
+            let (root, exe) = package(at, name(), "com.example.app", version);
+            let held = resources(&root).join("assets").join(crate::CONFIG_ASSET);
+            fs::write(held, config(version)).unwrap();
+            sign(&root);
+            (root, exe)
+        };
+        let archive = |version: &str| {
+            let build = dir.path().join(format!("build-{version}"));
+            let (new, _) = app(&build, version);
+            tar_gz(&build, &new, "new.tar.gz")
+        };
+        let (root, exe) = app(dir.path(), "1.0.0");
+        let (second, third) = (archive("2.0.0"), archive("3.0.0"));
+        let find = || Installation::of(&exe, "com.example.app", &config("1.0.0"));
+        let (waiting, other) = (find().unwrap(), find().unwrap());
+
+        let staged = waiting.stage(&second).unwrap();
+        other.install(&third).unwrap();
+        assert_eq!(version(&root), "3.0.0");
+
+        // Staged before the other update, then installed after it.
+        for refused in [staged.finish(), waiting.install(&second)] {
+            assert!(matches!(refused, Err(Error::Install(_))), "{refused:?}");
+            assert_eq!(version(&root), "3.0.0");
+            assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        }
+
+        // A build without the updater holds no configuration.
+        fs::remove_file(resources(&root).join("assets").join(crate::CONFIG_ASSET)).unwrap();
+        let refused = waiting.install(&second);
+        assert!(matches!(refused, Err(Error::Install(_))), "{refused:?}");
+        assert_eq!(version(&root), "3.0.0");
     }
 
     #[test]

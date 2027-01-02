@@ -1560,9 +1560,12 @@ fn accessibility_relations_name_other_views() {
     // A view named before it is made is named once it is.
     apply(&mut c, vec![active(Some(10))]);
     assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
-    apply(&mut c, vec![view(10), insert(4, 10)]);
+    // Creation alone makes the id resolvable, before insertion.
+    apply(&mut c, vec![view(10)]);
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((Some(10), Some(4))));
+    apply(&mut c, vec![insert(4, 10)]);
+    assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
     // Cleared.
     apply(
         &mut c,
@@ -1577,6 +1580,18 @@ fn accessibility_relations_name_other_views() {
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((None, None)));
     assert!(c.relators.is_empty());
+}
+
+#[test]
+fn controls_follow_an_alias_while_its_host_stays_mounted() {
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, ""), (4, ROOT_ID, "")]);
+    apply(&mut c, vec![controls_op(2, &[6])]);
+    c.commit();
+    c.alias(6, 4).unwrap();
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, Some(4))));
+    c.unalias(6);
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, None)));
 }
 
 #[test]
@@ -2596,7 +2611,7 @@ fn disabled_views_take_no_presses() {
 /// A view that takes no presses unmounts its other listeners when it is
 /// disabled too: a secondary click goes on to the listener around it.
 #[test]
-fn disabled_views_hear_no_context_menus_or_file_drops() {
+fn disabled_views_hear_no_context_menus_or_drops() {
     let mut c = core();
     view_with_classes(&mut c, 2, "disabled:opacity-40");
     let disabled = |d| Op::SetProp {
@@ -2609,9 +2624,14 @@ fn disabled_views_hear_no_context_menus_or_file_drops() {
             _ => None,
         })
     };
+    const HEARD: [EventKind; 3] = [
+        EventKind::ContextMenu,
+        EventKind::FileDrop,
+        EventKind::TextDrop,
+    ];
     apply(
         &mut c,
-        [EventKind::ContextMenu, EventKind::FileDrop]
+        HEARD
             .into_iter()
             .map(|event| Op::Listen {
                 id: 2,
@@ -2622,14 +2642,14 @@ fn disabled_views_hear_no_context_menus_or_file_drops() {
     );
     let batch = c.commit().unwrap();
     let events = events_of(&batch).unwrap();
-    assert!(events.contains(EventKind::ContextMenu) && events.contains(EventKind::FileDrop));
+    assert!(HEARD.iter().all(|&kind| events.contains(kind)));
     apply(&mut c, vec![disabled(true)]);
     let batch = c.commit().unwrap();
     assert!(events_of(&batch).unwrap().is_empty());
     apply(&mut c, vec![disabled(false)]);
     let batch = c.commit().unwrap();
     let events = events_of(&batch).unwrap();
-    assert!(events.contains(EventKind::ContextMenu) && events.contains(EventKind::FileDrop));
+    assert!(HEARD.iter().all(|&kind| events.contains(kind)));
 }
 
 #[test]
@@ -4929,4 +4949,222 @@ fn the_root_view_of_an_overlay_watching_presses_tells_its_platform_view() {
     );
     let batch = c.commit().unwrap();
     assert!(root_events(&batch).is_some_and(|e| !e.contains(EventKind::PressOutside)));
+}
+
+#[test]
+fn fixing_a_horizontal_rtl_scroll_view_preserves_its_base_layout() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            },
+            style_op(
+                2,
+                &[
+                    ("direction", Str("rtl")),
+                    ("width", Number(200.0)),
+                    ("height", Number(60.0)),
+                    ("paddingLeft", Number(10.0)),
+                    ("paddingRight", Number(40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    let key = c.key(2).unwrap();
+    let layout = c.nodes[key as usize].layout.unwrap();
+    let derived_before = c.layout.style(layout).clone();
+    assert_eq!(
+        derived_before.padding.left,
+        taffy::LengthPercentage::length(40.0)
+    );
+    assert_eq!(
+        derived_before.padding.right,
+        taffy::LengthPercentage::length(10.0)
+    );
+    assert_eq!(derived_before.direction, taffy::Direction::Ltr);
+
+    // Promote to `position: fixed`: `fix_view` must keep the authored
+    // `base_layout` instead of overwriting it with the derived layout (which
+    // would double-swap the RTL horizontal scroll padding and bake `Row` /
+    // `Overflow::Scroll` into `base_layout`).
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("position", Str("fixed")),
+                ("direction", Str("rtl")),
+                ("width", Number(200.0)),
+                ("height", Number(60.0)),
+                ("paddingLeft", Number(10.0)),
+                ("paddingRight", Number(40.0)),
+            ],
+        )],
+    );
+    c.commit().unwrap();
+
+    let base = c.nodes[key as usize]
+        .rare()
+        .base_layout
+        .as_deref()
+        .expect("scroll keeps base_layout");
+    assert_eq!(base.padding.left, taffy::LengthPercentage::length(10.0));
+    assert_eq!(base.padding.right, taffy::LengthPercentage::length(40.0));
+    assert_eq!(base.direction, taffy::Direction::Rtl);
+    assert_eq!(base.overflow.x, Overflow::Visible);
+
+    let derived_fixed = c.layout.style(layout).clone();
+    assert_eq!(derived_fixed.position, taffy::Position::Fixed);
+    assert_eq!(derived_fixed.flex_direction, taffy::FlexDirection::Row);
+    assert_eq!(derived_fixed.overflow.x, Overflow::Scroll);
+    assert_eq!(
+        derived_fixed.padding.left,
+        taffy::LengthPercentage::length(40.0)
+    );
+    assert_eq!(
+        derived_fixed.padding.right,
+        taffy::LengthPercentage::length(10.0)
+    );
+
+    // Switching off `horizontal` while fixed must restore vertical defaults
+    // from the uncorrupted `base_layout`.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(false),
+        }],
+    );
+    c.commit().unwrap();
+
+    let derived_vertical = c.layout.style(layout).clone();
+    assert_eq!(derived_vertical.position, taffy::Position::Fixed);
+    assert_eq!(
+        derived_vertical.flex_direction,
+        taffy::FlexDirection::Column
+    );
+    assert_eq!(derived_vertical.overflow.x, Overflow::Visible);
+    assert_eq!(derived_vertical.overflow.y, Overflow::Scroll);
+    assert_eq!(
+        derived_vertical.padding.left,
+        taffy::LengthPercentage::length(10.0)
+    );
+    assert_eq!(
+        derived_vertical.padding.right,
+        taffy::LengthPercentage::length(40.0)
+    );
+}
+
+#[test]
+fn unfixing_a_scroll_view_and_list_keeps_their_derived_layout() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                2,
+                &[
+                    ("position", Str("fixed")),
+                    ("width", Number(200.0)),
+                    ("height", Number(100.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Scroll,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Horizontal(true),
+            },
+            style_op(
+                3,
+                &[
+                    ("position", Str("fixed")),
+                    ("width", Number(200.0)),
+                    ("height", Number(60.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            style_op(
+                4,
+                &[
+                    ("position", Str("fixed")),
+                    ("width", Number(200.0)),
+                    ("height", Number(120.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    // Unfix all three: their kind-derived overflow and flex direction must be
+    // re-derived rather than replaced with the raw `base_layout`.
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("width", Number(200.0)), ("height", Number(100.0))]),
+            style_op(3, &[("width", Number(200.0)), ("height", Number(60.0))]),
+            style_op(4, &[("width", Number(200.0)), ("height", Number(120.0))]),
+        ],
+    );
+    c.commit().unwrap();
+
+    let style_of = |id: NodeId| {
+        let key = c.key(id).unwrap();
+        let layout = c.nodes[key as usize].layout.unwrap();
+        c.layout.style(layout).clone()
+    };
+
+    let vscroll = style_of(2);
+    assert_eq!(vscroll.position, taffy::Position::Relative);
+    assert_eq!(vscroll.overflow.y, Overflow::Scroll);
+
+    let hscroll = style_of(3);
+    assert_eq!(hscroll.position, taffy::Position::Relative);
+    assert_eq!(hscroll.flex_direction, taffy::FlexDirection::Row);
+    assert_eq!(hscroll.overflow.x, Overflow::Scroll);
+
+    let list = style_of(4);
+    assert_eq!(list.position, taffy::Position::Relative);
+    assert_eq!(list.overflow.x, Overflow::Hidden);
+    assert_eq!(list.overflow.y, Overflow::Hidden);
 }

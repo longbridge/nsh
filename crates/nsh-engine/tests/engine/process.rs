@@ -390,6 +390,44 @@ child.on("exit", (r) => report(`${out.join("")} ${r.code}`));"#,
     }
 }
 
+/// More output than the 8 MiB a VM holds, by less than a pipe does: the child
+/// exits with its last output still on the way to the busy JS.
+#[test]
+fn the_exit_waits_for_the_last_output_while_js_is_busy() {
+    let app = App::start(
+        r#"const child = process.spawn("/bin/sh", ["-c", "head -c 8440000 /dev/zero"]);
+let length = 0;
+child.on("stdout", (text) => { length += text.length; });
+child.on("exit", (r) => report(`${r.code} ${length}`));
+const until = Date.now() + 1000;
+// The bundler drops a loop without a body.
+let spins = 0;
+while (Date.now() < until) spins++;"#,
+        shell(),
+    );
+    assert_eq!(app.shown("done"), "done 0 8440000");
+}
+
+/// What a process outside the tree goes on writing is no last output of the
+/// child, however slowly JS takes it.
+#[test]
+fn a_detached_flood_of_output_does_not_hold_back_the_exit() {
+    let app = App::start(
+        r#"const child = process.spawn("/bin/sh", ["-c", `setsid /bin/sh -c 'echo $$ > detached.pid; exec cat /dev/zero' & while [ ! -s detached.pid ]; do sleep 0.01; done`]);
+child.on("stdout", () => {});
+child.on("exit", (r) => report(String(r.code)));
+const until = Date.now() + 500;
+// The bundler drops a loop without a body.
+let spins = 0;
+while (Date.now() < until) spins++;"#,
+        shell(),
+    );
+    let pid = pid_in(&app.data.join("detached.pid"));
+    assert_eq!(app.shown("done"), "done 0");
+    // Its pipe closed with the readers.
+    assert_stopped(pid);
+}
+
 #[test]
 fn lines_and_a_minimal_child_environment() {
     let app = App::start(

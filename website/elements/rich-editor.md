@@ -284,11 +284,13 @@ files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size 
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens. A link that no view takes
+goes in as a link of the document.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
-`handlePaste`), as one undo step. iOS delivers text drops; the desktops and Android leave text drags to the platform.
+`handlePaste`), as one undo step. On the desktops and
+the web the drop cursor shows where while the text is dragged over the editor.
 
 ```tsx
 <RichEditor
@@ -347,6 +349,10 @@ For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`
 Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
+
+Empty paragraphs stay when you export and reimport Markdown. RichEditor writes two more blank lines for each,
+so three blank lines between two paragraphs read as an empty paragraph between them. Other Markdown readers show
+them as the usual space between paragraphs.
 
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
@@ -907,9 +913,12 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
-  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash.
+  `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
+- In `replace`, `$&` copies the whole match and `$1`..`$9` copy a regular expression's groups.
+  Both keep the original formatting. For example, replacing Read **more** with `[$&]` keeps **more** bold.
+  Use `$$` for a dollar sign.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
 - `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /

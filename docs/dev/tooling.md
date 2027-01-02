@@ -108,6 +108,12 @@ Default bundles and packages are `.nsh/out/`; `--out` still overrides that locat
 output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
 `output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
+`nsh build`'s `app.json` describes the app its bundle is built with: the id, links, file types and data and log
+directories come from the `nsh.json` of the app's directory (`nsh_bundler::app_dir::app_dir_of`,
+`package::bundle_config_dir`), whichever module of the app is the entry: the file the bundle's `appInfo()` and
+capabilities come from. The main window and lifecycle options stay the entry's own (`config_dir_of`), as the bundle
+reads them.
+
 ## Output
 
 
@@ -125,6 +131,9 @@ step, the details only when something fails. Every command prints through it:
   runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
   through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
   own to the stream it came from.
+- On Windows `nsh run` starts a windowed development host with a hidden console of its own (`run::own_console`), not in
+  the terminal's, and reads its output through a pipe: a host in Rio's console lost the candidate window of Microsoft
+  Pinyin once Rio opened another tab.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the
@@ -544,11 +553,11 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  (Linux with default timing; macOS, Windows, TUI, iOS and Android with custom timing too). `DragOptions.hold` is total
   milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, macOS, Windows, TUI, iOS and Android honour custom timing; other agents refuse custom timing
   (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the
@@ -947,8 +956,10 @@ end of the command (`stop_all`), whatever a timed-out test still holds. A test's
 over by the next one. `--headless` implies `--background`, and does not
 go with `--foreground` or `--attach`.
 
-**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
-simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+**Time limits.** A test's 30 s do not count the time its apps take to build and `StartHost` takes (`run.rs` `Starts`).
+On nshs the first `open` of an entry compiles the whole app, after the test files that compile theirs (`nshs.rs` `once`),
+which alone can take longer on a small machine. So can launching an app in a simulator that just booted, and a start has
+limits of its own (`LAUNCH`, `CONNECT`); a build has none.
 
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps
@@ -1354,7 +1365,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
-  without it and the command warns (`settle_lock`).
+  without it and the command warns (`lock_conflict`). A lock that another `nsh` left, as the nightly before
+  `nsh upgrade`, stays, and with it the versions it pins, unless Cargo cannot resolve the workspace with it: the
+  workspace then starts over as a new one, from the app's lock, and the command warns too. nsh's own crates move to
+  this `nsh` before that is asked, and Cargo is asked again once it has resolved the workspace without the lock, as
+  its first failure may have been the network's.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on
@@ -1598,7 +1613,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
   proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
   `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
-  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). What it restores gets the
+  current time: a copy on macOS and Windows keeps the blob's, and Cargo (1.101) builds a crate again whose outputs are
+  older than what it depends on (its build script's run), with all that use it, in every build. Its hash goes to
+  `stamps/` with it, so that the crates that use it do not read it again. New projects and sibling
   workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
   dependencies without recompiling them while preserving `<app>/target`. Every version of NSH and every edit of a
   library crate adds outputs. After a build, `rustc_cache::trim` checks their size, unless none was stored since the

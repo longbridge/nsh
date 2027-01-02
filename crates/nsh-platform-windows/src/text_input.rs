@@ -165,8 +165,13 @@ use crate::{
     render::{DrawCx, rect_f},
     richedit::{self, Editor, Props},
     surface::Surface,
+    text::ResolvedFamily,
     view::{Hosted, ItemPointer, NshView, WeakView},
 };
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// `EM_SETSEL`.
 const EM_SETSEL: u32 = 0x00B1;
@@ -471,8 +476,9 @@ pub(crate) struct InputState {
     /// (`selectTextOnFocus`), unless it made a selection itself.
     select_on_up: Cell<bool>,
     /// The text's format (the placeholder's and the line's height), made
-    /// from the config's font at the recorded custom-font generation.
-    format: RefCell<Option<(u64, IDWriteTextFormat)>>,
+    /// from the config's font at the recorded custom-font generation, and the
+    /// font's family.
+    format: RefCell<Option<(u64, IDWriteTextFormat, ResolvedFamily)>>,
     font_line: Cell<Option<(u64, DWRITE_LINE_METRICS)>>,
     native_line: Cell<NativeLine>,
     /// The custom-font generation last applied to RichEdit's character format.
@@ -901,7 +907,7 @@ impl InputState {
     /// The text format of the config's font.
     fn format(&self) -> Option<IDWriteTextFormat> {
         let generation = crate::text::font_generation();
-        if let Some((saved, f)) = &*self.format.borrow()
+        if let Some((saved, f, _)) = &*self.format.borrow()
             && *saved == generation
         {
             return Some(f.clone());
@@ -955,7 +961,7 @@ impl InputState {
                 )
             };
         }
-        *self.format.borrow_mut() = Some((generation, format.clone()));
+        *self.format.borrow_mut() = Some((generation, format.clone(), resolved));
         Some(format)
     }
 
@@ -979,7 +985,11 @@ impl InputState {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = layout.SetTextAlignment(align);
-            crate::text::set_han_language(&layout, text, self.config.borrow().locale);
+            if let Some((.., family)) = &*self.format.borrow() {
+                let config = self.config.borrow();
+                let (locale, style) = (config.locale, &config.style);
+                crate::text::set_han_language(&layout, text, locale, family, style);
+            }
             Some(layout)
         }
     }
@@ -4908,7 +4918,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         input.pending.replace(Some((text.to_owned(), count)));
         return false;
     }
-    let stale = count < input.count.get();
+    let stale = count & EDITS < input.count.get() & EDITS;
     set_value(view, &input, text, count);
     stale
 }
@@ -4916,9 +4926,10 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
 /// caret goes to the end of the new text.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if count < input.count.get() {
+    if count & EDITS < input.count.get() & EDITS {
         return;
     }
+    input.count.set(count);
     if input.text() == text {
         input.reported_text.replace(text.to_owned());
         return;

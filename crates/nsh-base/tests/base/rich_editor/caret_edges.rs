@@ -141,3 +141,32 @@ fn lines_between_blocks_are_whole_above_the_first_and_below_the_last() {
     assert!(same(last.size.height, px(1.5)), "{last:?}");
     held.end_drag();
 }
+
+/// A desktop tells the editor where text dragged from another app is.
+#[test]
+fn text_dragged_over_the_editor_shows_where_it_would_go() {
+    use nsh_core::{EventKind, EventPayload, MouseEvent};
+    let mut app = start_measured(|| session(paragraphs(&["abcdef", "second"])), 2.0);
+    let line = whole(&app, "text:second");
+    // Heard by the one view of the editor that listens, whichever it is.
+    let tell = |app: &mut Headless, kind: EventKind, payload: EventPayload| {
+        for id in 1..200 {
+            app.engine()
+                .control()
+                .dispatch_event(id, kind, payload.clone());
+        }
+        app.settle();
+    };
+    let at = Point::new(line.left() + px(1.0), line.center().y);
+    let over = EventPayload::Mouse(MouseEvent::new(at, at, Default::default(), None));
+    tell(&mut app, EventKind::FileDragOver, over.clone());
+    let cursor = whole(&app, DROP_CURSOR);
+    assert!(cursor.center().y > line.top() && cursor.center().y < line.bottom());
+    assert!(same(cursor.left(), line.left()), "{cursor:?} {line:?}");
+    tell(&mut app, EventKind::FileDragLeave, EventPayload::None);
+    assert!(app.screen().layout(DROP_CURSOR).unwrap().is_none());
+
+    tell(&mut app, EventKind::FileDragOver, over);
+    app.drop_text("id:editor", "X", "").unwrap();
+    assert!(app.screen().layout(DROP_CURSOR).unwrap().is_none());
+}

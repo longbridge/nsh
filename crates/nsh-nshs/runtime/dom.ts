@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, give, given, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -78,7 +78,7 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   /** Its event handlers. */
   handlers: Handler | null = null;
   /** The owner they were made under: what they throw goes to its error
-   * boundary. */
+   * boundary. It is disposed once what made the view is gone ([`gone`]). */
   owner: Owner | null = null;
   /** The functions of its menus, by prop. */
   menus: Map<string, MenuFunctions[]> | null = null;
@@ -714,6 +714,29 @@ setForget((ids: number[]): void => {
   }
 });
 
+/** The app may hold `node` from now on, as it got it by a `ref`: also after
+ * what made it is gone, so its owner is one nothing disposes. (Most have no
+ * handlers yet: one under what sets the first is made with it.) */
+export function hold(node: ViewNode): void {
+  if (node.owner === null) node.owner = given;
+  else if (node.owner !== given) node.owner = heldUnder(node.owner);
+}
+
+/** Whether `node`, whose owner is disposed, left the tree for good: what made
+ * it is gone (disposed, or run again) and the app holds neither it, by a
+ * `ref`, nor a view it is in. nsh-js frees such a node at once, so nothing
+ * hears its late events (the blur of its removal, the press that removed it);
+ * here it is there until it is collected. */
+export function gone(node: ViewNode): boolean {
+  // (From `node` itself: the root's owner is the first component that listened
+  // to it, and the root outlives that.)
+  for (let at: ViewNode | null = node; at !== null; at = at.parent) {
+    const owner = at.owner;
+    if (at === rootNode || (owner !== null && !owner.disposed)) return false;
+  }
+  return true;
+}
+
 function isHandler(name: string): boolean {
   if (name.length < 3 || !name.startsWith("on")) return false;
   const c = name.charCodeAt(2);
@@ -733,6 +756,10 @@ export function handlerOf(node: ViewNode, name: string): any {
 }
 
 export function setHandler(node: ViewNode, name: string, value: any): void {
+  changeHandler(node, name, value, isTouchHandler(name));
+}
+
+function changeHandler(node: ViewNode, name: string, value: any, touch: boolean): void {
   const id = node.id;
   let last: Handler | null = null;
   let at = node.handlers;
@@ -750,13 +777,14 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
     else last.next = at.next;
   } else {
     if (!has) return;
-    if (node.owner === null) {
-      node.owner = currentOwner();
+    if (node.handlers === null) {
+      if (node.owner === null) node.owner = currentOwner();
+      else if (node.owner === given) node.owner = heldUnder(null);
       if (node !== rootNode) crossed(node);
     }
     node.handlers = new Handler(name, value, node.handlers);
   }
-  if (isTouchHandler(name)) {
+  if (touch) {
     // The touch and responder handlers: the view listens to touches
     // (`onTouch`) while it has any.
     if (touchHandlerChanged(id, has)) listen(id, "onTouch", has);
@@ -765,11 +793,21 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
   listen(id, name, has);
 }
 
+/** Prop `name` of `node`, a handler or what has some (`ios={{ … }}`), set as
+ * the view is made. (One an effect sets, by [`prop`], is the effect's: that
+ * runs again with the view as it is, and is disposed with what made the
+ * view.) */
+export function handler(node: ViewNode, name: string, value: any): void {
+  if (node.owner === null) node.owner = madeHere();
+  prop(node, name, value);
+}
+
 /** What a prop is, by its name. */
 const PLAIN = 0;
-const HANDLER = 1;
-const SPECIAL = 2;
-const HOLDS = 4;
+const SPECIAL = 1;
+const HOLDS = 2;
+const HANDLER = 4;
+const TOUCH_HANDLER = 5;
 
 /** What the props set so far are. */
 const kinds: Map<string, number> = new Map<string, number>();
@@ -778,7 +816,7 @@ function kindOf(name: string): number {
   const known = kinds.get(name);
   if (known !== undefined) return known;
   let kind = PLAIN;
-  if (isHandler(name)) kind = HANDLER;
+  if (isHandler(name)) kind = isTouchHandler(name) ? TOUCH_HANDLER : HANDLER;
   else kind = (special.has(name) ? SPECIAL : 0) | (HELD.has(name) ? HOLDS : 0);
   kinds.set(name, kind);
   return kind;
@@ -786,8 +824,8 @@ function kindOf(name: string): number {
 
 export function prop(node: ViewNode, name: string, value: any): void {
   const kind = kindOf(name);
-  if (kind === HANDLER) {
-    setHandler(node, name, value);
+  if (kind >= HANDLER) {
+    changeHandler(node, name, value, kind === TOUCH_HANDLER);
     return;
   }
   if ((kind & SPECIAL) !== 0 && specialProp(node, name, value)) return;
@@ -796,6 +834,17 @@ export function prop(node: ViewNode, name: string, value: any): void {
   // (What reads animated values keeps them: `style={{ opacity: v }}`.)
   const animated = setProp(node.id, name, value);
   if (!held && (animated || node.kept !== null)) keep(node, name, animated ? value : undefined);
+}
+
+/** [`prop`], `kind` being what `name` is: looked up once by what sets it again
+ * and again. */
+function propOf(node: ViewNode, name: string, kind: number, value: any): void {
+  if (kind !== PLAIN) {
+    prop(node, name, value);
+    return;
+  }
+  const animated = setProp(node.id, name, value);
+  if (animated || node.kept !== null) keep(node, name, animated ? value : undefined);
 }
 
 /** The props whose value (an element, an animated value, or an object
@@ -853,16 +902,23 @@ export function followProps(props: object): void {
 
 export class Elements {
   private node: ViewNode;
-  private owner: Owner | null = currentOwner();
+  private layer: Layer | null;
+  private owner: Owner | null;
   private bound: string[] = [];
-  constructor(node: ViewNode) {
+  constructor(node: ViewNode, owner: Owner | null = currentOwner(), layer: Layer | null = null) {
     this.node = node;
+    this.owner = owner;
+    this.layer = layer;
   }
   /** Prop `name` follows `get` from the first call on. */
   bind(name: string, get: () => any): void {
     if (this.bound.includes(name)) return;
     this.bound.push(name);
-    runWithOwner<void>(this.owner, (): void => bindProp(this.node, name, get));
+    const layer = this.layer;
+    runWithOwner<void>(this.owner, (): void => {
+      if (layer === null) bindProp(this.node, name, get);
+      else renderEffect((): void => layer.giveElement(name, get()));
+    });
   }
   has(name: string): boolean {
     return this.bound.includes(name);
@@ -890,22 +946,14 @@ const special: Set<string> = new Set<string>([
   "desktop",
 ]);
 
-/** Gives `target` (a signal, set; a function, called) the element `node`,
- * untracked; `false` when it is neither. */
-export function giveRef(target: any, node: any): boolean {
-  if (typeof target !== "function") return false;
-  untracked((): void => {
-    if (typeof target.set === "function" && typeof target.update === "function") target.set(node);
-    else target(node);
-  });
-  return true;
-}
-
 /** Sets a [`special`] prop; `false` when it is sent too. */
 function specialProp(node: ViewNode, name: string, value: any): boolean {
   switch (name) {
     case "ref":
-      giveRef(value, node);
+      if (typeof value === "function") {
+        give(value, node);
+        hold(node);
+      }
       return true;
     case "tooltip":
     case "dragPreview":
@@ -959,6 +1007,236 @@ function platformProps(node: ViewNode, name: string, value: any): void {
   map.set(name, keys);
 }
 
+/** What gives an element some of its props, where a spread after it may give
+ * them too: a dynamic attribute, or a spread. In the order they are written in
+ * (JSX): a prop is what the last of them gives, `undefined` being nothing.
+ * (But an attribute takes its name from the spreads before it for good.)
+ * Each keeps what it gives, so one that changes under a later one is not seen,
+ * and one that no longer gives a prop leaves it to those before. (A `ref` is
+ * no such prop: each gets the element.) */
+export class Layer {
+  private node: ViewNode;
+  private before: Layer | null;
+  after: Layer | null = null;
+  /** The attribute's name; "" for a spread. */
+  private name: string;
+  /** What the attribute gives. */
+  value: any = undefined;
+  /** What the spread gives, by prop, but for its elements. */
+  sent: Map<string, any> | null = null;
+  /** The elements the spread gives ([`takesElement`]). */
+  private elements: Map<string, any> | null = null;
+  /** The attributes whose values never change between this spread and the
+   * layer before. */
+  private fixed: ((name: string) => any) | null;
+  /** What follows its `value`, on an input. */
+  input: InputText | null = null;
+  /** The props it gives that a later one gives too: kept up by [`give`], so a
+   * change asks here instead of looking through those after. */
+  hidden: string[] | null = null;
+  /** The props the spread gave first, where another is after it. */
+  private names: string[] | null;
+  constructor(node: ViewNode, name: string, before: Layer | null, fixed: ((name: string) => any) | null, names: string[] | null) {
+    this.node = node;
+    this.names = names;
+    this.name = name;
+    this.before = before;
+    this.fixed = fixed;
+    if (before !== null) before.after = this;
+  }
+  /** What it gives as prop `name`. */
+  private own(name: string): any {
+    if (this.input !== null && name === "value") return this.input.last;
+    if (this.name !== "") return this.name === name ? this.value : undefined;
+    if (this.elements !== null && takesElement(name)) return this.elements.get(name);
+    return this.sent === null ? undefined : this.sent.get(name);
+  }
+  /** Whether a later one gives prop `name`. */
+  private covers(name: string): boolean {
+    for (let l = this.after; l !== null; l = l.after) if (l.own(name) !== undefined) return true;
+    return false;
+  }
+  /** What those before give as prop `name`, which shows from now on. */
+  private under(name: string): any {
+    let l: Layer = this;
+    while (true) {
+      if (l.fixed !== null) {
+        const value: any = l.fixed(name);
+        if (value !== undefined) return value;
+      }
+      const before = l.before;
+      if (before === null) return undefined;
+      const value: any = before.own(name);
+      if (value !== undefined) {
+        before.unhide(name);
+        return value;
+      }
+      l = before;
+    }
+  }
+  private hide(name: string): void {
+    if (this.hidden === null) this.hidden = [name];
+    else if (!this.hides(name)) this.hidden.push(name);
+  }
+  private hides(name: string): boolean {
+    return this.hidden !== null && this.hidden.includes(name);
+  }
+  /** Whether prop `name` was hidden; it is not from now on. */
+  private unhide(name: string): boolean {
+    if (this.hidden === null) return false;
+    const at = this.hidden.indexOf(name);
+    if (at < 0) return false;
+    this.hidden.splice(at, 1);
+    if (this.hidden.length === 0) this.hidden = null;
+    return true;
+  }
+  /** The spread it is gives prop `name` in its first run, and writes it: it
+   * goes over those before. (By names, far cheaper to compare than to find in
+   * a map.) */
+  start(name: string): void {
+    for (let l = this.before; l !== null; l = l.before) {
+      let gives = l.name === name || (l.input !== null && name === "value");
+      const names = l.names;
+      if (names !== null) for (let i = 0; i < names.length && !gives; i++) gives = names[i] === name;
+      if (!gives || l.own(name) === undefined) continue;
+      l.hide(name);
+      break;
+    }
+    if (this.names !== null) this.names.push(name);
+  }
+  /** It gives `value` as prop `name` from now on, `old` until now
+   * (`undefined`: nothing). */
+  give(name: string, old: any, value: any): void {
+    if (value === undefined) {
+      if (this.unhide(name)) return;
+      if (old === undefined && this.after !== null && this.covers(name)) return;
+      prop(this.node, name, this.under(name));
+      return;
+    }
+    if (old !== undefined) {
+      if (this.hides(name)) return;
+    } else {
+      if (this.after !== null && this.covers(name)) {
+        this.hide(name);
+        return;
+      }
+      // (Those further down are under the closest one already.)
+      for (let l = this.before; l !== null; l = l.before) {
+        if (l.own(name) === undefined) continue;
+        l.hide(name);
+        break;
+      }
+    }
+    prop(this.node, name, value);
+  }
+  /** [`give`], of a prop that [`takesElement`]. One given by a function is
+   * followed until what gives it runs again. */
+  giveElement(name: string, value: any): void {
+    if (typeof value !== "function") {
+      this.keepElement(name, value);
+      return;
+    }
+    renderEffect((): void => {
+      let shown: any = value;
+      while (typeof shown === "function") shown = shown();
+      this.keepElement(name, shown);
+    });
+  }
+  private keepElement(name: string, value: any): void {
+    const old: any = this.own(name);
+    if (value === undefined && old === undefined) return;
+    if (this.name !== "") {
+      this.value = value;
+    } else {
+      if (this.elements === null) this.elements = new Map<string, any>();
+      this.elements.set(name, value);
+    }
+    this.give(name, old, value);
+  }
+  /** What the user types into the input goes over the text of the last one
+   * that gives one. */
+  takeEdits(): void {
+    let last: Layer = this;
+    while (last.after !== null) last = last.after;
+    let gives: InputText | null = null;
+    for (let l: Layer | null = last; l !== null; l = l.before) {
+      if (l.input !== null && (gives === null || l.input.last !== undefined)) gives = l.input;
+      if (l.input !== null && l.input.last !== undefined) break;
+      if (l.fixed !== null && l.fixed("value") !== undefined) {
+        gives = null;
+        break;
+      }
+    }
+    if (gives === null) texts.delete(this.node);
+    else gives.takeEdits();
+  }
+}
+
+function followElement(layer: Layer, name: string, get: () => any): void {
+  let first = true;
+  let last: any = undefined;
+  renderEffect((): void => {
+    const value: any = get();
+    if (!first && value === last && !setAgain(name, value)) return;
+    first = false;
+    last = value;
+    layer.giveElement(name, value);
+  });
+}
+
+/** [`bindProp`], of an attribute before a spread, after `before`. */
+export function bindUnder(node: ViewNode, name: string, get: () => any, made: boolean, before: Layer | null): Layer {
+  const layer = new Layer(node, name, before, null, null);
+  if (name === "value" && node.tag === "input") {
+    new InputText(node, layer).follow(get);
+    return layer;
+  }
+  if (takesElement(name)) {
+    followElement(layer, name, get);
+    return layer;
+  }
+  const kind = kindOf(name);
+  // (None before it gives this prop. Most often none after it does.)
+  if (made) {
+    renderEffect((): void => {
+      const value: any = get();
+      layer.value = value;
+      if (layer.hidden === null) propOf(node, name, kind, value);
+    });
+    return layer;
+  }
+  let first = true;
+  renderEffect((): void => {
+    const value: any = get();
+    const old: any = layer.value;
+    if (value === old && !first) return;
+    layer.value = value;
+    if (first) {
+      first = false;
+      propOf(node, name, kind, value);
+    } else if (old !== undefined && value !== undefined) {
+      if (layer.hidden === null) propOf(node, name, kind, value);
+    } else layer.give(name, old, value);
+  });
+  return layer;
+}
+
+/** [`spread`], after attributes or spreads on the same element: `before`, and
+ * `fixed`, what the attributes since whose values never change give. `last`:
+ * no other spread is after it. */
+export function spreadOver(
+  node: ViewNode,
+  source: any,
+  skip: any,
+  before: Layer | null,
+  fixed: ((name: string) => any) | null,
+  last: boolean,
+): Layer {
+  const layer = new Layer(node, "", before, fixed, last ? null : []);
+  spread(node, source, skip, null, layer);
+  return layer;
+}
+
 /** Follows what `get` returns as prop `name`. `made`: an object made by each
  * call (`style={{ … }}`): never the one before, which is not kept for the
  * view's life to compare with. */
@@ -967,8 +1245,9 @@ export function bindProp(node: ViewNode, name: string, get: () => any, made?: bo
     new InputText(node).follow(get);
     return;
   }
+  const kind = kindOf(name);
   if (made === true) {
-    renderEffect((): void => prop(node, name, get()));
+    renderEffect((): void => propOf(node, name, kind, get()));
     return;
   }
   let first = true;
@@ -978,7 +1257,7 @@ export function bindProp(node: ViewNode, name: string, get: () => any, made?: bo
     if (!first && value === last && !setAgain(name, value)) return;
     first = false;
     last = value;
-    prop(node, name, value);
+    propOf(node, name, kind, value);
   });
 }
 
@@ -989,13 +1268,20 @@ let eventView = 0;
 
 /** Runs the handler `f` of an event of node `id`. */
 export function inEventOf(id: number, f: () => void): void {
-  const before = eventView;
-  eventView = id;
+  const before = enterEventOf(id);
   try {
     f();
   } finally {
-    eventView = before;
+    enterEventOf(before);
   }
+}
+
+/** The event of view `id` runs from here ([`inEventOf`] without a closure):
+ * the view whose event ran, to put back after. */
+export function enterEventOf(id: number): number {
+  const before = eventView;
+  eventView = id;
+  return before;
 }
 
 /** The closest of the node whose event runs and the nodes it is in that `is`
@@ -1043,8 +1329,12 @@ class InputText {
   private text: Computation | null = null;
   /** What it gave last. */
   last: any = undefined;
-  constructor(node: ViewNode) {
+  private layer: Layer | null;
+  private entry: Text | null = null;
+  constructor(node: ViewNode, layer?: Layer | null) {
     this.node = node;
+    this.layer = layer ?? null;
+    if (layer !== undefined && layer !== null) layer.input = this;
     // (Found by its id when the user types, handlers or not.)
     crossed(node);
   }
@@ -1057,14 +1347,27 @@ class InputText {
     text = textEffect((): void => {
       const value: any = get();
       if (value === this.last) return;
+      const old: any = this.last;
       this.last = value;
-      prop(this.node, "value", value);
-      if (text !== null) answered(text);
+      this.give(old);
+      if (text === null) return;
+      answered(text);
+      if (this.layer !== null) this.layer.takeEdits();
     });
     this.text = text;
-    const send = (): void => prop(this.node, "value", this.last);
-    texts.set(this.node, [{ text, send }]);
+    const send = (): void => this.give(this.last);
+    this.entry = { text, send };
+    if (this.layer === null) this.takeEdits();
+    else this.layer.takeEdits();
     if (old !== null) rebound(old, text, send, this.last === before);
+  }
+  private give(old: any): void {
+    if (this.layer === null) prop(this.node, "value", this.last);
+    else this.layer.give("value", old, this.last);
+  }
+  /** What the user types goes over its text. */
+  takeEdits(): void {
+    if (this.entry !== null) texts.set(this.node, [this.entry]);
   }
 }
 
@@ -1074,21 +1377,36 @@ function isGetter(props: any, name: string): boolean {
   return own !== undefined && own.get !== undefined;
 }
 
-export function spread(node: ViewNode, source: any, skip?: any): void {
+/** Follows the props `source` gives, but for those in `skip`. `fixed`: what
+ * the attributes before it give, when none of them changes or is an element;
+ * otherwise, and on an input, the spread is `layer` ([`spreadOver`]). */
+export function spread(
+  node: ViewNode,
+  source: any,
+  skip?: any,
+  fixed: ((name: string) => any) | null = null,
+  layer: Layer | null = null,
+): void {
   const followed = typeof source !== "function";
   const input = node.tag === "input";
   const ownText = followed && input && isGetter(source, "value");
-  const text = input && !followed ? new InputText(node) : null;
-  const elements = new Elements(node);
+  const text = input && !followed ? new InputText(node, layer) : null;
+  const owner = currentOwner();
+  // (Few props objects have some.)
+  let elements: Elements | null = null;
   // The values sent, by prop: those that differ are, and those gone are
   // unset. (An `undefined` never sent is left out: a props object has every
   // property its type declares, which would reset and warn of each.)
-  let sent: Map<string, any> = new Map<string, any>();
+  let sent: Map<string, any> | null = null;
   renderEffect((): void => {
     const s: any = typeof source === "function" ? source() : source;
     if (followed && s !== undefined && s !== null) followProps(s);
     const next: Map<string, any> = new Map<string, any>();
     let given = false;
+    // (A map is dear to look in: the first run has none.)
+    const before = sent;
+    // How many of the values sent are given again.
+    let again = 0;
     for (const k in s) {
       if (k === "children") continue;
       if (skip !== undefined && skip !== null && skip[k] !== undefined) continue;
@@ -1100,19 +1418,42 @@ export function spread(node: ViewNode, source: any, skip?: any): void {
       if (ownText && k === "value") continue;
       // (Not one a function gives as a plain value: that is of this call of
       // it, as the handlers beside it are.)
-      if (takesElement(k) && (elements.has(k) || isGetter(s, k))) {
+      const element = takesElement(k);
+      if (element && ((elements !== null && elements.has(k)) || isGetter(s, k))) {
+        if (elements === null) elements = new Elements(node, owner, layer);
         elements.bind(k, (): any => (followed ? source : source())?.[k]);
         continue;
       }
       const value: any = s[k];
-      if (value === undefined && !sent.has(k)) continue;
+      const old: any = before === null ? undefined : before.get(k);
+      if (value === undefined && old === undefined) continue;
       next.set(k, value);
-      if (sent.has(k) && sent.get(k) === value && !setAgain(k, value)) continue;
-      prop(node, k, value);
+      if (old !== undefined) again++;
+      if (old === value && !setAgain(k, value)) continue;
+      // (Most often nothing else gives it: a layer has nothing to look up.)
+      if (layer === null || k === "ref") prop(node, k, value === undefined && fixed !== null ? fixed(k) : value);
+      else if (element) layer.giveElement(k, value);
+      else if (before === null) {
+        layer.start(k);
+        prop(node, k, value);
+      } else if (old !== undefined && value !== undefined && layer.hidden === null) prop(node, k, value);
+      else layer.give(k, old, value);
     }
-    for (const k of sent.keys()) if (!next.has(k) && !elements.has(k)) prop(node, k, undefined);
+    let gone = before === null ? 0 : before.size - again;
+    if (before !== null && gone > 0) {
+      for (const k of before.keys()) {
+        if ((again > 0 && next.has(k)) || (elements !== null && elements.has(k))) continue;
+        const old: any = before.get(k);
+        if (old === undefined) continue;
+        if (layer === null || k === "ref") prop(node, k, fixed === null ? undefined : fixed(k));
+        else if (takesElement(k)) layer.giveElement(k, undefined);
+        else layer.give(k, old, undefined);
+        if (--gone === 0) break;
+      }
+    }
+    if (layer !== null) layer.sent = next;
     if (text !== null && !given && text.last !== undefined) text.follow((): any => undefined);
     sent = next;
   });
-  if (ownText) new InputText(node).follow((): any => source.value);
+  if (ownText) new InputText(node, layer).follow((): any => source.value);
 }

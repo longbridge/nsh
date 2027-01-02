@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, mem, rc::Rc};
 
-use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+use html5ever::{LocalName, ParseOpts, local_name, parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use regex::Regex;
 
@@ -23,7 +23,7 @@ use super::{
     common::{Slugger, apply_patterns},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Image, ImageLength, Inline, ListItem,
-        Table, TableCell, fill_row, inline_text,
+        MAX_FILLED_CELLS, Table, TableCell, fill_row, inline_text,
     },
 };
 
@@ -39,6 +39,16 @@ const MAX_AROUND: usize = 16;
 
 /// Columns a cell's `colspan` spans at most.
 const MAX_COLSPAN: usize = 64;
+
+/// A cell whose `rowspan` goes on into the rows below it.
+struct Spanning {
+    /// The column it starts at.
+    column: usize,
+    /// The columns it spans.
+    span: usize,
+    /// How many more rows it covers.
+    rows: usize,
+}
 
 /// Elements that are blocks: read in block context, and the reason an
 /// unknown element holding them is a container.
@@ -414,11 +424,11 @@ impl<'p> Reader<'p> {
     fn blocks_of(&mut self, node: &Handle, depth: usize, skip: Option<&Handle>) -> Vec<Block> {
         let mut flow = Flow::default();
         if depth < MAX_DEPTH {
-            for child in children(node) {
-                if skip.is_some_and(|s| Rc::ptr_eq(s, &child)) {
+            for child in node.children.borrow().iter() {
+                if skip.is_some_and(|s| Rc::ptr_eq(s, child)) {
                     continue;
                 }
-                self.block_node(&child, &mut flow, depth + 1);
+                self.block_node(child, &mut flow, depth + 1);
             }
         }
         self.flush(&mut flow);
@@ -427,6 +437,9 @@ impl<'p> Reader<'p> {
 
     /// The run of inline content as a paragraph, unless it shows nothing.
     fn flush(&mut self, flow: &mut Flow) {
+        if flow.run.is_empty() {
+            return;
+        }
         let content = self.finish(mem::take(&mut flow.run));
         if !content.is_empty() {
             flow.blocks.push(Block::paragraph(content));
@@ -442,7 +455,11 @@ impl<'p> Reader<'p> {
     fn block_node(&mut self, node: &Handle, flow: &mut Flow, depth: usize) {
         let NodeData::Element { name, .. } = &node.data else {
             if let NodeData::Text { contents } = &node.data {
-                push_text(&mut flow.run, &contents.borrow());
+                let text = contents.borrow();
+                // A line starts without whitespace, as between two tags.
+                if !flow.run.is_empty() || !text.bytes().all(|b| is_html_space(b.into())) {
+                    push_text(&mut flow.run, &text);
+                }
             }
             return;
         };
@@ -500,10 +517,9 @@ impl<'p> Reader<'p> {
             "hr" => self.push_block(flow, Block::Rule),
             "table" => self.table(node, flow, depth),
             "details" => {
-                let summary = children(node)
-                    .into_iter()
-                    .find(|c| element_name(c) == Some("summary"));
-                let summary_content = match &summary {
+                let children = node.children.borrow();
+                let summary = children.iter().find(|c| element_name(c) == Some("summary"));
+                let summary_content = match summary {
                     Some(summary) => {
                         // A press on it opens the section, as in a browser,
                         // not the link around that.
@@ -515,7 +531,7 @@ impl<'p> Reader<'p> {
                     }
                     None => Vec::new(),
                 };
-                let children = self.blocks_of(node, depth, summary.as_ref());
+                let children = self.blocks_of(node, depth, summary);
                 self.push_block(
                     flow,
                     Block::Details {
@@ -644,6 +660,18 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
+        // The rows of a part of the table, each with how many follow it there:
+        // a cell spans rows of its own part only.
+        let part = |node: &Handle| {
+            let rows: Vec<_> = children(node)
+                .into_iter()
+                .filter(|r| element_name(r) == Some("tr"))
+                .collect();
+            let count = rows.len();
+            rows.into_iter()
+                .enumerate()
+                .map(move |(i, row)| (row, count - 1 - i))
+        };
         let mut rows = Vec::new();
         let mut foot = Vec::new();
         let mut has_head = false;
@@ -657,23 +685,12 @@ impl<'p> Reader<'p> {
                 }
                 Some("thead") if !has_head => {
                     has_head = true;
-                    let head = children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr"));
                     // The head goes first wherever it is written.
-                    rows.splice(0..0, head);
+                    rows.splice(0..0, part(&child));
                 }
-                Some("thead" | "tbody") => rows.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tfoot") => foot.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tr") => rows.push(child),
+                Some("thead" | "tbody") => rows.extend(part(&child)),
+                Some("tfoot") => foot.extend(part(&child)),
+                Some("tr") => rows.push((child, 0)),
                 _ => {}
             }
         }
@@ -681,7 +698,7 @@ impl<'p> Reader<'p> {
         // first row of `<th>` alone. A table of `<td>` (as most emails
         // lay out theirs) has none.
         let head_row = has_head
-            || rows.first().is_some_and(|row| {
+            || rows.first().is_some_and(|(row, _)| {
                 let header: Vec<bool> = children(row)
                     .iter()
                     .filter_map(|c| match element_name(c) {
@@ -693,7 +710,13 @@ impl<'p> Reader<'p> {
                 !header.is_empty() && header.iter().all(|&th| th)
             });
         rows.extend(foot);
-        let mut rows = rows.into_iter().map(|row| self.row(&row, depth + 1));
+        let mut spanning = (Vec::new(), Vec::new());
+        // Only the alignments of a header and of the first row below it are
+        // used: the others' are not read.
+        let mut rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (row, below))| self.row(&row, below, i < 2, &mut spanning, depth + 1));
         let (head, head_align) = match head_row {
             true => match rows.next() {
                 Some(head) => head,
@@ -701,7 +724,13 @@ impl<'p> Reader<'p> {
             },
             false => (Vec::new(), Vec::new()),
         };
-        let rows: Vec<_> = rows.collect();
+        let mut first_align = None;
+        let rows: Vec<_> = rows
+            .map(|(row, align)| {
+                first_align.get_or_insert(align);
+                row
+            })
+            .collect();
         if head.is_empty() && rows.is_empty() {
             return;
         }
@@ -709,7 +738,7 @@ impl<'p> Reader<'p> {
         let width = |row: &[TableCell]| row.iter().map(TableCell::span).sum::<usize>();
         let columns = rows
             .iter()
-            .map(|(r, _)| width(r))
+            .map(|r| width(r))
             .chain([width(&head)])
             .max()
             .unwrap_or(0);
@@ -720,10 +749,10 @@ impl<'p> Reader<'p> {
         let mut align: Vec<ColumnAlign> = (0..columns)
             .map(|i| head_align.get(i).copied().unwrap_or_default())
             .collect();
-        if let Some((_, first)) = rows.first() {
+        if let Some(first) = first_align {
             for (a, b) in align.iter_mut().zip(first) {
                 if *a == ColumnAlign::None {
-                    *a = *b;
+                    *a = b;
                 }
             }
         }
@@ -735,30 +764,82 @@ impl<'p> Reader<'p> {
             align,
             // No header stays none, not a row of empty cells.
             head: if head.is_empty() { head } else { fill(head) },
-            rows: rows.into_iter().map(|(row, _)| fill(row)).collect(),
+            rows: rows.into_iter().map(fill).collect(),
         };
         self.push_block(flow, Block::Table(table));
     }
 
-    /// The cells of row `node`, and their alignments.
-    fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>) {
+    /// The cells of row `node`, and their alignments. Where a cell of the
+    /// rows before it is still `spanning`, the row has an empty cell, so its
+    /// own cells stay in their columns. `below` rows follow it in its part of
+    /// the table. Only an `aligned` row's alignments are read.
+    fn row(
+        &mut self,
+        node: &Handle,
+        below: usize,
+        aligned: bool,
+        (spanning, before): &mut (Vec<Spanning>, Vec<Spanning>),
+        depth: usize,
+    ) -> (Vec<TableCell>, Vec<ColumnAlign>) {
         let mut cells = Vec::new();
         let mut align = Vec::new();
-        for cell in children(node) {
-            if !matches!(element_name(&cell), Some("th" | "td")) {
+        let mut column = 0;
+        // The columns this row's cells find taken in the next one.
+        let mut taken: usize = spanning.iter().filter(|s| s.rows > 1).map(|s| s.span).sum();
+        // Two buffers in turn: a row reads the last one's and fills its own.
+        mem::swap(spanning, before);
+        let mut above = before.drain(..).peekable();
+        for cell in node.children.borrow().iter() {
+            if !matches!(element_name(cell), Some("th" | "td")) {
                 continue;
             }
-            let span = attr(&cell, "colspan")
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            let span = number_attr(cell, &local_name!("colspan"))
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
-            let a = element_align(&cell);
-            let mut c = TableCell::new(self.inline_content(&cell, depth));
+            while let Some(s) = above.next_if(|s| s.column <= column) {
+                let covered = (s.column + s.span).saturating_sub(column);
+                if covered > 0 {
+                    cells.push(TableCell {
+                        colspan: (covered > 1).then_some(covered as u32),
+                        ..Default::default()
+                    });
+                    if aligned {
+                        align.extend(std::iter::repeat_n(ColumnAlign::None, covered));
+                    }
+                    column += covered;
+                }
+                if s.rows > 1 {
+                    spanning.push(Spanning {
+                        rows: s.rows - 1,
+                        ..s
+                    });
+                }
+            }
+            // `rowspan="0"` is the rest of the part.
+            let rows = match number_attr(cell, &local_name!("rowspan")) {
+                Some(0) => below,
+                Some(n) => (n - 1).min(below),
+                None => 0,
+            };
+            // As many columns as a row is filled up with: a few cells could
+            // ask for thousands in every row below.
+            if rows > 0 && taken + span <= MAX_FILLED_CELLS {
+                taken += span;
+                spanning.push(Spanning { column, span, rows });
+            }
+            column += span;
+            if aligned {
+                // Each column it spans takes its alignment.
+                align.extend(std::iter::repeat_n(element_align(cell), span));
+            }
+            let mut c = TableCell::new(self.inline_content(cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
-            // Each column it spans takes its alignment.
-            align.extend(std::iter::repeat_n(a, span));
         }
+        spanning.extend(above.filter(|s| s.rows > 1).map(|s| Spanning {
+            rows: s.rows - 1,
+            ..s
+        }));
         (cells, align)
     }
 
@@ -984,7 +1065,15 @@ fn collapse(inlines: Vec<Inline>, ws: &mut Whitespace) -> Vec<Inline> {
                         collapsed.push(c);
                     }
                 }
-                push_text(&mut out, &collapsed);
+                match out.last_mut() {
+                    // `push_text`, but a text of its own is not copied.
+                    Some(Inline::Text { text: last }) => last.push_str(&collapsed),
+                    _ if collapsed.is_empty() => {}
+                    // The buffer has room for the whitespace left out: a page
+                    // with indented source would hold much more than it shows.
+                    _ if collapsed.len() < text.len() => out.push(Inline::text(&*collapsed)),
+                    _ => out.push(Inline::text(collapsed)),
+                }
             }
             Inline::Break => {
                 ws.pending = false;
@@ -1116,8 +1205,7 @@ fn collapsed(text: &str) -> String {
 
 // --- The tree ---------------------------------------------------------------
 
-/// The children of `node` (cloned handles: reading never holds the
-/// tree's borrow).
+/// The children of `node`, as handles to keep or to take in any order.
 fn children(node: &Handle) -> Vec<Handle> {
     node.children.borrow().clone()
 }
@@ -1140,13 +1228,22 @@ fn attr(node: &Handle, name: &str) -> Option<String> {
         .map(|a| a.value.to_string())
 }
 
+/// The attribute `name` of an element as a number, where it is one.
+fn number_attr(node: &Handle, name: &LocalName) -> Option<usize> {
+    with_attr(node, name, |value| value.trim().parse().ok())
+}
+
 /// What `read` makes of `node`'s attribute `name`, without a copy of it.
-fn with_attr<T>(node: &Handle, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+fn with_attr<T>(
+    node: &Handle,
+    name: &LocalName,
+    read: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
     let NodeData::Element { attrs, .. } = &node.data else {
         return None;
     };
     let attrs = attrs.borrow();
-    read(&attrs.iter().find(|a| &*a.name.local == name)?.value)
+    read(&attrs.iter().find(|a| a.name.local == *name)?.value)
 }
 
 fn attributes(node: &Handle) -> BTreeMap<String, String> {
@@ -1172,10 +1269,10 @@ fn is_hidden(node: &Handle) -> bool {
     };
     let mut styled = false;
     for a in attrs.borrow().iter() {
-        match &*a.name.local {
-            "hidden" => return true,
-            "aria-hidden" if a.value.trim() == "true" => return true,
-            "style" => styled = true,
+        match a.name.local {
+            local_name!("hidden") => return true,
+            local_name!("aria-hidden") if a.value.trim() == "true" => return true,
+            local_name!("style") => styled = true,
             _ => {}
         }
     }
@@ -1221,18 +1318,87 @@ fn display_none(value: &str) -> Option<bool> {
     }
 }
 
+/// Where the colons of `text` are, the last one first. A style has one every
+/// few words, too close together for `str::rmatch_indices` to pay off: this
+/// takes eight bytes at a time, and leaves only a long stretch without one
+/// (an image's `data:` URL) to `str::rfind`.
+fn colons(text: &str) -> impl Iterator<Item = usize> {
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    let mut end = text.len();
+    // The high bit of each byte from `end` on that is a colon.
+    let mut found = 0_u64;
+    std::iter::from_fn(move || {
+        let mut without = 0;
+        while found == 0 {
+            if without >= 16
+                && let Some(before) = text.get(..end)
+            {
+                end = before.rfind(':')? + 1;
+            }
+            without += 1;
+            let start = end.saturating_sub(8);
+            let chunk = &text.as_bytes()[start..end];
+            if chunk.is_empty() {
+                return None;
+            }
+            end = start;
+            let bytes = chunk.try_into().unwrap_or_else(|_| {
+                let mut bytes = [0; 8];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                bytes
+            });
+            let other = u64::from_le_bytes(bytes) ^ (EACH * u64::from(b':'));
+            found = !(((other & (EACH * 0x7f)) + EACH * 0x7f) | other) & (EACH * 0x80);
+        }
+        let bit = 63 - found.leading_zeros();
+        found ^= 1 << bit;
+        Some(end + bit as usize / 8)
+    })
+}
+
 /// The last declaration the reader understands at the highest priority.
 /// Pages often put a fallback first, e.g. an RGB color before a Display P3 one.
 fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    with_attr(node, "style", |style| {
+    with_attr(node, &local_name!("style"), |style| {
         let mut last = None;
-        for decl in style.rsplit(';') {
-            let Some((key, value)) = decl.split_once(':') else {
-                continue;
-            };
-            if !key.trim().eq_ignore_ascii_case(property) {
+        let ending = property.as_bytes()[property.len() - 1];
+        // Only the colons are looked for: most follow another property,
+        // and a declaration's ends matter only for the one asked for.
+        let mut left = colons(style);
+        let (mut passed, mut from) = (0, style.len());
+        while let Some(mut colon) = left.next() {
+            passed += 1;
+            if passed == 4 {
+                passed = 0;
+                // No end among the last four, as in a list of URLs: on to the
+                // declaration's first colon.
+                if style.as_bytes()[colon..from].contains(&b';') {
+                    from = colon;
+                } else {
+                    let start = style[..colon].rfind(';').map_or(0, |at| at + 1);
+                    colon = start + style[start..=colon].find(':').unwrap_or_default();
+                    left = colons(&style[..start]);
+                    from = start.saturating_sub(1);
+                }
+            }
+            // The letter before it tells most of the other properties.
+            let letter = style.as_bytes()[..colon].last();
+            if letter.is_some_and(|l| l.is_ascii_graphic() && !l.eq_ignore_ascii_case(&ending)) {
                 continue;
             }
+            let key = style[..colon].trim_end().as_bytes();
+            let Some(start) = key.len().checked_sub(property.len()) else {
+                break;
+            };
+            if !key[start..].eq_ignore_ascii_case(property.as_bytes()) {
+                continue;
+            }
+            let before = style[..start].trim_end();
+            if !before.is_empty() && !before.ends_with(';') {
+                continue;
+            }
+            let value = &style[colon + 1..];
+            let value = value.split_once(';').map_or(value, |(value, _)| value);
             if let Some((value, priority)) = value.rsplit_once('!')
                 && priority.trim().eq_ignore_ascii_case("important")
             {
@@ -1400,7 +1566,7 @@ fn formatted(node: &Handle, content: impl FnOnce() -> Vec<Inline>) -> Option<Inl
         "small" => Inline::Small { content: content() },
         "sub" => Inline::Subscript { content: content() },
         "a" => Inline::Link {
-            url: with_attr(node, "href", |h| {
+            url: with_attr(node, &local_name!("href"), |h| {
                 Some(h.trim()).filter(|h| !h.is_empty()).map(str::to_owned)
             })?,
             title: attr(node, "title"),
@@ -1416,7 +1582,10 @@ fn formatted(node: &Handle, content: impl FnOnce() -> Vec<Inline>) -> Option<Inl
 fn is_formatting(node: &Handle, name: &str) -> bool {
     match name {
         "div" | "p" | "section" | "article" | "body" => false,
-        "a" => with_attr(node, "href", |h| (!h.trim().is_empty()).then_some(())).is_some(),
+        "a" => with_attr(node, &local_name!("href"), |h| {
+            (!h.trim().is_empty()).then_some(())
+        })
+        .is_some(),
         "strong" | "b" => {
             let normal = |value: &str| Some(value.eq_ignore_ascii_case("normal") || value == "400");
             style(node, "font-weight", normal) != Some(true)
@@ -1475,19 +1644,25 @@ fn text_color(node: &Handle) -> Option<String> {
 }
 
 /// The alignment an element asks for (`align`, or `text-align` in its
-/// style): a table cell's, a block's.
+/// style, the style first, as a browser ranks them): a table cell's, a
+/// block's.
 fn element_align(node: &Handle) -> ColumnAlign {
-    let parse = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
-        "left" | "start" => Some(ColumnAlign::Left),
-        "center" => Some(ColumnAlign::Center),
-        "right" | "end" => Some(ColumnAlign::Right),
-        _ => None,
+    let parse = |value: &str| {
+        let value = value.trim();
+        let is = |keyword: &str| value.eq_ignore_ascii_case(keyword);
+        if is("left") || is("start") {
+            Some(ColumnAlign::Left)
+        } else if is("center") {
+            Some(ColumnAlign::Center)
+        } else if is("right") || is("end") {
+            Some(ColumnAlign::Right)
+        } else {
+            None
+        }
     };
-    match attr(node, "align") {
-        Some(value) => parse(&value),
-        None => style(node, "text-align", parse),
-    }
-    .unwrap_or_default()
+    style(node, "text-align", parse)
+        .or_else(|| with_attr(node, &local_name!("align"), parse))
+        .unwrap_or_default()
 }
 
 /// The checkbox of task item `li`: an `<input type=checkbox>` before its

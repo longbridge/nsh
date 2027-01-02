@@ -27,7 +27,7 @@ use super::{
     display::{DisplayMap, FontRun, Label},
     edit_log::EditLog,
     fold::{self, FoldRange},
-    fold_set,
+    fold_set::{self, EditedLines},
     highlight::{Highlighter, LineEdit, Syntax},
     language::LanguageConfig,
     movement, search,
@@ -635,7 +635,16 @@ impl State {
         }
         match self.buffer.last_line_span() {
             Some(span) => {
-                self.display.edited(&self.buffer, span, changes);
+                // The folds follow each change, not the one span around
+                // them all.
+                let has_folds = !self.folded.is_empty()
+                    || self.app_folds.as_ref().is_some_and(|r| !r.is_empty());
+                let lines = has_folds.then(|| {
+                    let old = self.display.rope().clone();
+                    EditedLines::new(old, &self.buffer, span, changes)
+                });
+                self.display
+                    .edited(&self.buffer, span, changes, lines.as_ref());
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -657,7 +666,17 @@ impl State {
                     };
                     h.edited(&self.buffer, span, changes, edit);
                 }
-                self.folds_edited(span.first, span.old_count, span.new_count);
+                if let Some(lines) = lines {
+                    self.folded.retain_mut(|f| lines.keep(f));
+                    if let Some(ranges) = &mut self.app_folds
+                        && !lines.stay()
+                    {
+                        ranges.retain_mut(|r| lines.carry(r));
+                        let count = self.buffer.line_count();
+                        *ranges = fold_set::normalize(std::mem::take(ranges), count);
+                    }
+                    self.folds_edited();
+                }
             }
             None => {
                 self.relayout();
@@ -1085,22 +1104,12 @@ impl State {
             });
     }
 
-    /// The folds and the app's ranges after an edit of lines `first..first
-    /// + old_count` (now `first..first + new_count`), the display map's
-    /// folds already carried ([`DisplayMap::edited`]).
-    fn folds_edited(&mut self, first: usize, old_count: usize, new_count: usize) {
-        if let Some(ranges) = &mut self.app_folds {
-            *ranges = ranges
-                .iter()
-                .filter_map(|r| fold_set::carry(*r, first, old_count, new_count))
-                .collect();
-            let lines = self.buffer.line_count();
-            *ranges = fold_set::normalize(std::mem::take(ranges), lines);
-        }
+    /// After an edit moved the folds, the display map's own too
+    /// ([`DisplayMap::edited`]).
+    fn folds_edited(&mut self) {
         if self.folded.is_empty() {
             return;
         }
-        self.folded = fold_set::edited(&self.folded, first, old_count, new_count);
         // A fold the edit unfolded may have held folds the edit kept: they
         // hide now.
         if fold_set::outermost(&self.folded) != self.display.folds() {
@@ -2858,6 +2867,60 @@ mod tests {
         assert_eq!(pairs(st.folded()), vec![(2, 3)]);
         assert_eq!(pairs(st.display.folds()), vec![(2, 3)]);
         assert!(st.display.is_hidden(3) && !st.display.is_hidden(2));
+    }
+
+    #[test]
+    fn folds_stay_folded_through_edits_around_them() {
+        use crate::editor::commands::Command;
+        type Edit<'a> = &'a dyn Fn(&mut Editing<'_>) -> Outcome;
+        // `b` and what it holds are lines 1..=2.
+        let start = || {
+            let mut st = state("use a;\nfn b() {\n    c();\n}\nuse d;");
+            st.set_app_folds(Some(vec![FoldRange { start: 1, end: 2 }]));
+            assert!(st.set_fold(1, Some(true)));
+            st
+        };
+        let apply = |st: &mut State, f: Edit<'_>| {
+            let Outcome::Edited(changes) = st.editing(10, f) else {
+                panic!("no edit");
+            };
+            st.changed(&changes);
+        };
+        let folds = |st: &mut State| {
+            let folded = pairs(st.folded());
+            assert_eq!(pairs(st.display.folds()), folded);
+            (folded, pairs(st.fold_candidates()))
+        };
+        let on = |start, end| (vec![(start, end)], vec![(start, end)]);
+        // The carets' lines, what is done there, and the fold's lines then.
+        let edits: [(&[usize], Edit<'_>, _); 6] = [
+            (&[0, 4], &|e| e.insert("x"), on(1, 2)),
+            (&[0, 4], &|e| e.run(Command::Newline), on(2, 3)),
+            (&[0], &|e| e.run(Command::DeleteLine), on(0, 1)),
+            (&[4], &|e| e.run(Command::DeleteLine), on(1, 2)),
+            (&[0], &|e| e.run(Command::DuplicateLinesDown), on(2, 3)),
+            // Whole lines paste above the caret's: the fold's first.
+            (&[1], &|e| e.paste("new\n", true), on(2, 3)),
+        ];
+        for (k, (lines, edit, after)) in edits.into_iter().enumerate() {
+            let mut st = start();
+            let carets: Vec<Selection> = lines
+                .iter()
+                .map(|&line| Selection::caret(st.buffer.line_end(line)))
+                .collect();
+            st.selections = Selections::new(carets, 0);
+            apply(&mut st, edit);
+            assert_eq!(folds(&mut st), after, "edit {k}");
+            apply(&mut st, &|e| e.run(Command::Undo));
+            assert_eq!(folds(&mut st), on(1, 2), "edit {k} undone");
+        }
+
+        // A caret on the fold's first line too: its text changed.
+        let mut st = start();
+        let carets = [0, 1].map(|line| Selection::caret(st.buffer.line_end(line)));
+        st.selections = Selections::new(carets.to_vec(), 0);
+        apply(&mut st, &|e| e.insert("x"));
+        assert_eq!(folds(&mut st), (vec![], vec![(1, 2)]));
     }
 
     #[test]

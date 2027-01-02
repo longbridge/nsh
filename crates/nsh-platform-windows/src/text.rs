@@ -109,7 +109,7 @@ mod font_set;
 mod grown;
 mod language;
 
-use language::{han_runs, set_language_of};
+use language::{HanFonts, HanRun, han_runs, set_language_of};
 pub(crate) use language::{has_han_fonts, locale_name, set_han_language};
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -456,6 +456,14 @@ fn has_gdi_family(family: &str) -> bool {
 fn custom_collection() -> Option<IDWriteFontCollection> {
     let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.0.collection.as_ref().and_then(|c| c.cast().ok())
+}
+
+/// The collection of the fonts installed in Windows.
+fn system_collection() -> Option<IDWriteFontCollection> {
+    let mut system = None;
+    // SAFETY: a COM call with a local out value.
+    let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+    system
 }
 
 // --- Fonts ------------------------------------------------------------------------------
@@ -1155,10 +1163,22 @@ pub(crate) struct ResolvedFamily {
     /// Any remaining installed/registered families in the stack as DirectWrite
     /// fallback (`None`: the system's alone).
     pub(crate) fallback: Option<IDWriteFontFallback>,
+    /// Those families (a name, and whether it is registered).
+    others: Vec<(HSTRING, bool)>,
+    /// Its fonts, looked up for the first Han character ([`Self::han`]).
+    han: OnceCell<Option<Rc<HanFonts>>>,
     presentation: OnceCell<PresentationStack>,
 }
 
 impl ResolvedFamily {
+    /// Its fonts for `style`, which names it, if one draws Han characters by the
+    /// language.
+    fn han(&self, style: &ResolvedTextStyle) -> Option<&HanFonts> {
+        let first = (&self.name, self.collection.is_some());
+        let fonts = || HanFonts::of(first, &self.others, style);
+        self.han.get_or_init(fonts).as_deref()
+    }
+
     /// Whether the family RichEdit draws with has Chinese, Japanese or Korean
     /// glyphs in its regular face, or cannot be found. Looked up once per
     /// family and set of registered fonts.
@@ -1181,10 +1201,7 @@ impl ResolvedFamily {
                     .as_ref()
                     .and_then(|c| find_matching_font(c, &name, 400, false))
             } else {
-                let mut system = None;
-                // SAFETY: a COM call with a local out value.
-                let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
-                system.and_then(|c| find_matching_font(&c, &self.gdi_name, 400, false))
+                system_collection().and_then(|c| find_matching_font(&c, &self.gdi_name, 400, false))
             };
             // A Han character, a kana and a Hangul syllable.
             let cjk = font.is_none_or(|font| {
@@ -1272,10 +1289,7 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
     }
     let ui = UI.with(Arc::clone);
     let factory = crate::gfx::dwrite();
-    let custom = custom_collection();
-    let mut system = None;
-    // SAFETY: a COM call with a local out value.
-    let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+    let (custom, system) = (custom_collection(), system_collection());
     let names = match family {
         Some(name) => family_names(name, &ui),
         None => vec![ui.to_string()],
@@ -1329,6 +1343,8 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         gdi_custom,
         collection: if is_custom { custom } else { None },
         fallback,
+        others,
+        han: OnceCell::new(),
         presentation: OnceCell::new(),
     }
 }
@@ -1488,11 +1504,7 @@ pub(crate) fn fallback_faces(
         // (ASCII included), so a field's own face lost the text it covers.
         let collection = match &family.collection {
             Some(c) => Some(c.clone()),
-            None => {
-                let mut system = None;
-                let _ = factory.GetSystemFontCollection(&mut system, false);
-                system
-            }
+            None => system_collection(),
         };
         let source = |locale| -> IDWriteTextAnalysisSource {
             FallbackSource {
@@ -1505,11 +1517,11 @@ pub(crate) fn fallback_faces(
         // Its Han characters in the user's language, the rest in the app's.
         let app = source(locale);
         let mut parts = Vec::new();
-        let runs = han_runs(text, locale);
+        let runs = han_runs(text, locale, |_| false);
         if !runs.is_empty() {
             let user = source(Some(crate::system::han_language()));
-            for (start, end) in runs {
-                parts.extend([(start, app.clone()), (end, user.clone())]);
+            for run in runs {
+                parts.extend([(run.start, app.clone()), (run.end, user.clone())]);
             }
         }
         parts.push((text.len() as u32, app));
@@ -1587,8 +1599,20 @@ struct Face {
     /// The other families alone (without the system fallback), built lazily
     /// when a paragraph applies fallback chains per span.
     span_fallback: OnceCell<Option<IDWriteFontFallback>>,
+    /// The fonts of its families, looked up for the first Han character.
+    han: OnceCell<Option<Rc<HanFonts>>>,
     /// Resolve color and coverage only for faces used by presentation clusters.
     presentation: OnceCell<PresentationStack>,
+}
+
+impl Face {
+    /// Its fonts for `style`, which names it, if one draws Han characters by the
+    /// language.
+    fn han(&self, style: &ResolvedTextStyle) -> Option<Rc<HanFonts>> {
+        let first = (&self.name, self.custom);
+        let fonts = || HanFonts::of(first, &self.fallback_families, style);
+        self.han.get_or_init(fonts).clone()
+    }
 }
 
 /// Metrics of a font a run is set in.
@@ -2189,8 +2213,8 @@ struct Block<'a> {
     placeholders: &'a [IDWriteInlineObject],
     /// The leading margins, where they are in [`Self::text`].
     indents: &'a [(u32, IDWriteInlineObject)],
-    /// The runs of the original text in the user's language ([`han_runs`]).
-    han: &'a [(u32, u32)],
+    /// The Han characters of the original text.
+    han: &'a [HanRun],
 }
 
 /// `text` with a leading margin of `indent` points before every non-empty
@@ -2328,9 +2352,9 @@ struct DWriteState {
     /// Whether spans have different fallback family lists and need per-span
     /// `MapCharacters` resolution instead of a format-wide fallback.
     per_span_fallback: bool,
-    /// The runs of the text in the user's language ([`han_runs`]): a cut
-    /// line keeps the fonts it has in the whole.
-    han: Vec<(u32, u32)>,
+    /// The Han characters of the text: a cut line keeps the fonts it has in the
+    /// whole.
+    han: Vec<HanRun>,
 }
 
 /// Shared context for mapping explicit per-span fallback families in `build`.
@@ -2921,6 +2945,7 @@ impl DWriteTextEngine {
                     fallback_families: Box::new([]),
                     fallback: None,
                     span_fallback: OnceCell::new(),
+                    han: OnceCell::new(),
                     presentation: OnceCell::new(),
                 });
             }
@@ -2932,6 +2957,7 @@ impl DWriteTextEngine {
                 fallback_families: Box::new([]),
                 fallback: None,
                 span_fallback: OnceCell::new(),
+                han: OnceCell::new(),
                 presentation: OnceCell::new(),
             })
         };
@@ -2954,6 +2980,7 @@ impl DWriteTextEngine {
                     fallback_families: Box::new([]),
                     fallback: None,
                     span_fallback: OnceCell::new(),
+                    han: OnceCell::new(),
                     presentation: OnceCell::new(),
                 }
             });
@@ -3110,6 +3137,42 @@ impl DWriteTextEngine {
         }
     }
 
+    /// The Han characters of `t`, whose UTF-16 `text` is given. A paragraph keeps the
+    /// app's language where its own fonts have all of them ([`HanFonts`]).
+    fn han_runs(
+        &self,
+        t: &AttributedText,
+        text: &[u16],
+        custom: Option<&IDWriteFontCollection>,
+    ) -> Vec<HanRun> {
+        // A merge walk of the spans and the runs, `fonts` being those of the span at `at`.
+        let (mut at, mut fonts) = (0, None);
+        let mut have = |mut run: std::ops::Range<u32>| {
+            while let Some(span) = t.spans.get(at) {
+                if span.end <= run.start {
+                    (at, fonts) = (at + 1, None);
+                    continue;
+                }
+                let look_up = || self.face_in(&span.style, custom).han(&span.style);
+                let Some(fonts) = fonts.get_or_insert_with(look_up) else {
+                    return false;
+                };
+                let end = run.end.min(span.end);
+                if !fonts.have(text, run.start..end) {
+                    return false;
+                }
+                if end == run.end {
+                    return true;
+                }
+                run.start = end;
+            }
+            false
+        };
+        han_runs(text, t.locale, |runs| {
+            custom.is_some() && runs.iter().all(|run| have(run.start..run.end))
+        })
+    }
+
     /// The paragraph format of `t`. When `format_fallback` is false, the
     /// format keeps Windows's system fallback so per-span chains can resolve
     /// without the paragraph base's fallback bleeding into other spans.
@@ -3210,11 +3273,15 @@ impl DWriteTextEngine {
             set_language_of(
                 &layout,
                 block.pieces.iter().flat_map(|&(s, e, at)| {
-                    let from = block.han.partition_point(|run| run.1 <= s);
-                    block.han[from..]
+                    let from = block.han.partition_point(|run| run.end <= s);
+                    let its = block.han[from..]
                         .iter()
-                        .take_while(move |run| run.0 < e)
-                        .map(move |run| (at + run.0.max(s) - s, at + run.1.min(e) - s))
+                        .take_while(move |run| run.start < e);
+                    its.map(move |run| HanRun {
+                        start: at + run.start.max(s) - s,
+                        end: at + run.end.min(e) - s,
+                        ..*run
+                    })
                 }),
             );
             let custom = self.custom();
@@ -3383,7 +3450,7 @@ impl DWriteTextEngine {
             })
             .collect();
         let indents = p.indented.inline_objects();
-        let han = han_runs(&p.text, t.locale);
+        let han = self.han_runs(t, &p.text, custom.as_ref());
         let Some(layout) = self.build(
             t,
             &format,
@@ -8312,6 +8379,66 @@ mod tests {
         // Japanese has the Japanese font whatever the user's language is.
         let line = "東京タワーの直骨";
         assert_eq!(fonts_in(line, "en"), fonts_in(line, "ja"));
+    }
+
+    /// A font of ours: 直 is one em wide, and half an em in Chinese, Japanese
+    /// and Korean (`locl`).
+    const LOCALIZED: &[u8] = include_bytes!("../tests/fonts/Han-Localized.ttf");
+
+    /// It keeps the shapes of the app's language in a paragraph whose Han characters
+    /// the font has. Beside one it lacks it has the user's, as that one has.
+    #[test]
+    fn a_fonts_own_characters_stay_in_the_apps_language() {
+        add_font(LOCALIZED).unwrap();
+        let _fonts = hold_fonts();
+        let engine = engine();
+        for family in ["NSH Test Han", "Consolas, 'NSH Test Han'"] {
+            let style = ResolvedTextStyle {
+                font_family: Some(FontFamily::new(family)),
+                ..plain(20.0)
+            };
+            // Each again, when its characters are known.
+            let cases = [
+                ("直", "en", 20.0),
+                ("直\n直", "en", 20.0),
+                ("直", "ja", 10.0),
+                ("直直", "en", 40.0),
+                ("直请", "en", 30.0),
+                ("直直直\n请直", "en", 60.0),
+            ];
+            for (s, app, width) in [cases, cases].concat() {
+                let mut t = text(&[(s, style)]);
+                t.locale = Locale::parse(app);
+                let (size, _) = layout_of(&engine, &t, None);
+                assert_eq!(size.width, px(width), "{s} in {family}, {app}");
+            }
+            // An input's placeholder is the same.
+            let resolved = resolve_family(Some(family), 400, false);
+            for (s, _, width) in cases.into_iter().filter(|case| case.1 == "en") {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                // SAFETY: COM calls on live objects with a local out value.
+                unsafe {
+                    let format = engine.factory.CreateTextFormat(
+                        &resolved.name,
+                        resolved.collection.as_ref(),
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        20.0,
+                        &HSTRING::from("en"),
+                    );
+                    let format = format.unwrap();
+                    let format1 = format.cast::<IDWriteTextFormat1>().unwrap();
+                    format1.SetFontFallback(resolved.fallback.as_ref()).unwrap();
+                    let layout = engine.factory.CreateTextLayout(&units, &format, 1e6, 1e6);
+                    let layout = layout.unwrap();
+                    set_han_language(&layout, &units, Locale::parse("en"), &resolved, &style);
+                    layout.GetMetrics(&mut metrics).unwrap();
+                }
+                assert_eq!(metrics.width, width, "a placeholder of {s} in {family}");
+            }
+        }
     }
 
     /// An input falls back to the fonts `Text` does.

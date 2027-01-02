@@ -28,6 +28,10 @@ use crate::{
     selector::{Matcher, Selector, TextMatch},
 };
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
 
@@ -465,8 +469,7 @@ struct View {
     level: Option<u32>,
     /// Its `accessibilityDescription`.
     description: Option<Arc<str>>,
-    /// The orientation it reports to assistive technologies (a tab list's),
-    /// ARIA's `aria-orientation`.
+    /// Its `accessibilityOrientation`.
     orientation: Option<nsh_core::geometry::Axis>,
     /// The view its `accessibilityActiveDescendant` names.
     active_descendant: Option<NodeId>,
@@ -1170,8 +1173,9 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && *count >= input.count
+                    && *count & EDITS >= input.count & EDITS
                 {
+                    input.count = *count;
                     // A new value puts the caret at its end.
                     if input.text != *text {
                         input.selection = None;
@@ -3388,8 +3392,9 @@ impl Screen {
     }
 
     /// The orientation the view `selector` names reports to assistive
-    /// technologies (a tab list's, ARIA's `aria-orientation`); `None` for a
-    /// view without one. An error when none or several match.
+    /// technologies (its `accessibilityOrientation`, ARIA's
+    /// `aria-orientation`); `None` for a view without one. An error when
+    /// none or several match.
     pub fn accessibility_orientation(
         &self,
         selector: &str,
@@ -5272,11 +5277,11 @@ impl Screen {
     }
 
     /// The room scroll view `id` keeps around its content: its
-    /// `contentInset`, none in the browser host.
+    /// `contentInset`.
     pub(crate) fn scroll_room(&self, id: NodeId) -> EdgeInsets {
         match self.nodes.get(&id).and_then(|view| view.scroll.as_ref()) {
-            Some(scroll) if self.os != Some(Os::Web) => scroll.behavior.content_inset,
-            _ => EdgeInsets::default(),
+            Some(scroll) => scroll.behavior.content_inset,
+            None => EdgeInsets::default(),
         }
     }
 
@@ -5309,8 +5314,9 @@ impl Screen {
     /// `was`. A view at its start stays there, as every view is across its
     /// axis; any other, a pulled one included, stays as far from it as it
     /// was, its content moving with the room before it, or keeps its offset,
-    /// as UIKit's do. The phones report the new offset, Android that the view
-    /// rests there; the others tell it with the next scroll.
+    /// as UIKit's do. The phones and the web report the new offset, Android
+    /// and the web that the view rests there; the others tell it with the
+    /// next scroll.
     fn room_changed(&mut self, id: NodeId, was: EdgeInsets) {
         let room = self.scroll_room(id);
         let os = self.os;
@@ -5326,9 +5332,9 @@ impl Screen {
                 *at += was - room;
             }
         }
-        if (scroll.x, scroll.y) != before && matches!(os, Some(Os::Ios | Os::Android)) {
+        if (scroll.x, scroll.y) != before && matches!(os, Some(Os::Ios | Os::Android | Os::Web)) {
             self.moved(id);
-            if os == Some(Os::Android) {
+            if matches!(os, Some(Os::Android | Os::Web)) {
                 self.rested.push(id);
             }
         }
@@ -5443,6 +5449,22 @@ fn unproject(m: &nsh_core::Matrix, p: Point<Points>) -> Option<Point<Points>> {
         return None;
     }
     Some(Point::new(Points((lx / w) as f32), Points((ly / w) as f32)))
+}
+
+/// The answer to a `SceneQuery::Pick` from a host or a remote scene.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn from_protocol_pick(value: &serde_json::Value) -> Result<Pick, String> {
+    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::One(id as NodeId));
+    }
+    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
+        return Ok(Pick::Many(n as usize));
+    }
+    match value.as_str() {
+        Some("none") => Ok(Pick::None),
+        Some("disabled") => Ok(Pick::Disabled),
+        _ => Err(format!("the host answered oddly: {value}")),
+    }
 }
 
 /// A [`ViewLayout`] as the test protocol carries it.
@@ -6556,6 +6578,16 @@ mod tests {
         let mut screen = Screen::default();
         screen.set_os(Os::Web);
         let mut screen = screen.restarted();
+        let above = |top: f32| MountItem::ScrollBehavior {
+            id: 2,
+            behavior: Box::new(nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    top: Points(top),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
         screen.apply(&batch(vec![
             create(2, ViewKind::Scroll),
             create(4, ViewKind::View),
@@ -6563,19 +6595,16 @@ mod tests {
             frame(4, 0.0, 0.0, 390.0, 20.0),
             insert(1, 2),
             insert(2, 4),
-            MountItem::ScrollBehavior {
-                id: 2,
-                behavior: Box::new(nsh_core::ScrollBehavior {
-                    content_inset: nsh_core::EdgeInsets {
-                        top: Points(40.0),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            },
+            above(40.0),
         ]));
-        // Its scroll views keep no room before their content.
-        assert_eq!(screen.bounds_in_root(4).unwrap().origin.y, Points::ZERO);
+        // Its scroll views keep room before their content and report when it changes.
+        assert_eq!(screen.bounds_in_root(4).unwrap().origin.y, Points(40.0));
+        assert_eq!(screen.take_scrolled(), [2]);
+        assert_eq!(screen.take_rested(), [2]);
+        screen.apply(&batch(vec![above(90.0)]));
+        assert_eq!(screen.bounds_in_root(4).unwrap().origin.y, Points(90.0));
+        assert_eq!(screen.take_scrolled(), [2]);
+        assert_eq!(screen.take_rested(), [2]);
     }
 
     #[test]

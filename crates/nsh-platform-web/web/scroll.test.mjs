@@ -1248,6 +1248,7 @@ test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   const sent = [];
   p.event = (id, name, payload) => sent.push([id, name, payload]);
   p.point = (e) => [e.clientX, e.clientY];
+  p.pointers = new Map();
   const canvas = {
     _id: 2, _kind: 'view', _events: new Set(['onPinch']), parentNode: el, isConnected: true,
     getBoundingClientRect: () => ({ left: 10, top: 20 }),
@@ -1267,6 +1268,18 @@ test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   assert.deepEqual(sent[1][2].position, { x: 5, y: 10 });
   // Over no listener the scroll view's own zoom handles it.
   assert.ok(!p.pinchEvent(gesture(other, 1), 0));
+  // iOS Safari sends the same events for two fingers on the screen, which
+  // the view hears as touches: not one more pinch, up to their end.
+  sent.length = 0;
+  p.pointers = new Map([[1, { pointerType: 'touch' }], [2, { pointerType: 'touch' }]]);
+  assert.ok(!p.pinchEvent(gesture(canvas, 1), 0));
+  assert.ok(!p.pinchEvent(gesture(canvas, 1.5), 1));
+  p.pointers.clear();
+  assert.ok(!p.pinchEvent(gesture(canvas, 1.5), 2));
+  assert.deepEqual(sent, []);
+  // The touchpad's next one is heard again.
+  p.pinchEvent(gesture(canvas, 1), 0);
+  assert.equal(sent.length, 1);
 });
 
 test('a refreshable scroll view pulls only touches that go down, leaving sideways swipes to the browser', () => {
@@ -1673,4 +1686,229 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   p.op_sticky(['sticky', 0, []]);
   assert.equal(p.barred.has(el), false);
   assert.equal(cell(1).parentNode, el);
+});
+
+test('snapMarkers applies nsh-snap-stop only for paging without explicit snaps or when oneStep is enabled', () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({ className: '', style: { cssText: '' }, remove() {} }),
+  };
+  try {
+    const p = Object.create(Player.prototype);
+    const classesFor = (behavior) => {
+      const classes = new Set();
+      const el = {
+        _kind: 'scroll',
+        _horizontal: true,
+        _content: [1200, 200],
+        _frame: [0, 0, 300, 200],
+        _behavior: behavior,
+        classList: {
+          add: (...names) => names.forEach((n) => classes.add(n)),
+          remove: (...names) => names.forEach((n) => classes.delete(n)),
+        },
+        append() {},
+      };
+      p.snapMarkers(el);
+      return el._markers.map((m) => m.className);
+    };
+
+    // snapInterval without oneStep allows multi-stop flings (no nsh-snap-stop).
+    const interval = classesFor({ paging: false, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(interval.length > 1 && interval.every((c) => c === 'nsh-snap'));
+
+    // snapInterval with oneStep enforces scroll-snap-stop: always.
+    const intervalOneStep = classesFor({ paging: false, oneStep: true, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(intervalOneStep.length > 1 && intervalOneStep.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // snapOffsets without oneStep omits nsh-snap-stop; with oneStep includes it.
+    const offsets = classesFor({ paging: false, snapInterval: 0, snapOffsets: [0, 250, 600, 900], snapAlignment: 'start' });
+    assert.ok(offsets.length === 4 && offsets.every((c) => c === 'nsh-snap'));
+    const offsetsOneStep = classesFor({ paging: false, oneStep: true, snapInterval: 0, snapOffsets: [0, 250, 600, 900], snapAlignment: 'start' });
+    assert.ok(offsetsOneStep.length === 4 && offsetsOneStep.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // paging without explicit snaps enforces single-stop even when oneStep is omitted.
+    const paging = classesFor({ paging: true, snapInterval: 0, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(paging.length > 1 && paging.every((c) => c === 'nsh-snap nsh-snap-stop'));
+
+    // paging combined with explicit snapInterval follows oneStep (matching ScrollBehavior::snap_target).
+    const pagingWithInterval = classesFor({ paging: true, oneStep: false, snapInterval: 300, snapOffsets: [], snapAlignment: 'start' });
+    assert.ok(pagingWithInterval.length > 1 && pagingWithInterval.every((c) => c === 'nsh-snap'));
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test('releaseSnap honors oneStep and clamps fast fling overshoot on snapOffsets and snapInterval', () => {
+  const p = Object.create(Player.prototype);
+  const make = (behavior, points, pos, horizontal = true) => ({
+    _horizontal: horizontal,
+    _behavior: behavior,
+    _snapPoints: points,
+    scrollLeft: horizontal ? pos : 0,
+    scrollTop: horizontal ? 0 : pos,
+  });
+
+  // snapOffsets without oneStep: multi-stop projection and extreme-stop clamping on fast flings.
+  const offsets = { paging: false, oneStep: false, snapInterval: 0, snapOffsets: [100, 350, 700] };
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 100), 15), 700, 'forward overshoot clamps to last stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 700), -15), 100, 'backward overshoot clamps to first stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 100), 1.5), 350, 'moderate forward fling lands on projected stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 700), -2.0), 350, 'moderate backward fling lands on projected stop');
+  assert.equal(p.releaseSnap(make(offsets, [100, 350, 700], 210), 0.1), 100, 'slow release settles on nearest stop');
+
+  // snapInterval without oneStep: multi-stop projection and overshoot clamping (forward & backward).
+  const interval = { paging: false, snapInterval: 300, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 0), 4.0), 600, 'multi-stop interval fling skips intermediate stop');
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 0), 20), 900, 'interval forward overshoot clamps to last stop');
+  assert.equal(p.releaseSnap(make(interval, [0, 300, 600, 900], 900), -20), 0, 'interval backward overshoot clamps to first stop');
+
+  // snapInterval with oneStep: fast flings step by at most one stop and clamp at boundaries.
+  const intervalOneStep = { paging: false, oneStep: true, snapInterval: 300, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 0), 20), 300, 'oneStep forward moves one stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 900), -20), 600, 'oneStep backward moves one stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 900), 20), 900, 'oneStep forward at end clamps to last stop');
+  assert.equal(p.releaseSnap(make(intervalOneStep, [0, 300, 600, 900], 0), -20), 0, 'oneStep backward at start clamps to first stop');
+
+  // snapOffsets with oneStep: fast flings step by one stop on vertical views as well.
+  const offsetsOneStep = { paging: false, oneStep: true, snapInterval: 0, snapOffsets: [100, 350, 700] };
+  assert.equal(p.releaseSnap(make(offsetsOneStep, [100, 350, 700], 100, false), 20), 350, 'vertical oneStep forward moves one stop');
+  assert.equal(p.releaseSnap(make(offsetsOneStep, [100, 350, 700], 700, false), -20), 350, 'vertical oneStep backward moves one stop');
+
+  // paging without explicit snaps steps one stop even when oneStep is omitted.
+  const paging = { paging: true, snapInterval: 0, snapOffsets: [] };
+  assert.equal(p.releaseSnap(make(paging, [0, 300, 600, 900], 0), 20), 300, 'paging steps one stop');
+  assert.equal(p.releaseSnap(make(paging, [0, 300, 600, 900], 900), 20), 900, 'paging at end clamps to last stop');
+
+  // Empty snap points guard.
+  assert.equal(p.releaseSnap(make(interval, [], 0), 10), undefined);
+  assert.equal(p.releaseSnap(make(interval, null, 0), 10), undefined);
+});
+
+test('contentInset offsets layer, spacer, scroll commands, reports, sticky tracks, snap markers and fading edges', () => {
+  const { p, el, cell } = list();
+  el._frame = [0, 0, 300, 200];
+  el._events = new Set(['onScrollEnd']);
+  el._applied = 0;
+  el.scrollLeft = 0;
+  el.scrollTop = 0;
+  el.scrollTo = ({ left, top }) => {
+    el.scrollLeft = Math.max(0, left);
+    el.scrollTop = Math.max(0, top);
+  };
+  el.style.setProperty = () => {};
+  const calls = [];
+  p.schedule = () => {};
+  p.changedStacks = new Set();
+  p.removals = [];
+  p.appearing = [];
+  p.disappearing = [];
+  p.wasm = {
+    nsh_scroll: (...args) => (calls.push(['scroll', ...args]), -1),
+    nsh_scroll_ended: (id) => (calls.push(['end', id]), -1),
+  };
+
+  p.apply([
+    ['scs', 0, 300, 1000],
+    ['sticky', 0, [[1, -40, 960]]],
+    ['sbh', 0, { enabled: true, snapOffsets: [0, 200], minZoom: 1, maxZoom: 1, inset: [40, 0, 32, 0] }],
+  ]);
+  // Layer is made without blocking native wheeling (`_layerMoves` stays falsy).
+  assert.ok(el._layer);
+  assert.equal(el._layerMoves, undefined);
+  assert.equal(el._spacer.style.height, '1072px');
+  assert.equal(el._layer.style.transform, 'translate(0px, 40px)');
+  assert.equal(el.style.scrollPadding, '40px 0px 32px 0px');
+  assert.deepEqual(el._snapPoints, [40, 240]);
+  // Sticky header compensates for the layer's translateY(40px): 0 - (-40) - 40 = 0px.
+  assert.equal(cell(1).style.top, '0px');
+  // Inset change reports the new offset and rests when idle.
+  assert.deepEqual(calls, [['scroll', 0, 0, -40, 0], ['end', 0]]);
+
+  // ScrollTo converts core offset to DOM scrollTop and back.
+  calls.length = 0;
+  p.scrollCommand(el, 0, 240, false);
+  assert.equal(el.scrollTop, 280);
+  assert.equal(p.offsetY(el), 240);
+  // Growing top inset from 40 to 96 updates offset (280 - 96 = 184) and reports rest.
+  p.apply([
+    ['sbh', 0, { enabled: true, snapOffsets: [0, 200], minZoom: 1, maxZoom: 1, inset: [96, 0, 32, 0] }],
+  ]);
+  assert.equal(el._spacer.style.height, '1128px');
+  assert.equal(el._layer.style.transform, 'translate(0px, 96px)');
+  assert.equal(cell(1).style.top, '-56px');
+  assert.deepEqual(calls, [['scroll', 0, 0, 184, 1], ['end', 0]]);
+
+  // While a drag holds the scroll view, inset change reports the offset without ending the scroll.
+  calls.length = 0;
+  el._touchDrag = true;
+  p.apply([
+    ['sbh', 0, { enabled: true, snapOffsets: [], minZoom: 1, maxZoom: 1, inset: [60, 0, 32, 0] }],
+  ]);
+  assert.deepEqual(calls, [['scroll', 0, 0, 220, 1]]);
+  el._touchDrag = false;
+});
+
+test('scrollToEnd and animated scrollTo clamp to DOM bounds with positive, negative and mirrored contentInset', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  // Vertical positive and negative leading insets (both instant and animated).
+  for (const animated of [false, true]) {
+    for (const [inset, scrollHeight, wantDom, wantCore] of [
+      [[40, 0, 32, 0], 1072, 872, 832],
+      [[-250, 0, 0, 0], 250, 50, 300],
+    ]) {
+      const { p, el } = scroller();
+      el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset };
+      el.scrollHeight = scrollHeight;
+      el.clientHeight = 200;
+      el.scrollTop = 0;
+      p.op_cmd(['cmd', 1, 'scrollToEnd', animated]);
+      runFrames();
+      assert.equal(el.scrollTop, wantDom, `vertical animated=${animated} inset=${inset}`);
+      assert.equal(p.offsetY(el), wantCore, `vertical core offset animated=${animated} inset=${inset}`);
+    }
+  }
+
+  // Mirrored horizontal list with positive and negative leading inset, settling pending mirror updates first.
+  for (const animated of [false, true]) {
+    for (const [inset, wantMirrorMax] of [
+      [[0, 20, 0, 40], 760],
+      [[0, 20, 0, -40], 680],
+    ]) {
+      const { p, el } = scroller();
+      el._horizontal = true;
+      el._mirrored = true;
+      el._mirrorMax = 0;
+      el._told = -inset[3];
+      el._frame = [0, 0, 300, 200];
+      el._content = [1000, 200];
+      el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset };
+      el.clientWidth = 300;
+      el.scrollWidth = 1000 + inset[1] + inset[3];
+      el.scrollLeft = 0;
+      el.style.setProperty = () => {};
+      // Mirror change pending before scrollToEnd arrives.
+      p.mirrors = new Map([[el, 0]]);
+      p.op_cmd(['cmd', 1, 'scrollToEnd', animated]);
+      runFrames();
+      assert.equal(el._mirrorMax, wantMirrorMax);
+      assert.equal(el.scrollLeft, 0, `mirrored animated=${animated} inset=${inset}`);
+      assert.equal(p.offsetX(el), wantMirrorMax - inset[3]);
+    }
+  }
+
+  // Animated scrollTo clamped at the current edge reports the held offset.
+  const { p, el } = scroller();
+  const reports = [];
+  p.wasm.nsh_scroll = (...args) => (reports.push(args), -1);
+  el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset: [40, 0, 0, 0] };
+  el.scrollTop = 0;
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, -200, true]);
+  assert.equal(el._smooth.y, 0);
+  runFrames();
+  assert.equal(el.scrollTop, 0);
+  assert.deepEqual(reports, [[1, 0, -40, 1]]);
 });

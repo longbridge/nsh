@@ -3055,6 +3055,12 @@ const SPACED: [SpacedEngine; 3] = [
 
 /// [`fitted_scale`] with another engine.
 fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> (f32, u64) {
+    let mut c = fitted_core(engine, words, class, min);
+    let size = mounted_line(&mut c).1.spans[0].style.font_size.0;
+    (size / 20.0, c.work_counts().text_prepares)
+}
+
+fn fitted_core(engine: SpacedEngine, words: &str, class: &str, min: f32) -> Core<AnyEngine> {
     let mut c = Core::any(engine, size_pt(320.0, 480.0));
     apply(
         &mut c,
@@ -3088,12 +3094,161 @@ fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> 
             },
         ],
     );
+    c
+}
+
+fn line_box(align: &str, height: f32) -> Op {
+    style_op(
+        2,
+        &[
+            ("textAlignVertical", StyleValue::Str(align)),
+            ("height", StyleValue::Number(height)),
+        ],
+    )
+}
+
+fn fitted_line(align: &str, height: f32, width: f32) -> Core<AnyEngine> {
+    // Eight characters span 88 points at 20/24 and 66 at 15/18.
+    let class = format!("leading-[24px] line-clamp-1 w-[{width}px]");
+    let mut c = fitted_core(SPACED[0], "01234567", &class, 0.5);
+    apply(&mut c, vec![line_box(align, height)]);
+    c
+}
+
+#[track_caller]
+fn mounted_line(c: &mut Core<AnyEngine>) -> (Bounds<Points>, Arc<AttributedText>, TextLayout) {
+    c.commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MountItem::Text {
+                id: 2,
+                content,
+                text,
+                layout,
+            } => Some((content, text, layout)),
+            _ => None,
+        })
+        .expect("mounted fitted line")
+}
+
+#[test]
+fn vertical_alignment_uses_the_fitted_line_height() {
+    for (width, height, font, line) in [
+        (66.0, 24.0, 15.0, 18.0),
+        (88.0, 36.0, 20.0, 24.0),
+        (66.0, 36.0, 15.0, 18.0),
+        (40.0, 8.0, 10.0, 12.0),
+    ] {
+        let mut top = fitted_line("top", height, width);
+        let (content, text, _) = mounted_line(&mut top);
+        assert_eq!(content, rect(0.0, 0.0, width, height));
+        assert_eq!(text.spans[0].style.font_size, px(font));
+        for (align, fraction) in [("center", 0.5), ("bottom", 1.0)] {
+            let mut c = fitted_line(align, height, width);
+            let (content, text, _) = mounted_line(&mut c);
+            let y = (height - line).max(0.0) * fraction;
+            assert_eq!(content, rect(0.0, y, width, height.min(line)), "{align}");
+            assert_eq!(text.spans[0].style.font_size, px(font));
+            assert_eq!(
+                c.work_counts().text_prepares,
+                top.work_counts().text_prepares
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fitted_line_moves_with_its_alignment_and_box() {
+    let mut c = fitted_line("top", 24.0, 66.0);
+    assert_eq!(mounted_line(&mut c).0, rect(0.0, 0.0, 66.0, 24.0));
+    for (align, height, y) in [
+        ("center", 30.0, 6.0),
+        ("bottom", 24.0, 6.0),
+        ("bottom", 36.0, 18.0),
+        ("center", 24.0, 3.0),
+    ] {
+        apply(&mut c, vec![line_box(align, height)]);
+        let (content, text, _) = mounted_line(&mut c);
+        assert_eq!(content, rect(0.0, y, 66.0, 18.0), "{align}");
+        assert_eq!(text.spans[0].style.font_size, px(15.0));
+    }
+}
+
+/// A line that does not wrap keeps its width past the box, so another width
+/// of the box changes nothing.
+#[test]
+fn an_aligned_fitted_nowrap_line_is_laid_out_once_in_another_width() {
+    let mut c = fitted_core(
+        SPACED[0],
+        "01234567",
+        "leading-[24px] whitespace-nowrap h-[36px] w-[66px]",
+        0.5,
+    );
+    let width = |width: f32| {
+        style_op(
+            2,
+            &[
+                ("textAlignVertical", StyleValue::Str("center")),
+                ("width", StyleValue::Number(width)),
+            ],
+        )
+    };
+    apply(&mut c, vec![width(66.0)]);
+    assert_eq!(mounted_line(&mut c).0, rect(0.0, 6.0, 88.0, 24.0));
+    let prepares = c.work_counts().text_prepares;
+    apply(&mut c, vec![width(60.0)]);
     let batch = c.commit().unwrap();
-    let size = batch.items.iter().find_map(|i| match i {
-        MountItem::Text { id: 2, text, .. } => Some(text.spans[0].style.font_size.0),
-        _ => None,
-    });
-    (size.unwrap() / 20.0, c.work_counts().text_prepares)
+    assert!(
+        !(batch.items.iter()).any(|item| matches!(item, MountItem::Text { .. })),
+        "laid out again"
+    );
+    assert_eq!(c.work_counts().text_prepares, prepares);
+}
+
+#[test]
+fn an_aligned_fitted_line_reuses_its_layout_and_position() {
+    let mut c = fitted_line("center", 36.0, 66.0);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let (content, text, layout) = mounted_line(&mut c);
+    let prepares = c.work_counts().text_prepares;
+    c.queue_text(c.key(2).unwrap());
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().text_prepares, prepares);
+
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 4,
+            prop: Prop::TestId(Some("cached".into())),
+        }],
+    );
+    let (updated, metadata, reused) = mounted_line(&mut c);
+    assert_eq!(metadata.test_ids[0].test_id.as_ref(), "cached");
+    assert_eq!(metadata.spans, text.spans);
+    assert_eq!(updated, content);
+    assert!(Arc::ptr_eq(&layout.0, &reused.0));
+    assert_eq!(c.work_counts().text_prepares, prepares);
+    assert_eq!(content, rect(0.0, 9.0, 66.0, 18.0));
 }
 
 /// A fitted text is drawn at the very size a bisection of seven steps finds,

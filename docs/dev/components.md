@@ -313,7 +313,8 @@ design and its reasons: `reactive-components.md`.
   nothing. A computation let go while it runs stops at its next read of what went, unwinding unseen; the web, whose
   panics abort, cannot stop a run in Rust: there it goes on to its end, side effects included. What goes from then on
   (what it still makes, too) stays readable until the round ends, or the next one if the run began outside any; what went
-  before does not, and `use_context` finds nothing, as under any disposed owner (`reactive::finishes_runs`).
+  earlier does not (`reactive::finishes_runs`). `use_context` finds what the computation saw as it was let go.
+  Providing a context there does nothing, as under any disposed owner.
   An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
 - **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
@@ -957,7 +958,8 @@ reaches it and it would hold the first values (an image's pixels) for as long as
 - **Regions** are effects too (`Patch::Region`): the core reconciles that region's nodes alone, in place among its
   parent's other children before the region's anchor (the next static node, the next region's first node, or the
   first of the view's JS children: `Anchor`, resolved when the nodes are put in, as a region's rows and the children
-  come and go without the view);
+  come and go without the view; what is last in a region goes before what follows that region, and is told when that
+  changes);
   keyed elements (an `Each`'s rows) match by key and stay. Each element of a region is made under an owner of its
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins
@@ -987,7 +989,9 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   children: one wrapper per child, so a child added or removed leaves the others' wrappers in place, and a child JS
   moves among them (a keyed `<Each>`'s row) keeps its wrapper, which the region moves. One it takes out and puts back
   before the next commit has only moved: it is back in its wrapper before the views render. One that left is still among
-  a nested component's children until the region that passed it on runs: a region there does not show it. The JS face inserts a component's
+  a nested component's children until the region that passed it on runs: a region there does not show it. A region that
+  places the children (`dynamic`, `when`) may run again, or close as another opens: the latest place counts, and what the
+  last run made lets go of them without taking them out of it. The JS face inserts a component's
   children through a memo of their getter, so their expression runs again only when what it reads itself changes: an
   `<Each>` among them is made once and keeps its rows, as a host element's does.
 - A view passes its children on by placing its `Children` among a nested component's (`<Inset>{children}</Inset>`):
