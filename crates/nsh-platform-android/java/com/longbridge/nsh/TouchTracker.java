@@ -747,8 +747,16 @@ final class TouchTracker {
 
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
     static View deepest(View v, float x, float y) {
+        return deepest(v, x, y, false);
+    }
+
+    /**
+     * {@link #deepest}, and with {@code shown} only of the views that show: one that is transparent is passed over with
+     * all in it, as UIKit's hit test does.
+     */
+    static View deepest(View v, float x, float y, boolean shown) {
         int pointerEvents = pointerEvents(v);
-        if (pointerEvents == 1 || v.getVisibility() != View.VISIBLE) return null;
+        if (pointerEvents == 1 || v.getVisibility() != View.VISIBLE || (shown && v.getAlpha() <= 0.01f)) return null;
         // Outside its clip path, neither the view nor what is in it.
         Decor decor = Decor.of(v);
         if (decor != null && decor.clipsOut(v, x, y)) return null;
@@ -762,7 +770,7 @@ final class TouchTracker {
                 // still be there (`MountItem::Overflow`).
                 if (!inside && !(c instanceof Box && ((Box) c).overflow != null && !((Box) c).clip
                         && ((Box) c).overflow.contains(pt[0], pt[1]))) continue;
-                View hit = deepest(c, pt[0], pt[1]);
+                View hit = deepest(c, pt[0], pt[1], shown);
                 if (hit != null) return hit;
                 // A native component's own views (a tab bar's items) are no
                 // nodes, but take touches: the component box stands for them,

@@ -2465,8 +2465,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * Offers the DOWN {@code e}, at ({@code x}, {@code y}) of this box, to the children there that ViewGroup would
      * not deliver it to, the topmost first: one whose overflow area holds the point, a skewed one and, {@code outside}
      * this box, one that contains it. An area is the bounds of all that is in it: where it has nothing, the touch is
-     * for the children under it, which a child with a view there covers, whether or not that takes the touch. Ends at
-     * a child that the regular dispatch delivers the touch to.
+     * for the children under it, which a child with a view that shows there covers, whether or not that takes the
+     * touch. Ends at a child that the regular dispatch delivers the touch to.
      *
      * @return whether a child took it: the rest of the touch goes to that one ({@link #overflowTarget})
      */
@@ -2491,7 +2491,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 overflowTarget = c;
                 return true;
             }
-            if (!(c instanceof Node) || TouchTracker.deepest(c, pt[0], pt[1]) != null) return false;
+            if (!(c instanceof Node) || TouchTracker.deepest(c, pt[0], pt[1], true) != null) return false;
         }
         return false;
     }
