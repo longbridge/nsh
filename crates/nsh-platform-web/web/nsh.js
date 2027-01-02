@@ -4225,6 +4225,8 @@ class Player {
     this.shaderFrameQueued = false;
     clearTimeout(this.stillPicturesTimer);
     this.stillPicturesTimer = null;
+    for (const el of [...(this.videoViews ?? [])]) this.dropVideo(el);
+    this.leftPlaying?.clear();
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
@@ -5258,6 +5260,7 @@ class Player {
       video.className = "nsh-fill";
       el.append(video);
       el._video = video;
+      (this.videoViews ??= new Set()).add(el);
       this.wireVideo(el, video);
     } else {
       el = document.createElement("div");
@@ -5348,6 +5351,21 @@ class Player {
       this.leftPlaying.delete(v);
       if (v._paused === false && v._src && v._video.paused && v.isConnected) this.playVideo(v, v._video);
     }
+  }
+
+  /** Stops playback, clears progress timers, and drops tracking for a `<Video>` view. */
+  dropVideo(el) {
+    const video = el._video;
+    if (!video) return;
+    el._video = null;
+    this.videoViews?.delete(el);
+    this.leftPlaying?.delete(el);
+    // A removed media element keeps playing until it is collected.
+    clearInterval(el._progressTimer);
+    el._progressTimer = 0;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
   }
 
   /** `placeChild` for a sticky cell with the focus in it. Chromium scrolls to
@@ -5528,14 +5546,7 @@ class Player {
     this.dropComponent(el);
     this.dropValue(el);
     this.contentChanged(el);
-    if (el._video) {
-      this.leftPlaying?.delete(el);
-      // A removed media element keeps playing until it is collected.
-      clearInterval(el._progressTimer);
-      el._video.pause();
-      el._video.removeAttribute("src");
-      el._video.load();
-    }
+    this.dropVideo(el);
     if (el._kind === "modal") {
       this.goneModals?.delete(el);
       this.dismiss(el);
@@ -9951,7 +9962,7 @@ class Player {
         : b.snapAlignment === "end" ? viewport - interval : 0;
       const count = Math.max(0, Math.ceil((max + shift) / interval));
       for (let i = 0; i <= count; i++) points.push(Math.min(max, Math.max(0, i * interval - shift)));
-    } else if (b.snapOffsets.length) points = b.snapOffsets.map(p => Math.min(max, Math.max(0, p)));
+    } else if (b.snapOffsets?.length) points = b.snapOffsets.map(p => Math.min(max, Math.max(0, p)));
     else if (b.paging && viewport > 0) {
       for (let i = 0; i <= Math.ceil(max / viewport); i++) points.push(Math.min(max, i * viewport));
     }
@@ -9959,9 +9970,10 @@ class Player {
     if (el._mirrored) points = points.map((p) => max - p);
     el._snapPoints = [...points].sort((a, b) => a - b);
     el.classList.add(el._horizontal ? "nsh-snap-x" : "nsh-snap-y");
+    const oneStep = !!b.oneStep || (!!b.paging && !(b.snapInterval > 0 || b.snapOffsets?.length));
     for (const p of points) {
       const m = document.createElement("div");
-      m.className = b.paging || b.snapInterval > 0 ? "nsh-snap nsh-snap-stop" : "nsh-snap";
+      m.className = oneStep ? "nsh-snap nsh-snap-stop" : "nsh-snap";
       m.style.cssText = el._horizontal ? `left:${p}px` : `top:${p}px`;
       el.append(m);
       el._markers.push(m);
@@ -12096,7 +12108,9 @@ class Player {
     const el = this.view(id);
     const field = el?._field;
     if (!field) return;
-    if (count < field._count) {
+    // The low bits count edits, the rest number the value (nsh-core's
+    // `EventPayload::Text`), also when it is the text shown.
+    if ((count & 0xffffff) < (field._count & 0xffffff)) {
       (this.staleValues ??= new Set()).add(id);
       return;
     }
@@ -12104,6 +12118,7 @@ class Player {
       field._pending = [text, count];
       return;
     }
+    field._count = count;
     field._known = text;
     if (field.value !== text) {
       const end = field.selectionEnd;
@@ -14301,7 +14316,7 @@ class Player {
 
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
-    const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
+    const emit = (name, payload) => el._video === video && el._events.has(name) && this.event(el._id, name, payload);
     // JSON has no Infinity: a live stream's duration is one.
     const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
     const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
@@ -14321,13 +14336,18 @@ class Player {
     });
     video.addEventListener("loadedmetadata", () =>
       emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
-    video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
+    video.addEventListener("loadeddata", () => {
+      if (el._video !== video) return;
+      video.removeAttribute("poster");
+    });
     video.addEventListener("playing", () => {
+      if (el._video !== video) return;
       buffer(false);
       stopProgress();
       if (el._events.has("onProgress")) el._progressTimer = setInterval(progress, el._progressInterval ?? 250);
     });
     video.addEventListener("pause", () => {
+      if (el._video !== video) return;
       stopProgress();
       progress();
       // Out of the document, the browser paused it: one the app has not
@@ -19469,18 +19489,21 @@ class Player {
 
   /** The snap point a snapping view released at `v` (points per ms)
    * settles on, as the core's `snap_target` picks it: faster than 0.3,
-   * pages and snap intervals (one stop per scroll here) move one point,
-   * other snap points round where the glide would go that way; slower,
-   * the nearest. */
+   * pages (without explicit snap points) and `oneStep` move one point,
+   * other snapping rounds where the glide would go that way (clamping
+   * to the extreme snap stop on overshoot); slower, the nearest. */
   releaseSnap(el, v) {
-    const b = el._behavior;
+    const points = el._snapPoints;
+    if (!points?.length) return undefined;
     const dir = v > 0.3 ? 1 : v < -0.3 ? -1 : 0;
-    if (!dir || b.paging || b.snapInterval > 0) return this.snapPoint(el, dir);
+    if (!dir) return this.snapPoint(el, 0);
+    const b = el._behavior ?? {};
+    const oneStep = !!b.oneStep || (!!b.paging && !(b.snapInterval > 0 || b.snapOffsets?.length));
+    if (oneStep) return this.snapPoint(el, dir) ?? points[dir > 0 ? points.length - 1 : 0];
     // Snapping glides decelerate by 0.99 per ms (`scroll::rate`).
     const projected = (el._horizontal ? el.scrollLeft : el.scrollTop) - v / Math.log(0.99);
-    const points = el._snapPoints;
     return (dir > 0 ? points.find((q) => q >= projected - 0.5) : [...points].reverse().find((q) => q <= projected + 0.5))
-      ?? this.snapPoint(el, dir);
+      ?? points[dir > 0 ? points.length - 1 : 0];
   }
 
   /** Whether a scroll view inside a panning view can scroll for a touch

@@ -1665,6 +1665,11 @@ pub(super) mod tests {
     /// the main module's. It has the stack pointer, named, and the features
     /// wasm-bindgen reads.
     fn bindgen_module() -> Vec<u8> {
+        bindgen_module_calling("__wbindgen_placeholder__", "__wbg_now_1")
+    }
+
+    /// [`bindgen_module`] with `field` of `from` as function 0.
+    fn bindgen_module_calling(from: &str, field: &str) -> Vec<u8> {
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -1677,8 +1682,14 @@ pub(super) mod tests {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         section(&mut wasm, 1, &[1, 0x60, 0, 0]);
         let mut imports = vec![2];
-        for field in ["__wbg_now_1", "__wbindgen_describe_generic_import"] {
-            name(&mut imports, "__wbindgen_placeholder__");
+        for (from, field) in [
+            (from, field),
+            (
+                "__wbindgen_placeholder__",
+                "__wbindgen_describe_generic_import",
+            ),
+        ] {
+            name(&mut imports, from);
             name(&mut imports, field);
             imports.extend_from_slice(&[0, 0]);
         }
@@ -1876,6 +1887,20 @@ pub(super) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("`__nsh_f5`"), "{error}");
+    }
+
+    #[test]
+    fn a_gate_that_drops_js_values_keeps_its_code() {
+        let bodies = |field| {
+            let wasm = bindgen_module_calling("__wbindgen_externref_xform__", field);
+            let split = split::split(&wasm, &["a", "memory"], &["b"], true).unwrap();
+            Validator::new().validate_all(&split.main).unwrap();
+            parts(&split.sides[0].bytes).bodies.len()
+        };
+        // wasm-bindgen 0.2.130 has each drop of a JS value read this.
+        assert_eq!(bodies("__wbindgen_externref_statics_end"), 4);
+        // `h`, which calls an intrinsic of the table, is the main module's.
+        assert_eq!(bodies("__wbindgen_externref_table_grow"), 3);
     }
 
     /// A main module as [`split::check_processed`] reads it: a table of

@@ -2984,6 +2984,42 @@ mod tests {
         assert!(put_off(&surface, 110));
     }
 
+    /// A text put off is drawn once its new shadow reaches into sight.
+    #[test]
+    fn a_put_off_text_s_new_shadow_shows() {
+        let _guard = detached_views_lock();
+        let surface = list_with_texts();
+        settle(&surface, vec![]);
+        assert!(put_off(&surface, 103));
+        let MountItem::Text {
+            id,
+            text,
+            layout,
+            content,
+        } = written(103, "A row")
+        else {
+            unreachable!()
+        };
+        let mut text = (*text).clone();
+        text.shadow = Some(nsh_core::TextShadow {
+            color: nsh_core::Color(0x0000_ffff),
+            offset_x: Points(0.0),
+            offset_y: Points(-40.0),
+            radius: Points(0.0),
+        });
+        let text = std::sync::Arc::new(text);
+        settle(
+            &surface,
+            vec![MountItem::Text {
+                id,
+                text,
+                layout,
+                content,
+            }],
+        );
+        assert!(!put_off(&surface, 103));
+    }
+
     /// Whatever brings a view put off into sight in a batch has it drawn, a
     /// box that clips no longer and a deletion included.
     #[test]
