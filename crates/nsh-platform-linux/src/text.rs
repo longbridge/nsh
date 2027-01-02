@@ -3563,26 +3563,26 @@ fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
 }
 
 /// The glyphs of `node`, one of [`build`], in another color; `None` if it draws
-/// anything else, as color emoji, decorations or a shadow, or is a long text, whose
-/// glyphs take longer to measure again than one image to draw. GSK draws these from its
-/// cache as those of any text, where a color matrix needs an image on every frame.
+/// anything else, as color emoji, decorations or a shadow, or has more than
+/// [`MOST_RECOLORED`]. GSK draws these from its cache as those of any text, where a
+/// color matrix needs an image on every frame.
 fn recolored(node: &gsk::RenderNode, color: &gtk::gdk::RGBA) -> Option<gsk::RenderNode> {
-    const MOST_RUNS: u32 = 32;
+    let plain = |run: &gsk::TextNode| {
+        (!run.has_color_glyphs() && run.num_glyphs() <= MOST_RECOLORED).then(|| run.num_glyphs())
+    };
     if let Some(run) = node.downcast_ref::<gsk::TextNode>() {
-        return match run {
-            run if run.has_color_glyphs() => None,
-            run if run.color() == *color => Some(node.clone()),
-            run => recolored_run(run, color),
-        };
+        plain(run)?;
+        if run.color() == *color {
+            return Some(node.clone());
+        }
+        return recolored_run(run, color);
     }
     let all = node.downcast_ref::<gsk::ContainerNode>()?;
-    if all.n_children() > MOST_RUNS {
-        return None;
-    }
-    let mut same = true;
+    let (mut glyphs, mut same) = (0, true);
     for i in 0..all.n_children() {
         let run = all.child(i).downcast::<gsk::TextNode>().ok()?;
-        if run.has_color_glyphs() {
+        glyphs += plain(&run)?;
+        if glyphs > MOST_RECOLORED {
             return None;
         }
         same &= run.color() == *color;
@@ -3595,6 +3595,10 @@ fn recolored(node: &gsk::RenderNode, color: &gtk::gdk::RGBA) -> Option<gsk::Rend
         .collect();
     Some(gsk::ContainerNode::new(&nodes?).upcast())
 }
+
+/// The most glyphs [`recolored`] makes again on a frame, a paragraph: GSK copies and
+/// measures each one, where a color matrix takes a text of any length as it is.
+const MOST_RECOLORED: u32 = 256;
 
 fn recolored_run(text: &gsk::TextNode, color: &gtk::gdk::RGBA) -> Option<gsk::RenderNode> {
     use gtk::glib::translate::{ToGlibPtr, from_glib_full};
@@ -6145,8 +6149,16 @@ mod tests {
                 let color = node.downcast_ref::<gsk::TextNode>().map(|n| n.color());
                 (node.type_().name(), color)
             };
-            for (style, matrix) in [(style, false), (underlined, true)] {
-                let t = text(&[("签盒", style)]);
+            let (most, more) = ("签".repeat(256), "签".repeat(257));
+            let rows = vec!["签".repeat(40); 7].join("\n");
+            for (s, style, matrix) in [
+                ("签盒", style, false),
+                ("签盒", underlined, true),
+                (&most, style, false),
+                (&more, style, true),
+                (&rows, style, true),
+            ] {
+                let t = text(&[(s, style)]);
                 let prepared = engine.prepare(&t);
                 let measured = engine.measure(&prepared, None);
                 let layout = engine.layout(&prepared, measured);
