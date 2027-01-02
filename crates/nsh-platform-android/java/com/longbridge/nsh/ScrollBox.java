@@ -1004,6 +1004,12 @@ final class ScrollBox extends FrameLayout implements Node {
         }
 
         @Override
+        public boolean onGenericMotionEvent(MotionEvent e) {
+            if (!enabled && e.getActionMasked() == MotionEvent.ACTION_SCROLL) return false;
+            return super.onGenericMotionEvent(e);
+        }
+
+        @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
             boolean intercept = enabled && !jsBlocked && !gateBlocked && !waits(e) && super.onInterceptTouchEvent(e);
             if (sheet != null && intercept) sheetScrollStarted = true;
@@ -1194,6 +1200,12 @@ final class ScrollBox extends FrameLayout implements Node {
             super.dispatchTouchEvent(cancel);
             cancel.recycle();
             return false;
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent e) {
+            if (!enabled && e.getActionMasked() == MotionEvent.ACTION_SCROLL) return false;
+            return super.onGenericMotionEvent(e);
         }
 
         @Override
