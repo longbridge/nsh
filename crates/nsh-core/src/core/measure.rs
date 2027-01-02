@@ -468,14 +468,52 @@ impl AnchorPaths {
     }
 }
 
-/// A view styled sticky or list row `key` (node `cell`) that the scroll view
-/// `view` may hold in place: `NO_KEY` while the view has no sticky range
-/// ([`Core::anchor_path`]).
+/// A view `key` (node `cell`) that may move an anchor by a transform or
+/// a sticky shift. `view` is the scroll view that may hold it in place,
+/// or `NO_KEY` without a sticky range ([`Core::anchor_path`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Pin {
     pub(super) key: Key,
     cell: NodeId,
     view: Key,
+    translation: PinTranslation,
+    /// A scroll view between the previous pin (or anchor) and this one
+    /// may change the scale, even if it is at 1 when we walk the path.
+    crosses_scroll: bool,
+}
+
+/// A translation in the view's own points, before scroll zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PinTranslation {
+    None,
+    Fixed(f32, f32),
+    /// The resolved distances and the frame size they depend on.
+    Fraction(f32, f32, Size<Points>),
+    Unknown,
+}
+
+impl Pin {
+    /// A shift at the anchor's scale until the style or a relevant size changes.
+    pub(super) fn fixed(&self) -> bool {
+        !self.crosses_scroll && self.view == NO_KEY && self.translation != PinTranslation::Unknown
+    }
+
+    pub(super) fn has_size(&self) -> bool {
+        matches!(self.translation, PinTranslation::Fraction(..))
+    }
+
+    /// One unknown transform leaves only sticky shifts on this path.
+    /// Its percentages need no watching until the transform changes.
+    pub(super) fn without_unknown(pins: &mut [Pin]) {
+        if pins
+            .iter()
+            .any(|pin| pin.translation == PinTranslation::Unknown)
+        {
+            for pin in pins {
+                pin.translation = PinTranslation::None;
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for Nodes {
@@ -1494,29 +1532,89 @@ impl<M: TextEngine> Core<M> {
     /// The box view `id` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is
-    /// laid out at). What is placed against the view goes by this.
-    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    /// laid out at). Keep that zoom for the pins around the anchor, and note
+    /// whether anything around the view may move it.
+    #[inline(always)]
+    pub(super) fn shown_bounds(
+        &self,
+        id: NodeId,
+        scale: &mut Option<f32>,
+        moves: &mut bool,
+    ) -> Option<Bounds<Points>> {
+        let (bounds, zoom, moved) = self.shown_moved(self.key(id).ok()?)?;
+        *scale = Some(zoom);
+        *moves |= moved;
+        Some(bounds)
+    }
+
+    /// Whether view `id`, or a view around it, may be drawn away from where
+    /// it is laid out.
+    pub(super) fn may_be_moved(&self, id: NodeId) -> bool {
+        self.key(id)
+            .is_ok_and(|key| !self.page_origin(key).place.still())
+    }
+
+    pub(super) fn pins_resized(&self, pins: &[Pin]) -> bool {
+        pins.iter().any(|pin| {
+            matches!(pin.translation, PinTranslation::Fraction(_, _, size)
+                if self.nodes[pin.key as usize].frame.size != size)
+        })
+    }
+
+    pub(super) fn pin_scale(&self, pin: &Pin) -> f32 {
+        self.page_origin(pin.key).scale
+    }
+
+    fn pin_translation(&self, node: &Node) -> PinTranslation {
+        let transform = &node.view_style.transform;
+        if transform.ops().is_empty() {
+            PinTranslation::None
+        } else if let Some((x, y)) = self.translation_of(node) {
+            if transform.has_fractions() {
+                PinTranslation::Fraction(x, y, node.frame.size)
+            } else {
+                PinTranslation::Fixed(x, y)
+            }
+        } else {
+            PinTranslation::Unknown
+        }
+    }
+
+    /// The path is unchanged. Read the distances again without walking the tree.
+    pub(super) fn refresh_pins(&self, pins: &mut [Pin]) {
+        for pin in pins {
+            pin.translation = self.pin_translation(&self.nodes[pin.key as usize]);
+        }
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and
-    /// the [`Pin`] of one a scroll view may hold in place: views styled
-    /// sticky, and list rows with a sticky range.
+    /// the [`Pin`] of one with a transform or that a scroll view may hold.
     pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
+        let anchor = key;
+        let mut crosses_scroll = false;
         loop {
             let node = &self.nodes[key as usize];
             let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
-            let row = node.kind == Kind::Cell;
-            let sticky = || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
-            let pin = if !last && (row || sticky()) {
-                let view = (self.pin_range(key))
+            // The scroll view's own transform is outside its zoom.
+            crosses_scroll |= key != anchor && node.scroll.is_some();
+            let row = !last && node.kind == Kind::Cell;
+            let sticky =
+                !last && !row && node.rare.as_ref().is_some_and(|rare| rare.sticky.is_some());
+            let view = if sticky || row {
+                (self.pin_range(key))
                     .and_then(|(view, ..)| self.key(view.id).ok())
-                    .unwrap_or(NO_KEY);
-                let cell = node.id;
-                (!row || view != NO_KEY).then_some(Pin { key, cell, view })
+                    .unwrap_or(NO_KEY)
             } else {
-                None
+                NO_KEY
             };
+            let transformed = !node.view_style.transform.ops().is_empty();
+            let pin = (transformed || sticky || view != NO_KEY).then(|| Pin {
+                key,
+                cell: node.id,
+                view,
+                translation: self.pin_translation(node),
+                crosses_scroll: std::mem::take(&mut crosses_scroll),
+            });
             f(key, pin);
             if last {
                 return;
@@ -1525,15 +1623,23 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Only adding or removing a transform changes the path. Changing its
+    /// value or animation binding keeps the same pins, even while hidden.
+    #[inline]
+    pub(super) fn transform_changed(&mut self, key: Key, path_changed: bool) {
+        if path_changed {
+            self.invalidate_parent_column(key);
+            self.anchor_path_changed(key);
+        } else if self.anchor_paths.get_mut().contains(key) {
+            self.anchor_moves += 1;
+        }
+    }
+
     /// Something about `key` changed that says what is around an anchor in it
-    /// or may hold it: its parent, its kind, whether it is styled sticky.
-    /// Overlays look again if it is on the way up from one of their anchors,
-    /// and nothing is kept once none is shown.
+    /// or may move it: its parent, kind, sticky style or transform.
+    /// Overlays look again if it is on the way up from one of their anchors.
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
-        let paths = self.anchor_paths.get_mut();
-        if !paths.is_empty()
-            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(key))
-        {
+        if self.anchor_paths.get_mut().contains(key) {
             self.forget_anchor_paths();
         }
     }
@@ -1544,29 +1650,56 @@ impl<M: TextEngine> Core<M> {
         self.anchor_paths.get_mut().clear();
     }
 
-    /// How far the scroll views around them hold the rows and views `may_stick`,
-    /// innermost first, from where they are laid out, in their root view;
-    /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
-    /// left out.
+    /// How far the views on the anchor path move it in its root view.
+    /// Start with the anchor's scale when measured directly. A content
+    /// anchor can be measured by a different view, so start it without one.
+    /// If a transform is not a known translation, keep only sticky shifts.
     #[inline]
-    pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
+    pub(super) fn pinned_shift(
+        &self,
+        may_stick: &[Pin],
+        mut scale: Option<f32>,
+    ) -> Option<Point<Points>> {
         if may_stick.is_empty() {
             return None;
         }
         let mut shift = Point::<Points>::default();
+        let mut translation = Some(Point::<Points>::default());
         for pin in may_stick {
-            if let Some(view) = self.nodes.get(pin.view as usize)
+            if pin.crosses_scroll {
+                scale = None;
+            }
+            let mut scale_for_pin =
+                || *scale.get_or_insert_with(|| self.page_origin(pin.key).scale);
+            if let Some(by) = &mut translation {
+                let distance = match pin.translation {
+                    PinTranslation::Fixed(x, y) | PinTranslation::Fraction(x, y, _) => Some((x, y)),
+                    PinTranslation::Unknown => None,
+                    PinTranslation::None => Some((0.0, 0.0)),
+                };
+                if let Some((x, y)) = distance {
+                    if (x, y) != (0.0, 0.0) {
+                        let scale = scale_for_pin();
+                        by.x += Points(x * scale);
+                        by.y += Points(y * scale);
+                    }
+                } else {
+                    translation = None;
+                }
+            }
+            if pin.view != NO_KEY
+                && let Some(view) = self.nodes.get(pin.view as usize)
                 && let Some(scroll) = view.scroll.as_deref()
                 && let Some(range) = scroll.page_sticky.iter().find(|r| r.cell == pin.cell)
                 && let Some((x, y)) = self.range_shift(view, scroll, range)
                 && (x, y) != (0.0, 0.0)
             {
-                let scale = self.page_origin(pin.key).scale;
+                let scale = scale_for_pin();
                 shift.x += Points(x * scale);
                 shift.y += Points(y * scale);
             }
         }
-        Some(shift)
+        Some(shift + translation.unwrap_or_default())
     }
 
     /// A drag also measures boxes outside the page cache. A frame change
@@ -1664,6 +1797,13 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
         let (bounds, scale, _) = self.shown_in(key, &self.nodes[key as usize])?;
         Some((bounds, scale))
+    }
+
+    /// [`Self::shown`], and whether anything around the node may move it.
+    #[inline(always)]
+    pub(super) fn shown_moved(&self, key: Key) -> Option<(Bounds<Points>, f32, bool)> {
+        let (bounds, scale, place) = self.shown_in(key, &self.nodes[key as usize])?;
+        Some((bounds, scale, !place.still()))
     }
 
     #[inline(always)]

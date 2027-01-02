@@ -5792,7 +5792,7 @@ impl<M: TextEngine> Core<M> {
     fn apply_paint_patch(&mut self, key: Key, id: NodeId, patch: crate::element::PaintPatch) {
         let node = &mut self.nodes[key as usize];
         let mut changed = false;
-        let mut transform_plain_changed = false;
+        let mut transform_change = None;
         if let Some(bg) = patch.background_color
             && node.view_style.background_color != bg
         {
@@ -5808,8 +5808,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(transform) = patch.transform
             && node.view_style.transform != transform
         {
-            transform_plain_changed =
-                node.view_style.transform.ops().is_empty() != transform.ops().is_empty();
+            let old = &node.view_style.transform;
+            let path_changed = old.ops().is_empty() != transform.ops().is_empty();
+            transform_change = (path_changed || old.translates() || transform.translates())
+                .then_some(path_changed);
             node.view_style.make_mut().transform = transform;
             changed = true;
         }
@@ -5817,8 +5819,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.components.paint_patched.insert(id);
-        if transform_plain_changed {
-            self.invalidate_parent_column(key);
+        if let Some(path_changed) = transform_change {
+            self.transform_changed(key, path_changed);
         }
         self.sync_reclaim_self(key);
         let mut flags = super::dirty::VIEW;

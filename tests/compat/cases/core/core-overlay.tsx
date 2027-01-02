@@ -9,14 +9,21 @@ import { Overlay, Text, View, type ViewRef, signal } from "nsh";
 
 function App() {
   const open = signal(true);
+  const moved = signal(false);
   const at = signal<"ref" | "point" | "box">("ref");
   const placed = signal("none");
   const pressed = signal("none");
   let anchor: ViewRef | undefined;
   return (
     <View style={{ flex: 1, paddingTop: 100, paddingLeft: 40 }}>
-      <View style={{ width: 100, height: 30, overflow: "hidden" }}>
-        <View ref={anchor} testID="anchor" style={{ width: 60, height: 20 }} />
+      <View class={moved() ? "translate-y-[8px]" : ""} style={{ width: 100, height: 30, overflow: "hidden" }}>
+        <View
+          ref={anchor}
+          testID="anchor"
+          class={moved() ? "translate-x-1/2" : ""}
+          style={{ width: 60, height: 20 }}
+          onPress={() => open.set(!open())}
+        />
         <If when={open()}>
           <Overlay
             testID="overlay"
@@ -36,7 +43,7 @@ function App() {
             onCancel={() => open.set(false)}
             style={{ width: 50, height: 10 }}
           >
-            <Text>OverlayContent</Text>
+            <Text onPress={() => moved.set(true)}>OverlayContent</Text>
           </Overlay>
         </If>
       </View>

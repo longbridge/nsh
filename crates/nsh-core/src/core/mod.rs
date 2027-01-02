@@ -2577,13 +2577,16 @@ pub struct Core<M: TextEngine> {
     /// sticky, overlays do not look for what holds their anchors.
     pinning_scrolls: usize,
     /// Moves on when the views around an overlay's anchor, or which of them
-    /// may stick, may be others than before
+    /// may stick or translate, may be others than before
     /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
     /// range ([`Core::holds_others`]). A
     /// view put in the tree does not move it, as what is around an anchor
     /// already there stays the same, nor does a range that only moves: it is
     /// read as an overlay is placed.
     anchor_paths_epoch: u64,
+    /// Changes to a transform or its animation binding on a known path.
+    /// The same views may now move the anchor by different distances.
+    anchor_moves: u64,
     /// The anchors looked up in this epoch and the views around them
     /// ([`Core::anchor_path`]).
     anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
