@@ -10,7 +10,8 @@
 //! `Intl.ListFormat` joins with) and `relative` time patterns, and
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
-//! language's, and its `relative`, which replaces the language's whole. In
+//! language's, the patterns of `lists` that differ, and its `relative`,
+//! which replaces the language's whole. In
 //! a region's `relative`, `short` leaves out the units it writes as `long`,
 //! and `narrow` those it writes as `short` ([`Relative`]). The language's own
 //! has them all: runtimes up to 0.12 read no data without them, and a newer
@@ -479,6 +480,53 @@ pub struct Lists {
     pub(crate) spanish: bool,
 }
 
+impl Lists {
+    fn overlay(&mut self, over: &Value) -> Result<(), serde_json::Error> {
+        for (kind, styles) in over.as_object().into_iter().flatten() {
+            let patterns = match kind.as_str() {
+                "conjunction" => &mut self.conjunction,
+                "disjunction" => &mut self.disjunction,
+                "unit" => &mut self.unit,
+                _ => continue,
+            };
+            for (style, places) in styles.as_object().into_iter().flatten() {
+                let joint = match style.as_str() {
+                    "long" => &mut patterns.long,
+                    "short" => &mut patterns.short,
+                    "narrow" => &mut patterns.narrow,
+                    _ => continue,
+                };
+                for (place, text) in places.as_object().into_iter().flatten() {
+                    let pattern = match place.as_str() {
+                        "start" => &mut joint.start,
+                        "middle" => &mut joint.middle,
+                        "end" => &mut joint.end,
+                        "pair" => &mut joint.pair,
+                        _ => continue,
+                    };
+                    <&str>::deserialize(text)?.clone_into(pattern);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn join_as_world_english(&mut self) {
+        let Patterns { long, short, .. } = &mut self.conjunction;
+        for pattern in [&mut long.end, &mut short.end, &mut short.pair] {
+            "{0} and {1}".clone_into(pattern);
+        }
+        let Patterns {
+            long,
+            short,
+            narrow,
+        } = &mut self.disjunction;
+        for joint in [long, short, narrow] {
+            "{0} or {1}".clone_into(&mut joint.end);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Patterns {
     pub long: Joint,
@@ -592,12 +640,20 @@ impl Languages {
                         .map(|system| read(&value, &lang, &at, Some(system)));
                     // The language's patterns are read once, not again for
                     // each region without its own.
-                    let own = at.is_empty() || region.is_some_and(|r| r.get("relative").is_some());
-                    let patterns = own.then(|| relative(&value, &lang, &at));
+                    let own = |key| at.is_empty() || region.is_some_and(|r| r.get(key).is_some());
+                    let patterns = || {
+                        if own("lists") {
+                            lists(&value, &lang, &at)?;
+                        }
+                        if own("relative") {
+                            relative(&value, &lang, &at)?;
+                        }
+                        Ok(())
+                    };
                     std::iter::once(read(&value, &lang, &at, None))
                         .chain(with_systems)
                         .find_map(Result::err)
-                        .or_else(|| patterns?.err())
+                        .or_else(|| patterns().err())
                         .map(|e| (at, e))
                 });
             match invalid {
@@ -654,7 +710,7 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists) = read(value, &lang, &region, system)
+        let (numbers, dates) = read(value, &lang, &region, system)
             .or_else(|_| read(english(), "en", &region, None))
             .expect("English data");
         // A region's patterns are in the script it writes: a tag that asks for
@@ -665,6 +721,9 @@ impl Languages {
         } else {
             &region
         };
+        let lists = lists(value, &lang, written)
+            .or_else(|_| lists(english(), "en", ""))
+            .expect("English data");
         let relative = relative(value, &lang, written)
             .or_else(|_| relative(english(), "en", ""))
             .expect("English data");
@@ -813,8 +872,8 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
     })
 }
 
-/// `data`'s numbers, dates and lists in `region`: the language's, with the
-/// region's fields over the numbers and dates.
+/// `data`'s numbers and dates in `region`: the language's, with the
+/// region's fields over them.
 /// With `system`, a numbering system the tag asks for other than the
 /// language's own, numbers are written with its digits and symbols in the
 /// order browsers resolve them: the language's Latin ones (a language whose
@@ -826,7 +885,7 @@ fn read(
     lang: &str,
     region: &str,
     system: Option<numbering::System>,
-) -> Result<(Numbers, Dates, Lists), serde_json::Error> {
+) -> Result<(Numbers, Dates), serde_json::Error> {
     let over = data
         .get("regions")
         .and_then(|r| r.get(region_data(lang, region)));
@@ -870,9 +929,7 @@ fn read(
         format!("{lang}-{region}")
     };
     let dates: Dates = deserialize(merged("dates"))?;
-    let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
-    lists.spanish = lang == "es";
-    Ok((numbers, dates, lists))
+    Ok((numbers, dates))
 }
 
 /// Reads `value`, moving its text where it is a copy already.
@@ -886,18 +943,38 @@ fn deserialize<T: serde::de::DeserializeOwned>(
 }
 
 /// `data`'s relative time patterns in `region`: the region's, all of them,
-/// where it states them, else the language's. Macau writes Hong Kong's, its
-/// parent in CLDR (`parentLocales`).
+/// where it states them, else the language's.
 fn relative(data: &Value, lang: &str, region: &str) -> Result<Relative, serde_json::Error> {
+    let own = region_patterns(data, lang, region, "relative");
+    Relative::deserialize(own.or_else(|| data.get("relative")).unwrap_or(&Value::Null))
+}
+
+fn lists(data: &Value, lang: &str, region: &str) -> Result<Lists, serde_json::Error> {
+    let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
+    lists.spanish = lang == "es";
+    if lang == "en" && is_world_english(region) {
+        lists.join_as_world_english();
+    } else if let Some(own) = region_patterns(data, lang, region, "lists") {
+        lists.overlay(own)?;
+    }
+    Ok(lists)
+}
+
+fn is_world_english(region: &str) -> bool {
+    match region {
+        "AE" => false,
+        "AU" | "BE" | "CA" | "HK" | "IE" | "IN" | "NZ" | "SG" | "ZA" | "ZW" => true,
+        _ => region_data("en", region) == "001",
+    }
+}
+
+/// Macau writes Hong Kong's patterns, its parent in CLDR (`parentLocales`).
+fn region_patterns<'a>(data: &'a Value, lang: &str, region: &str, key: &str) -> Option<&'a Value> {
     let region = match (lang, region) {
         ("zh", "MO") => "HK",
         _ => region_data(lang, region),
     };
-    let own = data
-        .get("regions")
-        .and_then(|r| r.get(region))
-        .and_then(|r| r.get("relative"));
-    Relative::deserialize(own.or_else(|| data.get("relative")).unwrap_or(&Value::Null))
+    data.get("regions")?.get(region)?.get(key)
 }
 
 /// The region whose data `region` of `lang` is written with: Spanish in the
