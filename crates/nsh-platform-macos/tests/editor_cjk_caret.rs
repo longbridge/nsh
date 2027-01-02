@@ -541,11 +541,12 @@ fn the_box_of_the_rows_is_as_wide_as_the_caret_s_row() {
 #[test]
 fn a_row_wider_than_measured_keeps_its_last_word() {
     // The widths place rows to a fraction of a point, and leave out the
-    // space CoreText puts between Chinese and Latin: at some widths a row is
-    // drawn wider than its room.
+    // space CoreText puts between `ー` and a letter that is not ASCII: at
+    // some widths a row is drawn wider than its room.
     let lines = [
         "// 用户点击「保存」后，应用会写入配置（见文档）；不要重试，否则会丢失数据。",
         "我们使用NSH写App时，调用API返回JSON，再用Rust处理path和mode参数，共3个平台。",
+        "ーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーé",
     ];
     for (line, width) in lines
         .into_iter()
@@ -567,11 +568,29 @@ fn a_row_wider_than_measured_keeps_its_last_word() {
     }
 }
 
+/// CoreText draws the space between `ー` and `é` where the user's languages
+/// have Chinese. It reads them once per process, so this is a run of its own.
 #[test]
 fn a_caret_at_the_end_of_a_full_row_stays_there_up_and_down() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["a_caret_at_the_end_of_a_row_wider_than_its_room", "--exact"])
+        .args(["--ignored", "--nocapture", "--"])
+        .args(["-AppleLanguages", "(\"zh-Hans\")"])
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "a_caret_at_the_end_of_a_full_row_stays_there_up_and_down runs it"]
+fn a_caret_at_the_end_of_a_row_wider_than_its_room() {
     // The first line is one row drawn wider than its room, which the spaces
-    // between Chinese and Latin take it over.
-    let line = "我们使用NSH写App调用API返回JSON并解析";
+    // between `ー` and `é` take it over: rows wrap by those beside ASCII
+    // alone.
+    let line = "ーéーéーéーéーéーéーéーéーéーéーéーé";
     let drawn = *drawn_xs(line).last().unwrap();
     let mut wider = 0;
     for width in drawn as i32..drawn as i32 + 80 {

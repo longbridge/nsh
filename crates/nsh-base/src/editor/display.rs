@@ -40,6 +40,7 @@ use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation}
 
 use super::{
     buffer::{Bias, Buffer, Change, LineSpan, map_offset},
+    controller::is_wide_mark,
     diagnostics::{self, Mark},
     fold::FoldRange,
     fold_set::EditedLines,
@@ -265,11 +266,13 @@ impl DisplayMap {
     /// `measure`: the width of a string on one line in the editor's font
     /// (the view passes `measure_text`). Widths are cached per char (sums
     /// of chars: monospace fonts, and close enough elsewhere; a grapheme of
-    /// several chars, as an emoji with a modifier, is measured whole); a
+    /// several chars, as an emoji with a modifier, is measured whole), with
+    /// the space the platform draws where Chinese meets Latin; a
     /// tab advances to the next stop, every `tab_size` spaces.
     pub(crate) fn new(measure: Rc<dyn Fn(&str) -> Points>, tab_size: u32) -> DisplayMap {
         DisplayMap {
             fonts: Fonts {
+                may_space: true,
                 base: Metrics::new(measure, tab_size),
                 faces: Vec::new(),
                 runs: Vec::new(),
@@ -313,6 +316,12 @@ impl DisplayMap {
     /// Whether presses land on whole Cells (a terminal's text).
     pub(crate) fn cells(&self) -> bool {
         self.cells
+    }
+
+    /// The platform never draws Chinese or Japanese apart from other text
+    /// ([`Fonts::spacing`]). Takes effect with the next [`Self::rebuild`].
+    pub(crate) fn draws_no_spaces(&mut self) {
+        self.fonts.may_space = false;
     }
 
     /// A new font: the widths measured are dropped. Takes effect with the
@@ -2377,19 +2386,26 @@ fn wrap_line(
     stop: &mut dyn FnMut(usize) -> bool,
     out: &mut Laid,
 ) {
+    let none = Spacing::None;
     if text.is_ascii() {
-        wrap::<true>(fonts, width, line, start, text, from, stop, out);
-    } else {
-        wrap::<false>(fonts, width, line, start, text, from, stop, out);
+        return wrap::<true, false>(fonts, none, width, line, start, text, from, stop, out);
+    }
+    match fonts.spacing(text) {
+        Spacing::None => {
+            wrap::<false, false>(fonts, none, width, line, start, text, from, stop, out)
+        }
+        spacing => wrap::<false, true>(fonts, spacing, width, line, start, text, from, stop, out),
     }
 }
 
-/// [`wrap_line`] for an ASCII line (`ASCII`) or another: a copy each, so
-/// the loop over an ASCII line's graphemes carries nothing of the search
-/// other lines need.
+/// [`wrap_line`] for an ASCII line (`ASCII`), one with the space between
+/// Chinese and other text (`SPACED`, [`Fonts::spacing`]) or another: a copy
+/// each, so the loop over a line's graphemes carries nothing of the search
+/// and the spaces that only others need.
 #[allow(clippy::too_many_arguments)]
-fn wrap<const ASCII: bool>(
+fn wrap<const ASCII: bool, const SPACED: bool>(
     fonts: &Fonts,
+    spacing: Spacing,
     width: Points,
     line: usize,
     start: usize,
@@ -2428,6 +2444,20 @@ fn wrap<const ASCII: bool>(
     let mut break_at: Option<(usize, f32)> = None;
     let mut at_offset = from;
     let mut at_start_x = 0.0;
+    let spacing = match SPACED {
+        true => spacing,
+        false => Spacing::None,
+    };
+    let mut before = Side::None;
+    let mut row = RowSides::default();
+    // The part of x that is space between Chinese and other text: a tab is
+    // as wide as without it ([`DisplayMap::row_text`]).
+    let mut spaces = 0.0;
+    // A line without any does not add up zeros for each character.
+    let spaced_advance = |space: f32, advance: f32| match SPACED {
+        true => space + advance,
+        false => advance,
+    };
     for (at, unit, label) in Units::new(&text[from..], ascii, start + from, &fonts.replaced, true) {
         let at = from + at;
         if at != at_offset {
@@ -2436,32 +2466,70 @@ fn wrap<const ASCII: bool>(
         }
         // Asked of a unit past the edge, and of each in an ASCII line.
         let blank = || label.is_none() && unit.chars().all(char::is_whitespace);
+        // The space before it, which a unit starting a row does not have.
+        let mut space = 0.0;
         let advance = match label {
-            Some(label) => label.width,
-            None => faced.advance(start + at, unit, x),
+            Some(label) => {
+                before = Side::None;
+                row = RowSides::default();
+                label.width
+            }
+            None if !SPACED => faced.advance(start + at, unit, x),
+            None => {
+                let metrics = faced.at(start + at);
+                match spacing {
+                    Spacing::None => {}
+                    Spacing::All => space = metrics.space_before(&mut before, unit),
+                    Spacing::RowStart => space = metrics.space_in_row(&mut row, unit),
+                }
+                metrics.advance(unit, x - spaces)
+            }
         };
         // `at < text.len()` keeps end-of-line empty-range labels on the last
         // visual row: they never soft-wrap, so a long EOL label overflows the
         // wrap width and triggers horizontal scroll.
-        while at > row_start && at < text.len() && x + advance > available && !blank() {
+        while at > row_start
+            && at < text.len()
+            && x + spaced_advance(space, advance) > available
+            && !blank()
+        {
             let found = if ascii {
-                break_at.filter(|&(offset, _)| offset > row_start)
+                break_at
+                    .filter(|&(offset, _)| offset > row_start)
+                    .map(|(offset, x)| Break::new(offset, x))
             } else {
-                overflow_break(fonts, start, text, row_start, lead, at, at_start_x)
+                overflow_break(
+                    fonts, start, text, row_start, lead, at, at_start_x, spacing, spaces,
+                )
             };
-            let (end, end_x) = found.unwrap_or((at, at_start_x));
-            push(row_start..end, row_indent, end_x);
+            let found = found.unwrap_or(Break::new(at, at_start_x));
+            let end = found.at;
+            push(row_start..end, row_indent, found.end);
             if stop(end) {
                 return;
             }
             // The new row starts at `end`: what lies before `at` moves
             // along, and a tab among it advances from the new start.
             let moved = &text[end..at];
-            let moved_x = if moved.contains('\t') {
-                moved_width(fonts, start + end, moved)
+            let moved_x = if spacing == Spacing::RowStart || moved.contains('\t') {
+                let (width, among, sides) = moved_width(fonts, start + end, moved, spacing);
+                spaces = among;
+                // What starts the row decides its spaces, the next one's too.
+                if spacing == Spacing::RowStart && label.is_none() {
+                    row = match fonts.labelled(start + at) {
+                        true => RowSides::default(),
+                        false => sides,
+                    };
+                    space = faced.at(start + at).space_in_row(&mut row, unit);
+                }
+                width
             } else {
-                at_start_x - end_x
+                spaces = found.spaces;
+                at_start_x - found.next
             };
+            if end == at {
+                space = 0.0;
+            }
             // Empty-range labels already accumulated at `at` move with `at`.
             x = moved_x + (x - at_start_x);
             at_start_x = moved_x;
@@ -2470,7 +2538,10 @@ fn wrap<const ASCII: bool>(
             available = width - indent;
             break_at = None;
         }
-        x += advance;
+        x += spaced_advance(space, advance);
+        if spacing != Spacing::None {
+            spaces += space;
+        }
         // The indentation is no place to break: a row of only it is no use.
         if ascii && blank() && at + unit.len() > lead {
             break_at = Some((at + unit.len(), x));
@@ -2479,19 +2550,45 @@ fn wrap<const ASCII: bool>(
     push(row_start..text.len(), row_indent, x);
 }
 
-/// The width of `text` (at byte `start` of the text) moved to a new row
-/// with a tab among it: rare, so kept out of [`wrap_line`]'s loop.
+/// Where a row breaks: the offset, the x the row ends at, and the x of what
+/// follows, which a space may keep off it ([`Metrics::space_beside`]).
+#[derive(Clone, Copy)]
+struct Break {
+    at: usize,
+    end: f32,
+    next: f32,
+    /// The spaces in what moves to the next row.
+    spaces: f32,
+}
+
+impl Break {
+    fn new(at: usize, x: f32) -> Break {
+        Break {
+            at,
+            end: x,
+            next: x,
+            spaces: 0.0,
+        }
+    }
+}
+
+/// [`Fonts::spaced_width`] of `text` (at byte `start` of the text) moved to
+/// a new row: once per row at most, so kept out of [`wrap_line`]'s loop.
 #[cold]
 #[inline(never)]
-fn moved_width(fonts: &Fonts, start: usize, text: &str) -> f32 {
-    fonts.run_width(start, text)
+fn moved_width(fonts: &Fonts, start: usize, text: &str, spacing: Spacing) -> (f32, f32, RowSides) {
+    match spacing {
+        Spacing::None => (fonts.run_width(start, text), 0.0, RowSides::default()),
+        _ => fonts.spaced_width(start, text),
+    }
 }
 
 /// Where the overflowing row from `row_start` of a non-ASCII line breaks
-/// ([`last_break`]), and the x there ([`x_before`]). Kept out of
+/// ([`last_break`]), and the x's there ([`x_before`]). Kept out of
 /// [`wrap_line`]'s loop: it runs once per row, the loop once per grapheme.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn overflow_break(
     fonts: &Fonts,
     start: usize,
@@ -2500,11 +2597,12 @@ fn overflow_break(
     lead: usize,
     at: usize,
     x: f32,
-) -> Option<(usize, f32)> {
+    spacing: Spacing,
+    spaces: f32,
+) -> Option<Break> {
     last_break(text, start, &fonts.replaced, row_start, lead, at).map(|offset| {
-        (
-            offset,
-            x_before(fonts, start, text, row_start, offset, at, x),
+        x_before(
+            fonts, start, text, row_start, offset, at, x, spacing, spaces,
         )
     })
 }
@@ -2713,11 +2811,12 @@ fn breaks_after_label(text: &str, label: Range<usize>) -> bool {
     )
 }
 
-/// The x of `offset` in the row from `row_start` of a line's `text` (at
-/// byte `start` of the text), the x of `at` (after `offset`) being `x`:
-/// back from `x` by the units between, each in its font (a label as wide
-/// as it is), or, as a tab's advance depends on where it starts, along the
-/// row.
+/// The break at `offset` in the row from `row_start` of a line's `text` (at
+/// byte `start` of the text), the row's end at `at` (after `offset`) being
+/// `x`: back from `x` by the units between, each in its font (a label as
+/// wide as it is), or, as a tab's advance depends on where it starts, along
+/// the row. `spaces` of `x` are spaces between Chinese and other text.
+#[allow(clippy::too_many_arguments)]
 fn x_before(
     fonts: &Fonts,
     start: usize,
@@ -2726,18 +2825,153 @@ fn x_before(
     offset: usize,
     at: usize,
     x: f32,
-) -> f32 {
+    spacing: Spacing,
+    spaces: f32,
+) -> Break {
     let between = &text[offset..at];
-    if between.contains('\t') {
-        return fonts.run_width(start + row_start, &text[row_start..offset]);
+    if offset == at {
+        return Break::new(at, x);
     }
-    let mut faced = fonts.from(start + offset);
-    x - units(between, start + offset, &fonts.replaced, false)
-        .map(|(i, unit, label)| match label {
-            Some(label) => label.width,
-            None => faced.at(start + offset + i).width(unit),
-        })
-        .sum::<f32>()
+    // Nor can spaces that depend on how the row starts be taken back.
+    let tab = between.contains('\t');
+    if tab || spacing == Spacing::RowStart && spaces > 0.0 {
+        let (x, ..) = moved_width(fonts, start + row_start, &text[row_start..offset], spacing);
+        return Break::new(offset, x);
+    }
+    // A row without any is taken back by its characters alone.
+    if spacing != Spacing::All {
+        return Break::new(offset, x - fonts.run_width(start + offset, between));
+    }
+    let (width, spaces, _) = fonts.spaced_width(start + offset, between);
+    let next = x - width;
+    let mut before = match fonts.labelled(start + offset) {
+        true => Side::None,
+        false => Side::before(&text[row_start..offset]),
+    };
+    let metrics = fonts.from(start + offset).at(start + offset);
+    Break {
+        at: offset,
+        end: next - metrics.space_before(&mut before, between),
+        next,
+        spaces,
+    }
+}
+
+/// What a character is to the space a platform may draw between Chinese or
+/// Japanese and other text (`用NSH写`, [`Metrics::space_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Side {
+    /// Nothing: no character or white space.
+    None,
+    /// An ideograph or a kana.
+    Wide,
+    /// Any other character.
+    Other(char),
+}
+
+impl Side {
+    /// The side of a unit that starts as `unit`: asked of every grapheme of
+    /// a line that is not ASCII.
+    #[inline]
+    fn of(unit: &str) -> Side {
+        match unit.as_bytes()[0] {
+            0..=b' ' => Side::None,
+            byte @ b'!'..0x80 => Side::Other(byte.into()),
+            // U+5000 to U+9FFF, ideographs all of them.
+            0xe5..=0xe9 => Side::Wide,
+            _ => unit.chars().next().map_or(Side::None, Side::of_char),
+        }
+    }
+
+    /// The side of the last grapheme of `text`.
+    fn before(text: &str) -> Side {
+        match text.chars().next_back().map_or(Side::None, Side::of_char) {
+            // It may be a mark over the character before it.
+            Side::Other(c) if !c.is_ascii() => text
+                .graphemes(true)
+                .next_back()
+                .map_or(Side::None, Side::of),
+            side => side,
+        }
+    }
+
+    fn of_char(c: char) -> Side {
+        if c <= ' ' || c.is_whitespace() {
+            Side::None
+        } else if c.is_ascii() || is_spaced(c) {
+            Side::Other(c)
+        } else {
+            Side::Wide
+        }
+    }
+}
+
+/// Where the platform draws the space between Chinese or Japanese and other
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spacing {
+    /// Nowhere: most platforms.
+    None,
+    /// Wherever the two meet.
+    All,
+    /// Not beside words, but after one that starts a row: CoreText where the
+    /// user's languages have no such space and the app's has ([`RowSides`]).
+    RowStart,
+}
+
+/// What the spaces of a row depend on so far, for [`Spacing::RowStart`].
+///
+/// The engine gives Chinese its language, and the punctuation that touches
+/// it, but not words, which follow the user's ([`is_word`]). CoreText looks
+/// for the space only in text with the language, and passes over the rest: in
+/// `中A中` it sees two ideographs side by side, in `写C++与` a `+` after
+/// `写`. Only the character that starts the row counts always.
+#[derive(Clone, Copy, Default)]
+struct RowSides {
+    /// The last one that counts.
+    last: Option<Side>,
+    /// Whether the grapheme before has the language.
+    tagged: bool,
+    /// The first and the last of the punctuation since a word: it counts
+    /// once Chinese follows.
+    run: Option<(Side, Side)>,
+}
+
+/// Whether a character of `text` may be drawn apart from a letter beside it:
+/// an ideograph, a kana or one of their kind (`①`, `⼈`, `３`), not the
+/// letters, quotes, dashes, arrows and emoji that text in any language has.
+fn may_be_spaced(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(at, &byte)| match byte {
+        0..0xe2 => false,
+        // From U+2440, without U+2500 to U+2DFF.
+        0xe2 => matches!(bytes[at + 1], 0x91..=0x93 | 0xb8..),
+        // Variation selectors (U+FE00 to U+FE3F) follow emoji.
+        0xef => bytes[at + 1] != 0xb8,
+        // From U+1B000, without U+1F000 to U+1FFFF but for `🈁`.
+        0xf0 => match bytes[at + 1] {
+            0x9f => bytes[at + 2] == 0x88,
+            next => next >= 0x9a,
+        },
+        _ => true,
+    })
+}
+
+/// Whether `c` is a Chinese, Japanese or Korean character or one of their
+/// marks, which have the app's language whatever is beside them.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{b7}' | '\u{1100}'..='\u{11ff}' | '\u{2014}'..='\u{2016}'
+        | '\u{2018}'..='\u{201f}' | '\u{2025}'..='\u{2027}' | '\u{2030}'
+        | '\u{2032}'..='\u{2033}' | '\u{203b}' | '\u{2150}'..='\u{218f}'
+        | '\u{2460}'..='\u{24ff}' | '\u{2500}'..='\u{259f}' | '\u{2e80}'..='\u{9fff}'
+        | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}'
+        | '\u{fe10}'..='\u{fe1f}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}'
+        | '\u{1aff0}'..='\u{1b16f}' | '\u{1f200}'..='\u{1f2ff}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Whether `c`, not [`is_cjk`], is part of a word.
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || !c.is_ascii() && c.is_alphabetic()
 }
 
 /// Widths in the editor's font, measured once per char (or grapheme of
@@ -2750,6 +2984,14 @@ struct Metrics {
     ascii: [Cell<f32>; 128],
     chars: RefCell<FxHashMap<char, f32>>,
     clusters: RefCell<FxHashMap<Box<str>, f32>>,
+    /// Where the platform draws Chinese or Japanese apart from other text
+    /// beside it, once a line has some.
+    spaces: OnceCell<Spacing>,
+    /// The space it draws after an ideograph before a character, and before
+    /// one after the character ([`Self::space_beside`]).
+    beside: RefCell<FxHashMap<(char, bool), f32>>,
+    /// The answers of [`Self::spaced_as_wide`].
+    as_wide: RefCell<FxHashMap<char, bool>>,
 }
 
 impl Metrics {
@@ -2760,7 +3002,81 @@ impl Metrics {
             ascii: std::array::from_fn(|_| Cell::new(f32::NAN)),
             chars: RefCell::default(),
             clusters: RefCell::default(),
+            spaces: OnceCell::new(),
+            beside: RefCell::default(),
+            as_wide: RefCell::default(),
         }
+    }
+
+    /// The space the platform draws between an ideograph or a kana and `c`
+    /// beside it, before `c` or after it (`after`). Which characters have
+    /// one and how wide it is depends on the font, the app's language and
+    /// the user's, so it is what the platform's text is wider by: `c` is
+    /// measured beside an ideograph, as all of them and the kana have the
+    /// same, and so do the ASCII letters and digits: `A` stands for them.
+    #[cold]
+    #[inline(never)]
+    fn space_beside(&self, c: char, after: bool) -> f32 {
+        if self.spaces() == Spacing::None {
+            return 0.0;
+        }
+        let c = if c.is_ascii_alphanumeric() { 'A' } else { c };
+        if let Some(&space) = self.beside.borrow().get(&(c, after)) {
+            return space;
+        }
+        // Long enough that the view measures it as it is, not copies of it
+        // side by side (`text_width`).
+        let space = self.wider(&match after {
+            true => format!("{c}中中中"),
+            false => format!("中中中{c}"),
+        });
+        self.beside.borrow_mut().insert((c, after), space);
+        space
+    }
+
+    /// Where the platform draws Chinese or Japanese apart from other text.
+    /// Most draw no space: a letter tells, on both sides as an engine may
+    /// round a width up to a point.
+    fn spaces(&self) -> Spacing {
+        *self.spaces.get_or_init(|| {
+            if self.wider("A中中中A") <= 1.0 {
+                return Spacing::None;
+            }
+            let before = self.wider("中中中A");
+            self.beside.borrow_mut().insert(('A', false), before);
+            match before > 0.1 {
+                true => Spacing::All,
+                false => Spacing::RowStart,
+            }
+        })
+    }
+
+    /// Whether `c`, no ideograph or kana, has the space beside a letter as
+    /// they do (`ー`, `〇`, `３`). Only ASCII beside it is asked about.
+    #[cold]
+    #[inline(never)]
+    fn spaced_as_wide(&self, c: char) -> bool {
+        if self.spaces() == Spacing::None {
+            return false;
+        }
+        if let Some(&wide) = self.as_wide.borrow().get(&c) {
+            return wide;
+        }
+        let wide = self.wider(&match self.spaces() {
+            Spacing::RowStart => format!("A{c}{c}{c}"),
+            _ => format!("{c}{c}{c}A"),
+        }) > 0.1;
+        self.as_wide.borrow_mut().insert(c, wide);
+        wide
+    }
+
+    /// How much wider `text` draws than its characters' widths say.
+    fn wider(&self, text: &str) -> f32 {
+        let alone: f32 = text
+            .chars()
+            .map(|c| self.width(c.encode_utf8(&mut [0; 4])))
+            .sum();
+        ((self.measure)(text).0 - alone).max(0.0)
     }
 
     /// The width of one grapheme (not a tab).
@@ -2813,6 +3129,84 @@ impl Metrics {
         next - x
     }
 
+    /// The space between `before`, what the last grapheme asked was, and
+    /// `grapheme` after it.
+    #[inline]
+    fn space_before(&self, before: &mut Side, grapheme: &str) -> f32 {
+        let side = Side::of(grapheme);
+        self.space_between(std::mem::replace(before, side), side)
+    }
+
+    /// The space between two characters side by side.
+    #[inline]
+    fn space_between(&self, before: Side, side: Side) -> f32 {
+        // A full-width mark is as wide as it is between ideographs.
+        match (before, side) {
+            (Side::Wide, Side::Other(c)) if !is_wide_mark(c) => self.space_beside(c, false),
+            (Side::Other(c), Side::Wide) if !is_wide_mark(c) => self.space_beside(c, true),
+            (Side::Other(a), Side::Other(b)) if a.is_ascii() != b.is_ascii() => {
+                match b.is_ascii() {
+                    true if self.spaced_as_wide(a) => self.space_beside(b, false),
+                    false if self.spaced_as_wide(b) => self.space_beside(a, true),
+                    _ => 0.0,
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// [`Self::space_before`] for [`Spacing::RowStart`]: the spaces that
+    /// `grapheme` after `row` adds, before it or earlier in the row.
+    #[inline]
+    fn space_in_row(&self, row: &mut RowSides, grapheme: &str) -> f32 {
+        // An ideograph after another, most of Chinese, changes nothing
+        // (U+5000 to U+9FFF, as in [`Side::of`]).
+        if let RowSides {
+            last: Some(Side::Wide),
+            tagged: true,
+            run: None,
+        } = row
+            && matches!(grapheme.as_bytes()[0], 0xe5..=0xe9)
+        {
+            return 0.0;
+        }
+        self.next_in_row(row, grapheme)
+    }
+
+    /// [`Self::space_in_row`] of any other.
+    #[inline(never)]
+    fn next_in_row(&self, row: &mut RowSides, grapheme: &str) -> f32 {
+        let side = Side::of(grapheme);
+        let c = grapheme.chars().next().unwrap_or(' ');
+        let cjk = is_cjk(c);
+        let word = !cjk && is_word(c);
+        let Some(last) = row.last else {
+            *row = RowSides {
+                last: Some(side),
+                tagged: cjk,
+                run: (!cjk && !word).then_some((side, side)),
+            };
+            return 0.0;
+        };
+        if word {
+            row.tagged = false;
+            row.run = None;
+            0.0
+        } else if cjk || row.tagged {
+            row.last = Some(side);
+            row.tagged = true;
+            match row.run.take() {
+                Some((first, end)) => {
+                    self.space_between(last, first) + self.space_between(end, side)
+                }
+                None => self.space_between(last, side),
+            }
+        } else {
+            row.run = Some((row.run.map_or(side, |(first, _)| first), side));
+            0.0
+        }
+    }
+
     /// The width of `text` from x 0.
     fn run_width(&self, text: &str) -> f32 {
         let mut x = 0.0;
@@ -2826,6 +3220,10 @@ impl Metrics {
 /// The fonts the text is measured in: the editor's, and those the app's
 /// decorations set on stretches of it.
 struct Fonts {
+    /// Whether the platform may draw Chinese or Japanese apart from other
+    /// text. Where it never does it is not asked, nor is a line looked
+    /// through.
+    may_space: bool,
     /// The editor's font.
     base: Metrics,
     /// The decorations' fonts ([`FontRun::face`]).
@@ -2860,6 +3258,60 @@ impl Fonts {
             self.runs.partition_point(|r| r.range.end <= at)
         };
         Faced { fonts: self, run }
+    }
+
+    /// [`Self::run_width`] with the spaces the platform draws between
+    /// Chinese and other text, as rows wrap by it, those spaces alone, and
+    /// what the next one depends on.
+    fn spaced_width(&self, start: usize, text: &str) -> (f32, f32, RowSides) {
+        let mut faced = self.from(start);
+        let row_start = self.base.spaces.get() == Some(&Spacing::RowStart);
+        let mut before = Side::None;
+        let mut row = RowSides::default();
+        let (mut x, mut spaces) = (0.0, 0.0);
+        for (at, unit, label) in units(text, start, &self.replaced, false) {
+            if let Some(label) = label {
+                before = Side::None;
+                row = RowSides::default();
+                x += label.width;
+                continue;
+            }
+            let metrics = faced.at(start + at);
+            spaces += match row_start {
+                true => metrics.space_in_row(&mut row, unit),
+                false => metrics.space_before(&mut before, unit),
+            };
+            x += metrics.advance(unit, x);
+        }
+        (x + spaces, spaces, row)
+    }
+
+    /// Where the fonts have the space in a line's `text`
+    /// ([`Metrics::space_beside`]). A line without a character that may have
+    /// it ([`may_be_spaced`]) pays for none, and the platform is asked at the
+    /// first line with one.
+    fn spacing(&self, text: &str) -> Spacing {
+        if !self.may_space {
+            return Spacing::None;
+        }
+        let drawn = |metrics: &Metrics| metrics.spaces.get() != Some(&Spacing::None);
+        let faces = || self.faces.iter().any(|face| drawn(&face.metrics));
+        if !drawn(&self.base) && !faces() || !may_be_spaced(text) {
+            return Spacing::None;
+        }
+        match self.base.spaces() {
+            Spacing::None if faces() => Spacing::All,
+            base => base,
+        }
+    }
+
+    /// Whether a label starts or ends at byte `at`.
+    fn labelled(&self, at: usize) -> bool {
+        let next = self.replaced.partition_point(|m| m.range.end < at);
+        self.replaced[next..]
+            .iter()
+            .take_while(|m| m.range.start <= at)
+            .any(|m| m.range.start == at || m.range.end == at)
     }
 
     /// The width of `text`, at byte `start` of the text, from x 0: its
@@ -3369,6 +3821,222 @@ mod tests {
         let buffer = Buffer::new("a Mac上没");
         let map = self::map(&buffer, Some(60.0), vec![]);
         assert_eq!(ranges(&map), vec![0..5, 5..11]);
+    }
+
+    /// [`measure`] of a platform that draws an ideograph 5 points apart from
+    /// a letter or a digit beside it, by how many texts it measured.
+    fn spaced(asked: &Rc<Cell<usize>>) -> Rc<dyn Fn(&str) -> Points> {
+        let (widths, asked) = (measure(), asked.clone());
+        Rc::new(move |text: &str| {
+            asked.set(asked.get() + 1);
+            let wide = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c) || "かー".contains(c);
+            let apart = |a: char, b: char| wide(a) && b.is_alphanumeric() && !wide(b);
+            let chars: Vec<char> = text.chars().filter(|&c| c != '\u{301}').collect();
+            let spaces = chars
+                .windows(2)
+                .filter(|c| apart(c[0], c[1]) || apart(c[1], c[0]))
+                .count();
+            widths(text) + px(5.0) * spaces as f32
+        })
+    }
+
+    fn spaced_map(buffer: &Buffer, width: f32) -> DisplayMap {
+        let mut map = DisplayMap::new(spaced(&Rc::default()), 4);
+        map.set_wrap_width(Some(px(width)));
+        map.rebuild(buffer);
+        map
+    }
+
+    #[test]
+    fn rows_have_room_for_the_space_between_chinese_and_latin() {
+        // 20 + 5 + 10 + 5 + 20 points, where the characters alone are 50.
+        let text = "中a文b";
+        let buffer = Buffer::new(text);
+        let rows = |width| ranges(&spaced_map(&buffer, width));
+        assert_eq!(rows(61.0), vec![0..7, 7..8]);
+        assert_eq!(rows(59.0), vec![0..4, 4..8]);
+        assert_eq!(rows(34.0), vec![0..3, 3..4, 4..7, 7..8]);
+        // A prolonged sound mark is spaced as a kana, a comma is not.
+        let rows = |text, width| ranges(&spaced_map(&Buffer::new(text), width)).len();
+        assert_eq!((rows("ーa", 25.0), rows("ーa", 24.0)), (1, 2));
+        assert_eq!((rows("a，", 30.0), rows("aー", 24.0)), (1, 2));
+        // No row is wider than its room, and its width is its text's: the
+        // space at a break is on neither row.
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % n
+        };
+        let pool = [
+            "中",
+            "文",
+            "a",
+            "b1",
+            "-",
+            "(",
+            " ",
+            "，",
+            "「",
+            "é",
+            "e\u{301}",
+            "中\u{301}",
+            "か",
+        ];
+        let measure = spaced(&Rc::default());
+        for _ in 0..2_000 {
+            let text: String = (0..next(30) + 1).map(|_| pool[next(pool.len())]).collect();
+            let buffer = Buffer::new(&text);
+            let width = next(200) as f32 + 20.0;
+            let map = spaced_map(&buffer, width);
+            let widths = map.widths.borrow();
+            for (row, width_of_row) in map.rows.iter().zip(widths.iter()) {
+                let shown = &text[row.range.clone()];
+                let drawn = row.indent.0 + measure(shown).0;
+                assert_eq!(*width_of_row, drawn, "{shown:?} of {text:?}");
+                let shown = shown.trim_end();
+                let drawn = row.indent.0 + measure(shown).0;
+                let fits = drawn <= width || shown.graphemes(true).count() == 1;
+                assert!(fits, "{shown:?} of {text:?} is {drawn} in {width}");
+            }
+        }
+    }
+
+    /// [`measure`] of CoreText where the user's languages have no space and
+    /// the app's has ([`RowSides`]), written as what it draws: the words are
+    /// taken out but for the character that starts the text, and what touched
+    /// Chinese is then apart where the two meet.
+    fn spaced_at_start() -> Rc<dyn Fn(&str) -> Points> {
+        let widths = measure();
+        Rc::new(move |text: &str| {
+            let chars: Vec<char> = text.chars().filter(|&c| c != '\u{301}').collect();
+            let wide = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c) || "か，「".contains(c);
+            let other = |c: char| !wide(c) && !c.is_alphanumeric();
+            let touches = |i: usize| {
+                let before = chars[..i].iter().rev().find(|&&c| !other(c));
+                let after = chars[i..].iter().find(|&&c| !other(c));
+                before.is_some_and(|&c| wide(c)) || after.is_some_and(|&c| wide(c))
+            };
+            let counts = |i: usize| i == 0 || wide(chars[i]) || other(chars[i]) && touches(i);
+            let seen: Vec<char> = (0..chars.len())
+                .filter(|&i| counts(i))
+                .map(|i| chars[i])
+                .collect();
+            let han = |c: char| wide(c) && !"，「".contains(c);
+            let apart = |a: char, b: char| han(a) && (b.is_alphanumeric() || b == '+') && !wide(b);
+            let spaces = seen
+                .windows(2)
+                .filter(|c| apart(c[0], c[1]) || apart(c[1], c[0]))
+                .count();
+            widths(text) + px(5.0) * spaces as f32
+        })
+    }
+
+    #[test]
+    fn rows_have_room_for_the_space_after_a_word_that_starts_them() {
+        let measure = spaced_at_start();
+        for (text, spaces) in [
+            ("中a中", 0.0),
+            ("a中b中", 5.0),
+            ("中a++中", 10.0),
+            ("中a+b中", 0.0),
+            ("中+中", 10.0),
+            ("中a++", 0.0),
+            (" a中", 0.0),
+        ] {
+            let alone: f32 = text
+                .chars()
+                .map(|c| measure(c.encode_utf8(&mut [0; 4])).0)
+                .sum();
+            assert_eq!(measure(text).0 - alone, spaces, "{text:?}");
+        }
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % n
+        };
+        let pool = [
+            "中", "文", "a", "b1", "+", "-", "(", " ", "，", "「", "é", "e\u{301}", "か",
+        ];
+        for _ in 0..2_000 {
+            let text: String = (0..next(30) + 1).map(|_| pool[next(pool.len())]).collect();
+            let width = next(200) as f32 + 20.0;
+            let mut map = DisplayMap::new(measure.clone(), 4);
+            map.set_wrap_width(Some(px(width)));
+            map.rebuild(&Buffer::new(&text));
+            let widths = map.widths.borrow();
+            for (row, width_of_row) in map.rows.iter().zip(widths.iter()) {
+                let shown = &text[row.range.clone()];
+                let drawn = row.indent.0 + measure(shown).0;
+                assert_eq!(*width_of_row, drawn, "{shown:?} of {text:?}");
+                let shown = shown.trim_end();
+                let drawn = row.indent.0 + measure(shown).0;
+                let fits = drawn <= width || shown.graphemes(true).count() == 1;
+                assert!(fits, "{shown:?} of {text:?} is {drawn} in {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_without_chinese_asks_nothing_about_the_space() {
+        for text in [
+            "Größe ändern, café crème brûlée, naïve Übergröße für alle Schüler",
+            "// It’s “done” — see the notes… then go on → the next ─── step",
+            "Done ✅ and shipped 🚀, then go on ➡️ the next step 👩‍💻 of it",
+            "Привет, мир.\tЭто строка, которая переносится (да).",
+        ] {
+            let chinese = Rc::new(Cell::new(0));
+            let (widths, asked) = (measure(), chinese.clone());
+            let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+                asked.set(asked.get() + usize::from(text.contains('中')));
+                widths(text)
+            });
+            let mut map = DisplayMap::new(measure, 4);
+            map.set_wrap_width(Some(px(100.0)));
+            map.rebuild(&Buffer::new(text));
+            assert!(map.rows.len() > 3, "{text:?}");
+            assert_eq!(chinese.get(), 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_platform_that_never_draws_the_space_is_not_asked() {
+        // 60 points, and 75 with the space these widths have, which would
+        // show if it were looked for.
+        let buffer = Buffer::new("中a文b");
+        assert_eq!(ranges(&spaced_map(&buffer, 61.0)).len(), 2);
+        let mut map = DisplayMap::new(spaced(&Rc::default()), 4);
+        map.draws_no_spaces();
+        map.set_wrap_width(Some(px(61.0)));
+        map.rebuild(&buffer);
+        assert_eq!(ranges(&map), vec![0..8]);
+    }
+
+    #[test]
+    fn a_platform_without_the_space_is_asked_once() {
+        let asked = Rc::new(Cell::new(0));
+        let count = |text: &str, measure: Rc<dyn Fn(&str) -> Points>| {
+            let mut map = DisplayMap::new(measure, 4);
+            map.set_wrap_width(Some(px(100.0)));
+            map.rebuild(&Buffer::new("中a1 b2c3"));
+            let before = asked.get();
+            map.rebuild(&Buffer::new(text));
+            asked.get() - before
+        };
+        let none = {
+            let (widths, asked) = (measure(), asked.clone());
+            Rc::new(move |text: &str| {
+                asked.set(asked.get() + 1);
+                widths(text)
+            })
+        };
+        // All of their characters were measured. `中a` asked for the space
+        // before every letter and digit, so the one after them is left.
+        assert_eq!(count("中b中c中2中3中", none), 0);
+        assert_eq!(count("中b中c中2中3中", spaced(&asked)), 1);
     }
 
     #[test]
