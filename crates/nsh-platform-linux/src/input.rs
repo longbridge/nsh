@@ -222,6 +222,9 @@ enum Mode {
 /// A pointer that is down.
 struct Pointer {
     key: Key,
+    /// Root node of the window where this press started.
+    #[cfg(feature = "dev")]
+    root: NodeId,
     /// Touch identifier for JS.
     id: u32,
     /// Behaves like a finger (scroll drags, delayed press-in).
@@ -2462,6 +2465,8 @@ fn press(
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
             key,
+            #[cfg(feature = "dev")]
+            root: event_root(surface).id(),
             id,
             touch,
             x,
@@ -2631,6 +2636,8 @@ fn press(
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
         key,
+        #[cfg(feature = "dev")]
+        root: event_root(surface).id(),
         id,
         touch,
         x,
@@ -2857,6 +2864,49 @@ fn cancel_all(surface: &Rc<Surface>) {
         // Each with the others gone: JS hears one cancel per finger.
         finish(surface, p, true);
     }
+}
+
+/// Cancels any active mouse pointer session started in `root` and clears
+/// synthetic held-button state, used by the test agent when a window closes
+/// before a held drag can post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let mut cancelled = Vec::new();
+    {
+        let mut pointers = surface.input.pointers.borrow_mut();
+        let mut i = 0;
+        while i < pointers.len() {
+            if pointers[i].key == Key::Mouse && pointers[i].root == root {
+                cancelled.push(pointers.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !cancelled.is_empty() {
+        set_event_root(
+            surface,
+            (root != ROOT_ID)
+                .then(|| crate::window::root_view(surface, root))
+                .flatten(),
+        );
+        for p in cancelled {
+            finish(surface, p, true);
+        }
+    }
+    set_event_root(surface, None);
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    surface
+        .input
+        .window_press
+        .borrow_mut()
+        .take_if(|w| w.view.root().is_none());
+    surface
+        .input
+        .control_press
+        .borrow_mut()
+        .take_if(|(view, _)| view.root().is_none());
+    release_buttons(surface);
 }
 
 /// A pen's state at the latest pointer event: pressure (0 to 1), tilt

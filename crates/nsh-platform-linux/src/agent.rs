@@ -10,7 +10,7 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -53,11 +53,22 @@ thread_local! {
         RefCell::new(FxHashMap::default());
 }
 
+/// The window and press-target token of an active [`Native::drag_and_hold`],
+/// kept so [`Native::drop_at`] releases the same button press in the same
+/// window even if another step changes `target` meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldDrag {
+    target: NodeId,
+    token: u64,
+}
+
 /// The surface the agent acts on, by key (its calls must be `Send`).
 pub(crate) struct LinuxNative {
     key: u64,
     /// The window pointer input goes to (its root node; `target_window`).
     target: Arc<AtomicU32>,
+    /// The button press held by `drag_and_hold` until `drop_at`.
+    held_drag: Mutex<Option<HeldDrag>>,
 }
 
 impl LinuxNative {
@@ -65,6 +76,7 @@ impl LinuxNative {
         LinuxNative {
             key,
             target: Arc::new(AtomicU32::new(ROOT_ID)),
+            held_drag: Mutex::new(None),
         }
     }
 
@@ -229,6 +241,92 @@ impl LinuxNative {
         self.sim(false, move |s| {
             crate::input::simulate(s, Simulated::Up(x, y))
         });
+    }
+
+    fn drag_to(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+        held: bool,
+    ) -> Result<(), String> {
+        let target = self.target.load(Ordering::Relaxed);
+        let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
+        run_drag(
+            &self.held_drag,
+            target,
+            from,
+            to,
+            hold,
+            held,
+            |target, at| {
+                let (x, y) = (at.x.0, at.y.0);
+                let token = NEXT_PRESS.fetch_add(1, Ordering::Relaxed);
+                self.on_main(move |s| -> Result<u64, String> {
+                    let root = if target != ROOT_ID {
+                        crate::window::root_view(s, target)
+                            .filter(|r| r.root().is_some())
+                            .ok_or_else(|| "the window is gone".to_owned())?
+                    } else {
+                        s.root.clone()
+                    };
+                    PRESS_TARGETS.with_borrow_mut(|targets| {
+                        targets.insert(token, (Rc::downgrade(s), root.downgrade()));
+                    });
+                    crate::input::set_event_root(s, (target != ROOT_ID).then_some(root));
+                    crate::window::activate_for_press(s, target);
+                    crate::input::simulate(s, Simulated::Hover(x, y));
+                    crate::input::simulate(s, Simulated::Down(x, y));
+                    Ok(token)
+                })
+                .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            },
+            |target, at, token| {
+                let (x, y) = (at.x.0, at.y.0);
+                self.on_main(move |s| -> Result<(), String> {
+                    let root = resolve_drag_root(s, target, token, false)?;
+                    crate::input::set_event_root(s, root);
+                    crate::input::simulate(s, Simulated::Move(x, y));
+                    Ok(())
+                })
+                .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            },
+            |target, token| {
+                self.on_main(move |s| -> Result<(), String> {
+                    let root = resolve_drag_root(s, target, token, false)?;
+                    crate::input::set_event_root(s, root);
+                    Ok(())
+                })
+                .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            },
+            |target, at, token| {
+                let (x, y) = (at.x.0, at.y.0);
+                self.on_main(move |s| -> Result<(), String> {
+                    let root = resolve_drag_root(s, target, token, true)?;
+                    crate::input::set_event_root(s, root);
+                    crate::input::simulate(s, Simulated::Up(x, y));
+                    Ok(())
+                })
+                .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            },
+            |target, token| {
+                let key = self.key;
+                let (tx, rx) = mpsc::channel();
+                glib::MainContext::default().invoke_with_priority(
+                    glib::Priority::DEFAULT,
+                    move || {
+                        PRESS_TARGETS.with_borrow_mut(|targets| {
+                            targets.remove(&token);
+                        });
+                        if let Some(s) = Surface::by_key(key) {
+                            clear_lost_press(&s, target);
+                        }
+                        let _ = tx.send(());
+                    },
+                );
+                let _ = rx.recv_timeout(MAIN);
+            },
+        )
     }
 
     fn press_keys_fallback(&self, stroke: nsh_core::keymap::Keystroke) -> Result<(), String> {
@@ -566,27 +664,7 @@ impl Native for LinuxNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        let (x, y) = (from.x.0, from.y.0);
-        self.sim(true, move |s| {
-            crate::input::simulate(s, Simulated::Hover(x, y));
-            crate::input::simulate(s, Simulated::Down(x, y));
-        });
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(FRAME);
-            let (x, y) = (at.x.0, at.y.0);
-            self.sim(false, move |s| {
-                crate::input::simulate(s, Simulated::Move(x, y))
-            });
-            last = at;
-        }
-        let (x, y) = (last.x.0, last.y.0);
-        self.sim(false, move |s| {
-            crate::input::simulate(s, Simulated::Up(x, y))
-        });
-        Ok(())
+        self.drag_to(from, to, options, false)
     }
 
     fn drag_and_hold(
@@ -595,22 +673,7 @@ impl Native for LinuxNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
-        let (x, y) = (from.x.0, from.y.0);
-        self.sim(true, move |s| {
-            crate::input::simulate(s, Simulated::Hover(x, y));
-            crate::input::simulate(s, Simulated::Down(x, y));
-        })
-        .ok_or("the window is gone")?;
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(FRAME);
-            let (x, y) = (at.x.0, at.y.0);
-            self.sim(false, move |s| {
-                crate::input::simulate(s, Simulated::Move(x, y))
-            });
-        }
-        Ok(())
+        self.drag_to(from, to, options, true)
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
@@ -621,10 +684,46 @@ impl Native for LinuxNative {
 
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        self.sim(false, move |s| {
-            crate::input::simulate(s, Simulated::Up(x, y))
+        let key = self.key;
+        let fallback = self.target.load(Ordering::Relaxed);
+        release_held_drag(&self.held_drag, fallback, |target, token| {
+            let (tx, rx) = mpsc::channel();
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
+                let Some(s) = Surface::by_key(key) else {
+                    if let Some(token) = token {
+                        PRESS_TARGETS.with_borrow_mut(|targets| {
+                            targets.remove(&token);
+                        });
+                    }
+                    let _ = tx.send(Err("the window is gone".to_owned()));
+                    return;
+                };
+                if target == ROOT_ID {
+                    if let Some(token) = token {
+                        PRESS_TARGETS.with_borrow_mut(|targets| {
+                            targets.remove(&token);
+                        });
+                    }
+                    crate::input::set_event_root(&s, None);
+                    crate::input::simulate(&s, Simulated::Up(x, y));
+                } else if let Some(root) = match token {
+                    Some(token) => resolve_drag_root(&s, target, token, true).ok().flatten(),
+                    None => crate::window::root_view(&s, target).filter(|r| r.root().is_some()),
+                } {
+                    crate::input::set_event_root(&s, Some(root));
+                    crate::input::simulate(&s, Simulated::Up(x, y));
+                } else {
+                    // The window owning the held press closed while the
+                    // surface stayed alive: cancel any retained pointer
+                    // session for that root and clear synthetic held-button
+                    // state without posting a release to another window.
+                    clear_lost_press(&s, target);
+                }
+                let _ = tx.send(Ok(()));
+            });
+            rx.recv_timeout(MAIN)
+                .unwrap_or_else(|_| Err("the window is gone".to_owned()))
         })
-        .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn type_text(&self, text: &str) {
@@ -1020,6 +1119,124 @@ impl Native for LinuxNative {
             }
         });
     }
+}
+
+/// Clears any retained pointer session owned by `target` and synthetic
+/// held-button state when its window closed before a release could be posted.
+fn clear_lost_press(surface: &Rc<Surface>, target: NodeId) {
+    crate::input::cancel_pointer_in(surface, target);
+}
+
+/// Resolves the live root view of an in-flight drag bound to `token`
+/// (`None` for the main surface root, `Some(root)` for an app window).
+/// Removes `token` from [`PRESS_TARGETS`] when `remove` is set.
+fn resolve_drag_root(
+    surface: &Rc<Surface>,
+    target: NodeId,
+    token: u64,
+    remove: bool,
+) -> Result<Option<crate::view::NshView>, String> {
+    if target == ROOT_ID {
+        if remove {
+            PRESS_TARGETS.with_borrow_mut(|targets| {
+                targets.remove(&token);
+            });
+        }
+        return Ok(None);
+    }
+    let upgraded = if remove {
+        PRESS_TARGETS.with_borrow_mut(|targets| {
+            targets
+                .remove(&token)
+                .and_then(|(weak_surface, weak_root)| {
+                    Some((weak_surface.upgrade()?, weak_root.upgrade()?))
+                })
+        })
+    } else {
+        PRESS_TARGETS.with_borrow(|targets| {
+            targets.get(&token).and_then(|(weak_surface, weak_root)| {
+                Some((weak_surface.upgrade()?, weak_root.upgrade()?))
+            })
+        })
+    };
+    if let Some((orig_surface, root)) = upgraded
+        && Rc::ptr_eq(&orig_surface, surface)
+        && root.root().is_some()
+        && crate::window::root_view(surface, target).as_ref() == Some(&root)
+    {
+        Ok(Some(root))
+    } else {
+        Err("the window is gone".to_owned())
+    }
+}
+
+/// Runs the pointer down, optional hold, drag steps, and release or held-drag
+/// handoff. Separated from GTK dispatch so ownership and stationary-hold edge
+/// cases can be unit-tested without starting a GTK main loop.
+#[allow(clippy::too_many_arguments)]
+fn run_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    target: NodeId,
+    from: Point<Points>,
+    to: Point<Points>,
+    hold: Duration,
+    held: bool,
+    down: impl FnOnce(NodeId, Point<Points>) -> Result<u64, String>,
+    mut moved: impl FnMut(NodeId, Point<Points>, u64) -> Result<(), String>,
+    still_alive: impl FnOnce(NodeId, u64) -> Result<(), String>,
+    up: impl FnOnce(NodeId, Point<Points>, u64) -> Result<(), String>,
+    abort: impl FnOnce(NodeId, u64),
+) -> Result<(), String> {
+    let token = down(target, from)?;
+    let outcome = (|| {
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        let mut last = from;
+        // A stationary press-and-hold stays on `Simulated::Down` without a
+        // spurious zero-displacement move event or an extra frame wait.
+        if from != to {
+            for at in nsh_testing::agent::drag_path(from, to) {
+                std::thread::sleep(FRAME);
+                moved(target, at, token)?;
+                last = at;
+            }
+        }
+        if held {
+            // Confirm the window did not close while resting on a stationary
+            // hold before recording an owner that later releases cannot reach.
+            if from == to {
+                still_alive(target, token)?;
+            }
+            *held_drag.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeldDrag { target, token });
+        } else {
+            up(target, last, token)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        abort(target, token);
+        // A drag can close its own window (a panel swiped away). It ended
+        // there. Only a hold needs a window that `drop_at` can still reach.
+        if !held {
+            return Ok(());
+        }
+    }
+    outcome
+}
+
+/// Releases the held drag recorded in `held_drag`, keeping the owner intact if
+/// `release` fails so a subsequent retry can release the same window and token.
+fn release_held_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    fallback_target: NodeId,
+    release: impl FnOnce(NodeId, Option<u64>) -> Result<(), String>,
+) -> Result<(), String> {
+    let held = *held_drag.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, token) = held.map_or((fallback_target, None), |h| (h.target, Some(h.token)));
+    release(target, token)?;
+    *held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
 }
 
 /// Whether scroll view `id` has not come to rest.
@@ -2087,5 +2304,183 @@ mod tests {
                 y_offset()
             );
         });
+    }
+
+    #[test]
+    fn held_drag_state_handles_custom_hold_stationary_window_loss_and_retries() {
+        let slot = Mutex::new(None);
+        let at = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+        let mut dragged = 0usize;
+        let mut alive_checks = Vec::new();
+        let mut ups = Vec::new();
+        let mut aborted = Vec::new();
+
+        // Custom hold waits before releasing a stationary drag.
+        let mut down_at = None;
+        let mut up_at = None;
+        run_drag(
+            &slot,
+            12,
+            at,
+            at,
+            Duration::from_millis(30),
+            false,
+            |_, _| {
+                down_at = Some(Instant::now());
+                Ok(5)
+            },
+            |_, _, _| {
+                dragged += 1;
+                Ok(())
+            },
+            |target, token| {
+                alive_checks.push((target, token));
+                Ok(())
+            },
+            |target, _, token| {
+                up_at = Some(Instant::now());
+                ups.push((target, Some(token)));
+                Ok(())
+            },
+            |target, token| aborted.push((target, token)),
+        )
+        .unwrap();
+        assert_eq!(dragged, 0);
+        assert!(alive_checks.is_empty());
+        assert_eq!(ups, [(12, Some(5))]);
+        assert!(aborted.is_empty());
+        assert!(
+            up_at.unwrap().duration_since(down_at.unwrap()) >= Duration::from_millis(20),
+            "custom hold should sleep before release"
+        );
+        ups.clear();
+
+        // Stationary hold with hold: 0 skips move events, verifies liveness,
+        // and records the owning window and token.
+        run_drag(
+            &slot,
+            42,
+            at,
+            at,
+            Duration::ZERO,
+            true,
+            |_, _| Ok(7),
+            |_, _, _| {
+                dragged += 1;
+                Ok(())
+            },
+            |target, token| {
+                alive_checks.push((target, token));
+                Ok(())
+            },
+            |target, _, token| {
+                ups.push((target, Some(token)));
+                Ok(())
+            },
+            |target, token| aborted.push((target, token)),
+        )
+        .unwrap();
+        assert_eq!(dragged, 0);
+        assert_eq!(alive_checks, [(42, 7)]);
+        assert!(ups.is_empty());
+        assert!(aborted.is_empty());
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(HeldDrag {
+                target: 42,
+                token: 7,
+            })
+        );
+
+        // Failed release keeps the owner intact; a subsequent retry releases
+        // the original window even if the agent now targets another window.
+        assert_eq!(
+            release_held_drag(&slot, 99, |target, token| {
+                assert_eq!((target, token), (42, Some(7)));
+                Err("transient failure".into())
+            }),
+            Err("transient failure".into())
+        );
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(HeldDrag {
+                target: 42,
+                token: 7,
+            })
+        );
+        release_held_drag(&slot, 99, |target, token| {
+            ups.push((target, token));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ups, [(42, Some(7))]);
+        assert_eq!(*slot.lock().unwrap(), None);
+
+        // With no held drag active, release falls back to the current target
+        // with no press token.
+        release_held_drag(&slot, 99, |target, token| {
+            ups.push((target, token));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ups, [(42, Some(7)), (99, None)]);
+
+        // If the window closes during a stationary hold or mid-drag, run_drag
+        // fails without recording an unreachable owner and cleans up the press.
+        assert_eq!(
+            run_drag(
+                &slot,
+                42,
+                at,
+                at,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(8),
+                |_, _, _| Ok(()),
+                |_, _| Err("the window is gone".into()),
+                |_, _, _| Ok(()),
+                |target, token| aborted.push((target, token)),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [(42, 8)]);
+
+        assert_eq!(
+            run_drag(
+                &slot,
+                77,
+                at,
+                to,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(9),
+                |_, _, _| Err("the window is gone".into()),
+                |_, _| Ok(()),
+                |_, _, _| Ok(()),
+                |target, token| aborted.push((target, token)),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [(42, 8), (77, 9)]);
+
+        // A drag that closes its own window ends there, without an error.
+        let ended = run_drag(
+            &slot,
+            88,
+            at,
+            to,
+            Duration::ZERO,
+            false,
+            |_, _| Ok(10),
+            |_, _, _| Err("the window is gone".into()),
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+            |target, token| aborted.push((target, token)),
+        );
+        assert_eq!(ended, Ok(()));
+        assert_eq!(aborted, [(42, 8), (77, 9), (88, 10)]);
     }
 }
