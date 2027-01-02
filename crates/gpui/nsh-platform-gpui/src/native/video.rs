@@ -172,6 +172,19 @@ mod player {
     }
 
     impl Shared {
+        /// Keeps the picture of `sample` for the main thread to show.
+        fn show(
+            self: &Arc<Self>,
+            sample: Result<gst::Sample, gst::glib::BoolError>,
+        ) -> Result<gst::FlowSuccess, gst::FlowError> {
+            let sample = sample.map_err(|_| gst::FlowError::Eos)?;
+            if let Some(frame) = to_frame(&sample) {
+                *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+                self.wake();
+            }
+            Ok(gst::FlowSuccess::Ok)
+        }
+
         /// Asks the main thread to take the frame and drain the bus (once
         /// until it did).
         fn wake(self: &Arc<Self>) {
@@ -923,31 +936,9 @@ mod player {
 
     /// A `playbin` for `uri` whose frames and messages go to `shared`.
     fn build(uri: &str, shared: &Arc<Shared>) -> Result<gst::Element, String> {
-        let caps = gst_video::VideoCapsBuilder::new()
-            .format(gst_video::VideoFormat::Bgra)
-            .build();
-        let sink = gst_app::AppSink::builder()
-            .caps(&caps)
-            .max_buffers(1)
-            .drop(true)
-            .build();
-        let frames = shared.clone();
-        sink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(frame) = to_frame(&sample) {
-                        *frames.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
-                        frames.wake();
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .new_preroll(|_| Ok(gst::FlowSuccess::Ok))
-                .build(),
-        );
         let playbin = gst::ElementFactory::make("playbin")
             .property("uri", uri)
-            .property("video-sink", &sink)
+            .property("video-sink", sink(shared))
             .build()
             .map_err(|_| "GStreamer's playbin is missing (install gst-plugins-base)".to_owned())?;
         let bus = playbin.bus().ok_or("the pipeline has no bus")?;
@@ -957,6 +948,28 @@ mod player {
             gst::BusSyncReply::Pass
         });
         Ok(playbin)
+    }
+
+    /// The video sink: its frames go to `shared`.
+    fn sink(shared: &Arc<Shared>) -> gst_app::AppSink {
+        let caps = gst_video::VideoCapsBuilder::new()
+            .format(gst_video::VideoFormat::Bgra)
+            .build();
+        let sink = gst_app::AppSink::builder()
+            .caps(&caps)
+            .max_buffers(1)
+            .drop(true)
+            .build();
+        let (samples, prerolls) = (shared.clone(), shared.clone());
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| samples.show(sink.pull_sample()))
+                // While paused, the first frame and the one a seek lands on
+                // come only as prerolls.
+                .new_preroll(move |sink| prerolls.show(sink.pull_preroll()))
+                .build(),
+        );
+        sink
     }
 
     /// The sample's picture as a GPUI image (BGRA, rows packed).
@@ -1001,6 +1014,43 @@ mod player {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn shared() -> Arc<Shared> {
+            gst::init().unwrap();
+            Arc::new(Shared {
+                frame: Mutex::new(None),
+                woken: AtomicBool::new(false),
+                key: 0,
+                id: 0,
+                serial: 0,
+            })
+        }
+
+        #[test]
+        fn keeps_the_first_frame_while_paused() {
+            let shared = shared();
+            let caps = gst_video::VideoCapsBuilder::new()
+                .format(gst_video::VideoFormat::Bgra)
+                .width(2)
+                .height(1)
+                .framerate(gst::Fraction::new(30, 1))
+                .build();
+            let source = gst_app::AppSrc::builder().caps(&caps).build();
+            let sink = sink(&shared);
+            let pipeline = gst::Pipeline::new();
+            pipeline
+                .add_many([source.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+                .unwrap();
+            source.link(&sink).unwrap();
+            pipeline.set_state(gst::State::Paused).unwrap();
+            source.push_buffer(gst::Buffer::from_slice([7; 8])).unwrap();
+            let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(10));
+            let frame = shared.frame.lock().unwrap().take();
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert!(result.is_ok());
+            assert_eq!(state, gst::State::Paused);
+            assert_eq!(frame.map(|frame| frame.size), Some((2, 1)));
+        }
 
         #[test]
         fn makes_file_uris() {
