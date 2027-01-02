@@ -766,11 +766,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        let holder_ancestors = if holders.is_empty() {
-            Default::default()
-        } else {
-            self.holder_ancestors(&holders)
-        };
+        // What is around them, for the first view that is far away: most
+        // scrolls of a page with rows of its own come to none.
+        let mut holder_ancestors = None;
         let mut made = false;
         let mut stack = std::mem::take(&mut self.cull_scratch);
         stack.clear();
@@ -865,7 +863,9 @@ impl<M: TextEngine> Core<M> {
                             self.cull_settled.remove(&child);
                         }
                         if away && self.culls_content {
-                            if self.reclaimable_fast(child, &holder_ancestors, &holders) {
+                            let held = holder_ancestors
+                                .get_or_insert_with(|| self.holder_ancestors(&holders));
+                            if self.reclaimable_fast(child, held, &holders) {
                                 self.reclaim(child);
                                 continue;
                             }
@@ -1511,6 +1511,9 @@ impl<M: TextEngine> Core<M> {
     /// Every ancestor of `holders` (not crossing uncreated overlays): any node
     /// in this set holds a dynamic view-keeper and cannot be reclaimed.
     pub(super) fn holder_ancestors(&self, holders: &[Key]) -> rustc_hash::FxHashSet<Key> {
+        if holders.is_empty() {
+            return Default::default();
+        }
         // Room for the focus and the stops beside it, in one allocation.
         let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(28, Default::default());
         for &h in holders {

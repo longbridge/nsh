@@ -828,3 +828,147 @@ fn a_pressable_that_comes_back_in_a_new_view_stays_while_the_user_scrolls_away()
     b.scroll(page, 8900.0);
     assert!(b.made(moved));
 }
+
+#[test]
+fn a_button_that_comes_on_screen_is_looked_for_once_culling_gives_it_up() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(20.0));
+    b.press(first);
+    let row = b.add(page, Tag::View, Some(20.0));
+    b.add(page, Tag::View, Some(9000.0));
+    let last = b.add(page, Tag::View, Some(20.0));
+    b.press(last);
+    b.settle();
+    b.focus(first);
+    // A look would fill it again.
+    b.core.tab_beside.kept.clear();
+    // In a part made before it is put there, as a table's cells are.
+    let (around, id) = (b.next, b.next + 2);
+    b.next += 4;
+    let mut ops = vec![Op::Create {
+        id: around,
+        tag: Tag::View,
+    }];
+    ops.extend(child_view(id, around, 10.0, &[]));
+    apply(&mut b.core, ops);
+    b.press_any(id);
+    let op = Op::Insert {
+        parent: row,
+        child: around,
+        before: None,
+    };
+    apply(&mut b.core, vec![op]);
+    b.settle();
+    assert!(b.made(id));
+    assert!(b.core.tab_beside.kept.is_empty());
+    b.scroll(page, 8000.0);
+    assert!(b.made(id));
+    assert!(!b.core.tab_beside.kept.is_empty());
+}
+
+#[test]
+fn a_view_that_is_pressed_later_is_looked_for_once_culling_gives_it_up() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(20.0));
+    b.press(first);
+    let next = b.add(page, Tag::View, Some(20.0));
+    b.add(page, Tag::View, Some(9000.0));
+    let last = b.add(page, Tag::View, Some(20.0));
+    b.press(last);
+    b.settle();
+    b.focus(first);
+    assert!(b.made(next) && b.made(last));
+    b.press_any(next);
+    b.settle();
+    b.scroll(page, 8000.0);
+    assert!(b.made(next));
+}
+
+#[test]
+fn a_stop_put_beside_the_focus_after_a_commit_without_a_place_is_made() {
+    for tag in [Tag::View, Tag::Input] {
+        let mut b = Built::new();
+        let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+        let first = b.add(page, Tag::View, Some(20.0));
+        b.press(first);
+        b.add(page, Tag::View, Some(3000.0));
+        let section = b.add(page, Tag::View, Some(20.0));
+        b.add(page, Tag::View, Some(3000.0));
+        let last = b.add(page, Tag::Input, Some(20.0));
+        b.add(page, Tag::View, Some(3000.0));
+        b.settle();
+        b.focus(first);
+        assert!(b.made(last) && !b.made(section));
+        let id = b.next;
+        b.next += 1;
+        apply(&mut b.core, vec![Op::Create { id, tag }]);
+        b.press_any(id);
+        b.settle();
+        let op = Op::Insert {
+            parent: section,
+            child: id,
+            before: None,
+        };
+        apply(&mut b.core, vec![op]);
+        b.settle();
+        assert!(b.made(id));
+    }
+}
+
+#[test]
+fn a_row_not_rendered_yet_is_asked_for_as_it_moves_beside_the_focus() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(20.0));
+    b.press(first);
+    b.add(page, Tag::View, Some(3000.0));
+    let last = b.add(page, Tag::View, Some(20.0));
+    b.press(last);
+    b.add(page, Tag::View, Some(3000.0));
+    let field = b.field(page);
+    b.add(page, Tag::View, Some(3000.0));
+    let row = b.next;
+    b.next += 2;
+    let insert = |before| Op::Insert {
+        parent: page,
+        child: row,
+        before,
+    };
+    let create = Op::Create {
+        id: row,
+        tag: Tag::View,
+    };
+    apply(
+        &mut b.core,
+        vec![create, Op::Placeholder { id: row }, insert(Some(field))],
+    );
+    b.settle();
+    b.focus(first);
+    let asked = |b: &Built| b.core.nodes[b.core.key(row).unwrap() as usize].row_asked;
+    assert!(b.made(last) && !asked(&b));
+    apply(&mut b.core, vec![insert(Some(last))]);
+    b.settle();
+    assert!(asked(&b));
+}
+
+#[test]
+fn a_field_beside_the_focus_put_in_a_part_off_the_page_makes_way_for_the_next() {
+    let mut b = Built::new();
+    let (form, [first, second, third, _]) = b.far_fields();
+    b.focus(first);
+    assert!(b.made(second) && !b.made(third));
+    let part = b.next;
+    b.next += 2;
+    let op = Op::Create {
+        id: part,
+        tag: Tag::View,
+    };
+    apply(&mut b.core, vec![op]);
+    b.put(part, second, None);
+    assert!(b.made(third));
+    // It is the next one again once the part is put there.
+    b.put(form, part, Some(third));
+    assert!(b.made(second));
+}

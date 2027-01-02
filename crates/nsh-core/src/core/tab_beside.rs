@@ -43,14 +43,17 @@ pub(super) struct TabBeside {
     /// Stops that came since the last look, mostly to get their views in the
     /// same commit.
     new: Vec<(Key, NodeId)>,
+    /// One came and got its view. It may be nearer to the focus than those
+    /// kept, which matters once culling gives a stop up.
+    came: bool,
     /// The inputs that may have no view, once each at most after it grows.
     fields: Vec<(Key, NodeId)>,
     /// Another stop may have no view.
     others: bool,
     /// What was found beside the focus may have changed.
     stale: bool,
-    /// The focus, a stop that came or [`Self::stale`] changed since the last
-    /// look: what a commit asks before anything else.
+    /// The focus or [`Self::stale`] changed since the last look: what a
+    /// commit asks before anything else.
     pub(super) due: bool,
     /// The focus [`Self::kept`] is beside.
     focus: Option<NodeId>,
@@ -88,12 +91,25 @@ impl TabBeside {
         !self.far.is_empty() && self.find_far(parent, None)
     }
 
-    /// Whether stops were looked for beside a focus, and one may have no view:
-    /// another focus looks for its own, whatever moved, and while all have
-    /// views nothing is noted ([`Core::gave_up_stops`] has them looked for).
+    /// Whether what was found may change before it is looked for again:
+    /// another focus looks for its own, and so does what is stale.
+    #[inline]
+    pub(super) fn watches(&self) -> bool {
+        self.focus.is_some() && !self.stale
+    }
+
+    /// Whether a view that is put somewhere may change it. While all stops
+    /// have views nothing is noted ([`Core::gave_up_stops`] has them looked
+    /// for).
     #[inline]
     pub(super) fn misses_moves(&self, placeholders: bool) -> bool {
-        self.focus.is_some() && (self.others || !self.fields.is_empty() || placeholders)
+        self.watches() && (self.others || !self.fields.is_empty() || placeholders)
+    }
+
+    /// Whether a stop came that was not looked at, or culling gave one up.
+    #[inline]
+    pub(super) fn has_news(&self) -> bool {
+        self.due || !self.new.is_empty()
     }
 
     /// The next commit with a focus looks for the stops beside it again.
@@ -185,9 +201,14 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn note_tab_stop(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
         if node.created {
+            self.tab_beside.came = true;
             return;
         }
         let stop = (key, node.id);
+        // Once for the listener, once as the part it is in is put in the page.
+        if self.tab_beside.new.iter().rev().take(8).any(|&s| s == stop) {
+            return;
+        }
         if node.kind != Kind::Input && self.tab_beside.others && self.focus.is_none() {
             // The next focus looks for its stops, whatever came.
             self.tab_beside.goes_stale();
@@ -208,10 +229,10 @@ impl<M: TextEngine> Core<M> {
             self.look_at_new_stops();
         }
         self.tab_beside.new.push(stop);
-        self.tab_beside.due = true;
     }
 
     /// `key` is taken out: the focus or a stop beside it may go with it.
+    /// Asked for while that matters ([`TabBeside::watches`]).
     #[inline(never)]
     pub(super) fn tab_beside_left(&mut self, key: Key) {
         let held = |id: NodeId| {
@@ -222,9 +243,6 @@ impl<M: TextEngine> Core<M> {
             k == key
         };
         let beside = &self.tab_beside;
-        if beside.stale {
-            return;
-        }
         let node = &self.nodes[key as usize];
         let mut ids = beside.focus.iter().chain(&beside.kept);
         // For a link, the text it is in was kept.
@@ -240,54 +258,150 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// `key` is put in a view (`moved`: from another place): the focus or a
+    /// `key` is put in `parent` (`moved`: from another place): the focus or a
     /// stop beside it may be in it, or a stop that is beside the focus now.
-    /// Nobody asks again once that one is given up there.
+    /// Nobody asks again once that one is given up there. Asked for while that
+    /// matters ([`TabBeside::misses_moves`]).
     #[inline(never)]
-    pub(super) fn tab_beside_put(&mut self, key: Key, moved: bool) {
+    pub(super) fn tab_beside_put(&mut self, key: Key, parent: Key, moved: bool) {
+        if !moved && self.nodes[parent as usize].parent == NO_KEY && parent != self.root {
+            // Of a part that is built before it is put in the page: then.
+            return;
+        }
         let node = &self.nodes[key as usize];
-        // What is new says so itself (`note_tab_stop`), but may hold what was
-        // elsewhere. A span has no view that tells.
-        let was = moved
-            || node.created
-            || node.culled
-            || node.layout.is_none()
-            || !node.children.is_empty();
-        // A large part is not gone through: it likely holds one.
-        if was && !self.tab_beside.stale && self.may_hold_stop(node, key, &mut { PUT_MAX }) {
+        if node.placeholder {
+            // Rows that an `<Each>` adds far away do not start a walk: one
+            // beside the focus is asked for by the next.
+            if moved {
+                self.tab_beside.goes_stale();
+            }
+            return;
+        }
+        let mut new = Vec::new();
+        let left = &mut { PUT_MAX };
+        // A large part is not gone through: it likely holds one. Its stops
+        // came just now or while it was nowhere, unless it had a place.
+        let holds = if moved {
+            self.may_hold_stop::<false>(node, key, left, &mut new)
+        } else {
+            self.may_hold_stop::<true>(node, key, left, &mut new)
+        };
+        if holds {
             self.tab_beside.goes_stale();
+        } else {
+            for stop in new {
+                self.note_tab_stop(stop);
+            }
         }
     }
 
     /// Whether `node`, at `key`, is or holds a stop or the focus, as far as
-    /// `left` more views tell.
-    fn may_hold_stop(&self, node: &super::Node, key: Key, left: &mut u32) -> bool {
+    /// `left` more views tell. With `APART`, a stop that never had a view goes
+    /// to `new` instead.
+    fn may_hold_stop<const APART: bool>(
+        &self,
+        node: &super::Node,
+        key: Key,
+        left: &mut u32,
+        new: &mut Vec<Key>,
+    ) -> bool {
         if *left == 0
             || node.placeholder
-            || node.input.is_some()
-            || node.kind == Kind::WebView
             || node.states & (state::FOCUSED | state::FOCUS_WITHIN) != 0
-            || node.is_stop_but_input()
         {
             return true;
+        }
+        if node.input.is_some() || node.kind == Kind::WebView || node.is_stop_but_input() {
+            if !APART || node.created || node.culled || node.layout.is_none() {
+                return true;
+            }
+            new.push(key);
         }
         *left -= 1;
         // One taken out just now may still be listed, or its key be gone.
         (node.children.iter()).any(|&child| {
-            (self.nodes.get(child as usize))
-                .is_some_and(|n| n.parent == key && self.may_hold_stop(n, child, left))
+            let Some(n) = (self.nodes.get(child as usize)).filter(|n| n.parent == key) else {
+                return false;
+            };
+            // Most views hold nothing and are no stop: without a call.
+            if n.children.is_empty()
+                && self.passes_by(n)
+                && n.states & (state::FOCUSED | state::FOCUS_WITHIN) == 0
+                && *left > 0
+            {
+                *left -= 1;
+                return false;
+            }
+            self.may_hold_stop::<APART>(n, child, left, new)
         })
     }
 
-    /// Whether the stops that came since the last look have views.
-    fn look_at_new_stops(&mut self) {
+    /// Whether one of the stops that came since the last look has no view.
+    #[inline(never)]
+    fn look_at_new_stops(&mut self) -> bool {
         let beside = &mut self.tab_beside;
+        let mut unmade = false;
         for stop in beside.new.drain(..) {
             if is_unmade(&self.nodes, stop) {
-                beside.stale = true;
+                unmade = true;
                 beside.others |= self.nodes[stop.0 as usize].kind != Kind::Input;
+            } else {
+                beside.came = true;
             }
         }
+        if unmade {
+            beside.goes_stale();
+        }
+        unmade
+    }
+
+    /// Culling and pacing of a round are through: the stops that came have
+    /// their views or wait, and what was given up is. Asks for one more round
+    /// if a stop beside the focus is left without a view.
+    #[inline(never)]
+    pub(super) fn end_tab_beside(&mut self) {
+        if !self.culls_content {
+            return;
+        }
+        let unmade = self.look_at_new_stops();
+        self.cull_made |= self.tab_beside.due && (unmade || !self.notes_made_beside());
+    }
+
+    /// Whether the stops beside the focus all have views and nothing is to be
+    /// given up: they are kept from now on.
+    fn notes_made_beside(&mut self) -> bool {
+        let Some((focus, id)) = self.focus else {
+            return true;
+        };
+        if self.tab_beside.focus != Some(id)
+            || self.nodes.get(focus as usize).is_none_or(|n| n.id != id)
+        {
+            return false;
+        }
+        let Some((fields, others)) = self.may_miss_stops() else {
+            return false;
+        };
+        let mut kept = Vec::new();
+        for forward in [true, false] {
+            let found = self.stops_beside(focus, forward, fields, others);
+            if found.row.is_some() {
+                return false;
+            }
+            for key in found.other.into_iter().chain(found.field) {
+                let node = &self.nodes[key as usize];
+                if !node.created {
+                    return false;
+                }
+                kept.push(node.id);
+            }
+        }
+        let beside = &mut self.tab_beside;
+        if !beside.far.is_empty() && beside.kept.iter().any(|id| !kept.contains(id)) {
+            return false;
+        }
+        beside.kept = kept;
+        (beside.stale, beside.due, beside.came) = (false, false, false);
+        true
     }
 
     /// Whether a stop is in span `key`, or in one in it.
@@ -301,26 +415,27 @@ impl<M: TextEngine> Core<M> {
     /// Culling gave up a stop, or a text with a link.
     #[inline(never)]
     pub(super) fn gave_up_stops(&mut self) {
-        if self.tab_beside.others {
+        if self.tab_beside.others && !self.tab_beside.came {
             return;
         }
         self.tab_beside.others = true;
+        self.tab_beside.came = false;
         // While all had views, nobody noted which are beside the focus, which
-        // may also come back to the view that had it.
+        // may also come back to the view that had it. One that came since the
+        // last look is not noted either.
         self.tab_beside.goes_stale();
-        self.cull_made |= self.focus.is_some();
     }
 
     /// Makes the stops of Tab on either side of the focus. Asked for
     /// when that may have changed ([`TabBeside::due`]).
     #[inline(never)]
     pub(super) fn sync_tab_beside(&mut self) {
-        self.tab_beside.due = false;
         let focus = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
         let id = focus.map(|(_, id)| id);
         self.look_at_new_stops();
+        self.tab_beside.due = false;
         if id == self.tab_beside.focus && !self.tab_beside.stale {
             return;
         }
@@ -332,6 +447,7 @@ impl<M: TextEngine> Core<M> {
             && self.layout.grid().is_none()
         {
             self.tab_beside.stale = false;
+            self.tab_beside.came = false;
             self.make_tab_beside(key);
         }
         if !self.tab_beside.far.is_empty() {
@@ -339,8 +455,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    #[inline(never)]
-    fn make_tab_beside(&mut self, focus: Key) {
+    /// Whether inputs and other stops may be without a view, unless all have
+    /// one and no row is left to render.
+    fn may_miss_stops(&mut self) -> Option<(bool, bool)> {
         let fields = &mut self.tab_beside.fields;
         while let Some(&last) = fields.last()
             && !is_unmade(&self.nodes, last)
@@ -349,9 +466,14 @@ impl<M: TextEngine> Core<M> {
         }
         let fields = !fields.is_empty();
         let others = self.tab_beside.others;
-        if !fields && !others && self.placeholders.is_empty() {
+        (fields || others || !self.placeholders.is_empty()).then_some((fields, others))
+    }
+
+    #[inline(never)]
+    fn make_tab_beside(&mut self, focus: Key) {
+        let Some((fields, others)) = self.may_miss_stops() else {
             return;
-        }
+        };
         for forward in [true, false] {
             let found = self.stops_beside(focus, forward, fields, others);
             if let Some(row) = found.row
@@ -488,7 +610,10 @@ impl<M: TextEngine> Core<M> {
                 self.reclaim(f.child);
                 self.cull_walking = walking;
             } else {
-                self.count_child(f);
+                let children = &self.nodes[f.parent as usize].children;
+                if let Some((at, _)) = super::position_near(children, &f.child, f.at) {
+                    self.note_created_child(f.parent, f.child, at);
+                }
                 self.invalidate_column(f.parent);
                 self.cull_epoch += 1;
                 self.cull_dirty = true;
@@ -498,28 +623,24 @@ impl<M: TextEngine> Core<M> {
         self.tab_beside.far = far;
     }
 
-    /// `far`'s parent counts it from now on.
-    fn count_child(&mut self, far: &Far) {
-        let children = &self.nodes[far.parent as usize].children;
-        if let Some((at, _)) = super::position_near(children, &far.child, far.at) {
-            self.note_created_child(far.parent, far.child, at);
-        }
-    }
-
     /// Culling came to the children of `parent` from `first` to `last`, and
     /// noted those that are made.
     #[inline(never)]
     pub(super) fn far_reached(&mut self, parent: Key, first: usize, last: usize) {
         let mut far = std::mem::take(&mut self.tab_beside.far);
-        far.retain(|f| {
+        far.retain_mut(|f| {
             if f.parent != parent {
                 return true;
             }
             let children = &self.nodes[parent as usize].children;
-            let at = super::position_near(children, &f.child, f.at);
-            let reached = at.is_none_or(|(at, _)| (first..last).contains(&at));
+            let Some((at, _)) = super::position_near(children, &f.child, f.at) else {
+                return false;
+            };
+            // Near by for the next one that looks for it.
+            f.at = at;
+            let reached = (first..last).contains(&at);
             if reached {
-                self.count_child(f);
+                self.note_created_child(parent, f.child, at);
             }
             !reached
         });

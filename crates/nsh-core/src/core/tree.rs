@@ -541,7 +541,7 @@ impl<M: TextEngine> Core<M> {
             );
         }
         if (self.tab_beside).misses_moves(!self.placeholders.is_empty()) {
-            self.tab_beside_put(child, old_parent != NO_KEY);
+            self.tab_beside_put(child, parent, old_parent != NO_KEY);
         }
 
         let p = &self.nodes[parent as usize];
@@ -840,7 +840,7 @@ impl<M: TextEngine> Core<M> {
             self.note_taken_out(key);
         }
         self.anchor_path_changed(key);
-        if !self.tab_beside.kept.is_empty() {
+        if self.tab_beside.watches() && !self.tab_beside.kept.is_empty() {
             self.tab_beside_left(key);
         }
         self.unlink_inner(key, emit_remove, false, true)

@@ -485,6 +485,10 @@ impl<M: TextEngine> Core<M> {
         if !self.pace.waiting.is_empty() {
             self.sync_paced();
         }
+        // Not while placeholders wait for their layout, as above.
+        if self.focus.is_some() && !sized && self.tab_beside.has_news() {
+            self.end_tab_beside();
+        }
         // After every frame of the round: what followers follow is placed.
         self.place_followers(relayout);
         if !self.decorated.is_empty() {
