@@ -11,7 +11,7 @@ use std::{
 
 use nsh_core::{
     PressEvent, TextLineBreak, TouchEvent, TouchPhase,
-    element::{ElementRef, Os, class_text_measurer},
+    element::{ElementRef, KeyBindingHandle, Os, class_text_measurer, on_key_with_handle},
     keymap::{Modifiers, When},
     prelude::*,
 };
@@ -1395,6 +1395,7 @@ impl Dt {
                     KeyOptions {
                         when: When::NotEditing,
                         repeat: false,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| dt.tab_move(forward),
@@ -1409,6 +1410,7 @@ impl Dt {
                     KeyOptions {
                         when: When::NotEditing,
                         repeat,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| move_dt.key_move(movement),
@@ -1420,29 +1422,61 @@ impl Dt {
                         KeyOptions {
                             when: When::NotEditing,
                             repeat,
+                            for_focus: true,
                             ..Default::default()
                         },
                         move |_| dt.key_extend(movement),
                     );
                 }
             }
-            // Escape clears the selection, and with nothing selected gives
-            // up the keyboard and the platform focus, so what follows the
-            // focus (`focus-within:` styles) agrees with what the keys do.
+            // Escape clears the selection; with nothing selected it gives up
+            // the keyboard and platform focus (so `focus-within:` styles
+            // follow) and, outside a terminal, passes the key on so an outer
+            // binding or enclosing dialog can handle it.
             let esc = dt.clone();
-            on_key_with("escape", KeyOptions::default(), move |_| {
-                if esc.st.borrow().selection == Selection::None {
-                    esc.give_up_focus();
-                } else {
-                    esc.set_selection(Selection::None, true);
-                }
-            });
+            let esc_handle = Rc::new(RefCell::new(None::<KeyBindingHandle>));
+            let handle = on_key_with_handle(
+                "escape",
+                KeyOptions {
+                    for_focus: true,
+                    ..Default::default()
+                },
+                {
+                    let esc_handle = esc_handle.clone();
+                    move |_| {
+                        if esc.st.borrow().selection != Selection::None {
+                            esc.set_selection(Selection::None, true);
+                        } else if crate::terminal::is_terminal() {
+                            esc.give_up_focus();
+                        } else {
+                            // Pass on while this binding and `self.hit`'s focus
+                            // are still active: `Core::pass_key` looks both up
+                            // right after this handler returns. Defer blurring
+                            // until the task pass so the table still yields
+                            // focus when nothing closes it.
+                            if let Some(handle) = esc_handle.borrow().as_ref() {
+                                handle.pass_on();
+                            }
+                            let esc = esc.clone();
+                            spawn(async move {
+                                if esc.focused.get_untracked()
+                                    && esc.st.borrow().selection == Selection::None
+                                {
+                                    esc.give_up_focus();
+                                }
+                            });
+                        }
+                    }
+                },
+            );
+            *esc_handle.borrow_mut() = Some(handle);
             let copy = dt.clone();
             on_key_with(
                 "mod+c",
                 KeyOptions {
                     when: When::NotEditing,
                     repeat: false,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| copy.copy_selection(),

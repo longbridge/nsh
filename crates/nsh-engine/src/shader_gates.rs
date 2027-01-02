@@ -503,7 +503,7 @@ pub mod shader {
     pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
     use crate::shader_off;
     pub(crate) use crate::shader_real::{
-        NON_SAMPLER_BINDINGS, backend_order, loses_bindings, power_preference, takes,
+        NON_SAMPLER_BINDINGS, backend_order, instance, loses_bindings, power_preference, takes,
     };
     #[doc(hidden)]
     pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGuard};
