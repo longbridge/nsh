@@ -49,6 +49,7 @@ markdown.workspace = true
 html5ever.workspace = true
 markup5ever_rcdom.workspace = true
 regex.workspace = true
+unicode-properties = { workspace = true, features = ["general-category"] }
 regex-cursor = { workspace = true, optional = true }
 regex-syntax = { workspace = true, optional = true }
 ropey = { workspace = true, optional = true }

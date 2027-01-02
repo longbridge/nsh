@@ -187,6 +187,7 @@ regex-syntax = "0.8"
 ropey = "1.6"
 unicode-segmentation = "1.13"
 # Which characters are drawn as color emoji (`Emoji_Presentation`), kept upright in italic text.
+# `nsh-base` also takes its general categories (`general-category`), for what Markdown counts as punctuation.
 unicode-properties = { version = "0.1.3", default-features = false, features = ["emoji"] }
 # The line and word diffs of `nsh-base`'s `DiffView` (histogram, git's indent heuristic).
 imara-diff = "0.2"

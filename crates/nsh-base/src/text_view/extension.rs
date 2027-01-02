@@ -343,11 +343,13 @@ impl Parser {
 
     /// Markdown `source` read.
     pub fn markdown(&self, source: &str) -> Document {
+        super::markup::install();
         super::markdown::parse(self, source)
     }
 
     /// HTML `source` read (a fragment or a whole page: its body).
     pub fn html(&self, source: &str) -> Document {
+        super::markup::install();
         super::html::parse(self, source)
     }
 }

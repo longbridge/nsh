@@ -11,6 +11,7 @@ pub(crate) mod highlight;
 mod html;
 mod link_menus;
 pub(crate) mod markdown;
+mod markup;
 #[cfg(feature = "math")]
 mod math;
 mod parts;
@@ -46,3 +47,5 @@ pub use self::{
         TextViewProps, TextViewSelectionEvent, TextViewTaskPressEvent, text_view,
     },
 };
+#[cfg(target_arch = "wasm32")]
+pub(crate) use self::{markup::install as install_markup, view::PageFunctions};

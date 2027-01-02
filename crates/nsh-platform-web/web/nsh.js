@@ -4110,9 +4110,10 @@ class Player {
     // Nothing comes back on failure: the shader keeps showing nothing, and
     // the next one asks again; the fonts that waited are refused, unless a
     // font asked for the decoder again meanwhile (they then wait for that
-    // load). A component asks for its part only when it is made: the part
-    // is asked for again once the page may load it (`retryParts`), and the
-    // engine then makes the components still waiting for it.
+    // load). A component asks for its part only when it is made, and a
+    // `TextView` for what reads its HTML (`feature:markup`) once: these are
+    // asked for again once the page may load them (`retryParts`), and the
+    // engine then makes the components, or reads the texts, still waiting.
     const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
@@ -4125,8 +4126,8 @@ class Player {
           after();
         } catch (err) {
           console.warn("[nsh]", `${err.message ?? err} (${gate})`);
-          // The runtime asks for a feature once at a time: it may ask again.
-          if (lazy[1] === "feature") after();
+          // The runtime asks for these once at a time: it may ask again.
+          if (name === "feature:woff" || name === "feature:shader") after();
           else (this.failedParts ??= new Set()).add(name);
         }
       })();
@@ -4595,9 +4596,9 @@ class Player {
 
   /**
    * Loads again each part whose load failed (`loadData`), while the page is
-   * online and shown: the components made by name that wait for one asked
-   * for it once, when they were made, and would otherwise keep showing
-   * nothing. A load that fails again waits for the next time.
+   * online and shown: what waits for one asked for it once (a component made
+   * by name when it was made, a `TextView` with its first HTML) and would
+   * otherwise never get it. A load that fails again waits for the next time.
    */
   retryParts() {
     if (!this.failedParts?.size || navigator.onLine === false || document.visibilityState === "hidden") return;

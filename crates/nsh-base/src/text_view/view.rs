@@ -21,7 +21,7 @@ use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
     markdown::{Incremental, Parsed, SharedBlock},
-    merge_styles,
+    markup, merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
     search::{MARKED_CODE, MARKED_KEYBOARD, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
@@ -695,16 +695,26 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             );
         }
     });
+    let markup_later = markup::Later::new();
     let document = computed(move || {
         let options = props.options.get();
         let extensions = props.extensions.get();
-        let parser = || {
+        let parser = |options| {
             Parser::new()
                 .options(options)
                 .extensions(extensions.clone())
                 .plugins(&parser_plugins)
         };
         if let Some(markdown) = props.markdown.get() {
+            let parse = || {
+                let (parsed, whole) = markup::read(options, markup_later.as_ref(), |options| {
+                    read.borrow_mut().parse(&parser(options), &markdown)
+                });
+                if !whole {
+                    read.borrow_mut().clear();
+                }
+                (parsed, whole)
+            };
             if !options.streaming && parser_plugins.is_empty() {
                 let growing = cache_on_unmount.borrow().as_ref().is_some_and(|prev| {
                     !prev.source.is_empty()
@@ -724,8 +734,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     });
                     return cached;
                 }
-                let parsed = read.borrow_mut().parse(&parser(), &markdown);
-                *cache_on_unmount.borrow_mut() = Some(PendingCacheEntry {
+                let (parsed, whole) = parse();
+                *cache_on_unmount.borrow_mut() = whole.then(|| PendingCacheEntry {
                     source: markdown,
                     options,
                     extensions,
@@ -734,12 +744,13 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 return parsed;
             }
             *cache_on_unmount.borrow_mut() = None;
-            return read.borrow_mut().parse(&parser(), &markdown);
+            return parse().0;
         }
         *cache_on_unmount.borrow_mut() = None;
         read.borrow_mut().clear();
         if let Some(html) = props.html.get() {
-            parser().html(&html).into()
+            let read = |options| Document::new(markup::blocks(&parser(options), &html));
+            markup::read(options, markup_later.as_ref(), read).0.into()
         } else {
             props.document.get().unwrap_or_default().into()
         }
@@ -3834,24 +3845,14 @@ impl TextView {
         options: Option<MarkdownOptions>,
         extensions: Option<Vec<MarkdownExtension>>,
     ) -> Document {
-        let options = options.unwrap_or_default();
-        let extensions = extensions.unwrap_or_default();
-        if !options.streaming
-            && let Some(cached) = super::cache::get(&markdown, options, &extensions)
-        {
-            return cached.document();
-        }
-        Parser::new()
-            .options(options)
-            .extensions(extensions)
-            .markdown(&markdown)
+        markup::install();
+        parse_markdown(&markdown, options, extensions)
     }
 
     /// HTML `html` read into a document, as the `html` prop reads it.
     pub fn parse_html(html: String, extensions: Option<Vec<MarkdownExtension>>) -> Document {
-        Parser::new()
-            .extensions(extensions.unwrap_or_default())
-            .html(&html)
+        markup::install();
+        parse_html(&html, extensions)
     }
 
     /// The text of `document` without markup (what copying a whole reply
@@ -3860,6 +3861,56 @@ impl TextView {
     pub fn plain_text(document: Document) -> String {
         document.plain_text()
     }
+}
+
+/// [`TextView`]'s functions for the TSX of a page, which do not link the
+/// readers of [`markup`]: `nsh package` loads their gate before code that
+/// reads `TextView.parse` or `TextView.parseHtml`.
+#[cfg(target_arch = "wasm32")]
+#[module]
+pub(crate) struct PageFunctions;
+
+#[cfg(target_arch = "wasm32")]
+#[module(name = "TextView")]
+impl PageFunctions {
+    pub(crate) fn parse(
+        markdown: String,
+        options: Option<MarkdownOptions>,
+        extensions: Option<Vec<MarkdownExtension>>,
+    ) -> Document {
+        parse_markdown(&markdown, options, extensions)
+    }
+
+    pub(crate) fn parse_html(html: String, extensions: Option<Vec<MarkdownExtension>>) -> Document {
+        parse_html(&html, extensions)
+    }
+
+    pub(crate) fn plain_text(document: Document) -> String {
+        document.plain_text()
+    }
+}
+
+/// [`TextView::parse`] with the readers in reach.
+fn parse_markdown(
+    markdown: &str,
+    options: Option<MarkdownOptions>,
+    extensions: Option<Vec<MarkdownExtension>>,
+) -> Document {
+    let options = options.unwrap_or_default();
+    let extensions = extensions.unwrap_or_default();
+    if !options.streaming
+        && let Some(cached) = super::cache::get(markdown, options, &extensions)
+    {
+        return cached.document();
+    }
+    let parser = Parser::new().options(options).extensions(extensions);
+    super::markdown::parse(&parser, markdown)
+}
+
+/// [`TextView::parse_html`] with the readers in reach.
+fn parse_html(html: &str, extensions: Option<Vec<MarkdownExtension>>) -> Document {
+    let parser = Parser::new().extensions(extensions.unwrap_or_default());
+    Document::new(markup::blocks(&parser, html))
 }
 
 /// Lines that stand out more than the theme's borders (quotes' and

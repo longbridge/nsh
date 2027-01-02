@@ -1466,6 +1466,11 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         }
         return pump();
     }
+    // What a `TextView` waits for with markup it cannot read yet.
+    if gate == "nsh_feature_markup" {
+        nsh_core::runtime_data::deliver("feature:markup", Some(Vec::new()));
+        return pump();
+    }
     // A Rust app's shaders that waited for their gate (`shader::note`).
     #[cfg(all(feature = "rust-parts", feature = "shader"))]
     if gate == "nsh_feature_shader" {

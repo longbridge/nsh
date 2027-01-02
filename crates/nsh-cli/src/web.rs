@@ -737,6 +737,11 @@ fn side_entry(side: &prune::split::Side, url: &str) -> serde_json::Value {
 const TEXT_VIEW_GATE: &str = "nsh_part_text_view";
 /// The gate of `TextView`'s formula typesetter; no chunk names it.
 const MATH_GATE: &str = "nsh_feature_math";
+/// The gate of what reads HTML and the patterns of extensions (html5ever,
+/// `regex`) for a `TextView`: with code that calls [`parses_markup`]'s
+/// functions, which answer at once; asked for by the first text that needs it
+/// otherwise.
+const MARKUP_GATE: &str = "nsh_feature_markup";
 /// The KaTeX fonts of the typesetter, which the page fetches with its code.
 const MATH_FONTS_FILE: &str = "nsh-math.bin";
 /// The gate of `EmojiPicker`.
@@ -1470,6 +1475,10 @@ impl GatePlan {
             };
             plan.app_parts = plan.on_demand_parts(built, app_sets);
             plan.place_woff(built, &uses, app_sets, false);
+            // Rust code that parses a text itself links what reads it.
+            if built.rust_root {
+                plan.main.retain(|g| g != MARKUP_GATE);
+            }
             return plan;
         };
         let mut whole = whole_because(entry).map(|why| Whole {
@@ -1648,6 +1657,15 @@ impl GatePlan {
         // view is.
         if set.contains(TEXT_VIEW_GATE) || self.main.iter().any(|g| g == TEXT_VIEW_GATE) {
             set.insert(MATH_GATE);
+        }
+        // What reads markup: also for a `TextView` that the Rust code of one
+        // of the app's own UI sets may make, which the plan cannot see.
+        let may_show_text = |gate: &str| gate == TEXT_VIEW_GATE || gate.starts_with(UI_SET_GATE);
+        if !self.main.iter().any(|g| g == MARKUP_GATE)
+            && (set.iter().copied().any(may_show_text)
+                || self.main.iter().any(|g| may_show_text(g)))
+        {
+            set.insert(MARKUP_GATE);
         }
         // The WOFF decoder: asked for by the first font that needs it.
         if self.woff_later && !self.main.iter().any(|g| g == WOFF_GATE) {
@@ -2000,6 +2018,7 @@ fn gates_of(
         gates.push(AUDIO_GATE.into());
         gates.push(MEDIA_SESSION_GATE.into());
         gates.push(KEYMAP_GATE.into());
+        gates.push(MARKUP_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -2078,6 +2097,9 @@ fn gates_of(
                             add(format!("nsh_part_{part}"));
                             if matches!(part, "rich_editor" | "text_view") {
                                 add(IMAGESIZE_GATE.into());
+                            }
+                            if name == "TextView" && parses_markup(uses) {
+                                add(MARKUP_GATE.into());
                             }
                         }
                     }
@@ -2162,6 +2184,17 @@ fn uses_actions(uses: &nsh_bundler::NativeUse) -> bool {
                 }
                 _ => false,
             })
+}
+
+/// Whether code that uses `uses` and imports `TextView` may call one of its
+/// functions that read a text, `parse` or `parseHtml`.
+fn parses_markup(uses: &nsh_bundler::NativeUse) -> bool {
+    let members = uses
+        .members
+        .get(nsh_base::SPECIFIER)
+        .and_then(|exports| exports.get("TextView"));
+    !matches!(members, Some(nsh_bundler::Imported::Names(names))
+        if names.iter().all(|n| n == "plainText"))
 }
 
 /// Whether code that uses `uses` may register a font while it runs, which
@@ -4853,6 +4886,7 @@ mod tests {
             ]),
             [
                 "nsh_feature_imagesize",
+                "nsh_feature_markup",
                 "nsh_part_text_view",
                 "nsh_std_zlib"
             ]
@@ -4872,9 +4906,9 @@ mod tests {
         );
         // The parts (including the 16 core control families), the four
         // standard modules, shaders, the WOFF decoder, image header
-        // inspection (`imagesize`), audio, media session, and the action
-        // keymap.
-        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 10;
+        // inspection (`imagesize`), audio, media session, the action
+        // keymap, and what reads HTML and patterns.
+        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 11;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -5132,30 +5166,70 @@ mod tests {
         assert!(gates.iter().any(|g| g == MEDIA_SESSION_GATE));
     }
 
-    #[test]
-    fn the_action_keymap_is_linked_only_for_apps_that_use_actions() {
-        // Read as the bundler reads an app's code.
+    /// The plan of a TSX app whose entry and chunks (by ID) are this code,
+    /// read as the bundler reads it.
+    fn plan_of_code(entry: &str, chunks: &[(&str, &str)]) -> GatePlan {
         let uses = |code: &str| {
             let mut uses = nsh_bundler::NativeUse::default();
             uses.add(code, |specifier| specifier.starts_with("nsh"));
             uses
         };
-        let plan = |entry: &str, chunks: &[(&str, &str)]| {
-            let mut built = crate::build::rust_root();
-            built.rust_root = false;
-            built.entry_native_use = Some(uses(entry));
-            built.chunks = chunks
-                .iter()
-                .map(|(id, code)| crate::build::BuiltChunk {
-                    id: (*id).to_owned(),
-                    code: String::new(),
-                    bytecode: Vec::new(),
-                    source_map: None,
-                    native_use: Some(uses(code)),
-                })
-                .collect();
-            GatePlan::of(&built)
-        };
+        let mut built = crate::build::rust_root();
+        built.rust_root = false;
+        built.entry_native_use = Some(uses(entry));
+        built.chunks = chunks
+            .iter()
+            .map(|(id, code)| crate::build::BuiltChunk {
+                id: (*id).to_owned(),
+                code: String::new(),
+                bytecode: Vec::new(),
+                source_map: None,
+                native_use: Some(uses(code)),
+            })
+            .collect();
+        GatePlan::of(&built)
+    }
+
+    /// A `TextView` asks for what reads HTML and patterns with the first text
+    /// that needs it; `TextView.parse` and `TextView.parseHtml` answer at
+    /// once, so it comes before the code that may call them.
+    #[test]
+    fn what_reads_markup_comes_before_the_code_that_parses() {
+        let import = r#"import { component } from "nsh:rt"; import { TextView } from "nsh/base";"#;
+        let shows = format!("{import} component(TextView, {{ markdown: text }});");
+        let main = |plan: &GatePlan| plan.main.iter().any(|g| g == MARKUP_GATE);
+        for code in [&shows, &format!("{import} TextView.plainText(document);")] {
+            let plan = plan_of_code(code, &[]);
+            assert!(!main(&plan) && plan.lazy().contains(&MARKUP_GATE), "{code}");
+        }
+        for code in [
+            "TextView.parse(text);",
+            "TextView.parseHtml(html);",
+            "TextView[name](text);",
+            "const { parse } = TextView; parse(text);",
+        ] {
+            let plan = plan_of_code(&format!("{import} {code}"), &[]);
+            assert!(main(&plan) && !plan.lazy().contains(&MARKUP_GATE), "{code}");
+        }
+
+        // Only a lazy chunk parses: a side module that loads with it, or
+        // with the first text that needs it.
+        let parses = format!("{import} TextView.parse(text);");
+        let plan = plan_of_code(&shows, &[("Later.js", &parses)]);
+        assert!(!main(&plan));
+        assert!(plan.chunks["Later.js"].iter().any(|g| g == MARKUP_GATE));
+
+        // No `TextView`: left out.
+        let plan = plan_of_code(r#"import { mount } from "nsh"; mount(f);"#, &[]);
+        assert!(!main(&plan) && !plan.lazy().contains(&MARKUP_GATE));
+        // A Rust app links it where its own code parses.
+        let plan = GatePlan::of(&crate::build::rust_root());
+        assert!(!main(&plan) && plan.lazy().contains(&MARKUP_GATE));
+    }
+
+    #[test]
+    fn the_action_keymap_is_linked_only_for_apps_that_use_actions() {
+        let plan = plan_of_code;
         let main = |plan: &GatePlan| plan.main.iter().any(|g| g == KEYMAP_GATE);
         let chunk = |plan: &GatePlan, id: &str| {
             let gates = plan.chunks.get(id);
@@ -5297,6 +5371,7 @@ mod tests {
                         "nsh_part_editor".to_owned(),
                         "nsh_part_text_view".to_owned(),
                         "nsh_feature_imagesize".to_owned(),
+                        "nsh_feature_markup".to_owned(),
                     ]
                 ),
             ])
@@ -5305,6 +5380,7 @@ mod tests {
             plan.lazy(),
             [
                 "nsh_feature_imagesize",
+                "nsh_feature_markup",
                 "nsh_feature_math",
                 "nsh_part_editor",
                 "nsh_part_switch",

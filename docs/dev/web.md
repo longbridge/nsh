@@ -375,6 +375,11 @@ Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the sam
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
 links `imagesize`.
 
+What reads HTML and the patterns of extensions for a `TextView` (html5ever and `regex`, `nsh_feature_markup`) is linked
+with the code that may call `TextView.parse` or `TextView.parseHtml`, which answer at once (`web::parses_markup`, from
+`NativeUse::members`). Any other app that links `TextView`, or a UI set of its own, whose Rust code may make one, gets
+it as a side module, which the page loads with the first text that needs it ([text-view.md](text-view.md#html-and-patterns-on-the-web)).
+
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
 modules are the same bytes, and names, for every app on one runtime. The gates the entry needs (`GatePlan::main`)
