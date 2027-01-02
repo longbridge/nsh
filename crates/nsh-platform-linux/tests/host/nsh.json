@@ -2,6 +2,7 @@
   "name": "Linux Host WebView",
   "id": "com.example.linux-host-webview",
   "capabilities": {
+    "windows": true,
     "webview": { "input": true }
   }
 }
