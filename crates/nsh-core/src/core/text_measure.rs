@@ -275,6 +275,22 @@ pub(super) fn rounded_size(
     }
 }
 
+/// `length` as [`rounded_size`] gives it when it is whole device pixels of
+/// `ratio` a point, `None` when it is not: wherever its box starts, but for
+/// starts whose own last bits decide the pixel. Those pixels in points again,
+/// not `length`: the two can be the last bit of an `f32` apart (106.66667 is
+/// 160 pixels at 1.5 a point, which are 106.666664 points), and that bit is
+/// enough not to fit where its frame does.
+///
+/// Whole but for those last bits only: of a box that starts at almost half a
+/// pixel, a length a 128th of a pixel off is a pixel shorter or longer.
+pub(super) fn whole_pixels(length: f32, ratio: f32) -> Option<f32> {
+    let length = f64::from(length) * f64::from(ratio);
+    let pixels = length.round();
+    let bits = length * 2.0 * f64::from(f32::EPSILON);
+    ((length - pixels).abs() <= bits).then(|| (pixels / f64::from(ratio)) as f32)
+}
+
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
 /// it, to device pixels of `ratio` pixels per point on each axis
 /// ([`round`]; on a grid surface a Cell is a pixel: [`terminal_layout::Grid::ratio`]),

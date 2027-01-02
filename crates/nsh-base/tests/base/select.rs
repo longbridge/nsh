@@ -3310,6 +3310,72 @@ fn on_position_reports_placement_bounds_and_available_room() {
         .unwrap();
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct SnugProps {
+    header: f32,
+    margin: f32,
+}
+
+/// A select 150 points down the window and 24 high, whose popup is its header and
+/// three rows of 18 points with a margin around it, and the side that popup is on.
+#[component]
+fn Snug(props: SnugProps) -> impl IntoElement {
+    let (header, margin) = (px(props.header), px(props.margin));
+    let side = signal(None::<Placement>);
+    view()
+        .pt(px(150.0))
+        .child(
+            select()
+                .items(many(3))
+                .cover(false)
+                .header(view().h(header))
+                .popup_style(move |s| s.m(margin))
+                .trigger(view().w(px(160.0)).h(px(24.0)).child(text("Pick")))
+                .render_item(|e: &SelectEntry| view().h(px(18.0)).child(text(e.title.clone())))
+                .on_position(move |event: &SelectEvent| {
+                    if let SelectEvent::Position(placement, ..) = event {
+                        side.set(Some(*placement));
+                    }
+                }),
+        )
+        .child(text(move || format!("Side: {:?}", side.get())))
+}
+
+#[test]
+fn a_list_as_long_as_its_room_settles_on_one_side() {
+    // 111 points are below the trigger and 150 above it: the popup is a part of a
+    // point shorter than the room below, as long, and longer. The last two start at
+    // almost half a pixel, where a hair of their length is a pixel of their frame.
+    for (header, margin, side) in [
+        (56.6, 0.0, "Bottom"),
+        (57.0, 0.0, "Bottom"),
+        (57.2, 0.0, "Bottom"),
+        (57.4, 0.0, "Bottom"),
+        (57.6, 0.0, "Top"),
+        (57.9975, 0.4925, "Bottom"),
+        (58.0025, 0.4925, "Top"),
+    ] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Snug>(move || {
+            SnugProps { header, margin }
+        }));
+        config.viewport = Size::new(px(1000.0), px(285.0));
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("role:combobox").unwrap();
+        assert!(
+            app.settle(),
+            "a header of {header}, a margin of {margin} never comes to rest"
+        );
+        assert!(
+            app.shows(&format!("Side: Some({side})")),
+            "a header of {header}, a margin of {margin}: {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
 #[test]
 fn on_position_fires_with_cover_and_preserves_item_alignment() {
     let mut app = start_positioned_select(
