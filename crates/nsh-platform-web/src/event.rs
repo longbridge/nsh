@@ -191,7 +191,9 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
             text: text("text"),
-            count: num("count") as u32,
+            // Whole: an `f32` keeps 24 bits, no edit above a value's number
+            // (`EventPayload::Text`).
+            count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         },
         // `{ bounds: { origin, size } }`, as handlers get it.
         EventKind::CaretMove => {

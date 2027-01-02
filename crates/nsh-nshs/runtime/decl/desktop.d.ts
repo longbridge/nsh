@@ -186,13 +186,15 @@ export type MenuItem =
        * the keystroke itself: keys that type, move the caret or delete,
        * and the editing shortcuts, as `nsh/keymap`'s bindings) or
        * `"notEditing"` (never). A key the item leaves goes to the field.
-       * On the GPUI backend. */
+       * On the GPUI backend and iPad. */
       when?: "always" | "auto" | "notEditing";
       /** It cannot be chosen: shown dimmed (default false). */
       disabled?: boolean;
       /** A check mark: set (true or false) for a checkable item. */
       checked?: boolean;
-      /** Called when it is chosen (by a click or its shortcut). */
+      /** Called when it is chosen (by a click or its shortcut). An item
+       * with a `role` runs the role first; on macOS it runs only the
+       * role. */
       onSelect?: () => void;
       /** The image beside its label, as `<Image>`'s `src` takes it (an
        * imported file, or a URL such as a `data:` one), so that an app's menus
@@ -237,7 +239,9 @@ export interface MenuModule {
    * its window roles act on the window whose bar or shortcut chose them. On
    * Linux it belongs to the hidden app host and is not shown in this
    * version (its shortcuts still work, and the app draws its own controls
-   * for the rest). Call it
+   * for the rest). On an iPad it is the app's main menu: the menu bar
+   * (iPadOS 26 and later), or the shortcuts listed while Command is held on
+   * a hardware keyboard. Call it
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
@@ -253,8 +257,9 @@ export interface MenuModule {
    * `"copy"`, `"paste"` and the other edit roles act on the focused view,
    * window roles on the focused window, `"quit"` asks as the Quit item does.
    * For menus the app draws itself, such as `MenuBar` from `nsh/base`.
-   * Standalone apps on macOS, Windows and Linux; elsewhere it does
-   * nothing. A `TypeError` for an unknown role. */
+   * Standalone apps on macOS, Windows and Linux; in a terminal only
+   * `"quit"` and `"close"`, which end the app. Elsewhere it does nothing.
+   * A `TypeError` for an unknown role. */
   perform(role: MenuRole): void;
   /** When the window's menu bar shows on Windows and Linux where the app's
    * window draws the application menu as a bar (the GPUI backend):
@@ -276,7 +281,7 @@ export interface TrayClickEvent {
   /** The icon's frame on the screen, in points, in the coordinates of
    * `displays()` and `setBounds` (from the primary display's top left,
    * `y` growing down): where to place a popup window beside it. `null`
-   * when the system does not say where the icon is (always on Linux). */
+   * when the system does not say where the icon is (Linux on Wayland). */
   bounds: Bounds | null;
 }
 
@@ -383,6 +388,9 @@ export type Backdrop = "none" | "window" | "sidebar" | "popover" | "hud";
 /** How the user asked to close a window (`closePress`'s `reason`). */
 export type CloseReason = "closeButton" | "shortcut" | "menu" | "taskbar" | "system";
 
+/** The system appearance (TS: `"light" | "dark"`). */
+export type ColorScheme = "light" | "dark";
+
 /** A display (GPUI's `PlatformDisplay`): its area, the part of it windows use, and how it shows them. */
 export interface Display {
   /** Which display it is, the same in the app's next launch. */
@@ -418,7 +426,7 @@ export interface TitleBarOptions {
   style?: TitleBarStyle;
   /** The app's bar's height in points, the system's window controls centered in it; the platform's own without it. The height moves the controls, not their size: macOS's traffic lights and Linux's GTK window buttons keep the size and spacing the system and its theme give them, however tall the bar is. */
   height?: number | null;
-  /** Where the system's window controls go in a hidden title bar, from the window's top left corner (macOS's traffic lights). On Windows the caption buttons move `x` in from the top right corner and `y` down, with the same inset below them, so their hover fills stay inside an inset header. GTK places its window buttons by the desktop's decoration layout, so on Linux it has no effect. */
+  /** Where the system's window controls go in a hidden title bar, from the window's top left corner (macOS's traffic lights). On Windows the caption buttons move `x` in from the top right corner and `y` down, with the same inset below them, so their hover fills stay inside an inset header; `y` stops where the buttons are 24 points tall. GTK places its window buttons by the desktop's decoration layout, so on Linux it has no effect. */
   controlsOffset?: Point | null;
   /** Who draws the window's buttons (close, minimize, maximize): `System` keeps the platform's; `App` hides them for an app that draws its own (with `windowControl` views), and the environment's `title_bar` reports no area for them. */
   controls?: TitleBarControls;
@@ -489,6 +497,12 @@ export interface WindowAttributes {
   smoothWheel: boolean;
   /** Progress on its taskbar button or the Dock's icon. */
   progress: WindowProgress | null;
+  /** Its own color scheme: its title bar and frame, its backdrop, the
+   * menus and popovers opened from it, and inside it `colorScheme()`,
+   * `dark()`, `dark:` classes and the theme's colors. `null` (the
+   * default) follows the app's (`setColorScheme`, `nsh.json`
+   * `"appearance"`, else the system's), which it never changes. */
+  colorScheme: ColorScheme | null;
 }
 
 /** Why a window of the app's own closed (`<Window>`'s `onOpenChange`'s `reason`): one of the platform's (`WindowEvent::Closed`), or the app's `close()`. */
@@ -637,7 +651,7 @@ export interface ApplicationModule {
   setQuitMode(quitMode: "platform" | "lastWindowClosed" | "explicit"): void;
   /** Sets the additional sources of `quitRequest` on standalone apps. `system` includes logout, restart and shutdown, on macOS and Windows; `mainWindowClose` is macOS's. Both default to false, and each call replaces them. `mainWindowClose` is legacy in window model v2: there is no user-closable main window, so it has no close to intercept. A window with `closeOnPress: false` keeps its own close handler; a window kept alive on close still hides. Requires a `quitRequest` listener. Changing the options cancels a pending request. Replacing the app cancels its request and restores the default options. Other platforms and embedded views ignore it. */
   setQuitRequestOptions(options: QuitRequestOptions): void;
-  /** Cancels the pending quit request on standalone macOS, Windows and Linux apps, including an intercepted logout or shutdown (on Windows, the user can still end the session anyway). Call `quit()` to approve instead. Repeated requests share the pending confirmation until answered. An unanswered system request is cancelled after 110 seconds (on macOS, before AppKit's logout timeout). Removing the last listener also cancels it. Does nothing without a pending request or on other platforms. */
+  /** Cancels the pending quit request on standalone macOS, Windows and Linux apps, including an intercepted logout or shutdown (on Windows, the user can still end the session anyway). Call `quit()` to approve instead. On macOS, a script that asked the app to quit waits for the same answer. Repeated requests share the pending confirmation until answered. An unanswered request of the system or a script is cancelled after 110 seconds (on macOS, before AppKit's logout timeout). Removing the last listener also cancels it. Does nothing without a pending request or on other platforms. */
   cancelQuitRequest(): void;
   /** Restarts the app: it quits as `quit` does, and once the app has exited it starts again with the arguments it was started with. For a setting that takes effect at the next start (the app's language, say): ask the user first, then call it. Standalone apps on macOS, Windows and Linux; a view embedded in another app leaves the app's lifecycle to that app. */
   restart(): void;
