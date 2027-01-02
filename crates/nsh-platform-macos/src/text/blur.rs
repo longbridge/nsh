@@ -187,21 +187,22 @@ fn halve(a: &[u8], b: &[u8], to: &mut [u8]) {
     }
 }
 
-/// `mask` at half its density, in the middle of `pad` empty pixels on every
-/// side.
-fn halved(mask: &Mask, pad: usize) -> Mask {
-    let (w, h) = (mask.w.div_ceil(2), mask.h.div_ceil(2));
-    let mut out = Mask::new(w + 2 * pad, h + 2 * pad);
-    let empty = vec![0; mask.w];
-    for y in 0..h {
-        let below = if 2 * y + 1 < mask.h {
-            mask.row(2 * y + 1)
-        } else {
-            &empty
-        };
-        halve(mask.row(2 * y), below, out.middle(y, pad));
+/// Row `y` of a picture's mask once its density halves as many times as there
+/// are `levels`, into `to`: each holds the two rows above it that make one of
+/// its own. `source` writes the rows of the mask itself, none past its end.
+fn halved(
+    source: &impl Fn(usize, &mut [u8]),
+    levels: &mut [[Vec<u8>; 2]],
+    y: usize,
+    to: &mut [u8],
+) {
+    let Some((pair, above)) = levels.split_last_mut() else {
+        return source(y, to);
+    };
+    for (i, line) in pair.iter_mut().enumerate() {
+        halved(source, above, 2 * y + i, line);
     }
-    out
+    halve(&pair[0], &pair[1], to);
 }
 
 /// Samples blurred at a time.
@@ -297,54 +298,62 @@ impl<'a> Blur<'a> {
     }
 }
 
-/// A mask at twice its density, between its pixels' centers, row by row.
-struct Double<'a> {
-    mask: &'a Mask,
-    /// A row between two of the mask's, and one sample past each end, as the
-    /// last.
+/// A blurred mask at twice the density of the one before it, between its
+/// pixels' centers, row by row.
+struct Double {
+    /// The size of the one before.
+    w: usize,
+    h: usize,
+    /// Its last even and its last odd row asked for, and which they are.
+    kept: [(usize, Vec<u8>); 2],
+    /// A row between two of them, and one sample past each end, as the last.
     line: Vec<u16>,
 }
 
-impl<'a> Double<'a> {
-    fn new(mask: &'a Mask) -> Self {
+impl Double {
+    fn new((w, h): (usize, usize)) -> Self {
         Double {
-            mask,
-            line: vec![0; mask.w + 2],
-        }
-    }
-
-    /// Row `y`, into `to`, twice as wide as the mask.
-    fn row(&mut self, y: usize, to: &mut [u8]) {
-        let (w, h, line) = (self.mask.w, self.mask.h, &mut self.line);
-        let near = self.mask.row(y / 2);
-        let far = self.mask.row(if y.is_multiple_of(2) {
-            (y / 2).saturating_sub(1)
-        } else {
-            (y / 2 + 1).min(h - 1)
-        });
-        for ((to, near), far) in line[1..=w].iter_mut().zip(near).zip(far) {
-            *to = 3 * *near as u16 + *far as u16;
-        }
-        line[0] = line[1];
-        line[w + 1] = line[w];
-        let pairs = to.as_chunks_mut::<2>().0;
-        let (before, at, after) = (&line[..w], &line[1..=w], &line[2..]);
-        for (((to, before), at), after) in pairs.iter_mut().zip(before).zip(at).zip(after) {
-            *to = [
-                ((3 * at + before + 8) >> 4) as u8,
-                ((3 * at + after + 8) >> 4) as u8,
-            ];
+            w,
+            h,
+            kept: [0, 1].map(|_| (usize::MAX, vec![0; w])),
+            line: vec![0; w + 2],
         }
     }
 }
 
-/// A mask of `w` × `h` whose rows `row` writes.
-fn whole((w, h): (usize, usize), mut row: impl FnMut(usize, &mut [u8])) -> Mask {
-    let mut out = Mask::new(w, h);
-    for y in 0..h {
-        row(y, out.middle(y, 0));
+/// Row `y` of `blur` at the density of the last of `levels`, into `to`. Asked
+/// for in order, each row before it is made once.
+fn doubled(blur: &mut Blur<'_>, levels: &mut [Double], y: usize, to: &mut [u8]) {
+    let Some((Double { w, h, kept, line }, before)) = levels.split_last_mut() else {
+        return blur.row(y, to);
+    };
+    let near = y / 2;
+    let far = if y.is_multiple_of(2) {
+        near.saturating_sub(1)
+    } else {
+        (near + 1).min(*h - 1)
+    };
+    for n in [near, far] {
+        let (at, row) = &mut kept[n % 2];
+        if *at != n {
+            doubled(blur, before, n, row);
+            *at = n;
+        }
     }
-    out
+    let (near, far, w) = (&kept[near % 2].1, &kept[far % 2].1, *w);
+    for ((to, near), far) in line[1..=w].iter_mut().zip(near).zip(far) {
+        *to = 3 * *near as u16 + *far as u16;
+    }
+    line[0] = line[1];
+    line[w + 1] = line[w];
+    let pairs = to.as_chunks_mut::<2>().0;
+    let (before, at, after) = (&line[..w], &line[1..=w], &line[2..]);
+    for (((to, before), at), after) in pairs.iter_mut().zip(before).zip(at).zip(after) {
+        *to = [
+            ((3 * at + before + 8) >> 4) as u8,
+            ((3 * at + after + 8) >> 4) as u8,
+        ];
+    }
 }
 
 /// Puts `color` under `pixels` as strong as `mask`. One plain loop, which
@@ -452,7 +461,7 @@ impl Source<'_> {
 
 /// Casts `shadow` from what covers `from` under what is in `to`, the picture
 /// whose top left is at `from`'s (the offset makes up for any other place).
-/// It keeps no mask at the picture's density but for a radius under 6.
+/// The one mask it keeps is at the density the blur is done at.
 ///
 /// # Safety
 ///
@@ -463,8 +472,14 @@ pub(super) unsafe fn cast(from: Source<'_>, to: Picture, shadow: Shadow) {
     let Some((left, top, ink_w, ink_h)) = (unsafe { from.ink() }) else {
         return;
     };
-    // SAFETY: as the caller's.
-    let row = |y: usize, to: &mut [u8]| unsafe { from.row(top + y, left, to) };
+    let row = |y: usize, to: &mut [u8]| {
+        if y < ink_h {
+            // SAFETY: as the caller's.
+            unsafe { from.row(top + y, left, to) }
+        } else {
+            to.fill(0);
+        }
+    };
     let (levels, kernel) = Kernel::of(shadow.radius);
     let corner = |pad: usize| {
         (
@@ -472,52 +487,32 @@ pub(super) unsafe fn cast(from: Source<'_>, to: Picture, shadow: Shadow) {
             top as isize - pad as isize + shadow.dy,
         )
     };
-    if levels == 0 {
-        // The glyphs, with room for the blur.
-        let room = kernel.taps;
-        let mut mask = Mask::new(ink_w + 2 * room, ink_h + 2 * room);
-        for y in 0..ink_h {
-            row(y, mask.middle(y, room));
-        }
-        let (size, mut blur) = ((mask.w, mask.h), Blur::new(&mask, kernel));
-        // SAFETY: as the caller's.
-        unsafe {
-            put(to, corner(room), size, shadow.color, |y, to| {
-                blur.row(y, to)
-            })
-        };
-        return;
+    // Room for the blur, and one more which doubling spreads it to.
+    let room = kernel.taps + usize::from(levels > 0);
+    let (mut w, mut h) = (ink_w, ink_h);
+    let mut pairs = Vec::new();
+    for _ in 0..levels {
+        pairs.push([vec![0; w], vec![0; w]]);
+        (w, h) = (w.div_ceil(2), h.div_ceil(2));
     }
-    // One more than the taps, which doubling spreads it to.
-    let room = kernel.taps + 1;
-    let pad = |level| if level == levels { room } else { 0 };
-    let (w, h) = (ink_w.div_ceil(2), ink_h.div_ceil(2));
-    let mut mask = Mask::new(w + 2 * pad(1), h + 2 * pad(1));
-    let mut lines = [vec![0; ink_w], vec![0; ink_w]];
+    let mut mask = Mask::new(w + 2 * room, h + 2 * room);
     for y in 0..h {
-        row(2 * y, &mut lines[0]);
-        if 2 * y + 1 < ink_h {
-            row(2 * y + 1, &mut lines[1]);
-        } else {
-            lines[1].fill(0);
-        }
-        halve(&lines[0], &lines[1], mask.middle(y, pad(1)));
+        halved(&row, &mut pairs, y, mask.middle(y, room));
     }
-    for level in 2..=levels {
-        mask = halved(&mask, pad(level));
-    }
+    drop(pairs);
     let mut blur = Blur::new(&mask, kernel);
-    let mut mask = whole((mask.w, mask.h), |y, to| blur.row(y, to));
-    for _ in 1..levels {
-        let mut double = Double::new(&mask);
-        mask = whole((2 * mask.w, 2 * mask.h), |y, to| double.row(y, to));
-    }
-    let (size, mut double) = ((2 * mask.w, 2 * mask.h), Double::new(&mask));
+    let (at, color) = (corner(room << levels), shadow.color);
+    let size = |level: u32| (mask.w << level, mask.h << level);
+    let mut doubles: Vec<_> = (0..levels).map(|level| Double::new(size(level))).collect();
     // SAFETY: as the caller's.
     unsafe {
-        put(to, corner(room << levels), size, shadow.color, |y, to| {
-            double.row(y, to);
-        });
+        if levels == 0 {
+            put(to, at, size(0), color, |y, to| blur.row(y, to));
+        } else {
+            put(to, at, size(levels), color, |y, to| {
+                doubled(&mut blur, &mut doubles, y, to)
+            });
+        }
     }
 }
 

@@ -57,6 +57,7 @@ use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGImageAlphaInfo,
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
+use objc2_core_text::CTLineBoundsOptions;
 use objc2_io_surface::{
     IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
     kIOSurfaceBytesPerRow, kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat,
@@ -1437,18 +1438,65 @@ impl Job {
         })
     }
 
+    /// Which sides (left, top, right, bottom) of its picture of `size` points
+    /// some of its ink may stand past without touching them: above and below
+    /// a line shorter than its font (an accent over its letter, an underline),
+    /// and any side where marks stack or a short line leans. Only the glyphs
+    /// of those last two are asked for their bounds, which costs half of what
+    /// drawing them does.
+    fn passes(&self, laid: &CoreTextLayout, size: CGSize) -> [bool; 4] {
+        let (from, origin) = (self.content.origin, self.layer().origin);
+        let x = from.x.0 as CGFloat - origin.x;
+        // The lines are y up from the bottom of their box.
+        let top = from.y.0 as CGFloat - origin.y;
+        let bottom = top + self.content.size.height.0 as CGFloat;
+        let rises = self.text.spans.iter().map(|s| super::glyph_rise(&s.style));
+        let rise = rises.fold(0.0, f32::max) as CGFloat;
+        // A view that does not clip mostly has room for it in its layer.
+        let short = |room: CGFloat| rise > 0.0 && (self.clips || rise > room);
+        let mut passes = [false, short(top), false, short(size.height - bottom)];
+        // Combining marks, and the scripts that have them.
+        let stacks = |c| {
+            matches!(
+                c,
+                '\u{300}'..='\u{36f}'
+                    | '\u{590}'..='\u{1fff}'
+                    | '\u{20d0}'..='\u{20ff}'
+                    | '\u{a800}'..='\u{abff}'
+                    | '\u{fb1d}'..='\u{feff}'
+                    | '\u{10a00}'..='\u{11fff}'
+            )
+        };
+        // A leaning letter of a short line may pass a corner alone.
+        let leans = rise > 0.0 && self.text.spans.iter().any(|s| s.style.italic);
+        if !leans && !self.text.text.chars().any(stacks) {
+            return passes;
+        }
+        for line in &laid.lines {
+            // SAFETY: a valid line.
+            let ink = unsafe {
+                let glyphs = CTLineBoundsOptions::UseGlyphPathBounds;
+                line.line.bounds_with_options(glyphs)
+            };
+            // No glyphs: none, or a null rectangle.
+            if !(ink.size.width > 0.0 && ink.size.height > 0.0) {
+                continue;
+            }
+            let left = x + line.origin.x + ink.origin.x;
+            let low = bottom - line.origin.y - ink.origin.y;
+            passes[0] |= left < 0.0;
+            passes[1] |= low - ink.size.height < 0.0;
+            passes[2] |= left + ink.size.width > size.width;
+            passes[3] |= low > size.height;
+        }
+        passes
+    }
+
     /// How many pixels past each side of its picture (left, top, right,
     /// bottom) ink may stand whose `shadow` falls into it: none past a side
-    /// nothing reaches (`inked`), nor farther than a glyph is large. Above and
-    /// below a line shorter than its font there may be some past a gap: an
-    /// accent over its letter.
-    fn room_past(&self, mut inked: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
-        // A view that does not clip has room for it in its layer.
-        let mut spans = self.text.spans.iter();
-        if self.clips && spans.any(|s| super::glyph_rise(&s.style) > 0.0) {
-            (inked[1], inked[3]) = (true, true);
-        }
-        if inked == [false; 4] {
+    /// nothing passes (`passed`), nor farther than a glyph is large.
+    fn room_past(&self, passed: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
+        if passed == [false; 4] {
             return [0; 4];
         }
         let sizes = self.text.spans.iter().map(|s| s.style.font_size.0);
@@ -1457,7 +1505,7 @@ impl Job {
         let (dx, dy, blur) = (shadow.dx, shadow.dy, shadow.radius as isize);
         let reach = [blur + dx, blur + dy, blur - dx, blur - dy];
         std::array::from_fn(|i| {
-            if inked[i] {
+            if passed[i] {
                 reach[i].clamp(0, glyph) as usize
             } else {
                 0
@@ -1551,7 +1599,13 @@ impl Job {
             // leaning letter) and its shadow fall into it. Clipped glyphs
             // cast nothing from there.
             let past = match clip {
-                None => self.room_past(pixels.inked_sides(), shadow, scale),
+                None => {
+                    let (w, h) = pixels.size;
+                    let size = CGSize::new(w as CGFloat / scale, h as CGFloat / scale);
+                    let (inked, passes) = (pixels.inked_sides(), self.passes(laid, size));
+                    let passed = std::array::from_fn(|i| inked[i] || passes[i]);
+                    self.room_past(passed, shadow, scale)
+                }
                 Some(_) => [0; 4],
             };
             if past == [0; 4]
@@ -2527,18 +2581,35 @@ mod tests {
         CGContext::end_transparency_layer(c);
     }
 
-    /// Accents above a line shorter than its font (cut or past a gap) and a
-    /// leaning letter pass the view of a clipped text: their shadow falls
-    /// into it as when Core Animation draws it. Boxes of lines that overlap
-    /// stack as it stacks them.
+    /// Accents above a line shorter than its font (cut or past a gap), a
+    /// leaning letter and a leaning tone mark past a gap pass the view of a
+    /// clipped text: their shadow falls into it as when Core Animation draws
+    /// it. Boxes of lines that overlap stack as it stacks them.
     #[test]
     fn a_blurred_shadow_has_what_passes_the_picture() {
         let engine = CoreTextEngine::default();
-        let shadows = [((0.0, 8.0), 4.0), ((6.0, 6.0), 1.0), ((-4.0, -5.0), 3.0)];
-        let cases = shadows
-            .into_iter()
-            .flat_map(|(offset, radius)| [(offset, radius, 22.0), (offset, radius, 28.0)]);
-        for (offset, radius, line_height) in cases {
+        let shadows = [
+            ((0.0, 8.0), 4.0),
+            ((6.0, 6.0), 1.0),
+            ((-4.0, -5.0), 3.0),
+            ((-9.0, 0.0), 2.0),
+            ((0.0, -8.0), 2.0),
+        ];
+        let cases = shadows.into_iter().flat_map(|(offset, radius)| {
+            let latin = ["\u{c9}\u{c2}gj\n", "\u{c5}\u{d1}qy"];
+            let thai = [
+                "\u{e01}\u{e35}\u{e49}\n",
+                "\u{e2a}\u{e33}\u{e01}\u{e35}\u{e49}",
+            ];
+            [
+                (22.0, latin),
+                (28.0, latin),
+                (32.0, ["HAM\n", "HAM"]),
+                (0.0, thai),
+            ]
+            .map(|(h, w)| (offset, radius, h, w))
+        });
+        for (offset, radius, line_height, lines) in cases {
             let mut text = AttributedText {
                 shadow: Some(nsh_core::TextShadow {
                     color: Color(0xff00_00ff),
@@ -2548,16 +2619,17 @@ mod tests {
                 }),
                 ..AttributedText::default()
             };
-            for (i, words) in ["\u{c9}\u{c2}gj\n", "\u{c5}\u{d1}qy"]
-                .into_iter()
-                .enumerate()
-            {
+            for (i, words) in lines.into_iter().enumerate() {
                 text.push(
                     words,
                     ResolvedTextStyle {
                         font_size: Points(40.0),
                         line_height: Points(line_height),
                         italic: true,
+                        decoration: nsh_core::TextDecoration {
+                            underline: words.contains('H'),
+                            ..Default::default()
+                        },
                         background: Some(nsh_core::TextBackground {
                             color: [Color(0x00ff_00ff), Color(0x0000_ffff)][i],
                             radius: Points(0.0),
