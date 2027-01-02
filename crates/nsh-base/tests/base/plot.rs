@@ -1,7 +1,10 @@
 //! `nsh/base/plot` in a Rust app: rows made in Rust, marks styled with the
 //! typed paint methods, and the row under the pointer reported to the app.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use nsh_base::plot::{
     ColorScale, Curve, DivergingScale, PlotMotion, SliceClass, TreemapPadding, TreemapValueLabel,
@@ -9,7 +12,7 @@ use nsh_base::plot::{
 };
 use nsh_core::{
     MountItem, Size,
-    animation::{AnimationOp, Driver},
+    animation::{AnimationOp, AnimationProp, Driver, Graph},
     element::{RowAccessor, RowText, Rows, Spring, Timing},
     platform::{Idiom, Os},
     prelude::*,
@@ -372,6 +375,121 @@ fn the_hover_follows_the_pointer_in_the_same_frame_and_glides_on_keys() {
     app.press_key("right").unwrap();
     app.wait_for("Day 6").unwrap();
     assert!(springs("keyboard.press(right)") > 0);
+}
+
+/// A plan for each day beside what came of it so far, without a value from
+/// the fourth day on, and a line of three rows of its own; a dot for each
+/// at the hovered day, and the spots of [`Gliding`].
+#[component]
+fn Forecast() -> impl IntoElement {
+    let rows = Rows::from_columns(
+        7,
+        [
+            (
+                "plan".into(),
+                vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            ),
+            ("actual".into(), vec![12.0, 18.0, 33.0]),
+        ],
+    );
+    let own = Rows::from_columns(3, [("sum".into(), vec![5.0, 15.0, 25.0])]);
+    let spot = |label: &'static str, x: f32| {
+        view()
+            .absolute()
+            .left(px(x - 5.0))
+            .top(px(55.0))
+            .w(px(10.0))
+            .h(px(10.0))
+            .label(label)
+    };
+    view().child(
+        plot()
+            .data(rows)
+            .accessibility_label("Forecast")
+            .w(px(300.0))
+            .h(px(120.0))
+            .dot_class("size-2 rounded-full bg-black")
+            .motion(PlotMotion {
+                pointer: Some(Spring::default()),
+                ..PlotMotion::default()
+            })
+            .child(line().y(RowAccessor::key("plan")))
+            .child(line().y(RowAccessor::key("actual")))
+            .child(line().data(Some(own)).y(RowAccessor::key("sum")))
+            .child(spot("Tuesday", 50.0))
+            .child(spot("Saturday", 250.0)),
+    )
+}
+
+#[test]
+fn a_lines_hover_dot_shows_only_at_the_rows_it_has_a_value_in() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Forecast>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    // The animation graph, and the dots: what moves along both axes and
+    // fades (by view: its opacity, its x and its y).
+    let dots = Arc::new(Mutex::new((Graph::default(), HashMap::new())));
+    let into = dots.clone();
+    app.observe(move |_, batch| {
+        let (graph, dots) = &mut *into.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Animation(op) => graph.apply(op.clone(), &mut Vec::new()),
+                MountItem::AnimationBindings { id, bindings } => {
+                    let mut moves: Vec<_> = bindings
+                        .iter()
+                        .filter_map(|(prop, node)| match prop {
+                            AnimationProp::Transform(n) => Some((*n, *node)),
+                            _ => None,
+                        })
+                        .collect();
+                    moves.sort_by_key(|(n, _)| *n);
+                    let fade = bindings
+                        .iter()
+                        .find(|(prop, _)| *prop == AnimationProp::Opacity);
+                    if let ([(_, x), (_, y)], Some((_, fade))) = (&moves[..], fade) {
+                        dots.insert(*id, (*fade, *x, *y));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let shown = || {
+        let (graph, dots) = &*dots.lock().unwrap();
+        let mut at: Vec<i32> = dots
+            .values()
+            .filter(|(fade, _, _)| graph.eval(*fade).number() > 0.0)
+            // One that is hidden waits above the plot.
+            .filter(|(_, _, y)| graph.eval(*y).number() >= 0.0)
+            .map(|(_, x, _)| graph.eval(*x).number().round() as i32)
+            .collect();
+        at.sort();
+        at
+    };
+    app.first_render().unwrap();
+    app.wait_for("label:Saturday").unwrap();
+    assert!(shown().is_empty());
+    app.hover("label:Tuesday").unwrap();
+    assert_eq!(shown(), [50, 50, 50]);
+    // The plan at Saturday, and the line of its own rows at its last one.
+    app.hover("label:Saturday").unwrap();
+    assert_eq!(shown(), [100, 250]);
+    app.hover("label:Tuesday").unwrap();
+    assert_eq!(shown(), [50, 50, 50]);
+    // The keys glide from day to day, but out of the gap the dot of what
+    // came of the plan takes its point at once: the third day's.
+    app.hover("label:Saturday").unwrap();
+    app.press_key("tab").unwrap();
+    for _ in 0..3 {
+        app.press_key("left").unwrap();
+    }
+    // (No frames pass in this graph: the plan's dot has yet to leave.)
+    assert_eq!(shown(), [100, 100, 250]);
 }
 
 /// A market map made in Rust: two sectors and three stocks, their ids and

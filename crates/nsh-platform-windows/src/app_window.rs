@@ -312,7 +312,7 @@ fn activation_target_excluding(surface: &Surface, host: HWND, skip: Option<HWND>
                 hwnd,
                 visible,
                 enabled,
-                focusable: crate::window::shell(hwnd).is_none_or(|s| s.attrs().focusable),
+                focusable: crate::window::takes_keyboard(hwnd),
                 minimized,
             }
         });
@@ -3384,6 +3384,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_press_in_a_window_that_is_not_focusable_leaves_the_keyboard_where_it_is() {
+        use nsh_core::{EventKind, MountItem};
         use windows::Win32::UI::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP},
@@ -3399,25 +3400,56 @@ pub(crate) mod tests {
             first_show(surface, &get(surface, 8).unwrap());
             let submenu = open_panel(surface, 9, false);
             first_show(surface, &get(surface, 9).unwrap());
-            // SAFETY: plain calls on this thread's live test windows.
-            let focused = unsafe {
-                let _ = SetFocus(Some(menu));
-                assert_eq!(GetFocus(), menu);
-                let at = LPARAM((5 << 16) | 5);
-                SendMessageW(
-                    submenu,
-                    WM_LBUTTONDOWN,
-                    Some(WPARAM(0x0001)), // MK_LBUTTON
-                    Some(at),
-                );
-                SendMessageW(submenu, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
-                GetFocus()
+            let press = || {
+                // SAFETY: plain calls on this thread's live test windows.
+                unsafe {
+                    let _ = SetFocus(Some(menu));
+                    assert_eq!(GetFocus(), menu);
+                    let at = LPARAM((5 << 16) | 5);
+                    SendMessageW(
+                        submenu,
+                        WM_LBUTTONDOWN,
+                        Some(WPARAM(0x0001)), // MK_LBUTTON
+                        Some(at),
+                    );
+                    SendMessageW(submenu, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                    GetFocus()
+                }
             };
+            let beside_items = press();
+
+            // An item, which has the focus in its own window then.
+            {
+                let mut m = surface.mounter.borrow_mut();
+                let frame = crate::geom::rect(0.0, 0.0, 100.0, 100.0);
+                for item in [
+                    MountItem::Frame { id: 9, frame },
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 9,
+                        child: 10,
+                        before: None,
+                    },
+                    MountItem::Frame { id: 10, frame },
+                ] {
+                    m.apply(surface, &item);
+                }
+                m.end_batch(surface);
+            }
+            let item = surface.view(10).unwrap();
+            item.state_mut().events.set(EventKind::Press, true);
+            let on_item = press();
+            let stop = crate::keyboard::focused_in(surface, 9);
 
             close_all(surface);
             // SAFETY: test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
-            assert_eq!(focused, menu);
+            assert_eq!(beside_items, menu);
+            assert_eq!(on_item, menu);
+            assert_eq!(stop, Some(item));
         })
         .join()
         .unwrap();
