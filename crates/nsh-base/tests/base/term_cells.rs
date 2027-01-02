@@ -12,8 +12,8 @@ use std::{
 };
 
 use nsh_base::{
-    TerminalEmulator, TerminalEmulatorFactory, TerminalEvent, VtEmulator, diff_view,
-    editor::editor, terminal,
+    Terminal, TerminalApi, TerminalEmulator, TerminalEmulatorFactory, TerminalEvent, VtEmulator,
+    diff_view, editor::editor, terminal,
 };
 use nsh_core::{Color, MountItem, Size, ViewKind, element::measure_text, prelude::*};
 use nsh_engine::EngineConfig;
@@ -299,4 +299,63 @@ fn a_font_size_that_is_not_a_number_still_shows_the_text() {
                 .unwrap_or_else(|e| panic!("{text}, curve {}: {e}", curve.is_some()));
         }
     }
+}
+
+/// A command or a URL wider than the terminal pastes as it was printed: the
+/// rows it takes are one line, with the blanks between them.
+#[test]
+fn a_copy_joins_the_rows_a_line_wrapped_to() {
+    #[component]
+    fn Wrapping() -> impl IntoElement {
+        let field = component_ref::<Terminal>();
+        let cols = signal(0);
+        view()
+            .child(
+                view().w(px(400.0)).h(px(90.0)).child(
+                    terminal()
+                        .component_ref(&field)
+                        .font_family("monospace")
+                        .read_only(true)
+                        .on_resize(move |e: &TerminalEvent| {
+                            if let TerminalEvent::Resize(now, _) = *e {
+                                cols.set(now);
+                            }
+                        })
+                        .flex_1(),
+                ),
+            )
+            .child(text("write").on_press(move || {
+                // The first row ends in two blanks.
+                let start = "x".repeat(cols.get_untracked() as usize - 2);
+                let api = field.api::<TerminalApi>().unwrap();
+                api.write(format!("{start}  end\r\nnext"));
+            }))
+            .child(text(move || format!("Columns {}", cols.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(200.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Wrapping>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:write").unwrap();
+    app.wait_for_gone("text:Columns 0", Duration::from_secs(5))
+        .unwrap();
+    let cols = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Columns ")?.parse::<usize>().ok())
+        .expect("the columns");
+    app.press("text:write").unwrap();
+    app.wait_for("text:next").unwrap();
+    // From the middle of the last line up to the same column of the first
+    // row.
+    app.drag("text:next", point(px(0.0), px(-36.0)), Default::default())
+        .unwrap();
+    app.press_key("mod+c").unwrap();
+    let copied = app.screen().clipboard().unwrap_or_default();
+    assert_eq!(copied, format!("{}  end\nne", "x".repeat(cols - 4)));
 }
