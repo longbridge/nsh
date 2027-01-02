@@ -4226,6 +4226,8 @@ class Player {
     clearTimeout(this.stillPicturesTimer);
     this.stillPicturesTimer = null;
     for (const el of [...(this.videoViews ?? [])]) this.dropVideo(el);
+    for (const el of [...(this.modalViews ?? [])]) this.dropModal(el);
+    this.goneModals?.clear();
     this.leftPlaying?.clear();
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
@@ -13514,8 +13516,13 @@ class Player {
     this.endNavShader(this.root);
     const motion = this.modalMotion(el);
     el._leaving = false;
+    clearTimeout(el._enterTimer);
+    el._enterTimer = 0;
+    clearTimeout(el._showTimer);
+    el._showTimer = 0;
     clearTimeout(el._dismissTimer);
     el._dismissTimer = 0;
+    (this.modalViews ??= new Set()).add(el);
     el.style.pointerEvents = "";
     this.dropLeftWith(el);
     el._closed = false;
@@ -13552,6 +13559,8 @@ class Player {
       // or presented again meanwhile: nothing more to do.
       if (el._entering !== entering) return;
       el._entering = false;
+      clearTimeout(el._enterTimer);
+      el._enterTimer = 0;
       if (el._navShader && !this.viewportDialogs) {
         // Through its `transitionShader` over the root: it shows at once under it.
         restoreTransform(el);
@@ -13570,7 +13579,20 @@ class Player {
       }, motion === "none" ? 0 : 350);
     };
     requestAnimationFrame(() => requestAnimationFrame(enter));
-    setTimeout(enter, ENTER_LATE_MS);
+    el._enterTimer = setTimeout(enter, ENTER_LATE_MS);
+  }
+
+  /** Cancels any pending presentation or dismissal timers of modal `el` (`stop`). */
+  dropModal(el) {
+    el._entering = false;
+    el._leaving = false;
+    clearTimeout(el._enterTimer);
+    el._enterTimer = 0;
+    clearTimeout(el._showTimer);
+    el._showTimer = 0;
+    clearTimeout(el._dismissTimer);
+    el._dismissTimer = 0;
+    this.modalViews?.delete(el);
   }
 
   /**
@@ -13582,6 +13604,8 @@ class Player {
   endPresentation(el) {
     if (!el._entering && !el._showTimer) return;
     el._entering = false;
+    clearTimeout(el._enterTimer);
+    el._enterTimer = 0;
     clearTimeout(el._showTimer);
     el._showTimer = 0;
     this.event(el._id, "onShow");
@@ -13590,6 +13614,7 @@ class Player {
   /** Takes modal `el` away; `onDismiss` follows unless `reported`. */
   dismiss(el, reported = el._closed) {
     if (el._leaving) return;
+    (this.modalViews ??= new Set()).add(el);
     this.endNavShader(this.root);
     this.endPresentation(el);
     this.wheelGone(el);
@@ -13598,6 +13623,7 @@ class Player {
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
     const shader = el._navShader && !this.viewportDialogs && this.shaderNav(this.root, el, el._navShader, true, () => {
       if (!el._leaving) return;
+      this.modalViews?.delete(el);
       el.remove();
       this.viewportObserver?.unobserve(el);
       this.releaseFrame(el);
@@ -13623,6 +13649,7 @@ class Player {
     el._dismissTimer = setTimeout(() => {
       el._dismissTimer = 0;
       if (!el._leaving) return;
+      this.modalViews?.delete(el);
       el.remove();
       this.viewportObserver?.unobserve(el);
       this.releaseFrame(el);
