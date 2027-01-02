@@ -2388,6 +2388,8 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.tab_beside.goes_stale();
+                    self.note_tab_stop(key);
                 }
             }
             Prop::KeyCapture(value) => {
@@ -2912,9 +2914,10 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Value(value) => {
                 if let Some(input) = node.input.as_mut() {
-                    input.value_set = true;
+                    // Its first value takes no text's place.
+                    let shown = std::mem::replace(&mut input.value_set, true) && node.created;
                     if input.value != value {
-                        input.value = value;
+                        input.replace_value(value, shown);
                         flags |= dirty::INPUT_VALUE;
                         self.measure_input(key);
                     }
@@ -2987,7 +2990,10 @@ impl<M: TextEngine> Core<M> {
                         false
                     }
                     Prop::Readonly(on) => {
-                        c.editable = !on;
+                        if c.editable == on {
+                            c.editable = !on;
+                            self.tab_beside.goes_stale();
+                        }
                         false
                     }
                     Prop::SubmitBehavior(behavior) => {

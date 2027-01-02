@@ -1855,10 +1855,11 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The list's orientation for screen readers (ARIA's
-    /// `aria-orientation`, reported on the web): `"horizontal"` or
-    /// `"vertical"`, for a tab list or toolbar laid out along that axis;
-    /// `None` has none.
+    /// The axis it runs along (TS: `accessibilityOrientation`; ARIA's
+    /// `aria-orientation`), for a slider, a splitter, a tab list or a
+    /// toolbar; `None` has none. Android keeps the system's back gesture off
+    /// an enabled slider that is horizontal and off a splitter that is
+    /// vertical, so that they can be dragged from the edge of the screen.
     fn accessibility_orientation(mut self, orientation: impl IntoReactive<Option<Axis>>) -> Self {
         self.node().bind_attr(orientation, |a, orientation| {
             super::host::set_in(
@@ -2122,8 +2123,8 @@ pub trait Interactive: Element {
     /// A local file drag moved over this drop destination (an element with
     /// [`Interactive::on_file_drop`]), or a modifier key changed while it
     /// rests there: where, in it and in its root view, and with which
-    /// modifier keys, at most once per frame, on the desktops, Android and the
-    /// Web.
+    /// modifier keys, at most once per frame, on the desktops, iOS, Android
+    /// and the Web.
     /// The files are those [`Interactive::on_file_drag_enter`] told.
     fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
@@ -2751,8 +2752,9 @@ pub trait Interactive: Element {
     }
 
     /// Marks the view as a `ContextMenu`'s trigger ([`Prop::ContextMenuTrigger`]):
-    /// on the web it takes the context menu of a link inside it. `nsh-base`'s
-    /// `ContextMenu` sets it; apps use that.
+    /// on the web it takes the context menu of a link inside it, on iOS the
+    /// held finger from the link around it. `nsh-base`'s `ContextMenu` sets
+    /// it; apps use that.
     #[doc(hidden)]
     fn __context_menu_trigger(mut self, on: impl IntoReactive<bool>) -> Self {
         super::host::bind_prop(self.node(), on, Prop::ContextMenuTrigger);

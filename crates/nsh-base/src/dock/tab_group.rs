@@ -23,8 +23,9 @@
 //! A strip that scrolls shifts its tab bounds by the actual scroll delta.
 //! Each move resolves the target from those bounds
 //! ([`AreaCx::drag_to`]): over a tab bar, the slot between the tabs the
-//! pointer is past (counted without the dragged tab, which is where
-//! [`super::PaneTree::move_panel`] puts it after taking it out); over a
+//! pointer is past, beside one of them (counted without the dragged tab,
+//! as [`super::PaneTree::move_panel`] takes it out first, and with the
+//! group's hidden panels, which have no tab and keep their places); over a
 //! content frame, its middle merges and its edges split
 //! (`split_placement_at`), except back onto its own group when that would
 //! change nothing. The drop indicator part, an overlay above the area,
@@ -557,27 +558,34 @@ fn is_vertical(bar: Bounds<Points>) -> bool {
     bar.size.height > bar.size.width
 }
 
-/// The slot among `tabs` (left to right, or top to bottom when `bar` is
-/// taller than wide) that `at` is past, `panel` left out, and the others
-/// in that order.
+/// The slot among `tabs` (left to right, from the right with `rtl`, or top
+/// to bottom when `bar` is taller than wide) that `at` is past, `panel`
+/// left out, and the others in that order.
 fn slot_at<'t>(
     bar: Bounds<Points>,
     tabs: &'t [(PanelId, Bounds<Points>)],
     panel: &PanelId,
     at: Point<Points>,
+    rtl: bool,
 ) -> (usize, Vec<&'t (PanelId, Bounds<Points>)>) {
-    let across = is_vertical(bar);
+    // How far along the bar a point is, as its tabs run.
+    let along = |p: Point<Points>| match (is_vertical(bar), rtl) {
+        (true, _) => p.y,
+        (false, false) => p.x,
+        (false, true) => -p.x,
+    };
     let mut others: Vec<&(PanelId, Bounds<Points>)> =
         tabs.iter().filter(|(p, _)| p != panel).collect();
-    let key = |b: &Bounds<Points>| if across { b.center().y } else { b.center().x };
+    let key = |b: &Bounds<Points>| along(b.center());
     crate::sort::sort_by(&mut others, |x, y| key(&x.1).0.total_cmp(&key(&y.1).0));
-    let pointer = if across { at.y } else { at.x };
+    let pointer = along(at);
     let index = others.iter().filter(|(_, b)| key(b) < pointer).count();
     (index, others)
 }
 
 /// The insertion line at slot `index` of tab bar `bar` whose tabs (the
-/// dragged one left out) are `others`, in the order [`slot_at`] gives:
+/// dragged one left out) are `others`, in the order [`slot_at`] gives
+/// (from the right with `rtl`):
 /// `thickness` across, the bar's height (its width for a vertical bar)
 /// long, centered on the boundary between the tab before the slot and the
 /// one after it (the first tab's start for the first slot, the last one's
@@ -587,12 +595,14 @@ fn slot_line(
     others: &[Bounds<Points>],
     index: usize,
     thickness: Points,
+    rtl: bool,
 ) -> Bounds<Points> {
     let vertical = is_vertical(bar);
-    // A frame's start and end along the bar.
-    let span = |b: &Bounds<Points>| match vertical {
-        true => (b.origin.y, b.origin.y + b.size.height),
-        false => (b.origin.x, b.origin.x + b.size.width),
+    // A frame's start and end along the bar, as its tabs run.
+    let span = |b: &Bounds<Points>| match (vertical, rtl) {
+        (true, _) => (b.top(), b.bottom()),
+        (false, false) => (b.left(), b.right()),
+        (false, true) => (b.right(), b.left()),
     };
     let (bar_start, bar_end) = span(&bar);
     let before = index
@@ -607,8 +617,8 @@ fn slot_line(
         (None, None) => bar_start,
     };
     let along = (boundary - thickness * 0.5)
-        .max(bar_start)
-        .min(bar_end - thickness);
+        .max(bar_start.min(bar_end))
+        .min(bar_start.max(bar_end) - thickness);
     match vertical {
         true => Bounds {
             origin: Point {
@@ -879,9 +889,15 @@ impl AreaCx {
             return;
         };
         let target = match at.side {
-            Some(placement) => InsertTarget::Split {
+            Some(side) => InsertTarget::Split {
                 node: at.group,
-                placement,
+                // Left is before the group in a layout: in one that runs
+                // from the right, that is on its right.
+                placement: match side {
+                    Placement::Left if self.is_rtl() => Placement::Right,
+                    Placement::Right if self.is_rtl() => Placement::Left,
+                    side => side,
+                },
                 size: None,
             },
             None => InsertTarget::Tabs {
@@ -961,25 +977,32 @@ impl AreaCx {
         })
     }
 
-    /// Whether `target` is the slot `drag`'s panel already holds: a drop
-    /// there moves nothing, so it shows no insertion line (as the source
-    /// group's own content shows no indicator) and drops nothing.
+    /// Whether `target` is the slot `drag`'s panel already holds among the
+    /// tabs that show: a drop there moves nothing, so it shows no insertion
+    /// line (as the source group's own content shows no indicator) and
+    /// drops nothing.
     fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
-        target.side.is_none()
-            && self.area.with(|area| {
-                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
-                    && area.group(target.group).is_some_and(|g| {
-                        g.panels.iter().position(|p| *p == drag.panel) == target.index
-                    })
-            })
+        let Some(index) = target.index else {
+            return false;
+        };
+        self.area.with(|area| {
+            area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                && area.group(target.group).is_some_and(|g| {
+                    let held = g.panels.iter().take_while(|p| **p != drag.panel);
+                    let slot = g.panels.iter().filter(|p| **p != drag.panel).take(index);
+                    held.filter(|p| self.visible(p)).count()
+                        == slot.filter(|p| self.visible(p)).count()
+                })
+        })
     }
 
-    /// Over a tab bar: the slot the pointer is at. The compact strip lists
-    /// several groups' panels; its slot is the place before (or after the
-    /// last) panel there, in that panel's group.
+    /// Over a tab bar: the slot the pointer is at. A bar shows no tab for
+    /// its group's hidden panels, and the compact strip lists several
+    /// groups' panels; the slot is the place before (or after the last)
+    /// panel with a tab there, in that panel's group.
     fn resolve_bar(self, drag: &TabDrag, zone: &Zone, at: Point<Points>) -> Option<DropAt> {
         let bar = zone.bar?;
-        let (index, others) = slot_at(bar, &zone.tabs, &drag.panel, at);
+        let (index, others) = slot_at(bar, &zone.tabs, &drag.panel, at, self.is_rtl());
         // One Cell in a terminal: a Cell is wider and taller than a point,
         // and a thinner line covers no Cell at all.
         let thickness = match (crate::terminal::is_terminal(), is_vertical(bar)) {
@@ -988,7 +1011,7 @@ impl AreaCx {
             (false, _) => LINE_THICKNESS,
         };
         let frames: Vec<Bounds<Points>> = others.iter().map(|(_, b)| *b).collect();
-        let mut slot = slot_line(bar, &frames, index, thickness);
+        let mut slot = slot_line(bar, &frames, index, thickness, self.is_rtl());
         if let Some(strip) = zone.strip
             && strip.limit > Points::ZERO
             && !is_vertical(bar)
@@ -1001,34 +1024,33 @@ impl AreaCx {
         }
         let line = Some(slot);
         let others: Vec<PanelId> = others.into_iter().map(|(p, _)| p.clone()).collect();
-        match zone.group {
-            Some(group) => Some(DropAt {
-                group,
-                side: None,
-                index: Some(index),
-                content: zone.content.unwrap_or(bar),
-                line,
-            }),
-            None => {
-                let (neighbor, after) = match others.get(index) {
-                    Some(next) => (next.clone(), false),
-                    None => (others.last()?.clone(), true),
-                };
-                self.area.with(|area| {
-                    let group = area.group(area.group_of_panel(neighbor.as_str())?)?;
-                    let kept: Vec<&PanelId> =
-                        group.panels.iter().filter(|p| **p != drag.panel).collect();
-                    let at = kept.iter().position(|p| **p == neighbor)? + usize::from(after);
-                    Some(DropAt {
-                        group: group.node,
-                        side: None,
-                        index: Some(at),
-                        content: bar,
-                        line,
-                    })
-                })
+        let content = zone.content.unwrap_or(bar);
+        let (neighbor, after) = match (others.get(index), others.last()) {
+            (Some(next), _) => (next, false),
+            (None, Some(last)) => (last, true),
+            // No other tab to go beside: the bar's first place.
+            (None, None) => {
+                return Some(DropAt {
+                    group: zone.group?,
+                    side: None,
+                    index: Some(0),
+                    content,
+                    line,
+                });
             }
-        }
+        };
+        self.area.with(|area| {
+            let group = area.group(area.group_of_panel(neighbor.as_str())?)?;
+            let mut kept = group.panels.iter().filter(|p| **p != drag.panel);
+            let at = kept.position(|p| p == neighbor)? + usize::from(after);
+            Some(DropAt {
+                group: group.node,
+                side: None,
+                index: Some(at),
+                content,
+                line,
+            })
+        })
     }
 }
 
@@ -1065,9 +1087,20 @@ mod tests {
     /// The line where dragging `panel` over the bar of three at `x` lands.
     fn line_at(panel: &'static str, x: f32) -> (usize, Bounds<Points>) {
         let (bar, tabs) = bar_of_three();
-        let (index, others) = slot_at(bar, &tabs, &panel.into(), point(px(x), px(60.0)));
+        line_in(bar, &tabs, panel, x, false)
+    }
+
+    fn line_in(
+        bar: Bounds<Points>,
+        tabs: &[(PanelId, Bounds<Points>)],
+        panel: &'static str,
+        x: f32,
+        rtl: bool,
+    ) -> (usize, Bounds<Points>) {
+        let at = point(px(x), px(60.0));
+        let (index, others) = slot_at(bar, tabs, &panel.into(), at, rtl);
         let frames: Vec<_> = others.iter().map(|(_, b)| *b).collect();
-        (index, slot_line(bar, &frames, index, px(2.0)))
+        (index, slot_line(bar, &frames, index, px(2.0), rtl))
     }
 
     #[test]
@@ -1093,7 +1126,25 @@ mod tests {
     #[test]
     fn a_bar_with_no_other_tab_has_its_line_at_its_start() {
         let bar = frame(0.0, 0.0, 300.0, 24.0);
-        assert_eq!(slot_line(bar, &[], 0, px(2.0)), frame(0.0, 0.0, 2.0, 24.0));
+        let line = |rtl| slot_line(bar, &[], 0, px(2.0), rtl);
+        assert_eq!(line(false), frame(0.0, 0.0, 2.0, 24.0));
+        assert_eq!(line(true), frame(298.0, 0.0, 2.0, 24.0));
+    }
+
+    #[test]
+    fn the_slots_of_a_right_to_left_bar_count_from_the_right() {
+        // The bar of three mirrored: a is 420 to 500, b 336 to 416 and c
+        // 252 to 332.
+        let (bar, mut tabs) = bar_of_three();
+        for (_, tab) in &mut tabs {
+            tab.origin.x = bar.left() + bar.right() - tab.right();
+        }
+        let line = |panel, x| line_in(bar, &tabs, panel, x, true);
+        // c before a, at the bar's start, and between a and b.
+        assert_eq!(line("c", 490.0), (0, frame(498.0, 50.0, 2.0, 24.0)));
+        assert_eq!(line("c", 430.0), (1, frame(417.0, 50.0, 2.0, 24.0)));
+        // a past c, at c's end.
+        assert_eq!(line("a", 150.0), (2, frame(251.0, 50.0, 2.0, 24.0)));
     }
 
     #[test]
@@ -1111,9 +1162,9 @@ mod tests {
             })
             .collect();
         let line = |y: f32| {
-            let (index, others) = slot_at(bar, &tabs, &"a".into(), point(px(25.0), px(y)));
+            let (index, others) = slot_at(bar, &tabs, &"a".into(), point(px(25.0), px(y)), false);
             let frames: Vec<_> = others.iter().map(|(_, b)| *b).collect();
-            (index, slot_line(bar, &frames, index, px(2.0)))
+            (index, slot_line(bar, &frames, index, px(2.0), false))
         };
         // Before b (starting at 150), between b (ending at 190) and c
         // (starting at 200), after c (ending at 240).
