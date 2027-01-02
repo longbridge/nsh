@@ -22,6 +22,15 @@
 //! ([`CanvasState::set_tiled_args`]): then, as for a new drawing or an
 //! image that loaded, the tiles are rasterized again while the old ones
 //! stand in. Tiles replay with the images loaded when they started.
+//!
+//! Tiles are rasterized on several threads at once, where Core Graphics
+//! mixes up the colors of 8-bit bitmaps: a drawing with anything translucent
+//! is replayed into float bitmaps, one that needs 8 bits for its blend mode
+//! a tile at a time. While new drawings of the latter come faster than that,
+//! their tiles are rasterized at once all the same, and once more in turn
+//! when they rest ([`nsh_platform_apple::canvas_depth`]). The memory of the
+//! float bitmaps goes from tile to tile, and back to the system when the
+//! canvas rests or goes, or memory is short ([`SpareFloats`]).
 
 use std::{
     cell::RefCell,
@@ -48,13 +57,16 @@ use nsh_core::{
     },
     geometry::{Bounds, Point, Points, Size, size},
 };
-use nsh_platform_apple::{canvas_colors::DrawingColors, canvas_image::bitmap_context};
+use nsh_platform_apple::{
+    canvas_colors::DrawingColors,
+    canvas_depth::{Depth, SpareFloats, depth},
+};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::NSView;
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext, CGImage};
+use objc2_core_graphics::{CGContext, CGImage};
 use objc2_quartz_core::{CALayer, CATransform3D};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CanvasState, ImageParts, Replay, lines::TextCache, slot_number};
 use crate::{image::CanvasBitmap, view::NshView};
@@ -79,8 +91,8 @@ const TILE_BYTES: usize = (TILE_PX * TILE_PX * 4) as usize;
 const EVERYWHERE: f32 = 1e7;
 
 /// Whether `ops`, panned by `pz` (`nsh_core::canvas::tiles::pan_zoom`),
-/// are drawn as tiles: with at least [`MIN_TILED_OPS`] operations after
-/// the pan, unless `NSH_CANVAS_TILES=0`.
+/// are long enough to be drawn as tiles: at least [`MIN_TILED_OPS`]
+/// operations after the pan, unless `NSH_CANVAS_TILES=0`.
 fn tiled(ops: &[CanvasOp], pz: &PanZoom) -> bool {
     tiles_enabled() && ops.len() - (pz.index + 1) >= MIN_TILED_OPS
 }
@@ -93,6 +105,10 @@ pub(super) struct TiledCanvas {
     pz: PanZoom,
     generation: u64,
     cache: TileCache<CFRetained<CGImage>>,
+    /// The bitmaps the drawing's tiles are replayed into.
+    depth: Depth,
+    /// For [`Depth::ByteInTurn`].
+    turns: Turns,
     /// The cache's budget: it follows the view's size and pixel ratio
     /// ([`budget_for`]).
     budget: usize,
@@ -114,6 +130,12 @@ pub(super) struct TiledCanvas {
     snapshots: u64,
     /// The jobs' image parts and text lines, one set per job running.
     caches: Arc<Mutex<Vec<TileCaches>>>,
+    /// The memory of the jobs' float bitmaps, for the next ones: given back
+    /// once no tile was rasterized for [`SETTLE_MS`].
+    floats: Arc<SpareFloats>,
+    /// When the last tile was rasterized, while `floats` keeps memory
+    /// (`None`: since the last frame).
+    painted_at: Option<Instant>,
     /// How often the tiles were made to show new values (tests count it).
     #[cfg(test)]
     invalidations: u32,
@@ -126,9 +148,73 @@ pub(super) struct TiledCanvas {
     pixel_ratio: f32,
     /// The tiles being rasterized, by the epoch they started for.
     pending: Vec<(u64, TileKey)>,
-    /// A timer waits for the zoom to rest.
+    /// A timer waits for [`Frame::settle_in`].
     settling: bool,
     layers: Option<TileLayers>,
+}
+
+/// How the tiles of a drawing that needs 8 bits ([`Depth::ByteInTurn`]) are
+/// rasterized: in turn, or at once while drawings replace each other before
+/// their tiles are done, which would never show a whole one. Colors may be
+/// wrong then, so those tiles are rasterized again, in turn, once no new
+/// drawing came for [`SETTLE_MS`].
+#[derive(Default)]
+struct Turns {
+    /// Tiles are rasterized at once.
+    hurried: bool,
+    /// When the last drawing came (`None`: since the last frame), while
+    /// `hurried`.
+    drawn_at: Option<Instant>,
+    /// Tiles in view were left to rasterize at the last frame.
+    unfinished: bool,
+    /// The tiles rasterized at once, of the cache's epoch `epoch`.
+    rough: FxHashSet<TileKey>,
+    epoch: u64,
+}
+
+impl Turns {
+    /// A new drawing replaces one that was rasterized in turn too.
+    fn replaced(&mut self) {
+        self.hurried |= self.unfinished;
+        self.drawn_at = None;
+    }
+
+    /// How long until tiles are rasterized in turn again, if they are not.
+    fn rest(&mut self, now: Instant) -> Option<Duration> {
+        if !self.hurried {
+            return None;
+        }
+        let at = *self.drawn_at.get_or_insert(now);
+        let rest = (at + Duration::from_millis(SETTLE_MS)).saturating_duration_since(now);
+        self.hurried = !rest.is_zero();
+        self.hurried.then_some(rest)
+    }
+
+    /// Adds to `missing` those of the tiles `visible` to rasterize again.
+    fn plan(&mut self, epoch: u64, visible: &[TileKey], missing: &mut Vec<TileKey>) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.rough.clear();
+        }
+        if !self.hurried && !self.rough.is_empty() {
+            let again = |k: &&TileKey| self.rough.contains(k) && !missing.contains(k);
+            let again: Vec<_> = visible.iter().filter(again).copied().collect();
+            missing.extend(again);
+        }
+        self.unfinished = !missing.is_empty();
+    }
+
+    /// The tile `key` was rasterized for `epoch`.
+    fn done(&mut self, epoch: u64, key: TileKey, depth: Depth) {
+        if epoch != self.epoch {
+            return;
+        }
+        if depth == Depth::ByteInTurn {
+            self.rough.remove(&key);
+        } else {
+            self.rough.insert(key);
+        }
+    }
 }
 
 impl TiledCanvas {
@@ -139,6 +225,8 @@ impl TiledCanvas {
             pz,
             generation: 0,
             cache: TileCache::new(TILE_BUDGET_BYTES),
+            depth: Depth::Byte,
+            turns: Turns::default(),
             budget: TILE_BUDGET_BYTES,
             content: everywhere(),
             shown_args: Vec::new(),
@@ -148,6 +236,8 @@ impl TiledCanvas {
             snapshot: None,
             snapshots: 0,
             caches: Arc::default(),
+            floats: SpareFloats::new(),
+            painted_at: None,
             #[cfg(test)]
             invalidations: 0,
             level: None,
@@ -219,7 +309,8 @@ pub(super) struct Frame {
     pub(super) composite: Composite,
     /// The tiles to rasterize now.
     pub(super) jobs: Vec<Job>,
-    /// When to plan again for the zoom's level, once it rests.
+    /// When to plan again: for the zoom's level, other slots or a drawing
+    /// that needs turns, once they rest.
     pub(super) settle_in: Option<Duration>,
 }
 
@@ -285,8 +376,11 @@ pub(super) struct Job {
     current: Arc<AtomicU64>,
     key: TileKey,
     pixel_ratio: f32,
+    /// The bitmap: [`TiledCanvas::depth`], or 8 bits at once ([`Turns`]).
+    depth: Depth,
     snapshot: Arc<Snapshot>,
     caches: Arc<Mutex<Vec<TileCaches>>>,
+    floats: Arc<SpareFloats>,
 }
 
 /// A rasterized tile.
@@ -294,6 +388,7 @@ pub(super) struct Done {
     canvas: u64,
     epoch: u64,
     key: TileKey,
+    depth: Depth,
     image: Option<CFRetained<CGImage>>,
 }
 
@@ -321,6 +416,7 @@ impl Job {
                 canvas: self.canvas,
                 epoch: self.epoch,
                 key: self.key,
+                depth: self.depth,
                 image: None,
             };
         }
@@ -332,15 +428,17 @@ impl Job {
             canvas: self.canvas,
             epoch: self.epoch,
             key: self.key,
+            depth: self.depth,
             image,
         }
     }
 
     fn paint(&self) -> Option<CFRetained<CGImage>> {
         let px = TILE_PX as usize;
-        let cx = bitmap_context(px, px).ok()?;
-        self.draw(&cx, true);
-        CGBitmapContextCreateImage(Some(&cx))
+        let paint = |cx: &CGContext| {
+            self.draw(cx, true);
+        };
+        self.floats.rasterized(self.depth, px, px, paint).ok()
     }
 
     /// Replays the tile into `cx`, a fresh bitmap of [`TILE_PX`] pixels
@@ -392,7 +490,8 @@ impl Job {
             &caches.text,
             &s.colors,
             base,
-        );
+        )
+        .off_main(self.depth);
         // What comes before the pan only sets the state (`pan_zoom`).
         for op in &ops[..s.pz.index] {
             replay.op(op);
@@ -438,6 +537,13 @@ impl CanvasState {
             }
             tiled => tiled.insert(Box::new(TiledCanvas::new(pz))),
         };
+        let depth = depth(&drawing.ops);
+        if depth != Depth::ByteInTurn || t.depth != depth {
+            t.turns = Turns::default();
+        } else {
+            t.turns.replaced();
+        }
+        t.depth = depth;
         t.invalidate(&drawing.ops, &self.args);
     }
 
@@ -537,6 +643,9 @@ impl CanvasState {
                 settle_in = Some(settle_in.map_or(rest, |s: Duration| s.min(rest)));
             }
         }
+        if let Some(rest) = t.turns.rest(now) {
+            settle_in = Some(settle_in.map_or(rest, |s: Duration| s.min(rest)));
+        }
         let points = size(Points(view.width as f32), Points(view.height as f32));
         // A view not laid out yet (or hidden) keeps the tiles it had.
         if view.width > 0.0 && view.height > 0.0 && pixel_ratio > 0.0 {
@@ -566,12 +675,23 @@ impl CanvasState {
                 (*key, (*image).clone(), area)
             })
             .collect();
-        let missing = plan.missing;
+        let mut missing = plan.missing;
+        let in_turn = t.depth == Depth::ByteInTurn;
+        if in_turn {
+            t.turns.plan(epoch, &visible, &mut missing);
+        }
+        let hurried = in_turn && t.turns.hurried;
         let mut jobs = Vec::new();
-        let max_jobs = max_jobs();
         // Jobs of earlier epochs end soon (they skip their tile) and do
-        // not hold back the current one's.
-        let mut running = t.pending.iter().filter(|p| p.0 == epoch).count();
+        // not hold back the current one's. Tiles painted in turn would only
+        // keep the queue's threads waiting for each other, so there is one
+        // job of any epoch.
+        let (max_jobs, mut running) = if in_turn && !hurried {
+            (1, t.pending.len())
+        } else {
+            let current = t.pending.iter().filter(|p| p.0 == epoch).count();
+            (max_jobs(), current)
+        };
         for &key in &missing {
             if running >= max_jobs {
                 break;
@@ -602,9 +722,20 @@ impl CanvasState {
                 current: t.current.clone(),
                 key,
                 pixel_ratio,
+                depth: if hurried { Depth::Byte } else { t.depth },
                 snapshot,
                 caches: t.caches.clone(),
+                floats: t.floats.clone(),
             });
+        }
+        if t.pending.is_empty() && !t.floats.is_empty() {
+            let at = *t.painted_at.get_or_insert(now);
+            let rest = (at + Duration::from_millis(SETTLE_MS)).saturating_duration_since(now);
+            if rest.is_zero() {
+                t.floats.clear();
+            } else {
+                settle_in = Some(settle_in.map_or(rest, |s: Duration| s.min(rest)));
+            }
         }
         // Whole device pixels: a tile rasterized at the zoom shows sharp.
         let pr = f64::from(pixel_ratio).max(1.0);
@@ -631,7 +762,11 @@ impl CanvasState {
             return;
         }
         t.pending.retain(|&p| p != (done.epoch, done.key));
+        t.painted_at = None;
         if let Some(image) = done.image {
+            if t.depth == Depth::ByteInTurn {
+                t.turns.done(done.epoch, done.key, done.depth);
+            }
             t.cache.insert(done.epoch, done.key, image, TILE_BYTES);
         }
     }
@@ -863,7 +998,7 @@ impl Drop for TileLayers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         cell::Cell,
         sync::Arc,
@@ -875,7 +1010,7 @@ mod tests {
         animation::AnimationValue,
         canvas::{CanvasOp, Damage, Drawing, Num, Paint},
     };
-    use nsh_platform_apple::canvas_image::bitmap_context;
+    use nsh_platform_apple::{canvas_depth::rasterized, canvas_image::bitmap_context};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGBitmapContextGetData, CGContext};
     use objc2_quartz_core::CALayer;
@@ -1398,6 +1533,828 @@ mod tests {
             }
         }
         assert!(tiles >= 12, "{tiles} tiles");
+    }
+
+    /// Random numbers that are the same on every run (xorshift).
+    pub(in crate::canvas) struct Random(pub(in crate::canvas) u64);
+
+    impl Random {
+        pub(in crate::canvas) fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % n
+        }
+
+        pub(in crate::canvas) fn within(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.below(10_000) as f32 / 10_000.0
+        }
+    }
+
+    /// How colors of a [`scatter`] show.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(in crate::canvas) enum Look {
+        Opaque,
+        Translucent,
+        /// Translucent, and in blend modes, with shadows and gradients.
+        Blended,
+        /// As `Blended`, also in the blend modes that need 8 bits.
+        InTurn,
+    }
+
+    /// `n` random paints over 900 × 700 points, panned by slots 0 and 1 and
+    /// zoomed by slot 2: fills, strokes and texts in random colors (dozens
+    /// of translucent ones), under nested `save`s, rotations and clips.
+    pub(in crate::canvas) fn scatter(r: &mut Random, n: usize, look: Look) -> Arc<Drawing> {
+        use nsh_core::{
+            canvas::{CanvasGradient, Composite, FillRule, GradientShape, PathOp},
+            geometry::{Percentage, px},
+        };
+        let c = Num::Const;
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+        ];
+        let color = |r: &mut Random| {
+            let alpha = match look {
+                Look::Opaque => 0xff,
+                _ => 8 + r.below(240) as u32,
+            };
+            Color((r.below(1 << 24) as u32) << 8 | alpha)
+        };
+        let mut depth = 0;
+        for i in 0..n {
+            let (x, y) = (r.within(-20.0, 880.0), r.within(-20.0, 680.0));
+            let (w, h) = (r.within(4.0, 160.0), r.within(4.0, 120.0));
+            if depth > 0 && r.below(4) == 0 {
+                ops.push(CanvasOp::Restore);
+                depth -= 1;
+            }
+            if depth < 4 && r.below(4) == 0 {
+                ops.push(CanvasOp::Save);
+                depth += 1;
+                match r.below(4) {
+                    2 => ops.push(CanvasOp::Rotate(c(r.within(-0.4, 0.4)))),
+                    0 => ops.push(CanvasOp::Translate(
+                        c(r.within(-9.0, 9.0)),
+                        c(r.within(-9.0, 9.0)),
+                    )),
+                    1 if look != Look::Opaque => {
+                        ops.push(CanvasOp::GlobalAlpha(c([0.48, 0.3, 0.9][r.below(3)])));
+                    }
+                    _ => {
+                        ops.push(CanvasOp::BeginPath);
+                        ops.push(CanvasOp::Path(PathOp::RoundRect(
+                            [c(x), c(y), c(w * 3.0), c(h * 3.0)],
+                            [c(8.0); 4],
+                        )));
+                        ops.push(CanvasOp::Clip(None, FillRule::NonZero));
+                    }
+                }
+            }
+            if matches!(look, Look::Blended | Look::InTurn) {
+                if look == Look::InTurn && (i == 0 || r.below(6) == 0) {
+                    ops.push(CanvasOp::Composite(
+                        [
+                            Composite::ColorDodge,
+                            Composite::ColorBurn,
+                            Composite::Hue,
+                            Composite::Saturation,
+                            Composite::Color,
+                            Composite::Luminosity,
+                        ][r.below(6)],
+                    ));
+                }
+                match r.below(12) {
+                    0 => ops.push(CanvasOp::Composite(
+                        [
+                            Composite::SourceOver,
+                            Composite::Multiply,
+                            Composite::Screen,
+                            Composite::Xor,
+                            Composite::DestinationOver,
+                            Composite::SourceAtop,
+                            Composite::Lighter,
+                            Composite::Lighter,
+                        ][r.below(8)],
+                    )),
+                    1 => {
+                        ops.push(CanvasOp::ShadowColor(color(r)));
+                        ops.push(CanvasOp::ShadowBlur(px(r.within(0.0, 9.0))));
+                    }
+                    2 => ops.push(CanvasOp::ShadowColor(Color(0))),
+                    3 => ops.push(CanvasOp::FillStyle(Paint::Gradient(Arc::new(
+                        CanvasGradient {
+                            shape: GradientShape::Linear {
+                                start: Point::new(px(x), px(y)),
+                                end: Point::new(px(x + w), px(y + h)),
+                            },
+                            stops: vec![(Percentage(0.0), color(r)), (Percentage(1.0), color(r))],
+                        },
+                    )))),
+                    _ => {}
+                }
+            }
+            let round = || {
+                [
+                    CanvasOp::BeginPath,
+                    CanvasOp::Path(PathOp::RoundRect([c(x), c(y), c(w), c(h)], [c(6.0); 4])),
+                ]
+            };
+            match i % 5 {
+                0 => {
+                    ops.push(CanvasOp::FillStyle(Paint::Color(color(r))));
+                    ops.push(CanvasOp::FillRect([c(x), c(y), c(w), c(h)]));
+                }
+                1 => {
+                    ops.push(CanvasOp::FillStyle(Paint::Color(color(r))));
+                    ops.extend(round());
+                    ops.push(CanvasOp::Fill(None, FillRule::NonZero));
+                }
+                2 => {
+                    ops.push(CanvasOp::StrokeStyle(Paint::Color(color(r))));
+                    ops.push(CanvasOp::LineWidth(c(r.within(0.5, 6.0))));
+                    ops.extend(round());
+                    ops.push(CanvasOp::Stroke(None));
+                }
+                3 => {
+                    // In the color or gradient so far.
+                    ops.extend(round());
+                    ops.push(CanvasOp::Fill(None, FillRule::NonZero));
+                }
+                _ => {
+                    ops.push(CanvasOp::FillStyle(Paint::Color(color(r))));
+                    ops.push(CanvasOp::FillText {
+                        text: format!("row_{}", r.below(30)).into(),
+                        x: c(x),
+                        y: c(y),
+                        max_width: None,
+                    });
+                }
+            }
+        }
+        for _ in 0..=depth {
+            ops.push(CanvasOp::Restore);
+        }
+        Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        })
+    }
+
+    /// The pixels of `image`, row by row.
+    pub(in crate::canvas) fn image_pixels(image: &CGImage) -> Vec<u8> {
+        let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+        let row = CGImage::bytes_per_row(Some(image));
+        let data = objc2_core_graphics::CGDataProvider::data(
+            CGImage::data_provider(Some(image)).as_deref(),
+        )
+        .unwrap()
+        .to_vec();
+        (0..h)
+            .flat_map(|y| data[y * row..][..w * 4].to_vec())
+            .collect()
+    }
+
+    /// Runs `jobs` at once, each on a thread, as the global queue does.
+    fn run_at_once(jobs: Vec<Job>) -> Vec<Done> {
+        let threads: Vec<_> = jobs
+            .into_iter()
+            .map(|job| std::thread::spawn(move || job.run()))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    }
+
+    /// Rasterizes the tiles `canvas` shows, many at once, and compares each
+    /// with every operation of the drawing replayed for it on one thread
+    /// alone, byte by byte. How many tiles there were.
+    ///
+    /// Each is painted on a new thread: one that painted before has cached
+    /// shadows (`nsh_platform_apple::canvas_shadow`), which are up to an
+    /// eighth of a pixel off, and some blend modes make much of that.
+    ///
+    /// Not with the drawing replayed into one large bitmap: Core Graphics
+    /// anti-aliases a few pixels at a bitmap's edges, and blurs a shadow,
+    /// otherwise in a bitmap of another size.
+    fn compare_tiles(canvas: &mut CanvasState, now: Instant) -> usize {
+        let px = TILE_PX as usize;
+        let mut tiles = 0;
+        loop {
+            let jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+            if jobs.is_empty() {
+                return tiles;
+            }
+            let (Some(first), keys) = (
+                jobs.first().map(|j| (j.snapshot.clone(), j.pixel_ratio)),
+                jobs.iter().map(|j| j.key).collect::<Vec<_>>(),
+            ) else {
+                unreachable!("there are jobs");
+            };
+            let again = |done: &Done, key| Job {
+                canvas: done.canvas,
+                epoch: done.epoch,
+                current: Arc::new(AtomicU64::new(done.epoch)),
+                key,
+                pixel_ratio: first.1,
+                depth: done.depth,
+                snapshot: first.0.clone(),
+                caches: Arc::default(),
+                floats: SpareFloats::new(),
+            };
+            let mut all = run_at_once(jobs);
+            if all[0].depth == Depth::ByteInTurn {
+                // One job at a time: as if other canvases painted it too.
+                let more = (0..6).map(|_| again(&all[0], keys[0])).collect();
+                let more = run_at_once(more);
+                let image = |d: &Done| image_pixels(d.image.as_ref().unwrap());
+                for d in &more {
+                    assert!(image(d) == image(&all[0]), "tile {:?} at once", keys[0]);
+                }
+            }
+            for (done, key) in all.drain(..).zip(keys) {
+                let alone = again(&done, key);
+                let whole = std::thread::spawn(move || {
+                    let alone = alone;
+                    let image = rasterized(alone.depth, px, px, |cx| {
+                        alone.draw(cx, false);
+                    });
+                    image_pixels(&image.unwrap())
+                });
+                let whole = whole.join().unwrap();
+                let tile = image_pixels(done.image.as_ref().unwrap());
+                let differ = tile.iter().zip(&whole).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differ,
+                    0,
+                    "tile {key:?}: bytes that differ, by up to {}/255",
+                    worst(&tile, &whole)
+                );
+                tiles += 1;
+                canvas.tile_done(done);
+            }
+        }
+    }
+
+    /// Core Graphics mixes up translucent colors painted on several threads
+    /// (`nsh_platform_apple::canvas_depth`): whatever a drawing's colors, the
+    /// zoom, and the drawings that came while earlier ones were being
+    /// rasterized, tiles rasterized at once are those of one thread.
+    #[test]
+    fn tiles_rasterized_at_once_match_those_of_one_thread() {
+        // More rounds: `NSH_TILE_ROUNDS=1000`, this test alone. Only then
+        // with drawings painted in turn: other tests' threads painting
+        // translucent colors into 8 bits would disturb them.
+        let rounds = std::env::var("NSH_TILE_ROUNDS").ok();
+        let looks: &[Look] = match rounds {
+            Some(_) => &[Look::Translucent, Look::Opaque, Look::Blended, Look::InTurn],
+            None => &[Look::Translucent, Look::Opaque, Look::Blended],
+        };
+        let rounds = rounds.map_or(24, |v| v.parse().unwrap());
+        let mut r = Random(0x9e37_79b9_7f4a_7c15);
+        let mut tiles = 0;
+        for round in 0..rounds {
+            let look = looks[round % looks.len()];
+            // Zooms of odd and even levels, on and off their own scale.
+            let zoom = [
+                0.8,
+                std::f32::consts::FRAC_1_SQRT_2,
+                1.0,
+                0.5,
+                1.3,
+                2.0,
+                0.6,
+            ][r.below(7)];
+            let (x, y) = (r.within(-300.0, 80.0), r.within(-200.0, 60.0));
+            println!("round {round}: {look:?}, zoom {zoom}, pan {x}, {y}");
+            let mut canvas = CanvasState::default();
+            let now = Instant::now();
+            canvas.set_drawing(scatter(&mut r, 600, look));
+            canvas.set_args(&args(x, y, zoom), None);
+            // Drawings that come before the last one's tiles are ready; half
+            // of those arrive after.
+            for _ in 0..r.below(3) {
+                let done = run_at_once(canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs);
+                let (mut late, mut next) = (Vec::new(), false);
+                for done in done {
+                    next = !next;
+                    if next {
+                        canvas.tile_done(done);
+                    } else {
+                        late.push(done);
+                    }
+                }
+                canvas.set_drawing(scatter(&mut r, 600, look));
+                for done in late {
+                    canvas.tile_done(done);
+                }
+            }
+            let depth = canvas.tiled.as_deref().unwrap().depth;
+            let want = match look {
+                Look::Opaque => Depth::Byte,
+                Look::InTurn => Depth::ByteInTurn,
+                _ => Depth::Float,
+            };
+            assert_eq!(depth, want);
+            let mut now = now;
+            if canvas.tiled.as_deref().unwrap().turns.hurried {
+                // Rasterized at once so far: right once that rests.
+                drain(&mut canvas, now);
+                now += Duration::from_millis(SETTLE_MS);
+            }
+            tiles += compare_tiles(&mut canvas, now);
+            assert!(canvas.tiled.as_deref().unwrap().turns.rough.is_empty());
+        }
+        assert!(tiles > rounds * 6, "{tiles} tiles");
+    }
+
+    /// Runs jobs of `canvas` until there are none at `now`: how many.
+    fn drain(canvas: &mut CanvasState, now: Instant) -> usize {
+        let mut ran = 0;
+        loop {
+            let jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+            if jobs.is_empty() {
+                return ran;
+            }
+            ran += jobs.len();
+            for done in run_at_once(jobs) {
+                canvas.tile_done(done);
+            }
+        }
+    }
+
+    /// `n` rectangles, painted in `mode`.
+    fn blended(n: usize, mode: nsh_core::canvas::Composite) -> Arc<Drawing> {
+        let mut drawing = (*rects(n)).clone();
+        drawing.ops.insert(3, CanvasOp::Composite(mode));
+        Arc::new(drawing)
+    }
+
+    #[test]
+    fn tiles_pass_on_their_floats_until_the_canvas_rests() {
+        use nsh_core::canvas::Composite;
+
+        let _trims = crate::system::TRIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut canvas = CanvasState::default();
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let kept = |c: &CanvasState| c.tiled.as_deref().unwrap().floats.len();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let frame = canvas.tile_frame(VIEW, SCALE, start).unwrap();
+        assert!(frame.jobs.iter().all(|j| j.depth == Depth::Float));
+        for done in run_at_once(frame.jobs) {
+            canvas.tile_done(done);
+        }
+        let tiles = drain(&mut canvas, start);
+        assert!((1..=8).contains(&kept(&canvas)), "{}", kept(&canvas));
+
+        // It waits from the last tile on, though nothing else changes.
+        let frame = canvas.tile_frame(VIEW, SCALE, start).unwrap();
+        assert!(frame.jobs.is_empty() && tiles > 0);
+        assert_eq!(frame.settle_in, Some(Duration::from_millis(SETTLE_MS)));
+
+        // A drawing before that takes them, also at the time they were to
+        // go, and the wait starts again.
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        let frame = canvas.tile_frame(VIEW, SCALE, ms(SETTLE_MS - 10)).unwrap();
+        let before = kept(&canvas);
+        assert!(!frame.jobs.is_empty() && before > 0);
+        let again = canvas.tile_frame(VIEW, SCALE, ms(SETTLE_MS + 5)).unwrap();
+        assert!(again.jobs.len() < max_jobs());
+        assert_eq!(kept(&canvas), before, "given back while tiles are painted");
+        for done in run_at_once(frame.jobs.into_iter().chain(again.jobs).collect()) {
+            canvas.tile_done(done);
+        }
+        drain(&mut canvas, ms(SETTLE_MS + 5));
+        let left = |c: &mut CanvasState, at: u64| {
+            let frame = c.tile_frame(VIEW, SCALE, ms(at)).unwrap();
+            assert!(frame.jobs.is_empty());
+            (frame.settle_in, kept(c))
+        };
+        let (rest, some) = left(&mut canvas, 2 * SETTLE_MS);
+        assert_eq!(rest, Some(Duration::from_millis(5)));
+        assert!((1..=8).contains(&some));
+
+        // Then all go, and there is nothing to wait for.
+        assert_eq!(left(&mut canvas, 2 * SETTLE_MS + 5), (None, 0));
+
+        // A canvas in 8 bits keeps none.
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        drain(&mut canvas, ms(3 * SETTLE_MS));
+        assert_eq!(left(&mut canvas, 3 * SETTLE_MS), (None, 0));
+    }
+
+    #[test]
+    fn floats_go_with_their_canvas() {
+        use nsh_core::canvas::Composite;
+
+        let _trims = crate::system::TRIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut canvas = CanvasState::default();
+        let now = Instant::now();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+        canvas.tile_done(jobs.remove(0).run());
+        let floats = Arc::downgrade(&canvas.tiled.as_deref().unwrap().floats);
+        assert_eq!(floats.upgrade().unwrap().len(), 1);
+        drop(canvas);
+        // A tile still being painted holds on to them, no longer.
+        assert!(floats.upgrade().is_some());
+        let done = run_at_once(jobs);
+        assert!(done.iter().all(|d| d.image.is_some()));
+        assert!(floats.upgrade().is_none());
+
+        // As with a drawing that is not tiled, such as an empty one: a
+        // canvas's drawing is only ever replaced.
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        for done in run_at_once(canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs) {
+            canvas.tile_done(done);
+        }
+        let floats = Arc::downgrade(&canvas.tiled.as_deref().unwrap().floats);
+        assert!(!floats.upgrade().unwrap().is_empty());
+        canvas.set_drawing(Arc::default());
+        assert!(floats.upgrade().is_none());
+    }
+
+    #[test]
+    fn drawings_that_need_turns_are_whole_while_they_change_and_right_at_rest() {
+        use nsh_core::canvas::Composite;
+        let mut canvas = CanvasState::default();
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let tiles = drain(&mut canvas, start);
+        assert!(tiles > max_jobs(), "{tiles} tiles");
+        let turns = |c: &CanvasState| {
+            let t = &c.tiled.as_deref().unwrap().turns;
+            (t.hurried, t.unfinished, t.rough.len())
+        };
+        assert_eq!(turns(&canvas), (false, false, 0));
+
+        // A drawing every 16 ms, with time for as many tiles one after the
+        // other as when all of them are rasterized `max_jobs` at once.
+        let mut whole = 0;
+        for f in 1..=20 {
+            canvas.set_drawing(blended(2000, Composite::Hue));
+            for _ in 0..tiles.div_ceil(max_jobs()) {
+                let frame = canvas.tile_frame(VIEW, SCALE, ms(f * 16)).unwrap();
+                for done in run_at_once(frame.jobs) {
+                    canvas.tile_done(done);
+                }
+            }
+            let frame = canvas.tile_frame(VIEW, SCALE, ms(f * 16)).unwrap();
+            whole += usize::from(frame.jobs.is_empty());
+            for done in run_at_once(frame.jobs) {
+                canvas.tile_done(done);
+            }
+        }
+        // All but the first, which was still rasterized in turn.
+        assert_eq!(whole, 19);
+        assert_eq!(turns(&canvas), (true, false, tiles));
+
+        // Nothing until it rests, then every tile once in turn, shown
+        // meanwhile as it was; then nothing more to do or wait for.
+        let frame = canvas
+            .tile_frame(VIEW, SCALE, ms(20 * 16 + SETTLE_MS - 10))
+            .unwrap();
+        assert!(frame.jobs.is_empty());
+        assert_eq!(frame.settle_in, Some(Duration::from_millis(10)));
+        let rested = ms(20 * 16 + SETTLE_MS);
+        for left in (0..tiles).rev() {
+            let frame = canvas.tile_frame(VIEW, SCALE, rested).unwrap();
+            assert_eq!(frame.composite.tiles.len(), tiles);
+            let [job] = <[Job; 1]>::try_from(frame.jobs).ok().expect("one job");
+            assert_eq!(job.depth, Depth::ByteInTurn);
+            canvas.tile_done(job.run());
+            assert_eq!(turns(&canvas).2, left);
+        }
+        let frame = canvas.tile_frame(VIEW, SCALE, rested).unwrap();
+        assert!(frame.jobs.is_empty() && frame.settle_in.is_none());
+
+        // A drawing now and then is rasterized in turn from the start.
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        assert_eq!(drain(&mut canvas, rested), tiles);
+        assert_eq!(turns(&canvas), (false, false, 0));
+    }
+
+    #[test]
+    fn tiles_rasterized_at_once_are_not_forgotten() {
+        use nsh_core::canvas::Composite;
+        let mut canvas = CanvasState::default();
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let rough = |c: &CanvasState| c.tiled.as_deref().unwrap().turns.rough.len();
+        let hurry = |canvas: &mut CanvasState, now| {
+            for _ in 0..2 {
+                canvas.set_drawing(blended(2000, Composite::Hue));
+                let jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+                for done in run_at_once(jobs) {
+                    canvas.tile_done(done);
+                }
+            }
+            drain(canvas, now)
+        };
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        hurry(&mut canvas, start);
+        let tiles = rough(&canvas);
+        assert!(tiles > 1);
+
+        // A drawing that comes while they are rasterized again: at once.
+        let rested = ms(SETTLE_MS);
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, rested).unwrap().jobs;
+        assert_eq!(jobs.len(), 1);
+        canvas.tile_done(jobs.remove(0).run());
+        canvas.tile_frame(VIEW, SCALE, rested).unwrap();
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        let frame = canvas.tile_frame(VIEW, SCALE, rested).unwrap();
+        assert!(frame.jobs.iter().all(|j| j.depth == Depth::Byte));
+        assert!(frame.settle_in.is_some());
+
+        // Rested while the view was hidden: rasterized when it shows.
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        hurry(&mut canvas, start);
+        let hidden = canvas.tile_frame(CGSize::ZERO, SCALE, rested).unwrap();
+        assert!(hidden.jobs.is_empty() && hidden.settle_in.is_none());
+        assert_eq!(rough(&canvas), tiles);
+        // Panned out of view: when it is back.
+        canvas.set_args(&args(-90_000.0, 0.0, 1.0), None);
+        drain(&mut canvas, rested);
+        assert_eq!(rough(&canvas), tiles);
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        assert_eq!(drain(&mut canvas, rested), tiles);
+        assert_eq!(rough(&canvas), 0);
+
+        // A new drawing's tiles have nothing to do with the last one's.
+        hurry(&mut canvas, rested);
+        assert_eq!(rough(&canvas), tiles);
+        let later = rested + Duration::from_millis(SETTLE_MS);
+        canvas.tile_frame(CGSize::ZERO, SCALE, later).unwrap();
+        canvas.set_drawing(blended(2000, Composite::Hue));
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, later).unwrap().jobs;
+        assert_eq!((jobs.len(), rough(&canvas)), (1, 0));
+        canvas.tile_done(jobs.remove(0).run());
+        assert_eq!(drain(&mut canvas, later), tiles - 1);
+    }
+
+    #[test]
+    fn what_lighter_adds_up_in_a_tile_stops_at_one_before_the_next_paint() {
+        use nsh_core::canvas::Composite;
+        let c = Num::Const;
+        let all = [c(-500.0), c(-500.0), c(2000.0), c(2000.0)];
+        // White many times (short drawings get no tiles), then half black
+        // over it: gray, not white.
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+            CanvasOp::Save,
+            CanvasOp::Composite(Composite::Lighter),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ffff))),
+        ];
+        ops.extend((0..2000).map(|_| CanvasOp::FillRect(all)));
+        ops.extend([
+            CanvasOp::Restore,
+            CanvasOp::FillStyle(Paint::Color(Color(0x0000_0080))),
+            CanvasOp::FillRect(all),
+            CanvasOp::Restore,
+        ]);
+        let drawing = Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        });
+        let mut canvas = CanvasState::default();
+        canvas.set_tiled(&drawing, nsh_core::canvas::tiles::pan_zoom(&drawing.ops, 1));
+        canvas.set_drawing(drawing);
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, Instant::now()).unwrap().jobs;
+        let pixels = image_pixels(&jobs.remove(0).paint().unwrap());
+        let middle = (TILE_PX * TILE_PX / 2 + TILE_PX / 2) as usize * 4;
+        let [b, g, r, a] = pixels[middle..middle + 4] else {
+            unreachable!()
+        };
+        assert_eq!(a, 255);
+        assert!(
+            [b, g, r].iter().all(|c| (126..=128).contains(c)),
+            "{b} {g} {r}"
+        );
+    }
+
+    /// `n` paints of one kind of shape over a tile, some in `lighter` and
+    /// some in `other`, in translucent colors: with or without `lighter`,
+    /// from the same `r` the same paints otherwise.
+    fn glows(
+        r: &mut Random,
+        n: usize,
+        shape: usize,
+        lighter: bool,
+        other: nsh_core::canvas::Composite,
+    ) -> Arc<Drawing> {
+        use nsh_core::{
+            canvas::{Composite, FillRule, PathOp},
+            geometry::px,
+        };
+        let c = Num::Const;
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+        ];
+        for i in 0..n {
+            let (x, y) = (r.within(-10.0, 110.0), r.within(-10.0, 110.0));
+            let (w, h) = (r.within(4.0, 40.0), r.within(4.0, 40.0));
+            // Runs in one mode, of four paints on average.
+            let mode = if r.below(8) < 6 {
+                Composite::Lighter
+            } else {
+                other
+            };
+            let color = Color((r.below(1 << 24) as u32) << 8 | (8 + r.below(240) as u32));
+            let alpha = [1.0, 0.7, 0.4][r.below(3)];
+            let round = PathOp::RoundRect([c(x), c(y), c(w), c(h)], [c(3.0); 4]);
+            ops.push(CanvasOp::Save);
+            if r.below(4) == 0 {
+                ops.push(CanvasOp::BeginPath);
+                let wide = [c(x - 5.0), c(y - 5.0), c(w), c(h)];
+                ops.push(CanvasOp::Path(PathOp::RoundRect(wide, [c(9.0); 4])));
+                ops.push(CanvasOp::Clip(None, FillRule::NonZero));
+            }
+            ops.push(CanvasOp::Composite(match lighter {
+                true => mode,
+                false => Composite::SourceOver,
+            }));
+            ops.push(CanvasOp::GlobalAlpha(c(alpha)));
+            ops.push(CanvasOp::FillStyle(Paint::Color(color)));
+            ops.push(CanvasOp::StrokeStyle(Paint::Color(color)));
+            match shape {
+                0 => ops.push(CanvasOp::FillRect([c(x), c(y), c(w), c(h)])),
+                1 => ops.push(CanvasOp::FillText {
+                    text: format!("row_{i}").into(),
+                    x: c(x),
+                    y: c(y),
+                    max_width: None,
+                }),
+                2 => {
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(round));
+                    ops.push(CanvasOp::LineWidth(c(w / 8.0)));
+                    ops.push(CanvasOp::Stroke(None));
+                }
+                _ => {
+                    ops.push(CanvasOp::ShadowColor(color));
+                    ops.push(CanvasOp::ShadowBlur(px(h / 4.0)));
+                    ops.push(CanvasOp::ShadowOffset(Point::new(px(3.0), px(2.0))));
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(round));
+                    ops.push(CanvasOp::Fill(None, FillRule::NonZero));
+                }
+            }
+            ops.push(CanvasOp::Restore);
+        }
+        ops.push(CanvasOp::Restore);
+        Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        })
+    }
+
+    /// `lighter` painted in floats is as close to 8 bits on one thread as
+    /// the same paints in `source-over` are: 8 bits round after each.
+    #[test]
+    #[ignore = "paints in 8 bits: run it alone"]
+    fn lighter_in_floats_is_as_close_to_8_bits_as_source_over() {
+        use nsh_core::canvas::Composite;
+        // The mean difference of a channel, how many in 10,000 are more
+        // than 3 and more than 10 levels off, and the most.
+        let compare = |drawing: Arc<Drawing>| {
+            let mut canvas = CanvasState::default();
+            assert_eq!(depth(&drawing.ops), Depth::Float);
+            canvas.set_tiled(&drawing, nsh_core::canvas::tiles::pan_zoom(&drawing.ops, 1));
+            canvas.set_drawing(drawing);
+            canvas.set_args(&args(0.0, 0.0, 1.0), None);
+            let now = Instant::now();
+            let mut job = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs.remove(0);
+            job.key = TileKey {
+                level: 0,
+                col: 0,
+                row: 0,
+            };
+            // Each on a thread without cached shadows (see `compare_tiles`).
+            let in_floats = Job {
+                canvas: job.canvas,
+                epoch: job.epoch,
+                current: job.current.clone(),
+                key: job.key,
+                pixel_ratio: job.pixel_ratio,
+                depth: Depth::Float,
+                snapshot: job.snapshot.clone(),
+                caches: Arc::default(),
+                floats: SpareFloats::new(),
+            };
+            job.depth = Depth::Byte;
+            let [floats, bytes] = [in_floats, job].map(|job| {
+                let pixels = std::thread::spawn(move || image_pixels(&job.paint().unwrap()));
+                pixels.join().unwrap()
+            });
+            let off = floats.iter().zip(&bytes).map(|(a, b)| a.abs_diff(*b));
+            let (mut sum, mut three, mut ten, mut most) = (0u64, 0u64, 0u64, 0);
+            for d in off {
+                sum += u64::from(d);
+                three += u64::from(d > 3);
+                ten += u64::from(d > 10);
+                most = most.max(d);
+            }
+            let n = floats.len() as f64;
+            [
+                sum as f64 / n,
+                three as f64 / n * 1e4,
+                ten as f64 / n * 1e4,
+                f64::from(most),
+            ]
+        };
+        let mut r = Random(0x2545_f491_4f6c_dd1d);
+        for (shape, name) in ["rectangles", "texts", "strokes", "shadows"]
+            .iter()
+            .enumerate()
+        {
+            for other in [
+                Composite::SourceOver,
+                Composite::Multiply,
+                Composite::Screen,
+                Composite::Xor,
+                Composite::DestinationOver,
+                Composite::SourceAtop,
+                Composite::Lighter,
+            ] {
+                let (mut a, mut b) = ([0f64; 4], [0f64; 4]);
+                const ROUNDS: usize = 12;
+                for _ in 0..ROUNDS {
+                    let seed = r.below(1 << 30) as u64 + 1;
+                    for (total, lighter) in [(&mut a, true), (&mut b, false)] {
+                        let d = compare(glows(&mut Random(seed), 400, shape, lighter, other));
+                        for i in 0..3 {
+                            total[i] += d[i] / ROUNDS as f64;
+                        }
+                        total[3] = total[3].max(d[3]);
+                    }
+                }
+                println!("{name:10} with {other:?}: lighter {a:.3?}, source-over {b:.3?}");
+                assert!(a[0] <= b[0], "{name} with {other:?}: on average");
+                assert!(a[2] == 0.0 && a[3] <= b[3] + 2.0, "{name} with {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_drawings_take_no_turns() {
+        use nsh_core::canvas::Composite;
+        let start = Instant::now();
+        for mode in [
+            Composite::SourceOver,
+            Composite::Multiply,
+            Composite::Lighter,
+        ] {
+            let mut canvas = CanvasState::default();
+            canvas.set_args(&args(0.0, 0.0, 1.0), None);
+            for _ in 0..4 {
+                canvas.set_drawing(blended(2000, mode));
+                let frame = canvas.tile_frame(VIEW, SCALE, start).unwrap();
+                assert!(frame.jobs.len() > 1 && frame.settle_in.is_none());
+                let t = canvas.tiled.as_deref().unwrap();
+                assert!(!t.turns.hurried && !t.turns.unfinished);
+            }
+            drain(&mut canvas, start);
+            assert!(canvas.tiled.as_deref().unwrap().turns.rough.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_blend_mode_that_needs_bytes_is_rasterized_a_tile_at_a_time() {
+        use nsh_core::canvas::Composite;
+        let mut canvas = CanvasState::default();
+        let mut drawing = (*rects(2000)).clone();
+        drawing
+            .ops
+            .insert(3, CanvasOp::Composite(Composite::ColorDodge));
+        canvas.set_drawing(Arc::new(drawing.clone()));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let now = Instant::now();
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs;
+        assert_eq!(jobs.len(), 1);
+        canvas.tile_done(jobs.remove(0).run());
+        assert_eq!(canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs.len(), 1);
+        // Not beside the first one's.
+        assert!(canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs.is_empty());
     }
 
     #[test]

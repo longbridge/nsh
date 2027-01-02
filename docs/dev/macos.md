@@ -331,6 +331,12 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   state for later operations, and thousands of saves contend between the tile jobs.
   The tile budget follows the view (`budget_for`: three times the visible tiles at the zoom's level, 64 to 512 MiB), so
   a Retina window's tiles are rasterized at the zoom's own level; only a view too large for the cap shows a coarser one.
+  Core Graphics mixes up translucent colors painted into 8-bit bitmaps on several threads, so a drawing with anything
+  translucent is rasterized through float bitmaps, and one in a blend mode that needs 8 bits (`hue`, `color-burn`, ...)
+  a tile at a time (`nsh-platform-apple` `canvas_depth.rs`, shared with offscreen canvases). While such a canvas
+  gets new drawings faster than that, its tiles are rasterized at once and corrected when it rests (`tiles.rs` `Turns`).
+  A canvas passes the memory of its float bitmaps from tile to tile and gives it back when it rests, when it goes and
+  under memory pressure (`canvas_depth.rs` `SpareFloats`).
   `NSH_CANVAS_TILES=0` turns tiles off; shorter drawings keep the `PAN_MARGIN` layer that moves with the pan.
 - **Canvas text is laid out once** (`canvas/lines.rs`): a canvas keeps the `CTLine` of each text and font it
   draws, and the fonts, as Windows and Linux keep their DirectWrite / Pango layouts. The line takes its color from

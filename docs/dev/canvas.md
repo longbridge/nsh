@@ -104,12 +104,14 @@ platform's `EventKind::CanvasImage` (`EventPayload::CanvasImage`) settles the pr
 platform may still answer the replaced core's render, which must not settle the new core's request of that number.
 Each request has a deadline (`render::TIMEOUT`, 30 s) that rejects it with `ETIMEDOUT` and frees its slot of
 `MAX_PENDING`; an answer after it is dropped. macOS (`nsh-platform-macos` `canvas/offscreen.rs`) loads the images the drawing names
-through the shared loader, then replays it with `CanvasState::paint` into an sRGB `CGBitmapContext` of its own
-(`nsh-platform-apple` `canvas_image.rs`, shared with iOS, as the ImageIO encoding is) on a
-global queue, y down at `scale`, animated slots at 0, and encodes it with ImageIO. Every platform loads the
-images first through its shared loader (one that fails is skipped with a warning) and replays the drawing with its
-on-screen painter, so the image matches the canvas:
-- iOS (`canvas/offscreen.rs`): `canvas::paint`, the code of `CanvasView`'s `drawRect:`, into a `CGBitmapContext` on a
+through the shared loader, then replays it with `Replay` into an sRGB `CGBitmapContext` of its own
+(`nsh-platform-apple` `canvas_image.rs`, shared with iOS, as the ImageIO encoding is; `canvas_depth.rs` picks the
+bitmap's format, as translucent paints are not safe in 8 bits off the main thread, and paints a large translucent
+canvas a band of rows at a time to save memory) on a global queue, y down at
+`scale`, animated slots at 0, and encodes it with ImageIO. Every platform loads the images first through its shared
+loader (one that fails is skipped with a warning) and replays the drawing with its on-screen painter, so the image
+matches the canvas:
+- iOS (`canvas/offscreen.rs`): `canvas::paint_some`, the code of `CanvasView`'s `drawRect:`, into a `CGBitmapContext` on a
   global queue, ImageIO; images wait in the `ImageLoader` under the root's id (`Mounter::image_loaded`).
 - Android (`CanvasRender.java`): `CanvasPainter` on a `Bitmap` on one background thread, `Bitmap.compress`; the
   command is `encode.rs` opcode 55, the reply `Native.canvasImage` (bytes as a `byte[]`).

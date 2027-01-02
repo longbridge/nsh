@@ -638,6 +638,10 @@ fn sync_background_trim(trimmed: &Cell<bool>, background: bool, trim: impl FnOnc
     true
 }
 
+/// Held by tests that trim, and by those that count what a trim takes.
+#[cfg(test)]
+pub(crate) static TRIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Lets go of what is only kept to draw faster (decoded images no view holds,
 /// idle text-raster surfaces) once the app is in the background, once per
 /// stay there.
@@ -649,10 +653,12 @@ fn trim_background(background: bool) {
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
 /// occluded: unleased decoded images (L4), idle text-raster surfaces,
-/// cached canvas shadows and the bitmaps shader pictures are drawn into.
+/// cached canvas shadows, the memory of canvases' float bitmaps and the
+/// bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    nsh_platform_apple::canvas_depth::trim();
     for surface in surfaces() {
         crate::shader::trim(&surface.shaders);
     }
@@ -664,11 +670,13 @@ fn trim_background_caches() {
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
 /// (L4), encoded image bytes and cached failures (L3), idle text-raster
-/// surfaces and cached canvas shadows.
+/// surfaces, cached canvas shadows and the memory of canvases' float
+/// bitmaps.
 fn trim_on_memory_pressure() {
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    nsh_platform_apple::canvas_depth::trim();
     nsh_core::image::budget().clear();
 }
 
@@ -2646,6 +2654,9 @@ mod tests {
 
     #[test]
     fn background_and_pressure_reclaim_unleased_images_and_keep_leased_ones() {
+        let _trims = super::TRIMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::sync::mpsc;
 
         use nsh_core::image::loader::{Context, Location, Priority, loader};
@@ -2703,6 +2714,25 @@ mod tests {
         drop(visible);
         cache.clear();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn background_and_pressure_take_the_floats_canvases_keep() {
+        use nsh_platform_apple::canvas_depth::{Depth, SpareFloats};
+
+        let _trims = super::TRIMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let floats = SpareFloats::new();
+        let trims: [fn(); 2] = [trim_background_caches, || {
+            on_memory_pressure(std::ptr::null_mut());
+        }];
+        for trim in trims {
+            floats.rasterized(Depth::Float, 64, 64, |_| {}).unwrap();
+            assert_eq!(floats.len(), 1);
+            trim();
+            assert!(floats.is_empty());
+        }
     }
 
     #[test]

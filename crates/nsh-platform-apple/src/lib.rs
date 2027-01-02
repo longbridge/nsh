@@ -24,6 +24,11 @@ pub mod border_parts;
 // compatible.
 #[doc(hidden)]
 pub mod canvas_colors;
+// Which bitmaps the macOS and iOS canvases are rasterized into off the main
+// thread, no API of apps': hidden from the docs, so it stays out of what NSH
+// keeps compatible.
+#[doc(hidden)]
+pub mod canvas_depth;
 pub mod canvas_image;
 // Cached blurred shadows of the macOS and iOS canvases, no API of apps':
 // hidden from the docs, so it stays out of what NSH keeps compatible.

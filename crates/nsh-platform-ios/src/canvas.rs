@@ -23,7 +23,10 @@ use nsh_core::{
     },
     geometry::{Corners, Points, Radians, size},
 };
-use nsh_platform_apple::canvas_colors::{DrawingColors, draw_gradient, srgb};
+use nsh_platform_apple::{
+    canvas_colors::{DrawingColors, draw_gradient, srgb},
+    canvas_depth::{Depth, Sums},
+};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_core_foundation::{
     CFAttributedString, CFMutableAttributedString, CFRange, CFRetained, CFString, CFType,
@@ -103,6 +106,23 @@ fn paint(
     colors: &DrawingColors,
     base: CGAffineTransform,
 ) {
+    paint_some(cx, drawing, values, images, colors, base, None, &|_| true);
+}
+
+/// [`paint`], without the operations whose index `wanted` says no to; `depth`:
+/// of the bitmap painted off the main thread
+/// ([`nsh_platform_apple::canvas_depth`]).
+#[allow(clippy::too_many_arguments)]
+fn paint_some(
+    cx: &CGContext,
+    drawing: &Drawing,
+    values: &[AnimationValue],
+    images: &Images,
+    colors: &DrawingColors,
+    base: CGAffineTransform,
+    depth: Option<Depth>,
+    wanted: &dyn Fn(usize) -> bool,
+) {
     // Shadow images a drawing stopped using go, shadows drawn here or not.
     nsh_platform_apple::canvas_shadow::sweep();
     let mut replay = Replay {
@@ -114,10 +134,13 @@ fn paint(
         state: State::default(),
         stack: Vec::new(),
         path: CGMutablePath::new(),
+        sums: Sums::new(depth),
     };
     CGContext::save_g_state(Some(cx));
-    for op in &drawing.ops {
-        replay.op(op);
+    for (i, op) in drawing.ops.iter().enumerate() {
+        if wanted(i) {
+            replay.op(op);
+        }
     }
     CGContext::restore_g_state(Some(cx));
 }
@@ -315,6 +338,8 @@ struct Replay<'a> {
     stack: Vec<State>,
     /// The current path, in the view's space.
     path: CFRetained<CGMutablePath>,
+    /// For a bitmap painted off the main thread.
+    sums: Sums,
 }
 
 /// What fills or strokes.
@@ -355,6 +380,7 @@ impl<'a> Replay<'a> {
     }
 
     fn op(&mut self, op: &CanvasOp) {
+        self.sums.before(self.c, op, self.state.composite);
         let c = self.cx();
         match op {
             CanvasOp::Save => {
