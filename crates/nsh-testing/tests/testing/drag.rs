@@ -109,7 +109,7 @@ fn drags_use_the_drawn_centers_of_both_views() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/testing/drag-and-drop/Transform.test.tsx");
     let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 6);
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }

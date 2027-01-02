@@ -46,8 +46,8 @@ pub(crate) trait Driver: Send {
     fn submit(&mut self, selector: &str) -> Result<(), String>;
     fn clear(&mut self, selector: &str) -> Result<(), String>;
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String>;
-    /// Where the pointer lands on a drag, in the root's points.
-    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String>;
+    /// How far the pointer moves between the two views, in the root's points.
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String>;
     fn drag(
         &mut self,
         selector: &str,
@@ -350,12 +350,16 @@ impl Driver for Headless {
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
         Headless::scroll(self, selector, distance)
     }
-    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String> {
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String> {
         self.catch_up();
         let screen = self.screen();
-        screen
-            .drawn_center(screen.id(selector)?)
-            .ok_or_else(|| format!("`{selector}` is not on screen"))
+        let center = |selector: &str| {
+            screen
+                .drawn_center(screen.id(selector)?)
+                .ok_or_else(|| format!("`{selector}` is not on screen"))
+        };
+        let start = center(from)?;
+        Ok(center(to)? - start)
     }
     fn drag(
         &mut self,
@@ -758,6 +762,24 @@ impl Remote {
         self.take(step).map(drop)
     }
 
+    /// The host starts a drag at the center of the native view's bounds.
+    fn drag_bounds(&self, selector: &str) -> Result<Option<[f32; 4]>, String> {
+        let pick = self.take(TestStep::Scene {
+            query: SceneQuery::Pick {
+                selector: selector.into(),
+                target: PickTarget::View,
+            },
+        })?;
+        let id = match crate::screen::from_protocol_pick(&pick)? {
+            Pick::One(id) => id,
+            Pick::Many(n) => return Err(format!("`{selector}` matches {n} views")),
+            Pick::None | Pick::Disabled => return Err(crate::failure::not_found("view", selector)),
+        };
+        self.query(TestStep::Scene {
+            query: SceneQuery::Bounds { id },
+        })
+    }
+
     /// One look of a `waitFor`, a host's wait of no time: at the app's views
     /// and the platform's own controls, and for what the app threw.
     fn look(&self, selector: &str, gone: bool) -> Result<(), String> {
@@ -950,36 +972,22 @@ impl Driver for Remote {
             distance: distance.0,
         })
     }
-    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String> {
-        // The host starts the drag at the center of the native view's bounds.
-        let pick = self.take(TestStep::Scene {
-            query: SceneQuery::Pick {
-                selector: selector.into(),
-                target: PickTarget::View,
-            },
-        })?;
-        let id = match crate::screen::from_protocol_pick(&pick)? {
-            Pick::One(id) => id,
-            Pick::Many(n) => return Err(format!("`{selector}` matches {n} views")),
-            Pick::None | Pick::Disabled => return Err(crate::failure::not_found("view", selector)),
+    fn drag_distance(&mut self, from: &str, to: &str) -> Result<Point<Points>, String> {
+        let (start, end) = if let Some(a) = self.drag_bounds(from)?
+            && let Some(b) = self.drag_bounds(to)?
+        {
+            (a, b)
+        } else {
+            // A shared translation cancels only if both ends use the same coordinates.
+            let mut layout = |selector: &str| {
+                self.layout(selector)?
+                    .map(|l| [l.x, l.y, l.width, l.height])
+                    .ok_or_else(|| crate::failure::not_found("view", selector))
+            };
+            (layout(from)?, layout(to)?)
         };
-        let bounds: Option<[f32; 4]> = self.query(TestStep::Scene {
-            query: SceneQuery::Bounds { id },
-        })?;
-        let [x, y, width, height] = match bounds {
-            Some(bounds) => bounds,
-            // Content drawn without a native view of its own still has a layout box.
-            None => {
-                let l = self
-                    .layout(selector)?
-                    .ok_or_else(|| crate::failure::not_found("view", selector))?;
-                [l.x, l.y, l.width, l.height]
-            }
-        };
-        Ok(Point::new(
-            Points(x + width / 2.0),
-            Points(y + height / 2.0),
-        ))
+        let center = |[x, y, w, h]: [f32; 4]| Point::new(Points(x + w / 2.0), Points(y + h / 2.0));
+        Ok(center(end) - center(start))
     }
     fn drag(
         &mut self,

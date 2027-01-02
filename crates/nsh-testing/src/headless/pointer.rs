@@ -542,10 +542,11 @@ impl Headless {
                     Vec::new()
                 },
                 page: finger.at,
+                // The parent still hears the touch after its target leaves the tree.
                 location: self
                     .screen
                     .local_point(finger.target, finger.at)
-                    .unwrap_or_default(),
+                    .unwrap_or(finger.at),
                 changed: true,
                 pointer_type: finger.pointer,
                 pressure: nsh_core::TouchPoint::default_pressure(phase, true),

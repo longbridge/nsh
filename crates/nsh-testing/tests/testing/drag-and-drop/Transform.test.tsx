@@ -38,3 +38,12 @@ test("a drag follows the page while the source moves under it", async () => {
   await a.drag("id:moving", { x: 60 });
   expect(a.texts()).toContain("End: 40 at 80");
 });
+
+test("a parent hears the drag when its source leaves the tree", async () => {
+  const a = await app();
+  // Windows cancels the pointer when its target is removed.
+  const windows = a.shows("id:parent-windows");
+  await a.drag("id:removable", { x: 30 });
+  expect(a.shows("id:removable")).toBe(false);
+  expect(a.texts()).toContain(windows ? "Path: cancel 20,20" : "Path: 30,30 40,40 50,50 end 50,50");
+});
