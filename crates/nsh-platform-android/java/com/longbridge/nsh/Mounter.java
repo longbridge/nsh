@@ -744,7 +744,7 @@ final class Mounter {
      * list ({@code list_motion.rs}): where the list, still at its old height, could not scroll that far yet, the row
      * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
      */
-    private void startShort(View v, Box.Frame f, boolean waits) {
+    private void startShort(View v, Box.Frame f) {
         if (f.led != batch) return;
         f.led = 0;
         for (int i = 0; i < missed.size(); i++) {
@@ -754,8 +754,6 @@ final class Mounter {
             f.right -= list.missedX;
             f.top -= list.missedY;
             f.bottom -= list.missedY;
-            // The animation places it as it starts, unless that waits for a delay.
-            if (waits) Box.place(v);
             return;
         }
     }
@@ -2106,9 +2104,17 @@ final class Mounter {
             }
         }
         Animator running = layoutAnimators.get(id);
+        if (moves && !missed.isEmpty()) {
+            startShort(v, f);
+            // All of its way is the list's to scroll: it stands in its place already.
+            if (running == null && taken == null && f.left == to[0] && f.top == to[1] && f.right == to[2] && f.bottom == to[3]) {
+                moves = false;
+            } else if (t.delay > 0) {
+                Box.place(v);  // The animation places it as it starts, after the delay.
+            }
+        }
         if (running != null && !moves) running.cancel();
         if (moves) {
-            if (!missed.isEmpty()) startShort(v, f, t.delay > 0);
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
@@ -2151,7 +2157,7 @@ final class Mounter {
             f.top = to[1];
             f.right = to[2];
             f.bottom = to[3];
-            if (layoutAnimation != null) f.led = batch;
+            if (layoutAnimation != null && t == null) f.led = batch;
             Box.place(v);
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
