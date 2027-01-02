@@ -282,6 +282,42 @@ console.log(Preview({ entry: { emoji: "x" } }), Preview({ entry: null }));
     );
 }
 
+/// `<Choice<"a" | "b">>`: the call keeps the type arguments, so the props'
+/// getters (a prop that reads a signal) are typed by them too.
+#[test]
+fn component_keeps_its_type_arguments() {
+    check(
+        r#"
+interface Item<T extends string> { value: T; label: string }
+function Choice<T extends string>(props: { items: Item<T>[]; value: T; onChange: (value: T) => void }): Node {
+  const out = new Node("choice");
+  out.props.push(props.value);
+  return out;
+}
+interface Sig<T> { (): T; set(value: T): void }
+function signal<T>(value: T): Sig<T> {
+  const s: any = () => value;
+  s.set = (_: T): void => {};
+  return s;
+}
+const mode = signal<"a" | "b">("a");
+const label = signal("A");
+const App = (): Node => (
+  <Choice<"a" | "b">
+    value={mode()}
+    onChange={(v) => mode.set(v)}
+    items={[
+      { value: "a", label: label() },
+      { value: "b", label: "B" },
+    ]}
+  />
+);
+console.log(dump(App()));
+"#,
+        r#"<choice a></choice>"#,
+    );
+}
+
 #[test]
 fn elements_in_braces_are_expressions() {
     check(

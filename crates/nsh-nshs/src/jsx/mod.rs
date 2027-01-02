@@ -284,6 +284,7 @@ impl SyntaxTransform for NshJsx {
             jsx_typed: false,
             narrowing: Vec::new(),
             meta_path,
+            source: text,
         };
         c.visit_module(module);
         module.narrowing_fns.append(&mut c.narrowing);
@@ -436,6 +437,9 @@ struct Compiler<'s> {
     narrowing: Vec<Span>,
     /// The module's path in the app: `import.meta.url` becomes its URL.
     meta_path: Option<String>,
+    /// The source text, for the type arguments of JSX elements, which the
+    /// generated call keeps as written.
+    source: &'s str,
 }
 
 impl Compiler<'_> {

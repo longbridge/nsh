@@ -43,7 +43,10 @@ impl Compiler<'_> {
     /// A component call with its props object.
     pub(super) fn component(&mut self, mut el: JsxElement, tag: &Tag, g: &mut Gen) -> String {
         let name = el.name.take().expect("an element");
-        let callee = self.callee(tag, name, g);
+        let mut callee = self.callee(tag, name, g);
+        if matches!(tag, Tag::Named) {
+            callee.push_str(&self.type_args(&el.type_args));
+        }
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
         // A spread that is a function: even alone, it goes through `merge`.
@@ -133,6 +136,26 @@ impl Compiler<'_> {
         }
         let merge = self.use_helper("merge");
         format!("{component}(() => {merge}({callee}, {}))", parts.join(", "))
+    }
+
+    /// The type arguments of an element (`<Choice<"a" | "b">>`), as
+    /// written, so the call keeps them: the checker uses them for the
+    /// component's props, getters' included.
+    fn type_args(&self, args: &[TypeExpr]) -> String {
+        if args.is_empty() {
+            return String::new();
+        }
+        let source = |t: &TypeExpr| {
+            let s = t.span();
+            self.source
+                .get(s.start as usize..s.end as usize)
+                .unwrap_or_default()
+        };
+        let args: Vec<&str> = args.iter().map(source).collect();
+        if args.iter().any(|a| a.is_empty()) {
+            return String::new();
+        }
+        format!("<{}>", args.join(", "))
     }
 
     /// The expression naming the component of tag `name`.
