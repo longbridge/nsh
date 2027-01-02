@@ -259,6 +259,65 @@ fn the_keys_move_along_the_cells_and_down_the_columns() {
 }
 
 #[test]
+fn horizontal_keys_follow_the_local_direction_while_browsing() {
+    #[component]
+    fn LocalPicker() -> impl IntoElement {
+        let direction = signal(LayoutDirection::Rtl);
+        let highlighted = signal(SharedString::from("none"));
+        on_key("f2", move |_| direction.set(LayoutDirection::Ltr));
+        on_key("f3", move |_| direction.set(LayoutDirection::Rtl));
+        view()
+            .direction(move || direction.get())
+            .child(
+                emoji_picker()
+                    .row_style(|s| s.dark(|s| s.direction(LayoutDirection::Ltr)))
+                    .placeholder("Search emoji")
+                    .item_class("size-9")
+                    .w(px(320.0))
+                    .h(px(400.0))
+                    .on_highlight_change(move |entry: &Option<EmojiEntry>| {
+                        highlighted.set(
+                            entry
+                                .as_ref()
+                                .map_or_else(|| "none".into(), |entry| entry.emoji.clone()),
+                        );
+                    }),
+            )
+            .child(text(move || format!("highlighted:{}", highlighted.get())))
+            .child(view().focusable(true).child(text("Done")))
+    }
+
+    let mut app = launch(nsh_testing::windowed_root::<LocalPicker>());
+    type_in(&mut app, "thumbs");
+    see(&mut app, "highlighted:👍");
+    key(&mut app, "left");
+    assert!(app.shows("highlighted:👍"));
+    clear_query(&mut app);
+    key(&mut app, "down");
+    see(&mut app, "highlighted:😀");
+    key(&mut app, "left");
+    see(&mut app, "highlighted:😃");
+    key(&mut app, "f2");
+    key(&mut app, "left");
+    see(&mut app, "highlighted:😀");
+    key(&mut app, "tab");
+    key(&mut app, "f3");
+    key(&mut app, "left");
+    assert!(app.shows("highlighted:😀"));
+    key(&mut app, "shift+tab");
+    key(&mut app, "left");
+    see(&mut app, "highlighted:😃");
+    key(&mut app, "right");
+    see(&mut app, "highlighted:😀");
+    app.set_environment("dark mode", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Dark
+    })
+    .unwrap();
+    key(&mut app, "right");
+    see(&mut app, "highlighted:😃");
+}
+
+#[test]
 fn return_and_a_press_choose_with_the_skin_tone() {
     let mut app = start(HarnessProps {
         skin_tone: EmojiSkinTone::Medium,
