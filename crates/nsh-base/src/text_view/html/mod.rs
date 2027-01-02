@@ -543,23 +543,39 @@ impl<'p> Reader<'p> {
         let mut loose = false;
         // Content outside `<li>` (invalid, but written) is an item of its own.
         let mut stray = Flow::default();
-        for child in children(node) {
-            if element_name(&child) == Some("li") {
+        for child in node.children.borrow().iter() {
+            if element_name(child) == Some("li") {
                 self.flush(&mut stray);
                 if !stray.blocks.is_empty() {
                     items.push(ListItem::new(mem::take(&mut stray.blocks)));
                 }
-                loose |= children(&child)
+                loose |= child
+                    .children
+                    .borrow()
                     .iter()
                     .any(|c| element_name(c) == Some("p"));
-                let checkbox = task_checkbox(&child);
+                let checkbox = task_checkbox(child);
                 let checked = checkbox.as_ref().map(|c| attr(c, "checked").is_some());
                 let saved = mem::replace(&mut self.checkbox, checkbox);
-                let children = self.blocks_of(&child, depth + 1, None);
+                let children = self.blocks_of(child, depth + 1, None);
                 self.checkbox = saved;
                 items.push(ListItem { checked, children });
             } else if depth < MAX_DEPTH {
-                self.block_node(&child, &mut stray, depth + 1);
+                // A list there belongs to the item before it: how Chrome's
+                // indent command, Gmail and Google Docs write a nested list.
+                let nested = matches!(element_name(child), Some("ul" | "ol" | "menu" | "dir"));
+                if nested {
+                    self.flush(&mut stray);
+                }
+                match items.last_mut() {
+                    Some(item) if nested && stray.blocks.is_empty() => {
+                        let mut list = Flow::default();
+                        self.block_node(child, &mut list, depth + 1);
+                        self.flush(&mut list);
+                        item.children.append(&mut list.blocks);
+                    }
+                    _ => self.block_node(child, &mut stray, depth + 1),
+                }
             }
         }
         self.flush(&mut stray);
