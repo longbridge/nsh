@@ -742,7 +742,8 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             let recolored = same_layout && !resized.contains(&id);
             let unchanged =
                 || state.homes.contains_key(&id) || moves.iter().any(|moved| moved.id == id);
-            if recolored && (text.shadow.is_none() || unchanged()) {
+            let sharp = || text.shadow.is_none_or(|shadow| shadow.radius.0 <= 0.0);
+            if recolored && (sharp() || unchanged()) {
                 return None;
             }
             // Skip texts strictly outside a clipping ancestor's viewport (e.g.
