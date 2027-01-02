@@ -161,6 +161,7 @@ in any disabled view.
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
 | `size` | `.size(..)` | `number` | none | The length it wants along the group's axis, in points, within `minSize` and `maxSize`; a new value resizes it. Without one it shares what is left. |
+| `collapseBelow` | `.collapse_below(..)` | `number` | — | With `minSize={0}`, drag below this size to snap the panel shut. Drag the divider back to this size to reopen it. Limits on other panels still apply. Keyboard and screen reader steps ignore the threshold. |
 | `minSize` | `.min_size(..)`, `.size_range(..)` | `number` | `100` | The smallest it gets. |
 | `maxSize` | `.max_size(..)`, `.size_range(..)` | `number` | no limit | The largest it gets. |
 | `fixed` | `.fixed(..)` | `boolean` | `false` | Keeps its size when the group is too small for the panels; dragging its own handle still resizes it. It takes a `size`. |

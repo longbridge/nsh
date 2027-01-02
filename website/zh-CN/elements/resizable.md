@@ -134,6 +134,7 @@ fn workspace() -> impl IntoElement {
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `size` | `.size(..)` | `number` | 无 | 它想要的沿分组方向的长度（点），限制在 `minSize` 和 `maxSize` 之间；传入新值会调整它的大小。没有时它分享剩下的空间。 |
+| `collapseBelow` | `.collapse_below(..)` | `number` | — | 设置 `minSize={0}` 后，拖动到小于此尺寸时，面板会收起。将分隔条拖回此尺寸可重新展开。其他面板的尺寸限制仍然有效。键盘和屏幕阅读器调整尺寸时忽略此阈值。 |
 | `minSize` | `.min_size(..)`、`.size_range(..)` | `number` | `100` | 它最小的尺寸。 |
 | `maxSize` | `.max_size(..)`、`.size_range(..)` | `number` | 不限 | 它最大的尺寸。 |
 | `fixed` | `.fixed(..)` | `boolean` | `false` | 分组小到放不下各面板时保持尺寸；拖动它自己的手柄仍然可以调整。需要设置 `size`。 |
