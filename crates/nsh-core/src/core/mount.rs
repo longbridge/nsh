@@ -27,9 +27,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 // Its attachments now belong to the block around it, which
                 // takes them as new; kept here they would mark a block that
-                // is never built again.
+                // is never built again. Its next view starts without an area.
                 if let Some(rare) = node.rare.as_deref_mut() {
                     rare.attached.clear();
+                    rare.overflow = None;
                 }
                 self.attachment_blocks.retain(|&k| k != key);
             } else {

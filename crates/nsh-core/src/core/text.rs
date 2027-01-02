@@ -1288,6 +1288,10 @@ impl<M: TextEngine> Core<M> {
             if let Some(at) = blocks.iter().position(|&k| k == key) {
                 blocks.remove(at);
             }
+            // None is left whose place could change its area.
+            if self.nodes[key as usize].rare().overflow.is_some() {
+                self.queue_overflow(key);
+            }
         } else if empty && !(listed && blocks.contains(&key)) {
             debug_assert!(!blocks.contains(&key), "listed twice");
             blocks.push(key);

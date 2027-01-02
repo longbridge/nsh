@@ -1,6 +1,6 @@
 //! Frame geometry and emitting frames.
 
-use super::*;
+use super::{measure::reaches_out, *};
 
 impl<M: TextEngine> Core<M> {
     /// The frame geometry of laid-out `key` (`unrounded`, the view around
@@ -408,14 +408,23 @@ impl<M: TextEngine> Core<M> {
         }
         let mut escapes = false;
         if kind.is_container() && kind != Kind::List {
+            // Its own frame, of this size, may come later in the commit: its
+            // area is worked out at the end.
+            let size = Size::new(Points(l.size.width), Points(l.size.height));
+            let mut out = self.nodes[key as usize].rare().overflow.is_some();
             let children = std::mem::take(&mut self.nodes[key as usize].children);
             for &child in &children {
                 if !self.nodes[child as usize].is_layout_root() {
                     self.emit_frames_in(child, false, inner);
-                    escapes |= self.nodes[child as usize].escapes;
+                    let child = &self.nodes[child as usize];
+                    escapes |= child.escapes;
+                    out = out || reaches_out(size, child);
                 }
             }
             self.nodes[key as usize].children = children;
+            if out {
+                self.queue_overflow(key);
+            }
         }
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
