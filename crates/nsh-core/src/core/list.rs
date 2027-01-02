@@ -1849,12 +1849,16 @@ impl ListState {
         {
             // The row it scrolled to may be out of the viewport and not
             // measured yet: followed from here as after a landing.
-            let measured = self.unmeasured_target().is_none();
-            self.dirty |= !measured;
-            self.pin = (!measured).then_some(Pin {
-                animating: false,
-                ..pin
-            });
+            if self.unmeasured_target().is_none() {
+                self.pin = None;
+            } else {
+                self.offset = pin.at;
+                self.dirty = true;
+                self.pin = Some(Pin {
+                    animating: false,
+                    ..pin
+                });
+            }
         }
     }
 
@@ -1886,7 +1890,18 @@ impl ListState {
         // A native bounce's overshoot past either end is the platform's.
         let range = 0.0..=(self.content_len() - self.viewport).max(0.0);
         let within = range.contains(&at) && range.contains(&self.offset);
-        let at = if within && (at - self.offset).abs() <= PIN_SLACK {
+        // Prefer the pin to the previous step: a rounded last report can
+        // be within reach of both. The platform may still be easing there.
+        // Follow measurements from the destination, or ScrollBy moves
+        // that destination by the distance left to travel as well.
+        // Only an applied scroll can land, but a landed pin keeps its
+        // offset even while the page replays a pending correction.
+        let at = if let Some(pin) = &self.pin
+            && (settled || !pin.animating)
+            && (at - pin.at).abs() <= PIN_SLACK
+        {
+            pin.at
+        } else if within && (at - self.offset).abs() <= PIN_SLACK {
             self.offset
         } else {
             at
@@ -1948,7 +1963,7 @@ impl ListState {
         if let Some(pin) = &mut self.pin
             && settled
         {
-            if (at - pin.at).abs() <= PIN_SLACK {
+            if at == pin.at {
                 if pin.animating {
                     // Landed: a correction may follow.
                     pin.animating = false;
@@ -6475,6 +6490,129 @@ mod tests {
         // A wheel turns it back.
         l.reported(3700.0, 2);
         assert!(!l.pinned());
+    }
+
+    #[test]
+    fn pin_landing_leaves_the_last_step_to_the_animation() {
+        let target = PinTarget::Index {
+            index: 77,
+            view_position: 0.0,
+            view_offset: 1.0,
+        };
+        for at in [3847.66, 3848.15, 3850.34, 3847.0, 3851.0] {
+            let mut l = list(100, 50.0, 400.0);
+            l.pin(Some(target), 3849.0, true);
+            l.issue_scroll_to(3849.0, true);
+            l.reported(at, 1);
+            assert_eq!(l.follow_pin(0.0), Follow::Stay, "reported {at}");
+            assert_eq!(l.offset, 3849.0);
+        }
+    }
+
+    #[test]
+    fn pin_landing_counts_only_the_change_in_row_sizes() {
+        for change in [50.0, -10.0, 0.75] {
+            let mut l = list(100, 50.0, 400.0);
+            l.pin(Some(PinTarget::End), 4600.0, true);
+            l.issue_scroll_to(4600.0, true);
+            l.reported(4598.66, 1);
+            // An earlier row already shifted the window. Only the last
+            // row's change remains to be added to that anchoring scroll.
+            let anchor = l.measured(0, 100.0);
+            l.measured(99, 50.0 + change);
+            l.offset += anchor;
+            assert_eq!(l.follow_pin(anchor), Follow::By(change));
+            assert_eq!(l.offset, 4650.0 + change);
+        }
+    }
+
+    #[test]
+    fn pin_landing_uses_the_report_before_rounding_to_the_previous_step() {
+        let mut l = list(100, 50.0, 400.0);
+        l.pin(Some(PinTarget::End), 4600.0, true);
+        l.issue_scroll_to(4600.0, true);
+        l.reported(4597.99, 1);
+        assert_eq!(l.offset, 4597.99);
+        // Less than two points from the previous step, but now at the
+        // destination to pixel precision. No further report need arrive.
+        l.reported(4599.95, 1);
+        l.measured(99, 60.0);
+        assert_eq!(l.follow_pin(0.0), Follow::By(10.0));
+    }
+
+    #[test]
+    fn pin_landing_in_a_page_keeps_the_destination_between_reports() {
+        let mut l = in_page(100.0, 600.0, 4700.0);
+        let target = PinTarget::Index {
+            index: 1,
+            view_position: 0.0,
+            view_offset: 150.0,
+        };
+        l.pin(Some(target), -100.0, true);
+        // The page is near its start. The rows still await measurement.
+        for offset in [1.34, 0.8] {
+            l.set_outer(100.0, offset, 400.0, 0.0, 4700.0, true);
+            assert_eq!(l.follow_pin(0.0), Follow::Stay);
+            assert!(l.pinned());
+            assert_eq!(l.offset, -100.0);
+        }
+        // The first row grows. The page replays the correction over
+        // its last report while laying out the new list length.
+        l.measured(0, 60.0);
+        assert_eq!(l.follow_pin(0.0), Follow::By(10.0));
+        l.set_outer(100.0, 10.8, 400.0, 0.0, 4710.0, false);
+        assert_eq!(l.follow_pin(0.0), Follow::Stay);
+    }
+
+    #[test]
+    fn pin_landing_under_a_content_inset_keeps_the_destination() {
+        let mut l = list(100, 50.0, 400.0);
+        l.inset = (40.0, 0.0);
+        let target = PinTarget::Index {
+            index: 0,
+            view_position: 0.0,
+            view_offset: 40.0,
+        };
+        l.pin(Some(target), -40.0, true);
+        l.issue_scroll_to(-40.0, true);
+        for at in [-38.5, -39.5] {
+            l.reported(at, 1);
+            assert_eq!(l.follow_pin(0.0), Follow::Stay);
+        }
+    }
+
+    #[test]
+    fn pin_landing_in_place_waits_for_the_row_outside_the_window() {
+        let mut l = list(100, 50.0, 400.0);
+        for i in 0..=8 {
+            l.measured(i, 50.0);
+        }
+        // The target row starts well below the viewport. The requested
+        // offset is only one point away, so the platform may stay put.
+        let target = PinTarget::Index {
+            index: 20,
+            view_position: 1.0,
+            view_offset: 649.0,
+        };
+        let to = l.target_offset(target);
+        l.pin(Some(target), to, true);
+        l.land_in_place(0.0, 0.0, &[(to, true)]);
+        assert_eq!(l.follow_pin(0.0), Follow::Stay);
+        assert!(l.pinned());
+        l.measured(20, 60.0);
+        assert_eq!(l.follow_pin(0.0), Follow::By(10.0));
+        assert!(!l.pinned());
+    }
+
+    #[test]
+    fn pin_landing_ignores_a_report_before_the_replacement_scroll() {
+        let mut l = list(100, 50.0, 400.0);
+        l.issue_scroll_to(4599.0, true);
+        l.pin(Some(PinTarget::End), 4600.0, true);
+        l.issue_scroll_to(4600.0, true);
+        l.reported(4599.0, 1);
+        l.measured(99, 60.0);
+        assert_eq!(l.follow_pin(0.0), Follow::To(4610.0));
     }
 
     #[test]
