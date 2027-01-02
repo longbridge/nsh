@@ -113,6 +113,13 @@ pub(crate) enum TableDrag {
     },
 }
 
+impl TableDrag {
+    /// Whether it is from a resize handle, not from a grip.
+    pub(crate) fn resizes(&self) -> bool {
+        matches!(self, Self::ColWidth { .. } | Self::RowHeight { .. })
+    }
+}
+
 /// A table gesture with what turns the pointer's place in the root into
 /// the content box's.
 #[derive(Debug, Clone, Copy)]
@@ -959,7 +966,8 @@ fn row_grip(t: &TableLayout, row: usize) -> Bounds<Points> {
 }
 
 /// The grips: a small bar on each, in the theme's `muted-foreground` (the
-/// `tableGrip` part).
+/// `tableGrip` part). The grip is a group, so the part's `group-hover` styles
+/// apply over all that can be pressed: the bar itself takes no pointer.
 fn grip_bars(rv: &Rv, t: &TableLayout, col: usize, row: usize) -> Vec<AnyElement> {
     let bar = |b: Bounds<Points>, horizontal: bool| {
         let (w, h) = if horizontal { (16.0, 4.0) } else { (4.0, 16.0) };
@@ -972,6 +980,7 @@ fn grip_bars(rv: &Rv, t: &TableLayout, col: usize, row: usize) -> Vec<AnyElement
             .items_center()
             .justify_center()
             .cursor(Cursor::Grab)
+            .group()
             .child(part(
                 view()
                     .w(px(w).min(b.size.width))

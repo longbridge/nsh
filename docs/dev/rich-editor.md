@@ -514,7 +514,7 @@ can be edited, a table has resize handles on desktops (`handles`): a 6-point ban
 each row's bottom border (`resizable`; the last column's when `lastColumnResizable`), the column- or row-resize
 cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews the new size
 in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least `cellMinWidth`, rows 16
-points). The bands are in the table's grid: a wheel goes to the scroll views around the view under the pointer, so
+points), and a press on a band leaves the focus and the selection where they are. The bands are in the table's grid: a wheel goes to the scroll views around the view under the pointer, so
 outside the table's own one a band would keep a swipe from it. That scroll view clips, so the bands on the table's
 right and bottom borders are inside the table rather than half past its edge. Each is placed by its column's or row's
 grid lines, so nothing is measured: a band placed from where the grid is in the scroll view would be part of what that
@@ -522,7 +522,8 @@ place follows from, and right to left each would move the other without end. The
 columns or rows change, and none is made while there are none to show (read only, not `resizable`, a phone). A border
 inside merged cells, which no cell ends at, has none. A table that a node view draws has no grid of ours, and its bands
 are over the content (`table_controls`). Also there, the current cell gets a column grip on the table's top border and
-a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
+a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip
+around a bar takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
@@ -776,9 +777,12 @@ not.
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
   "3 of 12" counts `get_match_highlights`.
-- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
-  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
-  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+- When the selection covers a match in the plugin's list, `findNext` and `findPrev` step through that list,
+  wrapping at its ends unless asked to stop. Otherwise they scan from the selection so they can find a match
+  that overlaps an earlier one. In either case the empty remainder of a match (such as `x*` after matching
+  `xx`) is never a separate result. For `xx|$` in `xxx`, the list used by `replaceAll` contains `[1, 3]` and
+  `[4, 4]`. A scan from position 2 finds `[2, 4]` instead, so `findNextNoWrap` skips `[4, 4]` as its empty
+  remainder. `replaceNext` replaces the match the selection is exactly on
   and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
   selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
   keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
