@@ -17,7 +17,7 @@
 //! drawn offscreen (filtered or 3D-transformed) the blend is normal and the
 //! backdrop unfiltered.
 //!
-//! Continuous fills, clips, rings and shadow masks share the core's
+//! Custom corner fills, clips, rings and shadow masks share the core's
 //! outline. Circular corners keep Direct2D's native rectangles and arcs.
 
 mod cache;
@@ -53,10 +53,10 @@ use std::{
 };
 
 use nsh_core::{
-    BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, Gradient, GradientKind,
-    GradientSize, Outline, Point, Points, Size,
+    BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, CornerShape, Gradient,
+    GradientKind, GradientSize, Outline, Point, Points, Size,
     canvas::FillRule,
-    geometry::{AbsoluteLength, DefiniteLength},
+    geometry::{self, AbsoluteLength, DefiniteLength},
     shape::{self, Segment},
 };
 use rustc_hash::FxHasher;
@@ -712,7 +712,11 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, st
             return;
         }
     };
-    cx.push_clip_rounded_shapes(rect(0.0, 0.0, w, h), state.radii());
+    cx.push_clip_shaped_shapes(
+        rect(0.0, 0.0, w, h),
+        state.radii(),
+        state.style.corner_shape(),
+    );
     // SAFETY: COM calls on the live context; the image is in window
     // coordinates, offset to where it was copied from.
     unsafe {
@@ -761,7 +765,7 @@ pub(crate) fn draw_outer_shadows(cx: &mut DrawCx<'_>, state: &ViewState) {
                 color: b.color,
                 cut: true,
             };
-            outer_shadow(cx, w, h, radii, &spec);
+            outer_shadow(cx, w, h, radii, &spec, state.style.corner_shape());
         }
     }
 }
@@ -798,7 +802,13 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     };
     let fills = usize::from(!bg.is_transparent()) + gradients.len();
     if fills > 0 {
-        let mut shape = BoxShape::new(w, h, radii, under_border(state, radii, cx.scale));
+        let mut shape = BoxShape::new(
+            w,
+            h,
+            radii,
+            under_border(state, radii, cx.scale),
+            state.style.corner_shape(),
+        );
         // Several fills of one rounded shape each cover its edge pixels
         // partly, and stacked they cover them more than once: clipped
         // once, the edge is covered once.
@@ -839,7 +849,7 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
                     color: b.color,
                     cut: true,
                 };
-                inset_shadow(cx, w, h, radii, widths, &spec);
+                inset_shadow(cx, w, h, radii, widths, &spec, state.style.corner_shape());
             }
         }
     }
@@ -886,10 +896,22 @@ pub(crate) fn uniform_radius(radii: CornerRadii) -> Option<f32> {
     (radii.to_array() == [r; 4] && (!radii.continuous || r == Points::ZERO)).then_some(r.0)
 }
 
-fn fill_kind(radii: CornerRadii) -> FillKind {
+/// Native rounded rectangles are valid only for circular corners.
+pub(crate) fn uniform_shaped_radius(
+    radii: CornerRadii,
+    shape: geometry::Corners<CornerShape>,
+) -> Option<f32> {
+    if shape.is_round() || radii.is_zero() {
+        uniform_radius(radii)
+    } else {
+        None
+    }
+}
+
+fn fill_kind(radii: CornerRadii, shape: geometry::Corners<CornerShape>) -> FillKind {
     if radii.is_zero() {
         FillKind::Rectangle
-    } else if uniform_radius(radii).is_some() {
+    } else if uniform_shaped_radius(radii, shape).is_some() {
         FillKind::Rounded
     } else {
         FillKind::Geometry
@@ -903,13 +925,20 @@ struct BoxShape {
     w: f32,
     h: f32,
     radii: CornerRadii,
+    shape: geometry::Corners<CornerShape>,
     /// Remember failed geometry creation too, for the rest of this draw.
     geometry: OnceCell<Option<ID2D1Geometry>>,
 }
 
 impl BoxShape {
     /// The `w` x `h` box with `radii`, `inset` points inside its edges.
-    fn new(w: f32, h: f32, radii: CornerRadii, inset: f32) -> BoxShape {
+    fn new(
+        w: f32,
+        h: f32,
+        radii: CornerRadii,
+        inset: f32,
+        shape: geometry::Corners<CornerShape>,
+    ) -> BoxShape {
         let (w, h) = ((w - 2.0 * inset).max(0.0), (h - 2.0 * inset).max(0.0));
         let radii = radii.inset(Points(inset));
         BoxShape {
@@ -917,6 +946,7 @@ impl BoxShape {
             w,
             h,
             radii,
+            shape,
             geometry: OnceCell::new(),
         }
     }
@@ -927,7 +957,11 @@ impl BoxShape {
         self.geometry_with(|| {
             #[cfg(test)]
             probe::geometry_made();
-            cx.rounded_geometry(rect(self.inset, self.inset, self.w, self.h), self.radii)
+            cx.shaped_geometry(
+                rect(self.inset, self.inset, self.w, self.h),
+                self.radii,
+                self.shape,
+            )
         })
     }
 
@@ -961,7 +995,7 @@ impl BoxShape {
         if self.radii.continuous && !self.radii.is_zero() {
             if let Some(path) = self.geometry(cx) {
                 let bounds = rect(self.inset, self.inset, self.w, self.h);
-                fill_solid(cx, path, color, bounds, self.radii, [0.0; 4]);
+                fill_solid(cx, path, color, bounds, self.radii, [0.0; 4], self.shape);
             }
         } else {
             self.fill(cx, cx.solid(color));
@@ -972,7 +1006,7 @@ impl BoxShape {
         let bounds = rect_f(self.inset, self.inset, self.w, self.h);
         // SAFETY: COM calls between BeginDraw and EndDraw.
         unsafe {
-            match fill_kind(self.radii) {
+            match fill_kind(self.radii, self.shape) {
                 FillKind::Rectangle => cx.dc.FillRectangle(&bounds, brush),
                 FillKind::Rounded => {
                     let rr = D2D1_ROUNDED_RECT {
@@ -1002,6 +1036,7 @@ fn fill_solid(
     bounds: Bounds<Points>,
     radii: CornerRadii,
     widths: [f32; 4],
+    shape: geometry::Corners<CornerShape>,
 ) {
     // At most 1 MiB per BGRA tile, within the shared decoration budget.
     const MAX_SIDE: f32 = 512.0;
@@ -1013,6 +1048,9 @@ fn fill_solid(
     {
         let mut hash = FxHasher::default();
         hash.write_u8(b'f');
+        for corner in shape.to_array() {
+            hash.write_u32(corner.exponent().to_bits());
+        }
         hash.write_u32(color.0);
         for v in [
             dx,
@@ -1097,9 +1135,13 @@ fn shadow_key(
     widths: [f32; 4],
     spec: &ShadowSpec,
     scale: f32,
+    shape: geometry::Corners<CornerShape>,
 ) -> u64 {
     let mut hasher = FxHasher::default();
     hasher.write_u8(kind);
+    for corner in shape.to_array() {
+        hasher.write_u32(corner.exponent().to_bits());
+    }
     hasher.write_u8(radii.continuous as u8);
     for v in [w, h, spec.dx, spec.dy, spec.spread, spec.blur, scale]
         .into_iter()
@@ -1193,7 +1235,14 @@ fn draw_shadow(cx: &DrawCx<'_>, b: &Baked, scale: f32, grow_x: f32, grow_y: f32)
 }
 
 /// Draws an outer shadow of the `w` x `h` box with `radii`.
-fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: CornerRadii, spec: &ShadowSpec) {
+fn outer_shadow(
+    cx: &DrawCx<'_>,
+    w: f32,
+    h: f32,
+    radii: CornerRadii,
+    spec: &ShadowSpec,
+    corner_shape: geometry::Corners<CornerShape>,
+) {
     let (fw, fh) = (w, h);
     // Keep the entire transition in the unstretched part of each slice.
     let reach = if radii.continuous {
@@ -1226,16 +1275,17 @@ fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: CornerRadii, spec: &Shad
     );
     let scale = bake_scale(region, cx.scale);
     let region = snapped(region, scale);
-    let key = shadow_key(b'o', w, h, radii, [0.0; 4], spec, scale);
+    let key = shadow_key(b'o', w, h, radii, [0.0; 4], spec, scale, corner_shape);
     let gfx = cx.gfx;
     let baked = cache::get_or_make(key, || {
         let shape_radii = grow_radii(radii, s);
-        let shape_geometry = crate::render::rounded_geometry(gfx, shape, shape_radii)?;
+        let shape_geometry = crate::render::shaped_geometry(gfx, shape, shape_radii, corner_shape)?;
         let cut = if spec.cut {
-            Some(crate::render::rounded_geometry(
+            Some(crate::render::shaped_geometry(
                 gfx,
                 rect(0.0, 0.0, w, h),
                 radii,
+                corner_shape,
             )?)
         } else {
             None
@@ -1265,6 +1315,7 @@ fn inset_shadow(
     radii: CornerRadii,
     widths: [f32; 4],
     spec: &ShadowSpec,
+    corner_shape: geometry::Corners<CornerShape>,
 ) {
     let (mut padding, corners) = padding_box(w, h, radii.to_array().map(|r| r.0), widths);
     if padding.size.width.0 <= 0.0 || padding.size.height.0 <= 0.0 {
@@ -1288,7 +1339,7 @@ fn inset_shadow(
     let (cw, ch) = (padding.size.width.0, padding.size.height.0);
     let scale = bake_scale(padding, cx.scale);
     let region = snapped(padding, scale);
-    let key = shadow_key(b'i', cw, ch, radii, widths, spec, scale);
+    let key = shadow_key(b'i', cw, ch, radii, widths, spec, scale, corner_shape);
     let gfx = cx.gfx;
     let baked = cache::get_or_make(key, || {
         let s = spec.spread;
@@ -1309,8 +1360,14 @@ fn inset_shadow(
             region.size.height.0 + 2.0 * reach,
         );
         let figures = [(outside, [(0.0, 0.0); 4]), (hole, hole_corners)];
-        let paint = path(&gfx.factory, &figures, radii.continuous).ok()?;
-        let clip = path(&gfx.factory, &[(padding, corners)], radii.continuous).ok()?;
+        let paint = path(&gfx.factory, &figures, radii.continuous, corner_shape).ok()?;
+        let clip = path(
+            &gfx.factory,
+            &[(padding, corners)],
+            radii.continuous,
+            corner_shape,
+        )
+        .ok()?;
         bake(
             gfx,
             region,
@@ -1454,10 +1511,10 @@ pub(crate) fn draw_border(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
     let radii = state.radii();
     if b.is_visible() {
-        draw_borders(cx, &b, w, h, radii);
+        draw_borders(cx, &b, w, h, radii, state.style.corner_shape());
     }
     if o.is_visible() {
-        draw_outline(cx, &o, w, h, radii);
+        draw_outline(cx, &o, w, h, radii, state.style.corner_shape());
     }
 }
 
@@ -1497,7 +1554,14 @@ fn snap_offset(offset: f32, scale: f32) -> f32 {
 }
 
 /// The borders of a `w` x `h` box with `radii`.
-fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerRadii) {
+fn draw_borders(
+    cx: &mut DrawCx<'_>,
+    b: &Borders,
+    w: f32,
+    h: f32,
+    radii: CornerRadii,
+    corner_shape: geometry::Corners<CornerShape>,
+) {
     let widths = snap_widths(b.widths, cx.scale);
     let uniform = (widths.iter().all(|&x| x == widths[0])
         && b.colors.iter().all(|&c| c == b.colors[0]))
@@ -1509,7 +1573,7 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
             let line = rect_f(half, half, (w - bw).max(0.0), (h - bw).max(0.0));
             // Stroking the middle line is exact while the inner corners
             // stay round (or square).
-            if let Some(radius) = uniform_radius(radii)
+            if let Some(radius) = uniform_shaped_radius(radii, corner_shape)
                 && (radius <= 0.0 || radius >= bw)
             {
                 // SAFETY: COM calls between BeginDraw and EndDraw.
@@ -1533,17 +1597,17 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
         let kind = GeometryKind::Border {
             widths: widths.map(f32::to_bits),
         };
-        let Some(ring) = cached_geometry(outer.size, radii, kind, || {
+        let Some(ring) = cached_geometry(outer.size, radii, corner_shape, kind, || {
             let inner = padding_box(w, h, radii.to_array().map(|r| r.0), widths);
             let figures = [(outer, round_corners(radii)), inner];
-            path(&cx.gfx.factory, &figures, radii.continuous).ok()
+            path(&cx.gfx.factory, &figures, radii.continuous, corner_shape).ok()
         }) else {
             return;
         };
         let mut drawn = (0..4).filter(|&i| widths[i] > 0.0);
         let first = drawn.next().map_or(Color::TRANSPARENT, |i| b.colors[i]);
         if drawn.all(|i| b.colors[i] == first) {
-            fill_solid(cx, &ring, first, outer, radii, widths);
+            fill_solid(cx, &ring, first, outer, radii, widths, corner_shape);
             return;
         }
         for (side, quad) in side_quads(w, h, widths).iter().enumerate() {
@@ -1566,10 +1630,11 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
     };
     let line = |bw: f32| {
         let half = bw / 2.0;
-        crate::render::rounded_geometry(
+        crate::render::shaped_geometry(
             cx.gfx,
             rect(half, half, (w - bw).max(0.0), (h - bw).max(0.0)),
             radii.inset(Points(half)),
+            corner_shape,
         )
     };
     if let Some((bw, c)) = uniform {
@@ -1598,7 +1663,14 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
 
 /// The outline: outside the border box by its offset; rounded corners
 /// follow the border radius outwards, square ones stay square.
-fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerRadii) {
+fn draw_outline(
+    cx: &mut DrawCx<'_>,
+    o: &Outline,
+    w: f32,
+    h: f32,
+    radii: CornerRadii,
+    corner_shape: geometry::Corners<CornerShape>,
+) {
     let width = snap_width(o.width.0, cx.scale);
     let off = snap_offset(o.offset.0, cx.scale);
     let d = off + width;
@@ -1612,11 +1684,11 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerR
             offset: off.to_bits(),
         };
         let size = nsh_core::Size::new(Points(w), Points(h));
-        if let Some(ring) = cached_geometry(size, radii, kind, || {
+        if let Some(ring) = cached_geometry(size, radii, corner_shape, kind, || {
             let outer = (rect(-d, -d, ow, oh), round_corners(grow_radii(radii, d)));
             let inner = rect(-off, -off, w + 2.0 * off, h + 2.0 * off);
             let figures = [outer, (inner, round_corners(grow_radii(radii, off)))];
-            path(&cx.gfx.factory, &figures, radii.continuous).ok()
+            path(&cx.gfx.factory, &figures, radii.continuous, corner_shape).ok()
         }) {
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe { cx.dc.FillGeometry(&ring, cx.solid(o.color), None) };
@@ -1624,10 +1696,11 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerR
         return;
     }
     let half = width / 2.0;
-    let line = crate::render::rounded_geometry(
+    let line = crate::render::shaped_geometry(
         cx.gfx,
         rect(-d + half, -d + half, ow - width, oh - width),
         grow_radii(radii, d - half),
+        corner_shape,
     );
     if let (Some(line), Some(style)) = (line, stroke_style(cx.gfx, o.style)) {
         // SAFETY: as above.
@@ -1774,26 +1847,39 @@ fn corner_quads(w: f32, h: f32, corners: [(f32, f32); 4]) -> [[(f32, f32); 4]; 4
 /// # Safety
 ///
 /// `sink` must be open.
-unsafe fn add_rounded(sink: &ID2D1GeometrySink, r: Bounds<Points>, c: Corners, continuous: bool) {
+unsafe fn add_rounded(
+    sink: &ID2D1GeometrySink,
+    r: Bounds<Points>,
+    c: Corners,
+    continuous: bool,
+    corner_shape: geometry::Corners<CornerShape>,
+) {
     let c = fit_corners(r.size.width.0, r.size.height.0, c);
-    if continuous {
+    if continuous || !corner_shape.is_round() {
         let corners = c
             .map(|(x, y)| shape::Corner::new(Points(x), Points(y)))
             .into();
         let v = |p: nsh_core::Point<Points>| Vector2 { X: p.x.0, Y: p.y.0 };
         // SAFETY: the caller keeps the sink open for the whole figure.
-        shape::rounded_rect(r, corners, true, false, &mut |segment| unsafe {
-            match segment {
-                Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
-                Segment::Line(p) => sink.AddLine(v(p)),
-                Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: v(a),
-                    point2: v(b),
-                    point3: v(p),
-                }),
-                Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
-            }
-        });
+        shape::shaped_rect(
+            r,
+            corners,
+            continuous,
+            corner_shape,
+            false,
+            &mut |segment| unsafe {
+                match segment {
+                    Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
+                    Segment::Line(p) => sink.AddLine(v(p)),
+                    Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: v(a),
+                        point2: v(b),
+                        point3: v(p),
+                    }),
+                    Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+                }
+            },
+        );
         return;
     }
     let (x, y, w, h) = (r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0);
@@ -1835,12 +1921,18 @@ unsafe fn add_rounded(sink: &ID2D1GeometrySink, r: Bounds<Points>, c: Corners, c
 }
 
 /// A single outline for the geometry cache.
-pub(crate) fn rounded_path(
+pub(crate) fn shaped_path(
     factory: &ID2D1Factory,
     rect: Bounds<Points>,
     radii: CornerRadii,
+    corner_shape: geometry::Corners<CornerShape>,
 ) -> windows::core::Result<ID2D1Geometry> {
-    path(factory, &[(rect, round_corners(radii))], radii.continuous)
+    path(
+        factory,
+        &[(rect, round_corners(radii))],
+        radii.continuous,
+        corner_shape,
+    )
 }
 
 /// A path of rounded rectangles, filled alternately (a rectangle inside
@@ -1849,6 +1941,7 @@ fn path(
     factory: &ID2D1Factory,
     figures: &[(Bounds<Points>, Corners)],
     continuous: bool,
+    corner_shape: geometry::Corners<CornerShape>,
 ) -> windows::core::Result<ID2D1Geometry> {
     // SAFETY: COM calls on live objects; the sink is closed before use.
     unsafe {
@@ -1858,7 +1951,7 @@ fn path(
         for &(r, c) in figures {
             // Wide borders and large spreads can consume the entire hole.
             if r.size.width.0 > 0.0 && r.size.height.0 > 0.0 {
-                add_rounded(&sink, r, c, continuous);
+                add_rounded(&sink, r, c, continuous, corner_shape);
             }
         }
         sink.Close()?;
@@ -2140,19 +2233,73 @@ mod tests {
 
     #[test]
     fn fills_choose_the_cheapest_shape() {
-        assert_eq!(fill_kind(CornerRadii::default()), FillKind::Rectangle);
+        assert_eq!(
+            fill_kind(
+                CornerRadii::default(),
+                geometry::Corners::all(CornerShape::ROUND)
+            ),
+            FillKind::Rectangle
+        );
         let smooth = CornerRadii {
             continuous: true,
             ..CornerRadii::all(Points(8.0))
         };
-        assert_eq!(fill_kind(smooth), FillKind::Geometry);
-        assert_eq!(fill_kind(smooth.inset(Points(8.0))), FillKind::Rectangle);
-        assert_eq!(fill_kind(CornerRadii::all(Points(8.0))), FillKind::Rounded);
         assert_eq!(
-            fill_kind(CornerRadii::circular(
-                [8.0, 2.0, 8.0, 8.0].map(Points).into()
-            )),
+            fill_kind(smooth, geometry::Corners::all(CornerShape::ROUND)),
             FillKind::Geometry
+        );
+        assert_eq!(
+            fill_kind(
+                smooth.inset(Points(8.0)),
+                geometry::Corners::all(CornerShape::ROUND)
+            ),
+            FillKind::Rectangle
+        );
+        assert_eq!(
+            fill_kind(
+                CornerRadii::all(Points(8.0)),
+                geometry::Corners::all(CornerShape::ROUND)
+            ),
+            FillKind::Rounded
+        );
+        assert_eq!(
+            fill_kind(
+                CornerRadii::circular([8.0, 2.0, 8.0, 8.0].map(Points).into()),
+                geometry::Corners::all(CornerShape::ROUND)
+            ),
+            FillKind::Geometry
+        );
+    }
+
+    #[test]
+    fn custom_corners_never_use_the_circular_fill_fast_path() {
+        let radii = CornerRadii::all(Points(8.0));
+        for shape in [
+            geometry::Corners::all(CornerShape::SQUIRCLE),
+            geometry::Corners::all(CornerShape::BEVEL),
+            geometry::Corners::all(CornerShape::NOTCH),
+            geometry::Corners::all(CornerShape::SCOOP),
+            geometry::Corners::all(CornerShape::SQUARE),
+        ] {
+            assert_eq!(fill_kind(radii, shape), FillKind::Geometry);
+            assert_eq!(
+                fill_kind(CornerRadii::default(), shape),
+                FillKind::Rectangle
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_custom_corner_disables_the_circular_fill_fast_path() {
+        let radii = CornerRadii::all(Points(8.0));
+        for corner in 0..4 {
+            let mut shapes = [CornerShape::ROUND; 4];
+            shapes[corner] = CornerShape::SCOOP;
+            assert_eq!(fill_kind(radii, shapes.into()), FillKind::Geometry);
+        }
+        assert_eq!(
+            fill_kind(radii, geometry::Corners::default()),
+            FillKind::Rounded
         );
     }
 
@@ -2163,6 +2310,7 @@ mod tests {
             50.0,
             CornerRadii::circular([8.0, 2.0, 8.0, 8.0].map(Points).into()),
             0.0,
+            geometry::Corners::all(CornerShape::ROUND),
         );
         let calls = std::cell::Cell::new(0);
         let make = || {
@@ -2176,11 +2324,18 @@ mod tests {
 
     #[test]
     fn a_uniform_shape_never_asks_for_its_geometry() {
-        let shape = BoxShape::new(100.0, 50.0, CornerRadii::all(Points(8.0)), 0.0);
+        let shape = BoxShape::new(
+            100.0,
+            50.0,
+            CornerRadii::all(Points(8.0)),
+            0.0,
+            geometry::Corners::all(CornerShape::ROUND),
+        );
         let calls = std::cell::Cell::new(0);
         // `fill` asks only for `FillKind::Geometry`; this is that branch's
         // predicate (drawing needs a device).
-        if fill_kind(shape.radii) == FillKind::Geometry {
+        if fill_kind(shape.radii, geometry::Corners::all(CornerShape::ROUND)) == FillKind::Geometry
+        {
             shape.geometry_with(|| {
                 calls.set(calls.get() + 1);
                 None
@@ -2191,7 +2346,13 @@ mod tests {
 
     #[test]
     fn a_multi_fill_clip_forgets_its_geometry() {
-        let mut shape = BoxShape::new(100.0, 50.0, CornerRadii::all(Points(8.0)), 0.0);
+        let mut shape = BoxShape::new(
+            100.0,
+            50.0,
+            CornerRadii::all(Points(8.0)),
+            0.0,
+            geometry::Corners::all(CornerShape::ROUND),
+        );
         let calls = std::cell::Cell::new(0);
         let make = || {
             calls.set(calls.get() + 1);
@@ -2233,16 +2394,69 @@ mod tests {
                 [0.0; 4],
                 spec,
                 scale,
+                geometry::Corners::all(CornerShape::ROUND),
             )
         };
         let base = key(&spec, 100.0, 1.5);
+        let mut keys = Vec::new();
+        for shape in [
+            geometry::Corners::all(CornerShape::ROUND),
+            geometry::Corners::all(CornerShape::SQUIRCLE),
+            geometry::Corners::all(CornerShape::BEVEL),
+            geometry::Corners::all(CornerShape::NOTCH),
+            geometry::Corners::all(CornerShape::SCOOP),
+            geometry::Corners::all(CornerShape::SQUARE),
+        ] {
+            let key = shadow_key(
+                b'o',
+                100.0,
+                50.0,
+                CornerRadii::all(Points(8.0)),
+                [0.0; 4],
+                &spec,
+                1.5,
+                shape,
+            );
+            assert!(!keys.contains(&key), "shadow key aliases {shape:?}");
+            keys.push(key);
+        }
+        let mut corners = [
+            CornerShape::SCOOP,
+            CornerShape::BEVEL,
+            CornerShape::NOTCH,
+            CornerShape::SQUIRCLE,
+        ];
+        for _ in 0..4 {
+            let key = shadow_key(
+                b'o',
+                100.0,
+                50.0,
+                CornerRadii::all(Points(8.0)),
+                [0.0; 4],
+                &spec,
+                1.5,
+                corners.into(),
+            );
+            assert!(!keys.contains(&key), "shadow key aliases {corners:?}");
+            keys.push(key);
+            corners.rotate_left(1);
+        }
         let smooth = CornerRadii {
             continuous: true,
             ..CornerRadii::all(Points(8.0))
         };
         assert_ne!(
             base,
-            shadow_key(b'o', 100.0, 50.0, smooth, [0.0; 4], &spec, 1.5)
+            shadow_key(
+                b'o',
+                100.0,
+                50.0,
+                smooth,
+                [0.0; 4],
+                &spec,
+                1.5,
+                geometry::Corners::all(CornerShape::ROUND)
+            )
         );
         assert_eq!(base, key(&spec, 100.0, 1.5));
         assert_ne!(base, key(&spec, 101.0, 1.5));
@@ -2269,7 +2483,8 @@ mod tests {
                 CornerRadii::all(Points(8.0)),
                 [0.0; 4],
                 &spec,
-                1.5
+                1.5,
+                geometry::Corners::all(CornerShape::ROUND)
             )
         );
     }

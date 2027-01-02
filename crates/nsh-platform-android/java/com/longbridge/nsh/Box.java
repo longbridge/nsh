@@ -1632,11 +1632,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (content != null) {
+            boolean recorded = content.decor.needsPathClip(true);
+            boolean changed = !java.util.Arrays.equals(content.decor.cornerShapes, decor.cornerShapes) || content.decor.continuous != decor.continuous
+                    || !java.util.Arrays.equals(content.decor.radii, decor.radii);
             System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
             content.decor.continuous = decor.continuous;
+            System.arraycopy(decor.cornerShapes, 0, content.decor.cornerShapes, 0, 4);
             content.clip = true;
             piecesStale = true;
             content.decor.clip(content, true);
+            // Path clipping is recorded in the wrapper, not a mutable RenderNode outline property.
+            if (changed && (recorded || content.decor.needsPathClip(true))) content.invalidate();
             decor.clip(this, false);
         } else {
             decor.clip(this, clip && !outlinePathClip());
@@ -1651,6 +1657,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // Where it clips by path, that is in what it recorded.
         boolean recorded = content.decor.needsPathClip(true);
         System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
+        content.decor.continuous = decor.continuous;
+        System.arraycopy(decor.cornerShapes, 0, content.decor.cornerShapes, 0, 4);
         content.decor.cornersChanged(content, moving);
         if (recorded || content.decor.needsPathClip(true)) content.invalidate();
     }
@@ -1704,7 +1712,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /** Whether it may draw its children in pieces ({@link #drawInCorners}). */
     boolean drawsInPieces() {
-        return clip && decor.clipsContinuous();
+        return clip && decor.clipsCustom();
     }
 
     /** Draws the children as they are. */
@@ -1725,7 +1733,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (!once && decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            if (!once && decor.clipsCustom() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
@@ -2050,19 +2058,24 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * squares meet on pixel edges (`clipRect` does not antialias).
      */
     private float[] edges;
-    /** What {@link #outside} is for: width, height, inset and the four radii. */
+    /** What {@link #outside} is for: size, inset, radii, smoothing and corner shape. */
     private float[] outsideFor;
     private android.graphics.Paint eraser;
 
     /** Updates {@link #outside} for `shape`; false where the paths could not be made. */
     private boolean outside(Path shape, float inset) {
         float w = getWidth(), h = getHeight();
-        float[] key = {w, h, inset, decor.radii[0], decor.radii[1], decor.radii[2], decor.radii[3]};
-        if (eraser != null && outside != null && java.util.Arrays.equals(key, outsideFor)) return true;
+        float smoothing = decor.clipsContinuous() ? 1 : 0;
+        boolean same = eraser != null && outside != null && outsideFor[0] == w && outsideFor[1] == h
+                && outsideFor[2] == inset && outsideFor[7] == smoothing;
+        for (int i = 0; same && i < 4; i++) {
+            same = outsideFor[3 + i] == decor.radii[i] && outsideFor[8 + i] == decor.cornerShapes[i];
+        }
+        if (same) return true;
         if (outside == null) {
             outside = new Path[4];
             edges = new float[8];
-            outsideFor = new float[7];
+            outsideFor = new float[12];
         }
         float left = inset, top = inset, right = w - inset, bottom = h - inset;
         float cx = (left + right) / 2, cy = (top + bottom) / 2;
@@ -2092,7 +2105,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             eraser = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             eraser.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT));
         }
-        System.arraycopy(key, 0, outsideFor, 0, key.length);
+        outsideFor[0] = w;
+        outsideFor[1] = h;
+        outsideFor[2] = inset;
+        outsideFor[7] = smoothing;
+        System.arraycopy(decor.radii, 0, outsideFor, 3, 4);
+        System.arraycopy(decor.cornerShapes, 0, outsideFor, 8, 4);
         return true;
     }
 

@@ -14,7 +14,7 @@
 //! background color still draws, so frosted bars stay readable.
 //! Android's `elevation` is Android only.
 //!
-//! `borderCurve: "continuous"` draws everything rounded through a path
+//! Non-round `cornerShape` and `borderCurve: "continuous"` draw through a path
 //! ([`Shape`], the outline of `nsh_core::shape`), since GSK's rounded
 //! rectangles only have elliptical corners. Views with circular corners keep
 //! GSK's rounded nodes, which are cheaper, but for a shadow that an older GTK
@@ -32,7 +32,7 @@ use std::{cell::RefCell, collections::VecDeque, sync::OnceLock};
 
 use gtk4::{self as gtk, gdk, graphene, gsk, prelude::*};
 use nsh_core::{
-    BorderStyle, ClipPath, Color, Filter, Gradient, GradientKind,
+    BorderStyle, ClipPath, Color, CornerShape, Filter, Gradient, GradientKind,
     canvas::FillRule,
     geometry::{Corners, Percentage, Points, Radians, Size, bounds, deg, point, size},
     shape::{self, Segment},
@@ -63,7 +63,7 @@ pub(crate) fn backface_away(state: &ViewState) -> bool {
             .is_some_and(|t| t.to_matrix().value(2, 2) < 0.0)
 }
 
-/// A rounded box as a path: `continuous` corners ease into the edges.
+/// A shaped box as a path: legacy `continuous` corners ease into the edges.
 #[derive(Clone, Copy, PartialEq)]
 struct Shape {
     x: f32,
@@ -74,6 +74,7 @@ struct Shape {
     /// top right, bottom right, bottom left).
     radii: [(f32, f32); 4],
     continuous: bool,
+    corner_shape: Corners<CornerShape>,
 }
 
 impl Shape {
@@ -87,22 +88,41 @@ impl Shape {
             h,
             radii: radii.map(|r| (r.max(0.0), r.max(0.0))),
             continuous,
+            corner_shape: Corners::all(CornerShape::ROUND),
         }
     }
 
-    /// The view's bounds, when its corners are continuous: other views use
-    /// GSK's cheaper rounded nodes.
+    fn with_corner_shape(mut self, corner_shape: Corners<CornerShape>) -> Self {
+        self.corner_shape = corner_shape;
+        self
+    }
+
+    /// The view's bounds when its corners need a path: circular corners use
+    /// GSK's cheaper rounded nodes. Radii are fitted without compensation.
     fn of(state: &ViewState) -> Option<Self> {
         let radii = state.radii();
-        (state.style.continuous_corners && radii.iter().any(|&r| r > 0.0)).then(|| {
+        let corner_shape = state.style.corner_shape();
+        ((state.style.continuous_corners || !corner_shape.is_round())
+            && radii.iter().any(|&r| r > 0.0))
+        .then(|| {
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-            Self::new((0.0, 0.0, w, h), radii, true)
+            Self::new((0.0, 0.0, w, h), radii, state.style.continuous_corners)
+                .with_corner_shape(corner_shape)
         })
     }
 
     fn add_to(&self, path: &gsk::PathBuilder) {
         let corner = |(w, h): (f32, f32)| size(Points(w), Points(h));
         let [tl, tr, br, bl] = self.radii;
+        // Insets and shadow spread can shrink the box after its outer radii
+        // were fitted. Fit both axes together before emitting the shared path.
+        let factor = [tl.0 + tr.0, tr.1 + br.1, br.0 + bl.0, bl.1 + tl.1]
+            .into_iter()
+            .zip([self.w, self.h, self.w, self.h])
+            .filter(|(sum, _)| *sum > 0.0)
+            .map(|(sum, len)| len.max(0.0) / sum)
+            .fold(1.0f32, f32::min);
+        let [tl, tr, br, bl] = self.radii.map(|(w, h)| (w * factor, h * factor));
         let rect = bounds(
             point(Points(self.x), Points(self.y)),
             size(Points(self.w), Points(self.h)),
@@ -113,12 +133,21 @@ impl Shape {
             bottom_right: corner(br),
             bottom_left: corner(bl),
         };
-        shape::rounded_rect(rect, corners, self.continuous, false, &mut |s| match s {
-            Segment::Move(p) => path.move_to(p.x.0, p.y.0),
-            Segment::Line(p) => path.line_to(p.x.0, p.y.0),
-            Segment::Cubic([a, b, c]) => path.cubic_to(a.x.0, a.y.0, b.x.0, b.y.0, c.x.0, c.y.0),
-            Segment::Close => path.close(),
-        });
+        shape::shaped_rect(
+            rect,
+            corners,
+            self.continuous,
+            self.corner_shape,
+            false,
+            &mut |s| match s {
+                Segment::Move(p) => path.move_to(p.x.0, p.y.0),
+                Segment::Line(p) => path.line_to(p.x.0, p.y.0),
+                Segment::Cubic([a, b, c]) => {
+                    path.cubic_to(a.x.0, a.y.0, b.x.0, b.y.0, c.x.0, c.y.0)
+                }
+                Segment::Close => path.close(),
+            },
+        );
     }
 
     fn path(&self) -> gsk::Path {
@@ -168,6 +197,7 @@ impl Shape {
             h: (self.h + 2.0 * d).max(0.0),
             radii: self.radii.map(|(a, b)| (r(a), r(b))),
             continuous: self.continuous,
+            corner_shape: self.corner_shape,
         }
     }
 
@@ -195,7 +225,7 @@ impl Shape {
     }
 }
 
-/// The view's continuous-cornered bounds, when it clips to them and can be
+/// The view's path-shaped bounds, when it clips to them and can be
 /// clipped piecewise ([`append_clipped`]): drawn only through a
 /// translation, so its cut lines can sit on device pixels.
 pub(crate) fn piecewise_clip(widget: &gtk::Widget, state: &ViewState) -> Option<PiecewiseClip> {
@@ -218,7 +248,7 @@ pub(crate) fn piecewise_clip(widget: &gtk::Widget, state: &ViewState) -> Option<
     })
 }
 
-/// A continuous clip drawn in pieces ([`append_clipped`]).
+/// A shaped clip drawn in pieces ([`append_clipped`]).
 pub(crate) struct PiecewiseClip {
     shape: Shape,
     /// The view's offset in its native surface, in points.
@@ -227,7 +257,7 @@ pub(crate) struct PiecewiseClip {
     scale: f32,
 }
 
-/// Appends `node` clipped to the continuous-cornered box of `clip`.
+/// Appends `node` clipped to the shaped box of `clip`.
 ///
 /// Masking the whole subtree with the path ([`push_clip`]) makes GSK render
 /// it offscreen at its full size every frame, a large view's whole area.
@@ -246,16 +276,19 @@ pub(crate) fn append_clipped(
     let k = clip.scale.max(1.0);
     let snap_x = |x: f32| (((ox + x) * k).round() / k - ox).clamp(0.0, s.w);
     let snap_y = |y: f32| (((oy + y) * k).round() / k - oy).clamp(0.0, s.h);
-    // How far each corner's curve reaches along its edges: up to
-    // `(1 + SMOOTHING) * r`, never past its share of the edge.
+    // Only legacy continuous corners reach beyond their radius. All other
+    // corner shapes stay within the fitted corner boxes.
+    let smoothing = if s.continuous && s.corner_shape.is_round() {
+        nsh_core::shape::SMOOTHING as f32
+    } else {
+        0.0
+    };
     let reach = |r: f32, other: f32, len: f32| {
         if r <= 0.0 {
             return 0.0;
         }
         let share = len * r / (r + other.max(0.0));
-        (r * (1.0 + nsh_core::shape::SMOOTHING as f32))
-            .min(share)
-            .ceil()
+        (r * (1.0 + smoothing)).min(share).ceil()
     };
     let [tl, tr, br, bl] = s.radii;
     // The bands' edges, enclosing every corner's curve.
@@ -382,7 +415,7 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState) -> bool {
 }
 
 thread_local! {
-    /// Baked continuous shadows, most recent first.
+    /// Baked path-shaped shadows, most recent first.
     static SHADOWS: RefCell<VecDeque<(ContinuousShadow, f32, gsk::RenderNode, usize)>> =
         const { RefCell::new(VecDeque::new()) };
     /// Shadows recently drawn without a baked image.
@@ -417,6 +450,7 @@ impl ContinuousShadow {
             && self.params == other.params
             && self.shape.radii == other.shape.radii
             && self.shape.continuous == other.shape.continuous
+            && self.shape.corner_shape == other.shape.corner_shape
             && (self.shape.w != other.shape.w || self.shape.h != other.shape.h)
     }
 
@@ -489,9 +523,12 @@ impl ContinuousShadow {
             if resizing {
                 if self.inset {
                     draw_continuous_inset_shadow(snapshot, &self.shape, &self.color, self.params);
-                } else if slices_shadows(widget)
-                    && (self.shape).shadow_slices_overlap(self.params.2, self.params.3)
+                } else if !self.shape.corner_shape.is_round()
+                    || (slices_shadows(widget)
+                        && (self.shape).shadow_slices_overlap(self.params.2, self.params.3))
                 {
+                    // Non-round corners cannot use a rounded approximation;
+                    // overlapping slices on older GTK also need the exact path.
                     draw_continuous_outset_shadow(snapshot, &self.shape, &self.color, self.params);
                 } else {
                     let s = &self.shape;
@@ -618,7 +655,7 @@ fn continuous_inset_shadow(
     .append(snapshot, widget);
 }
 
-/// An outer shadow of a continuous `shape`: the moved and spread shape
+/// An outer shadow of a path-shaped box: the moved and spread shape
 /// blurred, masked to outside `shape` as CSS paints outer shadows.
 fn draw_continuous_outset_shadow(
     snapshot: &gtk::Snapshot,
@@ -640,7 +677,7 @@ fn draw_continuous_outset_shadow(
     snapshot.pop();
 }
 
-/// An inset shadow of a continuous padding box: outside the moved and
+/// An inset shadow of a path-shaped padding box: outside the moved and
 /// shrunk box, blurred and clipped to the padding box.
 fn draw_continuous_inset_shadow(
     snapshot: &gtk::Snapshot,
@@ -821,10 +858,10 @@ pub(crate) fn draw_background(
     {
         let widths = state.style.borders.widths.to_array().map(|w| w.0);
         let padding = padding_box(w, h, radii, widths);
-        let continuous = shape.map(|_| padding_shape(w, h, radii, widths));
+        let shaped_padding = shape.map(|shape| padding_shape(&shape, widths));
         for b in e.box_shadows.iter().rev() {
             if b.inset && b.is_visible() {
-                if let Some(padding) = &continuous {
+                if let Some(padding) = &shaped_padding {
                     let params = (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0));
                     continuous_inset_shadow(snapshot, padding, &rgba(b.color), params, widget);
                     continue;
@@ -902,7 +939,7 @@ pub(crate) fn draw_outline(snapshot: &gtk::Snapshot, state: &ViewState) {
     let o = state.style.outline;
     if o.is_visible() {
         let radii = state.radii();
-        let continuous = Shape::of(state).is_some();
+        let shape = Shape::of(state);
         // Outside the border box by `offset`; rounded corners follow the
         // border radius outwards, square ones stay square.
         let (d, width) = ((o.offset + o.width).0, o.width.0);
@@ -911,25 +948,24 @@ pub(crate) fn draw_outline(snapshot: &gtk::Snapshot, state: &ViewState) {
             return;
         }
         let rect = graphene::Rect::new(-d, -d, ow, oh);
-        if o.style == BorderStyle::Solid && continuous {
-            let outer = Shape::new((-d, -d, ow, oh), radii.map(|r| grown(r, d)), true);
-            let inner = Shape::new(
-                (-d + width, -d + width, ow - 2.0 * width, oh - 2.0 * width),
-                radii.map(|r| grown(r, d - width)),
-                true,
-            );
-            snapshot.append_fill(&outer.ring(&inner), gsk::FillRule::EvenOdd, &rgba(o.color));
-        } else if o.style == BorderStyle::Solid {
-            let c = rgba(o.color);
-            let outer = rounded(rect, radii.map(|r| grown(r, d)));
-            snapshot.append_border(&outer, &[width; 4], &[c, c, c, c]);
+        if o.style == BorderStyle::Solid {
+            if let Some(shape) = shape {
+                let outer = shape.moved(0.0, 0.0, d);
+                let inner = shape.moved(0.0, 0.0, d - width);
+                snapshot.append_fill(&outer.ring(&inner), gsk::FillRule::EvenOdd, &rgba(o.color));
+            } else {
+                let c = rgba(o.color);
+                let outer = rounded(rect, radii.map(|r| grown(r, d)));
+                snapshot.append_border(&outer, &[width; 4], &[c, c, c, c]);
+            }
         } else {
             let half = width / 2.0;
             let line = Shape::new(
                 (-d + half, -d + half, ow - width, oh - width),
                 radii.map(|r| grown(r, d - half)),
-                continuous,
-            );
+                state.style.continuous_corners,
+            )
+            .with_corner_shape(state.style.corner_shape());
             stroke(snapshot, &line, width, o.style, &rgba(o.color));
         }
     }
@@ -960,22 +996,23 @@ fn padding_box(w: f32, h: f32, radii: [f32; 4], widths: [f32; 4]) -> gsk::Rounde
     )
 }
 
-/// [`padding_box`] as a continuous [`Shape`].
-fn padding_shape(w: f32, h: f32, radii: [f32; 4], widths: [f32; 4]) -> Shape {
+/// [`padding_box`] with the outer box's corner shape and curve.
+fn padding_shape(shape: &Shape, widths: [f32; 4]) -> Shape {
     let [top, right, bottom, left] = widths;
-    let c = |r: f32, x: f32, y: f32| ((r - x).max(0.0), (r - y).max(0.0));
+    let c = |(a, b): (f32, f32), x: f32, y: f32| ((a - x).max(0.0), (b - y).max(0.0));
     Shape {
-        x: left,
-        y: top,
-        w: (w - left - right).max(0.0),
-        h: (h - top - bottom).max(0.0),
+        x: shape.x + left,
+        y: shape.y + top,
+        w: (shape.w - left - right).max(0.0),
+        h: (shape.h - top - bottom).max(0.0),
         radii: [
-            c(radii[0], left, top),
-            c(radii[1], right, top),
-            c(radii[2], right, bottom),
-            c(radii[3], left, bottom),
+            c(shape.radii[0], left, top),
+            c(shape.radii[1], right, top),
+            c(shape.radii[2], right, bottom),
+            c(shape.radii[3], left, bottom),
         ],
-        continuous: true,
+        continuous: shape.continuous,
+        corner_shape: shape.corner_shape,
     }
 }
 
@@ -1020,18 +1057,17 @@ fn draw_borders(snapshot: &gtk::Snapshot, state: &ViewState, outline: &gsk::Roun
     }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let radii = state.radii();
-    let continuous = Shape::of(state).is_some();
+    let shape = Shape::of(state);
     if b.style == BorderStyle::Solid {
-        if !continuous {
+        let Some(outer) = shape else {
             snapshot.append_border(
                 outline,
                 &b.widths.to_array().map(|w| w.0),
                 &b.colors.map(rgba),
             );
             return;
-        }
-        let outer = Shape::new((0.0, 0.0, w, h), radii, true);
-        let inner = padding_shape(w, h, radii, b.widths.to_array().map(|w| w.0));
+        };
+        let inner = padding_shape(&outer, b.widths.to_array().map(|w| w.0));
         let ring = outer.ring(&inner);
         if let Some((_, c)) = b.uniform() {
             snapshot.append_fill(&ring, gsk::FillRule::EvenOdd, &rgba(c));
@@ -1047,8 +1083,9 @@ fn draw_borders(snapshot: &gtk::Snapshot, state: &ViewState, outline: &gsk::Roun
         Shape::new(
             (half, half, (w - bw).max(0.0), (h - bw).max(0.0)),
             radii.map(|r| (r - half).max(0.0)),
-            continuous,
+            state.style.continuous_corners,
         )
+        .with_corner_shape(state.style.corner_shape())
     };
     if let Some((bw, c)) = b.uniform() {
         let bw = bw.0;
@@ -1407,6 +1444,10 @@ fn linear_line(angle: Radians, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
 #[cfg(test)]
 #[path = "decor/bench.rs"]
 mod bench;
+
+#[cfg(test)]
+#[path = "decor/corner_shape_tests.rs"]
+mod corner_shape_tests;
 
 #[cfg(test)]
 mod tests {

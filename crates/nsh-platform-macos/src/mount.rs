@@ -1916,6 +1916,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corner_shape_changes_require_full_style_updates() {
+        let a = nsh_core::ViewStyle::default();
+        let mut b = a.clone();
+        b.opacity = 0.5;
+        assert!(transform_or_opacity_only(&a, &b));
+        b.set_corner_shape(nsh_core::CornerShape::SQUIRCLE);
+        assert!(!transform_or_opacity_only(&a, &b));
+        assert!(!transform_or_opacity_only(&b, &a));
+        b = a.clone();
+        b.background_color = nsh_core::Color::BLACK;
+        assert!(background_color_only(&a, &b));
+        b.set_corner_shape(nsh_core::CornerShape::SQUIRCLE);
+        assert!(!background_color_only(&a, &b));
+        assert!(!background_color_only(&b, &a));
+    }
+
+    #[test]
     fn a_page_that_gets_freed_is_never_behind() {
         // Six pages replaced at once, freed at 1 ms a hidden frame.
         let mut pace = Pace::new(0.0);

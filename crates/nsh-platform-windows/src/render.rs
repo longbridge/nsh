@@ -38,7 +38,10 @@ mod motion_cache;
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{BlendMode, Bounds, ClipPath, Color, CornerRadii, Points, Size, ViewKind};
+use nsh_core::{
+    BlendMode, Bounds, ClipPath, Color, CornerRadii, CornerShape, Points, Size, ViewKind,
+    geometry::Corners,
+};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -471,8 +474,9 @@ impl<'a> DrawCx<'a> {
         m: Mat4,
         size: (f32, f32),
         radii: CornerRadii,
+        shape: Corners<CornerShape>,
     ) -> Option<Placement> {
-        let at = self.placement(m, size, radii, item.keeps_child_window())?;
+        let at = self.placement(m, size, radii, shape, item.keeps_child_window())?;
         let clips = if item.wants_clips() {
             self.rounded_clips(self.scale)
         } else {
@@ -498,6 +502,7 @@ impl<'a> DrawCx<'a> {
         m: Mat4,
         size: (f32, f32),
         radii: CornerRadii,
+        shape: Corners<CornerShape>,
         keeps_child_window: bool,
     ) -> Option<Placement> {
         let s = self.scale;
@@ -601,6 +606,7 @@ impl<'a> DrawCx<'a> {
             clip,
             radii: radii_px,
             continuous: radii.continuous,
+            corner_shape: shape,
             alpha: self.alpha,
         })
     }
@@ -963,13 +969,33 @@ impl<'a> DrawCx<'a> {
     /// Clips what follows to the rounded rectangle `rect` with `radii`
     /// (clockwise from the top left).
     pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
-        self.clip_rounded(rect, radii, true);
+        self.clip_shaped(rect, radii, Corners::all(CornerShape::ROUND), true);
     }
 
     /// [`Self::push_clip_rounded`] for content without text
     /// ([`Self::push_clip_shapes`]).
     pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
-        self.clip_rounded(rect, radii, false);
+        self.clip_shaped(rect, radii, Corners::all(CornerShape::ROUND), false);
+    }
+
+    /// Clips to the core outline for non-circular corner shapes.
+    pub(crate) fn push_clip_shaped(
+        &mut self,
+        rect: Bounds<Points>,
+        radii: CornerRadii,
+        shape: Corners<CornerShape>,
+    ) {
+        self.clip_shaped(rect, radii, shape, true);
+    }
+
+    /// Shape clip for content without text.
+    pub(crate) fn push_clip_shaped_shapes(
+        &mut self,
+        rect: Bounds<Points>,
+        radii: CornerRadii,
+        shape: Corners<CornerShape>,
+    ) {
+        self.clip_shaped(rect, radii, shape, false);
     }
 
     /// True when every partial-frame damage rectangle meeting `rect` stays
@@ -1036,7 +1062,13 @@ impl<'a> DrawCx<'a> {
     }
 
     /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
-    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii, text: bool) {
+    fn clip_shaped(
+        &mut self,
+        rect: Bounds<Points>,
+        radii: CornerRadii,
+        shape: Corners<CornerShape>,
+        text: bool,
+    ) {
         if radii.is_zero() {
             return self.push_clip_rect(
                 rect.origin.x.0,
@@ -1045,7 +1077,7 @@ impl<'a> DrawCx<'a> {
                 rect.size.height.0,
             );
         }
-        if self.damage_inside_rounded_interior(rect, radii) {
+        if shape.is_round() && self.damage_inside_rounded_interior(rect, radii) {
             // The rect clip draws the same pixels this frame, but a
             // composed item inside still needs the corners recorded.
             let bounds = rect_f(
@@ -1068,7 +1100,7 @@ impl<'a> DrawCx<'a> {
             rect.size.width.0,
             rect.size.height.0,
         );
-        match self.rounded_geometry(rect, radii) {
+        match self.shaped_geometry(rect, radii, shape) {
             Some(g) => {
                 #[cfg(test)]
                 ROUNDED_LAYERS.with(|n| n.set(n.get() + 1));
@@ -1100,14 +1132,23 @@ impl<'a> DrawCx<'a> {
         }
     }
 
-    /// The rounded rectangle `rect` with corner radii clockwise from the
-    /// top left, as a geometry.
+    /// The circular or legacy continuous outline, cached for this device.
     pub(crate) fn rounded_geometry(
         &self,
         rect: Bounds<Points>,
         radii: CornerRadii,
     ) -> Option<ID2D1Geometry> {
         rounded_geometry(self.gfx, rect, radii)
+    }
+
+    /// Cached outline preserving the selected corner shape.
+    pub(crate) fn shaped_geometry(
+        &self,
+        rect: Bounds<Points>,
+        radii: CornerRadii,
+        shape: Corners<CornerShape>,
+    ) -> Option<ID2D1Geometry> {
+        shaped_geometry(self.gfx, rect, radii, shape)
     }
 }
 
@@ -1127,6 +1168,7 @@ struct GeometryKey {
     size: [u32; 2],
     radii: [u32; 4],
     continuous: bool,
+    shape: [u32; 4],
     kind: GeometryKind,
 }
 
@@ -1301,12 +1343,22 @@ fn norm_bits(v: f32) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn build_rounded_geometry(
     gfx: &Gfx,
     rect: Bounds<Points>,
     radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
-    if let Some(radius) = crate::decor::uniform_radius(radii) {
+    build_shaped_geometry(gfx, rect, radii, Corners::all(CornerShape::ROUND))
+}
+
+fn build_shaped_geometry(
+    gfx: &Gfx,
+    rect: Bounds<Points>,
+    radii: CornerRadii,
+    shape: Corners<CornerShape>,
+) -> Option<ID2D1Geometry> {
+    if let Some(radius) = crate::decor::uniform_shaped_radius(radii, shape) {
         let rr = D2D1_ROUNDED_RECT {
             rect: rect_f(
                 rect.origin.x.0,
@@ -1322,7 +1374,7 @@ fn build_rounded_geometry(
             .ok()
             .and_then(|g| g.cast().ok())
     } else {
-        crate::decor::rounded_path(&gfx.factory, rect, radii).ok()
+        crate::decor::shaped_path(&gfx.factory, rect, radii, shape).ok()
     }
 }
 
@@ -1528,13 +1580,22 @@ pub(crate) fn rounded_geometry(
     rect: Bounds<Points>,
     radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
+    shaped_geometry(gfx, rect, radii, Corners::all(CornerShape::ROUND))
+}
+
+pub(crate) fn shaped_geometry(
+    gfx: &Gfx,
+    rect: Bounds<Points>,
+    radii: CornerRadii,
+    shape: Corners<CornerShape>,
+) -> Option<ID2D1Geometry> {
     let radii = radii.fit(rect.size);
     let kind = GeometryKind::Box {
         x: norm_bits(rect.origin.x.0),
         y: norm_bits(rect.origin.y.0),
     };
-    cached_geometry(rect.size, radii, kind, || {
-        build_rounded_geometry(gfx, rect, radii)
+    cached_geometry(rect.size, radii, shape, kind, || {
+        build_shaped_geometry(gfx, rect, radii, shape)
     })
 }
 
@@ -1543,6 +1604,7 @@ pub(crate) fn rounded_geometry(
 pub(crate) fn cached_geometry(
     size: Size<Points>,
     radii: CornerRadii,
+    shape: Corners<CornerShape>,
     kind: GeometryKind,
     make: impl FnOnce() -> Option<ID2D1Geometry>,
 ) -> Option<ID2D1Geometry> {
@@ -1550,6 +1612,7 @@ pub(crate) fn cached_geometry(
         size: [norm_bits(size.width.0), norm_bits(size.height.0)],
         radii: radii.to_array().map(|r| norm_bits(r.0)),
         continuous: radii.continuous,
+        shape: shape.to_array().map(|corner| norm_bits(corner.exponent())),
         kind,
     };
     let generation = crate::gfx::generation();
@@ -2006,8 +2069,13 @@ pub(super) fn draw_content_inner(
     if paint_own {
         if state.style.windows_backdrop.is_some() && cx.backdrops.is_some() {
             let size = (state.frame.size.width.0, state.frame.size.height.0);
-            if let Some(at) = cx.placement(world, size, state.radii(), false)
-                && let Some(backdrops) = &mut cx.backdrops
+            if let Some(at) = cx.placement(
+                world,
+                size,
+                state.radii(),
+                state.style.corner_shape(),
+                false,
+            ) && let Some(backdrops) = &mut cx.backdrops
             {
                 backdrops.push(at);
             }
@@ -2038,7 +2106,11 @@ pub(super) fn draw_content_inner(
     }
     if clip {
         // The children are clipped even when nothing of the view draws.
-        cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
+        cx.push_clip_shaped(
+            crate::geom::rect(0.0, 0.0, w, h),
+            state.radii(),
+            state.style.corner_shape(),
+        );
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store; text shadows and decorations may reach
@@ -2079,16 +2151,16 @@ pub(super) fn draw_content_inner(
             .translate(r.origin.x.0, r.origin.y.0)
             .then(&world);
         if native.item.composed_in(cx.owner) {
-            let radii = {
+            let (radii, shape) = {
                 let s = view.state();
                 if s.clips() {
-                    s.radii()
+                    (s.radii(), s.style.corner_shape())
                 } else {
-                    CornerRadii::default()
+                    (CornerRadii::default(), Corners::all(CornerShape::ROUND))
                 }
             };
             let size = (r.size.width.0, r.size.height.0);
-            let placed = cx.compose(&native.item, m, size, radii);
+            let placed = cx.compose(&native.item, m, size, radii, shape);
             // A composed item that keeps a child window for its input
             // (an embedded `AppView`, [`crate::native`]) still follows
             // its view with that window, as a windowed item does below.

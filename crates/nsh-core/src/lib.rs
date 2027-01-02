@@ -77,6 +77,7 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub mod shape;
+pub use shape::CornerShape;
 pub mod share_text;
 pub mod single_instance;
 pub mod storage;

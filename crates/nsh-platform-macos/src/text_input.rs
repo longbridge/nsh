@@ -6725,6 +6725,7 @@ struct Lifted {
 struct PadClip {
     size: Size<Points>,
     radii: nsh_core::CornerRadii,
+    corner_shape: nsh_core::geometry::Corners<nsh_core::CornerShape>,
     transform: CGAffineTransform,
 }
 
@@ -6810,6 +6811,7 @@ fn lifted(view: &NshView, host: NshView, anchor: NshView, moving: bool) -> Optio
             clips.push(PadClip {
                 size: s.frame.size,
                 radii: s.style().radii().fit(s.frame.size),
+                corner_shape: s.style().corner_shape(),
                 transform: CGAffineTransform {
                     a: local(c[0][0] / cw / sx),
                     b: local(c[0][1] / cw / sy),
@@ -6846,12 +6848,13 @@ fn clip_pad(input: &InputState, clips: Vec<PadClip>) {
     let layer = input.pad.layer().expect("a layer-backed input pad");
     let mut mask: Option<Retained<CALayer>> = None;
     for clip in &clips {
-        let path = crate::decor::rounded(
+        let path = nsh_platform_apple::outline::shaped(
             CGRect::new(
                 CGPoint::ZERO,
                 CGSize::new(clip.size.width.0 as f64, clip.size.height.0 as f64),
             ),
             clip.radii,
+            clip.corner_shape,
         );
         // SAFETY: the path and affine transform live through the copy.
         let path = unsafe { CGPath::new_copy_by_transforming_path(Some(&path), &clip.transform) };

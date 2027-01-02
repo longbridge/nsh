@@ -9,6 +9,11 @@ const PRELUDE: &str = r#"/** A CSS-like color: `#rgb`, `#rgba`, `#rrggbb`, `#rrg
  * `rgba()` or a named color (`black`, `white`, `transparent`, …). */
 export type ColorValue = string;
 
+/** The CSS shape within a corner's radius. K is the argument of superellipse(K). */
+export type CornerShape = "round" | "squircle" | "square" | "bevel" | "scoop" | "notch" | `superellipse(${number | "infinity" | "-infinity"})`;
+/** Clockwise from the top left, repeating opposite corners when omitted. */
+type CornerShapes = CornerShape | `${CornerShape} ${CornerShape}` | `${CornerShape} ${CornerShape} ${CornerShape}` | `${CornerShape} ${CornerShape} ${CornerShape} ${CornerShape}`;
+
 /** Points, a percentage of the parent, or `"auto"`. */
 export type DimensionValue = number | `${number}%` | "auto";
 

@@ -199,6 +199,33 @@ view()
 
 其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`rounded-[calc(10px*0.8)]`、`grid-cols-[1fr_2fr]`；任意长度工具类也支持受限 `calc()`——在 `px`、`rem`、`pt` 上做两项长度的 `+` / `-`，或对长度连续乘/除无单位系数；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*`（`transition-[transform,box-shadow]`）和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
 
+### 角形
+
+`rounded-*` 设置半径。角形类不会改变这个半径：
+
+| 类名 | 设置 |
+|---|---|
+| `corner-round`、`corner-squircle`、`corner-square`、`corner-bevel`、`corner-scoop`、`corner-notch` | 四个角的 `cornerShape` |
+| `corner-[<shape>]` | 关键字或 `superellipse(K)`，例如 `corner-[superellipse(2)]` |
+| `corner-[A_B]`、`corner-[A_B_C]`、`corner-[A_B_C_D]` | CSS 简写，角形之间用下划线分隔 |
+| `corner-{tl,tr,br,bl}-<shape>`、`corner-{tl,tr,br,bl}-[<shape>]` | 单个角：左上、右上、右下、左下 |
+| `corner-{t,r,b,l}-<shape>`、`corner-{t,r,b,l}-[<shape>]` | 上、右、下、左一侧的两个角 |
+| `border-continuous`、`border-circular` | `borderCurve: "continuous"`、`borderCurve: "circular"` |
+
+这里的 `<shape>` 是上面六个关键字之一，方括号内还可以使用 `superellipse(K)`。例如，`corner-t-scoop` 设置顶部两个角，`corner-br-[superellipse(-1)]` 只设置右下角。单角类和按边设置的类都只接受一个角形。
+
+```tsx
+import { View } from "nsh";
+
+<View class="rounded-3xl corner-[scoop_round_notch_squircle]" />
+<View class="rounded-3xl corner-t-scoop corner-br-[superellipse(2)]" />
+<View class="rounded-3xl border-continuous" />
+```
+
+平滑的卡片、菜单和 sheet 使用 `border-continuous`。**破坏性迁移：** `corner-squircle` 现在设置 CSS 方圆角（`K=2`），比原来的连续圆角明显更方。旧用法请改为 `border-continuous`。不存在 `corner-continuous` 类。
+
+`borderCurve` 与角形设置之间，最后设置的生效。在连续圆角后设置单个角，会将其余角重置为 `round`。角形立即改变，不做插值。简写、Rust 方法、浏览器回退和按压区域限制见[样式](./styling.md#角形)。
+
 ## 主题
 
 类名以 Tailwind 4 的默认主题为准解析。在 `nsh.json` 的 `"tailwind"` 下扩展它；你的条目会加入默认值（同名时替换默认值）：

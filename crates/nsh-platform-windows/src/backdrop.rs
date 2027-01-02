@@ -131,6 +131,7 @@ pub(crate) struct Backdrops {
 struct Outline {
     size: (i32, i32),
     radii: CornerRadii,
+    corner_shape: nsh_core::geometry::Corners<nsh_core::CornerShape>,
 }
 
 impl IGeometrySource2D_Impl for Outline_Impl {}
@@ -151,7 +152,7 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
 impl Outline {
     fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
         let rect = crate::geom::rect(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
-        crate::decor::rounded_path(factory, rect, self.radii)
+        crate::decor::shaped_path(factory, rect, self.radii, self.corner_shape)
     }
 }
 
@@ -172,7 +173,10 @@ impl Sprite {
     /// Moving a view keeps its geometry. Only a new outline needs a path.
     fn update_clip(&self, compositor: &Compositor, p: &Placement, size: Vector2) -> Result<()> {
         if self.applied.is_some_and(|old| {
-            old.size == p.size && old.radii == p.radii && old.continuous == p.continuous
+            old.size == p.size
+                && old.radii == p.radii
+                && old.continuous == p.continuous
+                && old.corner_shape == p.corner_shape
         }) {
             return Ok(());
         }
@@ -180,7 +184,7 @@ impl Sprite {
             continuous: p.continuous,
             ..CornerRadii::circular(p.radii.map(Points).into())
         };
-        if let Some(r) = crate::decor::uniform_radius(radii) {
+        if let Some(r) = crate::decor::uniform_shaped_radius(radii, p.corner_shape) {
             self.corners.SetSize(size)?;
             self.corners.SetCornerRadius(Vector2 { X: r, Y: r })?;
             return self.mask.SetGeometry(&self.corners);
@@ -188,6 +192,7 @@ impl Sprite {
         let source: IGeometrySource2D = Outline {
             size: p.size,
             radii,
+            corner_shape: p.corner_shape,
         }
         .into();
         let path = compositor.CreatePathGeometryWithPath(&CompositionPath::Create(&source)?)?;

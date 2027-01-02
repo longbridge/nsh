@@ -10,14 +10,14 @@
 //! its arc bends inward. A side without width has no part, so its neighbours
 //! take the whole arc.
 
-use nsh_core::{BorderStyle, Borders, CornerRadii, Points};
+use nsh_core::{BorderStyle, Borders, CornerRadii, CornerShape, Corners, Points};
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber};
 use objc2_quartz_core::{CAShapeLayer, kCALineCapButt, kCALineCapRound};
 
-use crate::outline::rounded_side;
+use crate::outline::shaped_side;
 
 /// Shapes `layer` as side `side`, which has a width, of dashed or dotted
 /// `borders` whose sides differ, on a box `rect` with the corners `radii`: a
@@ -26,6 +26,25 @@ pub fn stroke_side(
     layer: &CAShapeLayer,
     rect: CGRect,
     radii: CornerRadii,
+    borders: &Borders,
+    side: usize,
+) {
+    stroke_shaped_side(
+        layer,
+        rect,
+        radii,
+        Corners::all(CornerShape::ROUND),
+        borders,
+        side,
+    );
+}
+
+/// Like [`stroke_side`], with the decoration's explicit corner shape.
+pub fn stroke_shaped_side(
+    layer: &CAShapeLayer,
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: Corners<CornerShape>,
     borders: &Borders,
     side: usize,
 ) {
@@ -38,7 +57,7 @@ pub fn stroke_side(
     let mut masked = false;
     let (before, after) = ((side + 3) % 4, (side + 1) % 4);
     for (corner, next) in [(side, before), (after, after)] {
-        if radii.to_array()[corner] > Points::ZERO {
+        if radii.to_array()[corner] > Points::ZERO && shape.to_array()[corner].exponent() < 24.0 {
             // It ends in the middle of a round corner, where the line of the
             // next side begins.
             parts[next] = 0.0;
@@ -55,7 +74,7 @@ pub fn stroke_side(
         CGPoint::new(rect.origin.x + left, rect.origin.y + top),
         CGSize::new((w - left - right).max(0.0), (h - top - bottom).max(0.0)),
     );
-    layer.setPath(Some(&rounded_side(line, radii, side)));
+    layer.setPath(Some(&shaped_side(line, radii, shape, side)));
     layer.setLineWidth(width);
     set_dashes(layer, borders.style, width);
     if masked {
@@ -244,6 +263,36 @@ fn clip(part: &Part, a: f64, b: f64, c: f64) -> Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterned_sides_clip_only_their_square_endpoints() {
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        let radii = CornerRadii::all(Points(20.0));
+        let mut borders = Borders {
+            widths: nsh_core::Edges::all(Points(4.0)),
+            ..Borders::default()
+        };
+        let shapes = Corners {
+            top_left: CornerShape::SQUARE,
+            top_right: CornerShape::SCOOP,
+            bottom_right: CornerShape::BEVEL,
+            bottom_left: CornerShape::NOTCH,
+        };
+        for style in [BorderStyle::Dashed, BorderStyle::Dotted] {
+            borders.style = style;
+            for side in 0..4 {
+                let layer = CAShapeLayer::new();
+                stroke_shaped_side(&layer, rect, radii, shapes, &borders, side);
+                assert_eq!(layer.mask().is_some(), side == 0 || side == 3);
+                assert!(layer.path().is_some());
+                stroke_side(&layer, rect, radii, &borders, side);
+                assert!(
+                    layer.mask().is_none(),
+                    "round reset removes endpoint clipping"
+                );
+            }
+        }
+    }
 
     /// The middle of the ring of the top left corner of radius `r`, between
     /// the outer circle and the inner ellipse (`r - left` by `r - top`).

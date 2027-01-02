@@ -892,7 +892,11 @@ fn blit_cached(
             let cw = (w - 2.0 * clip_inset).max(0.0);
             let ch = (h - 2.0 * clip_inset).max(0.0);
             let cr = radii.inset(nsh_core::Points(clip_inset));
-            cx.push_clip_rounded(rect(clip_inset, clip_inset, cw, ch), cr);
+            cx.push_clip_shaped(
+                rect(clip_inset, clip_inset, cw, ch),
+                cr,
+                view.state().style.corner_shape(),
+            );
         } else if needs_edge_aa_clip {
             let clip_rect = rect_f(0.0, 0.0, w, h);
             // SAFETY: matched by `PopAxisAlignedClip` below.

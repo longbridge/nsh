@@ -28,8 +28,8 @@ use crate::{
         ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
     },
     geometry::{
-        AbsoluteLength, DefiniteLength, Length, Percentage, Points, REM_SIZE, Radians, Rems, deg,
-        percentage, px, relative,
+        AbsoluteLength, Corners, DefiniteLength, Length, Percentage, Points, REM_SIZE, Radians,
+        Rems, deg, percentage, px, relative,
     },
     style::{Color, LineHeight, PositionAxis, PropertyValue, StyleKey},
     tailwind::{self, ClassList, Decl, Part, PropDecl, Rank, Rule, rank, state},
@@ -2771,6 +2771,52 @@ pub trait Styled: Sized {
         self
     }
 
+    /// One CSS shape or four clockwise from the top left. The last
+    /// of a shape and `border_curve` wins.
+    fn corner_shape(mut self, shape: impl Into<Corners<crate::CornerShape>>) -> Self {
+        self.style().value(
+            StyleKey::CornerShape,
+            PropertyValue::CornerShape(shape.into()),
+        );
+        self
+    }
+
+    /// Sets only the top left shape, ending any continuous curve.
+    fn corner_top_left_shape(mut self, shape: crate::CornerShape) -> Self {
+        self.style().value(
+            StyleKey::CornerTopLeftShape,
+            PropertyValue::CornerShape(shape.into()),
+        );
+        self
+    }
+
+    /// Sets only the top right shape, ending any continuous curve.
+    fn corner_top_right_shape(mut self, shape: crate::CornerShape) -> Self {
+        self.style().value(
+            StyleKey::CornerTopRightShape,
+            PropertyValue::CornerShape(shape.into()),
+        );
+        self
+    }
+
+    /// Sets only the bottom right shape, ending any continuous curve.
+    fn corner_bottom_right_shape(mut self, shape: crate::CornerShape) -> Self {
+        self.style().value(
+            StyleKey::CornerBottomRightShape,
+            PropertyValue::CornerShape(shape.into()),
+        );
+        self
+    }
+
+    /// Sets only the bottom left shape, ending any continuous curve.
+    fn corner_bottom_left_shape(mut self, shape: crate::CornerShape) -> Self {
+        self.style().value(
+            StyleKey::CornerBottomLeftShape,
+            PropertyValue::CornerShape(shape.into()),
+        );
+        self
+    }
+
     /// The top left corner's radius.
     fn rounded_tl(mut self, radius: impl IntoReactive<Length>) -> Self {
         self.style().bind_value(radius, |s, radius: Length| {
@@ -5332,6 +5378,24 @@ mod tests {
             "outline-dotted outline-2",
         );
         same(s().outline_dashed(), "outline-dashed");
+        same(
+            s().rounded(px(60.0))
+                .corner_shape(crate::CornerShape::SQUIRCLE),
+            "rounded-[60px] corner-[superellipse(2)]",
+        );
+        use crate::CornerShape as C;
+        same(s().corner_shape(C::NOTCH), "corner-notch");
+        same(
+            s().corner_shape([C::SQUARE, C::SCOOP, C::BEVEL, C::NOTCH]),
+            "corner-[square_scoop_bevel_notch]",
+        );
+        same(
+            s().corner_top_left_shape(C::SQUARE)
+                .corner_top_right_shape(C::SCOOP)
+                .corner_bottom_right_shape(C::BEVEL)
+                .corner_bottom_left_shape(C::NOTCH),
+            "corner-tl-square corner-tr-scoop corner-br-bevel corner-bl-notch",
+        );
         let curved = s().border_curve(BorderCurve::Continuous).lower();
         let mut style = Style::default();
         let _ = style.set_key(StyleKey::BorderCurve, crate::StyleValue::Str("continuous"));

@@ -561,6 +561,7 @@ impl Mounter {
                         || old.transform != s.style.transform
                         || old.transform_origin != s.style.transform_origin
                         || old.clip_path() != s.style.clip_path()
+                        || old.corner_shape() != s.style.corner_shape()
                     {
                         self.content_changed = true;
                     }

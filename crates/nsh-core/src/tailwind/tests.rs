@@ -944,13 +944,301 @@ fn transforms() {
 }
 
 #[test]
+fn explicit_corner_shapes() {
+    use crate::CornerShape as Shape;
+    for (class, shape) in [
+        ("corner-round", Shape::ROUND),
+        ("corner-squircle", Shape::SQUIRCLE),
+        ("corner-[round]", Shape::ROUND),
+        ("corner-[squircle]", Shape::SQUIRCLE),
+        ("corner-[superellipse(2)]", Shape::SQUIRCLE),
+        ("corner-[superellipse(-1)]", Shape::SCOOP),
+        (
+            "corner-[superellipse(1.7)]",
+            Shape::superellipse(1.7).unwrap(),
+        ),
+        ("corner-bevel", Shape::BEVEL),
+        ("corner-square", Shape::SQUARE),
+        ("corner-notch", Shape::NOTCH),
+        ("corner-scoop", Shape::SCOOP),
+    ] {
+        let v = styled(class).view;
+        assert_eq!(v.corner_shape().to_array(), [shape; 4], "{class}");
+        assert!(!v.continuous_corners);
+    }
+    for (class, expected) in [
+        (
+            "corner-[squircle_round]",
+            [Shape::SQUIRCLE, Shape::ROUND, Shape::SQUIRCLE, Shape::ROUND],
+        ),
+        (
+            "corner-[scoop_bevel_squircle]",
+            [Shape::SCOOP, Shape::BEVEL, Shape::SQUIRCLE, Shape::BEVEL],
+        ),
+        (
+            "corner-[scoop_squircle_notch_bevel]",
+            [Shape::SCOOP, Shape::SQUIRCLE, Shape::NOTCH, Shape::BEVEL],
+        ),
+        (
+            "corner-[superellipse(-1)_superellipse(2)_notch_round]",
+            [Shape::SCOOP, Shape::SQUIRCLE, Shape::NOTCH, Shape::ROUND],
+        ),
+    ] {
+        let v = styled(class).view;
+        assert_eq!(v.corner_shape().to_array(), expected, "{class}");
+        assert!(!v.continuous_corners);
+    }
+    let v = styled("rounded-[60px] corner-squircle").view;
+    assert_eq!(v.border_radius, px(60.0));
+    let mut s = styled("corner-[scoop_squircle_notch_bevel]");
+    s.set("cornerShape", crate::style::StyleValue::Null)
+        .unwrap();
+    assert!(s.view.corner_shape().is_round());
+    assert!(!s.view.continuous_corners);
+}
+
+#[test]
+fn corner_shape_sides() {
+    use crate::CornerShape as Shape;
+    for (side, corners) in [
+        ("tl", &[0][..]),
+        ("tr", &[1][..]),
+        ("br", &[2][..]),
+        ("bl", &[3][..]),
+        ("t", &[0, 1][..]),
+        ("r", &[1, 2][..]),
+        ("b", &[2, 3][..]),
+        ("l", &[0, 3][..]),
+    ] {
+        for (value, shape) in [
+            ("round", Shape::ROUND),
+            ("squircle", Shape::SQUIRCLE),
+            ("square", Shape::SQUARE),
+            ("bevel", Shape::BEVEL),
+            ("scoop", Shape::SCOOP),
+            ("notch", Shape::NOTCH),
+            ("[round]", Shape::ROUND),
+            ("[squircle]", Shape::SQUIRCLE),
+            ("[square]", Shape::SQUARE),
+            ("[bevel]", Shape::BEVEL),
+            ("[scoop]", Shape::SCOOP),
+            ("[notch]", Shape::NOTCH),
+            ("[superellipse(-1)]", Shape::SCOOP),
+            ("[superellipse(1.7)]", Shape::superellipse(1.7).unwrap()),
+        ] {
+            let class = format!("corner-{side}-{value}");
+            let mut expected = [Shape::ROUND; 4];
+            for &corner in corners {
+                expected[corner] = shape;
+            }
+            let v = styled(&class).view;
+            assert_eq!(v.corner_shape().to_array(), expected, "{class}");
+            assert!(!v.continuous_corners);
+            let v = styled(&format!("border-continuous {class}")).view;
+            assert_eq!(v.corner_shape().to_array(), expected, "{class}");
+            assert!(!v.continuous_corners);
+        }
+        for value in [
+            "continuous",
+            "unknown",
+            "2",
+            "[squircle_round]",
+            "[superellipse(2)_bevel]",
+            "[superellipse(2px)]",
+            "[superellipse(NaN)]",
+            "[superellipse(calc(1+1))]",
+        ] {
+            let class = format!("corner-{side}-{value}");
+            assert_eq!(parse(&themed(), &class).unknown().len(), 1, "{class}");
+        }
+    }
+    assert_eq!(
+        styled("corner-tl-scoop corner-tr-squircle corner-br-notch corner-bl-bevel")
+            .view
+            .corner_shape()
+            .to_array(),
+        [Shape::SCOOP, Shape::SQUIRCLE, Shape::NOTCH, Shape::BEVEL]
+    );
+    for key in [
+        "cornerTopLeftShape",
+        "cornerTopRightShape",
+        "cornerBottomRightShape",
+        "cornerBottomLeftShape",
+    ] {
+        let mut s = styled("corner-[scoop_squircle_notch_bevel]");
+        s.set(key, crate::style::StyleValue::Null).unwrap();
+        let mut expected = [Shape::SCOOP, Shape::SQUIRCLE, Shape::NOTCH, Shape::BEVEL];
+        let index = match key {
+            "cornerTopLeftShape" => 0,
+            "cornerTopRightShape" => 1,
+            "cornerBottomRightShape" => 2,
+            _ => 3,
+        };
+        expected[index] = Shape::ROUND;
+        assert_eq!(s.view.corner_shape().to_array(), expected, "{key}");
+    }
+}
+
+#[test]
+fn corner_shape_variables() {
+    use crate::CornerShape as Shape;
+    let mut tokens = ui_theme();
+    tokens.set_number("k", 2.0);
+    tokens.mark_unitless("k");
+    tokens.set_number("r", 60.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let class = "corner-[superellipse(var(--k))] rounded-[var(--r)]";
+    let v = styled_in(&theme, class).view;
+    assert_eq!(v.corner_shape().to_array(), [Shape::SQUIRCLE; 4]);
+    assert_eq!(v.border_radius, px(60.0));
+    assert_ne!(parse(&theme, class).deps() & deps::THEME, 0);
+    assert_eq!(
+        styled_in(&theme, "corner-[superellipse(var(--k))_round]")
+            .view
+            .corner_shape()
+            .to_array(),
+        [Shape::SQUIRCLE, Shape::ROUND, Shape::SQUIRCLE, Shape::ROUND]
+    );
+    for side in ["tl", "tr", "br", "bl", "t", "r", "b", "l"] {
+        let class = format!("corner-{side}-[superellipse(var(--k))]");
+        assert_eq!(
+            styled_in(&theme, &class).view,
+            styled(&format!("corner-{side}-squircle")).view
+        );
+        assert_ne!(parse(&theme, &class).deps() & deps::THEME, 0);
+    }
+    tokens.set_number("k", 1.0);
+    tokens.mark_unitless("k");
+    theme.set_tokens(&tokens);
+    let v = styled_in(&theme, class).view;
+    assert!(v.corner_shape().is_round());
+    assert_eq!(v.border_radius, px(60.0));
+    for class in [
+        "corner-[superellipse(NaN)]",
+        "corner-[2]",
+        "corner-[superellipse(2px)]",
+        "corner-[superellipse(var(--r))]",
+        "corner-[superellipse(var(--missing))]",
+        "corner-[superellipse(pow(2,1))]",
+        "corner-[superellipse(calc(1+1))]",
+        "corner-[round_round_round_round_round]",
+        "corner-[round_unknown]",
+        "corner-continuous",
+        "-corner-scoop",
+        "-corner-tl-scoop",
+    ] {
+        assert!(!parse(&theme, class).unknown().is_empty(), "{class}");
+    }
+}
+
+#[test]
 fn corner_shapes() {
-    assert!(styled("rounded-xl corner-squircle").view.continuous_corners);
+    use crate::CornerShape as Shape;
+    for (class, expected) in [
+        ("corner-squircle corner-bevel", [Shape::BEVEL; 4]),
+        ("corner-bevel corner-squircle", [Shape::SQUIRCLE; 4]),
+        ("corner-squircle corner-round", [Shape::ROUND; 4]),
+        (
+            "corner-squircle corner-tl-scoop",
+            [
+                Shape::SCOOP,
+                Shape::SQUIRCLE,
+                Shape::SQUIRCLE,
+                Shape::SQUIRCLE,
+            ],
+        ),
+        ("corner-tl-scoop corner-squircle", [Shape::SQUIRCLE; 4]),
+        (
+            "corner-t-scoop corner-tr-bevel",
+            [Shape::SCOOP, Shape::BEVEL, Shape::ROUND, Shape::ROUND],
+        ),
+        (
+            "corner-tr-bevel corner-t-scoop",
+            [Shape::SCOOP, Shape::SCOOP, Shape::ROUND, Shape::ROUND],
+        ),
+        (
+            "border-continuous corner-br-notch",
+            [Shape::ROUND, Shape::ROUND, Shape::NOTCH, Shape::ROUND],
+        ),
+        ("border-continuous corner-squircle", [Shape::SQUIRCLE; 4]),
+        ("corner-squircle border-circular", [Shape::ROUND; 4]),
+        (
+            "corner-tl-scoop! corner-round",
+            [Shape::SCOOP, Shape::ROUND, Shape::ROUND, Shape::ROUND],
+        ),
+        ("corner-round! corner-tl-scoop", [Shape::ROUND; 4]),
+    ] {
+        let v = styled(class).view;
+        assert_eq!(v.corner_shape().to_array(), expected, "{class}");
+        assert!(!v.continuous_corners, "{class}");
+    }
+    for class in [
+        "rounded-xl border-continuous",
+        "corner-squircle border-continuous",
+        "border-circular border-continuous",
+    ] {
+        let v = styled(class).view;
+        assert!(v.continuous_corners, "{class}");
+        assert!(v.corner_shape().is_round(), "{class}");
+    }
+    let (s, _) = styled_with(
+        "corner-round hover:corner-tl-scoop",
+        ClassEnvironment::default(),
+        (800.0, 600.0),
+        state::HOVERED,
+    );
+    assert_eq!(
+        s.view.corner_shape().to_array(),
+        [Shape::SCOOP, Shape::ROUND, Shape::ROUND, Shape::ROUND]
+    );
     assert!(
-        !styled("corner-squircle corner-round")
+        styled("border-continuous border-circular")
+            .view
+            .corner_shape()
+            .is_round()
+    );
+    assert!(
+        !styled("border-continuous border-circular")
             .view
             .continuous_corners
     );
+}
+
+#[test]
+fn border_curve_keywords_win_over_theme_colors() {
+    let mut palette = Theme::default();
+    palette
+        .colors
+        .insert("continuous".into(), Color(0xff0000ff));
+    palette.colors.insert("circular".into(), Color(0x00ff00ff));
+    let mut theme = themed();
+    let mut tokens = ui_theme();
+    tokens.set_color(
+        "continuous",
+        crate::element::AdaptiveColor::from(Color(0xff0000ff)),
+    );
+    tokens.set_color(
+        "circular",
+        crate::element::AdaptiveColor::from(Color(0x00ff00ff)),
+    );
+    theme.set_tokens(&tokens);
+    for theme in [palette, theme] {
+        for (class, continuous) in [("border-continuous", true), ("border-circular", false)] {
+            let v = styled_in(&theme, class).view;
+            assert_eq!(v.continuous_corners, continuous, "{class}");
+            assert_eq!(
+                v.borders.colors,
+                Style::default().view.borders.colors,
+                "{class}"
+            );
+            assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+        }
+        assert_eq!(
+            styled_in(&theme, "border-t-continuous").view.borders.colors[0],
+            Color(0xff0000ff)
+        );
+    }
 }
 
 #[test]

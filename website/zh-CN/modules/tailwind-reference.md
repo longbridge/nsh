@@ -323,7 +323,11 @@ view()
 | `border-solid`、`border-dashed`、`border-dotted` | `borderStyle` |
 | `border-none`、`border-hidden` | `borderStyle: "none"` / `"hidden"`：无论宽度类如何、顺序如何都没有边框（`md:border-solid` 会重新显示） |
 | `rounded`、`rounded-<size>`、`rounded-none`、`rounded-full`、`rounded-[<length>]` | `borderRadius`（不带值为 `sm`） |
-| `corner-squircle`、`corner-round` | `borderCurve`：`"continuous"`、`"circular"` |
+| `corner-round`、`corner-squircle`、`corner-square`、`corner-bevel`、`corner-scoop`、`corner-notch` | `cornerShape`：圆角、CSS 方圆角（K=2）、直角、斜切、内凹圆弧、矩形缺口 |
+| `corner-[<shape>]`、`corner-[A_B]`、`corner-[A_B_C]`、`corner-[A_B_C_D]` | 关键字或 `superellipse(K)`，1–4 个角形按 CSS 简写展开 |
+| `corner-{tl,tr,br,bl}-<shape>`、`corner-{tl,tr,br,bl}-[<shape>]` | 单个角，一个关键字或 `superellipse(K)` |
+| `corner-{t,r,b,l}-<shape>`、`corner-{t,r,b,l}-[<shape>]` | 一侧的两个角，一个关键字或 `superellipse(K)` |
+| `border-continuous`、`border-circular` | `borderCurve`：`"continuous"`、`"circular"`；旧 `corner-squircle` 外观改用 `border-continuous` |
 | `rounded-t-`、`-r-`、`-b-`、`-l-`、`-tl-`、`-tr-`、`-br-`、`-bl-` | 对应的角 |
 | `rounded-s-`、`-e-`、`-ss-`、`-se-`、`-es-`、`-ee-` | 起始 / 结束侧的角（随书写方向）：`borderTopStartRadius`、`borderTopEndRadius`、`borderBottomStartRadius`、`borderBottomEndRadius` |
 | `outline`、`outline-<n>`、`outline-[<length>]` | `outlineWidth`（不带值为 1），字符串中任何位置有样式类时用该样式，否则为实线（`outline-dashed outline-2` 是虚线，`outline-none outline-2` 不绘制） |

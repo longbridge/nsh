@@ -279,11 +279,7 @@ impl ViewState {
     /// The corner radii (top left, top right, bottom right, bottom left),
     /// clamped as CSS clamps them to the box.
     pub(crate) fn radii(&self) -> [f32; 4] {
-        let s = &self.style;
-        let mut r: [f32; 4] = s
-            .corner_radius
-            .to_array()
-            .map(|r| r.unwrap_or(s.border_radius).0);
+        let mut r = self.style.radii().to_array().map(|r| r.0);
         let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
         let sums = [r[0] + r[1], r[1] + r[2], r[2] + r[3], r[3] + r[0]];
         let lens = [w, h, w, h];
@@ -385,7 +381,7 @@ impl ViewState {
 
     /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
     /// matches this view's clip without cutting off outer decorations,
-    /// text overhang, continuous-corner antialiasing, hit slop or a
+    /// text overhang, shaped-corner antialiasing, hit slop or a
     /// draw-time extra transform.
     pub(crate) fn gtk_clips(&self, has_children: bool) -> bool {
         if !self.clips()
@@ -406,7 +402,7 @@ impl ViewState {
                 .to_array()
                 .iter()
                 .any(|r| r.is_some_and(|v| v.0 > 0.0));
-        if self.style.continuous_corners && has_radius {
+        if (self.style.continuous_corners || !self.style.corner_shape().is_round()) && has_radius {
             return false;
         }
         if self
@@ -494,6 +490,7 @@ impl ViewState {
             || self.anim.transform.iter().any(Option::is_some)
             || !self.natives.is_empty()
             || self.style.continuous_corners
+            || !self.style.corner_shape().is_round()
         {
             return false;
         }
@@ -1161,7 +1158,7 @@ mod imp {
             state.draw_overhang(snapshot, phase, content, shadow);
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
-            // A continuous-cornered clip is drawn in pieces from a node of
+            // A path-shaped clip is drawn in pieces from a node of
             // what it clips ([`crate::decor::append_clipped`]), not as a
             // path mask over all of it.
             let piecewise = if clip {

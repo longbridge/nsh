@@ -200,6 +200,33 @@ A component in a split pane, a dock or a resizable sidebar is as wide as its con
 
 Everything else works as documented by Tailwind 4: the color palette, opacity modifiers (`bg-black/40`), arbitrary values (`bg-[#34c759]`, `w-[72px]`, `rounded-[calc(10px*0.8)]`, `grid-cols-[1fr_2fr]`; arbitrary length utilities also evaluate a restricted `calc()` — either `length + length` / `length - length` in `px`, `rem` or `pt`, or a length scaled by unitless `*` / `/` factors; on `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl` and the `m` utilities also the environment variables, `pt-[env(safe-area-inset-top)]`, `pb-[calc(env(keyboard-inset-height)+49px)]`, see [Safe area](../elements/safe-area.md) and [Keyboard](../elements/keyboard.md)), fractions (`w-1/2`, `translate-x-1/2`), shadows and rings, gradients (`bg-linear-to-r`, `bg-radial`, `bg-conic` with `from-` / `via-` / `to-`, or one written out, `bg-[linear-gradient(45deg,#f00,#00f)]`, with Tailwind's `image:` hint too), filters, `backdrop-blur-*`, `mix-blend-*`, transforms, `transition-*` (`transition-[transform,box-shadow]`) and `duration-*`, `animate-spin` / `ping` / `pulse` / `bounce`, and grid, each with its typed method in Rust. The platform limits of [filters and blending](./styling.md#filters-and-blending) apply to classes too.
 
+### Corner shapes
+
+`rounded-*` sets the radius. Corner-shape classes leave that radius unchanged:
+
+| Class | Sets |
+|---|---|
+| `corner-round`, `corner-squircle`, `corner-square`, `corner-bevel`, `corner-scoop`, `corner-notch` | `cornerShape` for all four corners |
+| `corner-[<shape>]` | A keyword or `superellipse(K)`, such as `corner-[superellipse(2)]` |
+| `corner-[A_B]`, `corner-[A_B_C]`, `corner-[A_B_C_D]` | CSS shorthand; underscores separate shapes |
+| `corner-{tl,tr,br,bl}-<shape>`, `corner-{tl,tr,br,bl}-[<shape>]` | One corner: top-left, top-right, bottom-right, bottom-left |
+| `corner-{t,r,b,l}-<shape>`, `corner-{t,r,b,l}-[<shape>]` | Both corners on the top, right, bottom or left edge |
+| `border-continuous`, `border-circular` | `borderCurve: "continuous"`, `borderCurve: "circular"` |
+
+Here `<shape>` is one of the six keywords above; bracketed values also accept `superellipse(K)`. For example, `corner-t-scoop` shapes the two top corners and `corner-br-[superellipse(-1)]` shapes only the bottom-right corner. Side and single-corner classes each take one shape.
+
+```tsx
+import { View } from "nsh";
+
+<View class="rounded-3xl corner-[scoop_round_notch_squircle]" />
+<View class="rounded-3xl corner-t-scoop corner-br-[superellipse(2)]" />
+<View class="rounded-3xl border-continuous" />
+```
+
+Use `border-continuous` for smooth cards, menus and sheets. **Breaking migration:** `corner-squircle` now sets CSS squircle (`K=2`), which is visibly squarer than its old continuous curve. Replace old uses with `border-continuous`. There is no `corner-continuous` class.
+
+The last setting wins between `borderCurve` and corner shapes. A single corner set after continuous corners resets the others to `round`. Shapes change immediately, without interpolation. See [Styling](./styling.md#corner-shapes) for shorthand, Rust builders, browser fallbacks and press-area limits.
+
 ## Theme
 
 Classes resolve against Tailwind 4's default theme. Extend it in `nsh.json` under `"tailwind"`; your entries are added to the defaults (or replace the default of the same name):

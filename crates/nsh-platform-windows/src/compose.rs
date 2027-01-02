@@ -99,6 +99,9 @@ pub struct Placement {
     /// it clips its content, else zeros.
     pub radii: [f32; 4],
     pub(crate) continuous: bool,
+    // Windows.UI.Composition backdrop sprites can consume custom paths.
+    // DirectComposition web/native visuals still have rectangle-only clips.
+    pub(crate) corner_shape: nsh_core::geometry::Corners<nsh_core::CornerShape>,
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
 }
@@ -1012,6 +1015,7 @@ mod tests {
             clip: r(0.0, 0.0, 200.0, 120.0),
             radii: [8.0; 4],
             continuous: false,
+            corner_shape: nsh_core::geometry::Corners::all(nsh_core::CornerShape::ROUND),
             alpha: 1.0,
         }
     }
@@ -1154,6 +1158,7 @@ mod tests {
             clip: r(0.0, 0.0, 1.0, 1.0),
             radii: [0.0; 4],
             continuous: false,
+            corner_shape: nsh_core::geometry::Corners::all(nsh_core::CornerShape::ROUND),
             alpha: 1.0,
         };
         let b = p.bounds();

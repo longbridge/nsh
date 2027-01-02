@@ -267,7 +267,14 @@ A side whose width is set and whose color nothing sets is drawn in the text colo
 | `borderTopEndRadius` | `number` | `.rounded_se(r)` | Top corner on the inline end side. |
 | `borderBottomStartRadius` | `number` | `.rounded_es(r)` | Bottom corner on the inline start side. |
 | `borderBottomEndRadius` | `number` | `.rounded_ee(r)` | Bottom corner on the inline end side. |
-| `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`: corners whose curvature eases into the edges, like iOS app icons. Where the box is too small the curve falls back to circular, so pills stay pills. Works on both platforms. |
+| `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`: corners whose curvature eases into the edges, like iOS app icons. Where the box is too small the curve falls back to circular, so pills stay pills. Supported on all six platforms, with browser fallbacks described in [Styling](../docs/styling.md#corner-shapes). |
+| `cornerShape` | `string` (1–4 space-separated shapes) | `.corner_shape(shape)` | CSS shorthand: TL, TR, BR, BL. Six keywords or `superellipse(K)`. Accepts a single `CornerShape`, `Corners<CornerShape>` or a four-element array in Rust. Defaults to all `round`. |
+| `cornerTopLeftShape` | `string` (one shape) | `.corner_top_left_shape(shape)` | Top-left corner. |
+| `cornerTopRightShape` | `string` (one shape) | `.corner_top_right_shape(shape)` | Top-right corner. |
+| `cornerBottomRightShape` | `string` (one shape) | `.corner_bottom_right_shape(shape)` | Bottom-right corner. |
+| `cornerBottomLeftShape` | `string` (one shape) | `.corner_bottom_left_shape(shape)` | Bottom-left corner. |
+
+Shapes are `round`, `squircle`, `square`, `bevel`, `scoop`, `notch` or `superellipse(K)`. The last of any shape setting and `borderCurve` wins. A single corner after continuous corners resets the other three to `round`. Shape changes are immediate, without interpolation, and never change the numeric radius. See [Styling](../docs/styling.md#corner-shapes) for shorthand expansion and platform limits.
 
 ### Outline
 

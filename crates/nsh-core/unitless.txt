@@ -338,6 +338,8 @@ ops::Prop::ShaderFrameRate.0                                     # a frame rate 
 shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
+shape::superellipse::CornerShape::superellipse(k)                 # CSS superellipse parameter, the log2 of a dimensionless power
+shape::superellipse::CornerShape::exponent ->                     # CSS superellipse parameter
 shape::SMOOTHING                                                 # a corner smoothing factor
 style::Color::to_f64 ->                                          # color components
 style::FontVariationSettings::axes ->                             # axis values, in the units each axis defines

@@ -8,6 +8,10 @@
 //! iOS). Where the box is too small for the transitions they shrink, down to
 //! a circular corner, so `rounded-full` stays a pill.
 
+mod superellipse;
+
+pub use superellipse::CornerShape;
+
 use crate::geometry::{Bounds, Corners, Point, Points, Size};
 
 /// Corner smoothing of continuous corners (0: circular, 1: maximal).
@@ -41,6 +45,20 @@ pub fn rounded_rect(
     reverse: bool,
     out: &mut impl FnMut(Segment),
 ) {
+    shaped_rect(rect, corners, continuous, Corners::default(), reverse, out);
+}
+
+/// Like [`rounded_rect`], with a CSS shape for each corner. The ordinary
+/// shape keeps the selected `borderCurve`; other shapes use the specified
+/// radii as their extent along each edge, without additional smoothing.
+pub fn shaped_rect(
+    rect: Bounds<Points>,
+    corners: Corners<Corner>,
+    continuous: bool,
+    shapes: Corners<CornerShape>,
+    reverse: bool,
+    out: &mut impl FnMut(Segment),
+) {
     // Computed in `f64`, as the platforms' path APIs take it.
     let (x0, y0) = (f64::from(rect.origin.x.0), f64::from(rect.origin.y.0));
     let (w, h) = (f64::from(rect.size.width.0), f64::from(rect.size.height.0));
@@ -57,6 +75,7 @@ pub fn rounded_rect(
     // the one it leaves along, its radius along each, the edge lengths
     // and the radii of the neighbors sharing those edges).
     struct Spec {
+        shape: CornerShape,
         at: (f64, f64),
         u: (f64, f64),
         v: (f64, f64),
@@ -77,6 +96,7 @@ pub fn rounded_rect(
     let specs: [Spec; 4] = if reverse {
         [
             Spec {
+                shape: shapes.top_left,
                 at: (x0, y0),
                 u: (-1.0, 0.0),
                 v: (0.0, 1.0),
@@ -86,6 +106,7 @@ pub fn rounded_rect(
                 limit_v: limit(h, tl.1, bl.1),
             },
             Spec {
+                shape: shapes.bottom_left,
                 at: (x0, y1),
                 u: (0.0, 1.0),
                 v: (1.0, 0.0),
@@ -95,6 +116,7 @@ pub fn rounded_rect(
                 limit_v: limit(w, bl.0, br.0),
             },
             Spec {
+                shape: shapes.bottom_right,
                 at: (x1, y1),
                 u: (1.0, 0.0),
                 v: (0.0, -1.0),
@@ -104,6 +126,7 @@ pub fn rounded_rect(
                 limit_v: limit(h, br.1, tr.1),
             },
             Spec {
+                shape: shapes.top_right,
                 at: (x1, y0),
                 u: (0.0, -1.0),
                 v: (-1.0, 0.0),
@@ -116,6 +139,7 @@ pub fn rounded_rect(
     } else {
         [
             Spec {
+                shape: shapes.top_right,
                 at: (x1, y0),
                 u: (1.0, 0.0),
                 v: (0.0, 1.0),
@@ -125,6 +149,7 @@ pub fn rounded_rect(
                 limit_v: limit(h, tr.1, br.1),
             },
             Spec {
+                shape: shapes.bottom_right,
                 at: (x1, y1),
                 u: (0.0, 1.0),
                 v: (-1.0, 0.0),
@@ -134,6 +159,7 @@ pub fn rounded_rect(
                 limit_v: limit(w, br.0, bl.0),
             },
             Spec {
+                shape: shapes.bottom_left,
                 at: (x0, y1),
                 u: (-1.0, 0.0),
                 v: (0.0, -1.0),
@@ -143,6 +169,7 @@ pub fn rounded_rect(
                 limit_v: limit(h, bl.1, tl.1),
             },
             Spec {
+                shape: shapes.top_left,
                 at: (x0, y0),
                 u: (0.0, -1.0),
                 v: (1.0, 0.0),
@@ -153,7 +180,13 @@ pub fn rounded_rect(
             },
         ]
     };
+    // Reuse the sampled curve on a uniform outline without retaining any
+    // per-exponent data after the path is drawn.
+    let mut sampled: Option<(CornerShape, superellipse::Curve)> = None;
     for (i, s) in specs.iter().enumerate() {
+        let shape = s.shape;
+        // Beyond this K, the diagonal cut is smaller than f32 precision.
+        let square = shape.exponent() >= 24.0;
         let r = s.ru.max(s.rv);
         // Corner-frame coordinates (along u from the corner, along v from
         // the corner) to the plane, each axis scaled to its own radius.
@@ -168,12 +201,34 @@ pub fn rounded_rect(
                 s.at.1 + s.u.1 * a * su + s.v.1 * b * sv,
             )
         };
-        if r <= 0.0 {
+        if r <= 0.0 || square || (!shape.is_round() && s.ru.min(s.rv) <= 0.0) {
             out(if i == 0 {
                 Segment::Move(at(s.at))
             } else {
                 Segment::Line(at(s.at))
             });
+            continue;
+        }
+        if !shape.is_round() {
+            let point = |x, y| at(pt((x - 1.0) * r, y * r));
+            let start = point(0.0, 0.0);
+            out(if i == 0 {
+                Segment::Move(start)
+            } else {
+                Segment::Line(start)
+            });
+            if shape.exponent() <= -24.0 {
+                out(Segment::Line(point(0.0, 1.0)));
+                out(Segment::Line(point(1.0, 1.0)));
+            } else if shape == CornerShape::BEVEL {
+                out(Segment::Line(point(1.0, 1.0)));
+            } else {
+                let curve = match &mut sampled {
+                    Some((k, curve)) if *k == shape => curve,
+                    _ => &mut sampled.insert((shape, superellipse::Curve::new(shape))).1,
+                };
+                curve.draw(point, out);
+            }
             continue;
         }
         // How far the corner may spread, in the frame of radius `r`.

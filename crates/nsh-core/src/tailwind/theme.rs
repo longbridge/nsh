@@ -256,7 +256,13 @@ impl ClassTokens {
                 match (color, self.numbers.get(name)) {
                     (Some(c), _) => hex(&mut out, c),
                     (None, _) if let Some(f) = font => out.push_str(&escape_arbitrary_font(f)),
-                    (None, Some(n)) if hint == Some("number") || (hint.is_none() && factor) => {
+                    (None, Some(n))
+                        if hint == Some("number")
+                            || (hint.is_none()
+                                && (factor
+                                    || (self.unitless.contains(name)
+                                        && inside_superellipse(&out)))) =>
+                    {
                         let _ = write!(out, "{n}");
                     }
                     (None, Some(n)) => {
@@ -304,6 +310,12 @@ fn value_hint(before: &str) -> Option<String> {
         .strip_suffix(':')
         .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
         .map(str::to_owned)
+}
+
+/// A unitless token can supply the scalar argument of `superellipse()`.
+/// Other number tokens keep their default length interpretation.
+fn inside_superellipse(prefix: &str) -> bool {
+    prefix.ends_with("superellipse(")
 }
 
 /// Whether `utility`'s value is a unitless factor, as CSS's `scale`

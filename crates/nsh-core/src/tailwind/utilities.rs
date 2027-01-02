@@ -1805,9 +1805,9 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             sets(K::Overflow, "hidden")
         }
         "overflow-visible" => sets(K::Overflow, "visible"),
-        // Corner shapes: the names of `corner-shape`'s keywords.
-        "corner-squircle" => sets(K::BorderCurve, "continuous"),
-        "corner-round" => sets(K::BorderCurve, "circular"),
+        // Native border curves are separate from CSS corner shapes.
+        "border-continuous" => sets(K::BorderCurve, "continuous"),
+        "border-circular" => sets(K::BorderCurve, "circular"),
         // Liquid Glass behind the view (`glassEffect`), as SwiftUI's
         // `.glassEffect()`: regular by default, `clear`, or none.
         "glass" => sets(K::GlassEffect, "regular"),
@@ -2822,6 +2822,31 @@ static PREFIXES: &[(&str, Handler)] = &[
         radius(t, v, &[K::BorderTopEndRadius, K::BorderBottomEndRadius])
     }),
     ("rounded", |t, v, _| radius(t, v, &[K::BorderRadius])),
+    ("corner-tl", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape])
+    }),
+    ("corner-tr", |_, v, _| {
+        corner_shape(v, &[K::CornerTopRightShape])
+    }),
+    ("corner-br", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomRightShape])
+    }),
+    ("corner-bl", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomLeftShape])
+    }),
+    ("corner-t", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape, K::CornerTopRightShape])
+    }),
+    ("corner-r", |_, v, _| {
+        corner_shape(v, &[K::CornerTopRightShape, K::CornerBottomRightShape])
+    }),
+    ("corner-b", |_, v, _| {
+        corner_shape(v, &[K::CornerBottomRightShape, K::CornerBottomLeftShape])
+    }),
+    ("corner-l", |_, v, _| {
+        corner_shape(v, &[K::CornerTopLeftShape, K::CornerBottomLeftShape])
+    }),
+    ("corner", |_, v, _| corner_shape(v, &[K::CornerShape])),
     ("border-x", |t, v, _| {
         border(
             t,
@@ -3327,6 +3352,16 @@ fn size(theme: &Theme, v: &str, key: StyleKey, width: bool) -> Option<Vec<Decl>>
     one(set(key, length_value(theme, v, false, auto)?))
 }
 
+/// CSS corner shapes: the shorthand accepts one to four values; each
+/// physical corner accepts one. A side lowers to its two corner longhands.
+fn corner_shape(v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
+    let value = match v {
+        "round" | "squircle" | "square" | "bevel" | "scoop" | "notch" => Cow::Borrowed(v),
+        _ => arbitrary(v)?,
+    };
+    keys.iter().map(|&key| arb(key, &value)).collect()
+}
+
 fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
     let r = match v {
         "none" => 0.0,
@@ -3641,6 +3676,19 @@ mod tests {
                 "border-x-2",
                 "border-x-red-500",
                 "rounded-tl-lg",
+                "corner-squircle",
+                "corner-[squircle_round]",
+                "corner-tl-scoop",
+                "corner-tr-[superellipse(2)]",
+                "corner-br-notch",
+                "corner-bl-bevel",
+                "corner-t-round",
+                "corner-r-square",
+                "corner-b-squircle",
+                "corner-l-[scoop]",
+                "corner-t-[round_squircle]",
+                "border-continuous",
+                "border-circular",
                 "outline-offset-2",
                 "ring-offset-2",
                 "bg-linear-45",

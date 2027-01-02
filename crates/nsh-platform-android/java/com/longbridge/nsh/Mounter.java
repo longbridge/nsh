@@ -2142,7 +2142,11 @@ final class Mounter {
         View v = views.get(id);
         int background = b.getInt();
         float[] radii = {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()};
-        boolean continuous = b.getInt() != 0;
+        // encode.rs view_style: optional CSS Ks in TL, TR, BR, BL order only for non-round shapes.
+        int cornerFlags = b.getInt();
+        boolean continuous = (cornerFlags & 1) != 0;
+        float[] cornerShapes = (cornerFlags & 2) != 0
+                ? new float[] {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()} : null;
         float[] borderWidths = {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()};
         int[] borderColors = {b.getInt(), b.getInt(), b.getInt(), b.getInt()};
         int borderStyle = b.getInt();
@@ -2206,8 +2210,11 @@ final class Mounter {
             // would leave the ripple clipped to the stale (pre-change) shape.
             rippleMaskDirty(id);
             decor.borderStyle = borderStyle;
-            if (decor.continuous != continuous) Box.piecesStale = true;
+            if (decor.continuous != continuous || (cornerShapes == null ? !decor.roundShapes()
+                    : !java.util.Arrays.equals(decor.cornerShapes, cornerShapes))) Box.piecesStale = true;
             decor.continuous = continuous;
+            if (cornerShapes == null) java.util.Arrays.fill(decor.cornerShapes, 1);
+            else System.arraycopy(cornerShapes, 0, decor.cornerShapes, 0, 4);
             decor.originX = originXFraction ? originX : originX * density;
             decor.originXFraction = originXFraction;
             decor.originY = originYFraction ? originY : originY * density;

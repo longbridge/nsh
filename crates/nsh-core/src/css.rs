@@ -1513,7 +1513,7 @@ impl Calc<'_> {
 
 /// One to four values as CSS's box shorthands spread them: top, right,
 /// bottom, left.
-fn sides<T: Copy>(v: &[T]) -> Option<[T; 4]> {
+pub(crate) fn sides<T: Copy>(v: &[T]) -> Option<[T; 4]> {
     Some(match *v {
         [a] => [a, a, a, a],
         [a, b] => [a, b, a, b],

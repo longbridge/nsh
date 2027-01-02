@@ -3278,7 +3278,7 @@ pub(crate) fn fade_mask(state: &ViewState) -> Option<Retained<CALayer>> {
 /// of the offset, [`NshView::set_layer_scroll`]): Core Animation applies
 /// the sublayer transform to the mask as well, so the mask is put back by
 /// its translation to cover the viewport.
-fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
+pub(crate) fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
     CGRect::new(
         CGPoint::new(
             bounds.origin.x - transform.m41,
@@ -3288,6 +3288,39 @@ fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
     )
 }
 
+/// Places a path clip expressed in view points into the scroll container's
+/// content coordinates. The path and radii stay unchanged through zoom.
+pub(crate) fn place_corner_mask(mask: &CALayer, layer: &CALayer, bounds: CGRect) {
+    let frame = mask_frame(bounds, &layer.sublayerTransform());
+    let source = mask.bounds().size;
+    let transform = objc2_core_foundation::CGAffineTransform {
+        a: if source.width > 0.0 {
+            frame.size.width / source.width
+        } else {
+            1.0
+        },
+        b: 0.0,
+        c: 0.0,
+        d: if source.height > 0.0 {
+            frame.size.height / source.height
+        } else {
+            1.0
+        },
+        tx: 0.0,
+        ty: 0.0,
+    };
+    if mask.affineTransform() != transform {
+        mask.setAffineTransform(transform);
+    }
+    let position = CGPoint::new(
+        frame.origin.x + frame.size.width / 2.0,
+        frame.origin.y + frame.size.height / 2.0,
+    );
+    if mask.position() != position {
+        mask.setPosition(position);
+    }
+}
+
 /// Fades the content of `view` at the edges of its viewport, to its
 /// offset, size, content and `fadingEdgeLength`: the mask's stops change
 /// only when the fades do, and its frame when the container's bounds or
@@ -3295,14 +3328,21 @@ fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
 /// out. A view that fades nowhere returns at once, and one whose fades
 /// show nothing (its content fits) has no mask on its container.
 pub(crate) fn update_fade(view: &NshView) {
-    // Called wherever a container's bounds change, scroll view or not:
-    // nothing is borrowed for a view that never faded.
-    let fades = view.try_state().is_some_and(|state| {
-        state
+    // Read both flags once: ordinary scroll views keep their allocation-free path.
+    let (corner, fades) = view.try_state().map_or((None, false), |state| {
+        let corner = state.decor().and_then(|d| d.scroll_corner_mask());
+        let fades = state
             .scroll
             .as_ref()
-            .is_some_and(|s| !s.behavior.fading_edge.is_none() || s.live.fade.is_some())
+            .is_some_and(|s| !s.behavior.fading_edge.is_none() || s.live.fade.is_some());
+        (corner, fades)
     });
+    // Custom corners stay at the viewport even without a fading edge.
+    if let Some(corner) = &corner
+        && let Some(layer) = view.container_view().and_then(|c| c.layer())
+    {
+        crate::surface::quiet(|| place_corner_mask(corner, &layer, view.container().bounds()));
+    }
     if !fades {
         return;
     }
@@ -3344,6 +3384,10 @@ pub(crate) fn update_fade(view: &NshView) {
     let container = view.container();
     crate::surface::quiet(|| {
         let Some(stops) = stops else {
+            if let Some(corner) = &corner {
+                // SAFETY: only the gradient is removed; the corner clip stays.
+                unsafe { corner.setMask(None) };
+            }
             if is_mask_of(&layer, &mask) {
                 // SAFETY: clearing the container's mask, ours.
                 unsafe { layer.setMask(None) };
@@ -3368,13 +3412,26 @@ pub(crate) fn update_fade(view: &NshView) {
         // in content points (a zoom scales them). Core Animation applies
         // the sublayers' transform (a moving offset) to the mask too, so
         // the mask sits that far back to stay over the viewport.
-        let frame = mask_frame(container.bounds(), &layer.sublayerTransform());
+        let frame = if let Some(corner) = &corner {
+            corner.bounds()
+        } else {
+            mask_frame(container.bounds(), &layer.sublayerTransform())
+        };
         if mask.frame() != frame {
             mask.setFrame(frame);
         }
         // While a shader draws instead of the children, its mask hides them
         // (`decor::hide_children`); the decoration puts this one back.
-        if !hidden && !is_mask_of(&layer, &mask) {
+        if let Some(corner) = &corner {
+            if !is_mask_of(corner, &mask) {
+                // SAFETY: the corner clip owns this gradient without a superlayer.
+                unsafe { corner.setMask(Some(&mask)) };
+            }
+            if !hidden && !is_mask_of(&layer, corner) {
+                // SAFETY: the container owns the corner clip without a superlayer.
+                unsafe { layer.setMask(Some(corner)) };
+            }
+        } else if !hidden && !is_mask_of(&layer, &mask) {
             // SAFETY: the container's layer owns the mask, which has no
             // superlayer of its own.
             unsafe { layer.setMask(Some(&mask)) };
@@ -6469,6 +6526,33 @@ mod tests {
     /// The mask fades the content at an edge with content beyond it, by
     /// the core's fades, over the viewport (insets count as content), and
     /// comes off where nothing fades.
+    #[test]
+    fn custom_corner_masks_stay_at_the_zoomed_scroll_viewport() {
+        let layer = CALayer::new();
+        let mask = CALayer::new();
+        let source = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 60.0));
+        mask.setBounds(source);
+        let bounds = CGRect::new(CGPoint::new(12.0, 24.0), CGSize::new(40.0, 30.0));
+        let mut transform = layer.sublayerTransform();
+        transform.m41 = -3.0;
+        transform.m42 = -5.0;
+        layer.setSublayerTransform(transform);
+        place_corner_mask(&mask, &layer, bounds);
+        assert_eq!(mask.frame(), mask_frame(bounds, &transform));
+        assert_eq!(mask.bounds(), source);
+        assert_eq!(
+            mask.affineTransform().a,
+            bounds.size.width / source.size.width
+        );
+        assert_eq!(
+            mask.affineTransform().d,
+            bounds.size.height / source.size.height
+        );
+        place_corner_mask(&mask, &layer, bounds);
+        assert_eq!(mask.frame(), mask_frame(bounds, &transform));
+        assert_eq!(mask.bounds(), source);
+    }
+
     #[test]
     fn fading_edges_mask_the_content_past_each_edge() {
         let mut s = ScrollState::default();

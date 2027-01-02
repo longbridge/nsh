@@ -924,8 +924,11 @@ changed meanwhile only as the view wakes, so `endOldTransitions` ends the transi
 the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
 
-`borderCurve: "continuous"` is a tripled class of `border-radius` and `corner-shape` that `nsh.js` makes from the
-frame (`placeCorners`). A view that clips with such corners is marked `nsh-curve-clip`, a view whose style has a
+`placeCorners` sets `border-radius` and `corner-shape` inline through the CSSOM on the view and its border and
+inset layers. The four radii alone request `borderCurve: "continuous"`, fitted to the frame. Explicit shapes
+add four K values in TL, TR, BR, BL order (`square` and `notch` for the infinite limits) and use the supplied
+radii. No rule or support map retains a varying K. Reset and unsupported shapes clear the overrides.
+A view that clips with such corners is marked `nsh-curve-clip`, a view whose style has a
 backdrop filter `nsh-backdrop` (`op_s`, from its class's rule), and `.nsh-curve-clip:has(.nsh-backdrop)` takes
 circular corners of the radius (`--nsh-round`): Chromium shows no backdrop filter inside a clip with `corner-shape`
 corners (`pitfalls.md`, "Web, browsers").

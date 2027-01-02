@@ -188,11 +188,82 @@ view()
 - **Widths and colors** per side: `borderTopWidth`, `borderRightWidth`, ..., `borderTopColor`, ..., which keep their side in either direction; and `borderStartWidth`, `borderEndWidth`, `borderStartColor`, `borderEndColor`, which follow the [layout direction](./layout.md#right-to-left) (`.border_t(..)`, `.border_t_color(..)`, `.border_s(..)`, `.border_e_color(..)`, ... in Rust).
 - **The color** of a side whose width is set and whose color is not is the text color, as CSS's `currentColor`: `{ borderWidth: 1, color: "#0969da" }` draws a blue border.
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
-- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
+- **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `border-continuous`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
+- **`cornerShape`** sets CSS corner shapes at the radius you specify. Set one shape for all corners or use the shorthand below. `"squircle"` means `"superellipse(2)"`, not the continuous curve.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
 - **Android [native components](./native-components.md)** clip their view to the element's box like any Android child. Setting `overflow: "visible"` (`.overflow_visible()`) lets the view draw past the box. `overflow: "hidden"` follows the rounded corners.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
+
+### Corner shapes
+
+Use `borderCurve: "continuous"` (`border-continuous`) for smooth cards, menus, dialogs and sheets. Use `cornerShape` when you want a CSS squircle, a bevel or a cutout.
+
+`cornerShape` accepts one to four space-separated shapes, like CSS shorthand:
+
+| Values | Corners |
+|---|---|
+| `A` | All four |
+| `A B` | Top-left / bottom-right use A; top-right / bottom-left use B |
+| `A B C` | Top-left A, top-right / bottom-left B, bottom-right C |
+| `A B C D` | Top-left, top-right, bottom-right, bottom-left |
+
+Each value is `round`, `squircle`, `square`, `bevel`, `scoop`, `notch` or `superellipse(K)`. `round` is `K=1`, `squircle` is `K=2`, `bevel` is `K=0` and `scoop` is `K=-1`. `square` (`superellipse(infinity)`) keeps the original corner; `notch` (`superellipse(-infinity)`) cuts out a rectangle. Negative K makes a concave curve. At zero radius all shapes look alike.
+
+Set one corner with `cornerTopLeftShape`, `cornerTopRightShape`, `cornerBottomRightShape` or `cornerBottomLeftShape`. Each takes a single shape. The last assignment wins between `borderCurve` and any shape property. A single corner set after `borderCurve: "continuous"` switches to corner shapes and resets the other three to `round`.
+
+```tsx tabs
+import { View } from "nsh";
+
+<View style={{
+  width: 300, height: 240, backgroundColor: "#0969da",
+  borderRadius: 24,
+  cornerShape: "scoop round notch squircle",
+  cornerTopRightShape: "bevel",
+}} />
+```
+
+```rust tabs
+use nsh_core::{CornerShape, prelude::*};
+
+view().w(px(300.0)).h(px(240.0)).bg(rgb(0x0969da))
+    .rounded(px(24.0))
+    .corner_shape([
+        CornerShape::SCOOP, CornerShape::ROUND,
+        CornerShape::NOTCH, CornerShape::SQUIRCLE,
+    ])
+    .corner_top_right_shape(CornerShape::BEVEL)
+```
+
+Rust's `.corner_shape(..)` accepts a single `CornerShape`, `Corners<CornerShape>` or a four-element array in top-left, top-right, bottom-right, bottom-left order. The individual builders are `.corner_top_left_shape(..)`, `.corner_top_right_shape(..)`, `.corner_bottom_right_shape(..)` and `.corner_bottom_left_shape(..)`. Use `CornerShape::superellipse(k)` for custom K and `CornerShape::ROUND` to reset a corner. Setting all corners to `round` restores ordinary circular corners.
+
+Shapes change immediately, without interpolation, even with `transition-all`. Changing a shape never changes your radius. Set `borderRadius` in points.
+
+**Migration:** `corner-squircle` now means CSS `squircle` (`K=2`) and looks visibly squarer. Replace it with `border-continuous` to keep the old look. `corner-round` sets the `round` shape; use `border-circular` for `borderCurve: "circular"`.
+
+```diff
+- <View class="rounded-xl corner-squircle" />
++ <View class="rounded-xl border-continuous" />
+```
+
+### Presses in cut-out corners
+
+A visual cutout does not guarantee a matching press area. The table describes ordinary views with no explicit `clipPath`, under the usual visibility and `pointerEvents` rules.
+
+| Platform | Radius only | `scoop` / `notch` |
+|---|---|---|
+| iOS | UIKit tests the rectangular bounds, including the visually removed corner. | The same rectangle takes the press; the layer mask does not change `pointInside`. |
+| Android | The press area is rectangular. | With `overflow: "hidden"`, a press starting in a cutout can reach the view behind it. Images also exclude cutouts. An unclipped view keeps its rectangular press area. |
+| macOS | NSH tests rectangular bounds and hit slop. | The same rectangle takes the press; only an explicit `clipPath` changes this test. |
+| Linux | NSH tests rectangular bounds and hit slop. | The same rectangle takes the press; the snapshot's shape clip does not change targeting. |
+| Windows | NSH tests rectangular bounds and hit slop. | The same rectangle takes the press; the Direct2D shape does not change targeting. |
+| Web | Browser hit testing excludes the removed rounded corner. | Where CSS `corner-shape` is supported, browser hit testing excludes the cutout and can target an eligible view behind it. Otherwise the fallback is circular, with the supplied radius. |
+
+On iOS, macOS, Linux and Windows, `overflow: "hidden"` clips the drawing but does not reshape the press area. On the web, children allowed to overflow can still take presses outside their parent's shape.
+
+Hosted content has extra limits. Windows WebView and native child-window clips are rounded rectangles only, not scoop/notch paths. Native child windows also sit above NSH content (the Windows airspace limit). Embedded native controls and system materials retain their platform's clipping and input behavior; do not assume every hosted surface follows an arbitrary corner shape.
+
+On the web, unsupported CSS shapes keep circular corners at your radius. A clipping ancestor containing a backdrop filter also uses circular corners as a Chromium workaround. Canvas captures still use `roundRect`, so a capture may not reproduce shaped DOM corners.
 
 ## Shadows
 
@@ -603,6 +674,7 @@ These keys and classes carry what native platforms do beyond CSS:
 | `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written (`selection:bg-primary/20`) |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
+| `cornerShape` | `corner-[superellipse(2)]` | CSS corner shape within the specified radii |
 | `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |
 | `glassTintColor` | | The tint of that glass on iOS 26, macOS 26 and Android 13; `null` restores the native default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |

@@ -1870,7 +1870,7 @@ impl KeyframeAnimation {
     }
 }
 
-/// The list-valued effects of a view, shared between equal styles.
+/// Optional visual effects of a view, shared between equal styles.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Effects {
     /// Box shadows, top layer first (CSS order).
@@ -1891,6 +1891,9 @@ pub struct Effects {
     /// `clipPath`: the shape everything the view draws is clipped to, and
     /// outside which nothing of it is hit.
     pub clip_path: Option<ClipPath>,
+    /// CSS `cornerShape`. Use [`crate::ViewStyle::set_corner_shape`] to
+    /// replace a platform continuous curve with this shape.
+    pub corner_shape: Corners<crate::CornerShape>,
 }
 
 impl Effects {
@@ -1903,6 +1906,7 @@ impl Effects {
             && self.backdrop_filters.is_empty()
             && self.mask_images.is_empty()
             && self.clip_path.is_none()
+            && self.corner_shape.is_round()
     }
 }
 
