@@ -1,8 +1,12 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::VecDeque,
     io,
     ptr::NonNull,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use block2::RcBlock;
@@ -63,6 +67,7 @@ type TestModel = Arc<std::sync::Mutex<Option<Arc<nsh_testing::agent::Model>>>>;
 #[derive(Clone)]
 struct MainThreadSink {
     mounter: SharedMounter,
+    outbox: Outbox,
     on_error: SharedErrorHandler,
     on_hot_failed: SharedHandler,
     standalone: bool,
@@ -77,13 +82,7 @@ impl MountSink for MainThreadSink {
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.apply(&batch);
         }
-        let mounter = self.mounter.clone();
-        DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
-                mounter.apply(batch);
-            }
-        });
+        self.outbox.post(Posted::Batch(batch), &self.mounter);
     }
 
     fn resized(&self, size: Size<Points>) {
@@ -111,10 +110,9 @@ impl MountSink for MainThreadSink {
 
     fn run_on_main_thread(&self, task: MainThreadTask) {
         let mounter = self.mounter.clone();
-        // The main queue is serial: after the batches submitted before it.
-        DispatchQueue::main().exec_async(move || {
-            crate::presenting::run_for(mounter, || task.run());
-        });
+        // In order: after the batches submitted before it.
+        let task = Box::new(move || crate::presenting::run_for(mounter, || task.run()));
+        self.outbox.post(Posted::Task(task), &self.mounter);
     }
 
     fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
@@ -157,7 +155,64 @@ impl MountSink for MainThreadSink {
     }
 }
 
+/// What the engine has the main thread do, in order.
+enum Posted {
+    Batch(MountBatch),
+    Task(Box<dyn FnOnce() + Send>),
+}
+
+/// What the main queue has yet to do, one a turn. A layout that waits for the
+/// engine ([`RootView::await_engine`]) takes the batches at the front before
+/// their turn; a turn that finds its own gone does the next, or nothing.
+#[derive(Clone, Default)]
+struct Outbox(Arc<Mutex<VecDeque<Posted>>>);
+
+impl Outbox {
+    fn post(&self, posted: Posted, mounter: &SharedMounter) {
+        self.lock().push_back(posted);
+        let (outbox, mounter) = (self.clone(), mounter.clone());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+            let next = outbox.lock().pop_front();
+            match next {
+                Some(Posted::Batch(batch)) => {
+                    if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
+                        mounter.apply(batch);
+                    }
+                }
+                Some(Posted::Task(task)) => task(),
+                None => {}
+            }
+        });
+    }
+
+    /// The next one, if it is a batch: a task keeps its turn, and the batches
+    /// after it theirs.
+    fn next_batch(&self) -> Option<MountBatch> {
+        let mut posted = self.lock();
+        match posted.pop_front()? {
+            Posted::Batch(batch) => Some(batch),
+            task => {
+                posted.push_front(task);
+                None
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Posted>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// How long a layout waits for the engine ([`RootView::await_engine`]): about
+/// a frame at 120 Hz.
+const ENGINE_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+
 struct Running {
+    outbox: Outbox,
+    /// The engine missed [`ENGINE_WAIT`]: nothing waits for it until it
+    /// answers.
+    late: Arc<AtomicBool>,
     // Before the engine: its thread may wait for the header's heights.
     header: ReleaseHeader,
     // Field order: the engine (and its thread) stops before the mounter goes.
@@ -301,6 +356,9 @@ define_class!(
                 return;
             }
             if size == self.ivars().size.get() {
+                if self.follow_keyboard() {
+                    return;
+                }
                 // UIKit updates the layout regions as it lays the view
                 // out: publish when they moved the safe area without a
                 // resize.
@@ -1348,6 +1406,69 @@ impl RootView {
         )
     }
 
+    /// The finger moves the keyboard ([`KeyboardDismissMode::Interactive`]):
+    /// UIKit posts no notification for it, only lays out the view whose guide
+    /// follows the keyboard. What makes room for the keyboard moves in the
+    /// same frame, if the engine answers in time. True when the keyboard had
+    /// moved.
+    ///
+    /// Not inside an animation: a keyboard that opens, closes or is let go
+    /// moves in one, and its notification says how.
+    ///
+    /// [`KeyboardDismissMode::Interactive`]: nsh_core::KeyboardDismissMode::Interactive
+    fn follow_keyboard(&self) -> bool {
+        let ivars = self.ivars();
+        if ivars.keyboard.get().0 == Keyboard::Hidden
+            || ivars.keyboard_guide.get() != GuideSource::Followed
+            || UIView::inheritedAnimationDuration(self.mtm()) > 0.0
+            || !self.reconcile_keyboard()
+        {
+            return false;
+        }
+        self.await_engine();
+        true
+    }
+
+    /// Waits for the engine to handle what it was sent, at most
+    /// [`ENGINE_WAIT`], and applies what came of it. An engine that is late is
+    /// not waited for again until it has answered: a busy app follows as the
+    /// batches arrive.
+    fn await_engine(&self) {
+        let Some((mounter, outbox, late, control)) =
+            self.ivars().running.borrow().as_ref().map(|r| {
+                (
+                    r.mounter.clone(),
+                    r.outbox.clone(),
+                    r.late.clone(),
+                    r.engine.control(),
+                )
+            })
+        else {
+            return;
+        };
+        // Laid out while a batch is applied: the next one has its turn.
+        let Ok(mut slot) = mounter.get(self.mtm()).try_borrow_mut() else {
+            return;
+        };
+        let Some(mounter) = slot.as_mut() else {
+            return;
+        };
+        let wait = !late.swap(true, Ordering::Relaxed);
+        let (done, answered) = std::sync::mpsc::sync_channel(1);
+        control.flush(move |_| {
+            late.store(false, Ordering::Relaxed);
+            let _ = done.send(());
+        });
+        let answered = wait && answered.recv_timeout(ENGINE_WAIT).is_ok();
+        while let Some(batch) = outbox.next_batch() {
+            mounter.apply(batch);
+        }
+        // Else it settles in its turn ([`Self::publish_keyboard`]).
+        if answered && outbox.lock().is_empty() {
+            mounter.keyboard_settled();
+        }
+    }
+
     /// Where the docked keyboard's layout guide is, in the surface's bounds,
     /// as the bounds and the keyboard's frame are. Auto Layout places the
     /// guide without the bounds' origin, which the mounter moves to pan the
@@ -1544,8 +1665,10 @@ impl RootView {
             model.set_up_engine(&mut config);
         }
         let header = HeaderHeights::default();
+        let outbox = Outbox::default();
         let sink = MainThreadSink {
             mounter: mounter.clone(),
+            outbox: outbox.clone(),
             header: header.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
@@ -1619,6 +1742,8 @@ impl RootView {
         installed.suspend(self.in_background());
         *mounter.get(mtm).borrow_mut() = Some(installed);
         *self.ivars().running.borrow_mut() = Some(Running {
+            outbox,
+            late: Arc::default(),
             header: ReleaseHeader(header),
             engine,
             mounter,
@@ -1641,6 +1766,7 @@ impl RootView {
             header,
             engine,
             mounter,
+            ..
         }) = running
         {
             drop(header);
@@ -2604,6 +2730,19 @@ mod tests {
 
         assert_eq!(lower.released(), Keyboard::Shown(308.0));
         assert_eq!(Keyboard::Hidden.released(), Keyboard::Hidden);
+    }
+
+    #[test]
+    fn a_wait_takes_batches_only_up_to_a_task() {
+        let outbox = Outbox::default();
+        let batch = || Posted::Batch(MountBatch::default());
+        let task = || Posted::Task(Box::new(|| {}));
+        outbox.lock().extend([batch(), batch(), task(), batch()]);
+        assert!(outbox.next_batch().is_some());
+        assert!(outbox.next_batch().is_some());
+        assert!(outbox.next_batch().is_none(), "the task has its turn first");
+        assert_eq!(outbox.lock().len(), 2);
+        assert!(matches!(outbox.lock().front(), Some(Posted::Task(_))));
     }
 
     #[test]

@@ -193,6 +193,11 @@ One exception, bounded: on macOS a window resize waits up to 16 ms for the engin
 window never grows around stale content (AppKit's zoom animation would otherwise show none of it); an engine that
 misses the deadline is not waited for again until it catches up (`docs/dev/macos.md`, Architecture).
 
+Another, bounded the same way: on iOS 26 and later, while a finger moves the keyboard (`keyboardDismissMode="interactive"`),
+the root view waits up to 8 ms for the engine's layout above it, so a message box stays on the keyboard
+(`RootView::follow_keyboard`). Earlier versions have no layout guide to read the keyboard from: there the layout follows
+when the finger lets go.
+
 ## Interaction and the environment
 
 - **State styles** (native, no JS round trip): `activeStyle`, `hoverStyle`, `focusStyle`, `focusVisibleStyle`, `focusWithinStyle`,

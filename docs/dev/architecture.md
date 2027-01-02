@@ -10,8 +10,8 @@ Platform (main thread)       one main-queue hop per commit, applying MountItems 
 Input                        native gestures -> EngineControl::dispatch_event -> engine thread -> JS handler
 ```
 
-- The platform main thread never waits for JS (one bounded exception: macOS waits up to 16 ms for the layout at a new
-  window size, `macos.md`).
+- The platform main thread never waits for JS (two bounded exceptions: macOS waits up to 16 ms for the layout at a new
+  window size, `macos.md`; iOS up to 8 ms for the layout above a keyboard the finger moves, `elements.md`).
 - **Reactivity is native**: signals, memos, effects, owners and context are a graph in Rust (`crates/nsh-js/src/reactive.rs`). Apps reach it through `nsh` (`signal`, `computed`, `effect`, ...).
 - **The runtime is native** (`native-pipeline.md`): a bundle is one ES module of the app's code importing NSH's native
   modules (`nsh`, `nsh:rt`, `nsh/*`, `js-modules.md`). The renderer pushes ops straight into the host's queue; one JS
