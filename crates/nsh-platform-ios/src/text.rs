@@ -2686,7 +2686,11 @@ mod hit_regressions {
                     },
                 );
                 let prepared = engine.prepare(&text);
-                let size = engine.measure(&prepared, Some(Points(200.0)));
+                // As wide as the box, not the text: room for an ellipsis.
+                let size = Size {
+                    width: Points(200.0),
+                    ..engine.measure(&prepared, Some(Points(200.0)))
+                };
                 let lines = engine.lines(&engine.layout(&prepared, size));
                 let case = format!("{content:?} in {max_lines} lines, {mode:?}: {lines:?}");
                 assert_eq!(lines[0].start, 0, "{case}");
