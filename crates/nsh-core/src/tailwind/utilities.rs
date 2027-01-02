@@ -9,14 +9,14 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{ClassProps, Theme, deps};
+use super::{ClassProps, Context, Theme, deps};
 use crate::{
     css,
     effects::{
         BoxShadow, ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation,
         Keyframes, Transition, TransitionProps,
     },
-    geometry::{DefiniteLength, Length, Points, REM_SIZE, Size, deg, percentage, point, px},
+    geometry::{DefiniteLength, Length, REM_SIZE, deg, percentage, point, px},
     props::PointerEvents,
     style::{
         Color, EllipsizeMode, FontVariant, LineHeight, PropertyValue, Style, StyleDecl, StyleKey,
@@ -200,6 +200,17 @@ pub(crate) enum Decl {
     },
 }
 
+/// What a declaration's value may depend on, the same for a whole class list.
+pub(crate) struct Given<'a> {
+    pub(crate) cx: &'a Context<'a>,
+    /// The node's `currentColor`.
+    pub(crate) current: Color,
+    /// The advance of the node font's `0`.
+    pub(crate) ch: f32,
+    /// The base font size over the default one ([`Theme::rem_scale`]).
+    pub(crate) rem_scale: f32,
+}
+
 impl Decl {
     #[inline]
     pub(crate) fn is_default(&self) -> bool {
@@ -224,18 +235,15 @@ impl Decl {
     pub(crate) fn needs_parts(&self) -> bool {
         matches!(
             self,
-            Decl::Part(_) | Decl::AdaptivePart(_) | Decl::Screen(..) | Decl::LineShift { .. }
+            Decl::Part(_) | Decl::AdaptivePart(_) | Decl::LineShift { .. }
         ) || matches!(self, Decl::CurrentPart(slot, _) if !matches!(slot, ColorSlot::Caret))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,
-        dark: bool,
+        given: &Given<'_>,
         important: bool,
-        current: Color,
-        ch: f32,
-        rem_scale: f32,
         style: &mut Style,
         props: &mut ClassProps,
         parts: Option<&mut Parts>,
@@ -247,10 +255,10 @@ impl Decl {
             // Applied by `ClassList::apply` before the rules.
             Decl::Default(..) | Decl::CurrentColor(_) => {}
             Decl::SetCurrentColor(key, alpha) => {
-                style.set_color(*key, mixed(current, *alpha));
+                style.set_color(*key, mixed(given.current, *alpha));
             }
             Decl::CurrentPart(slot, alpha) => {
-                let c = mixed(current, *alpha);
+                let c = mixed(given.current, *alpha);
                 match slot {
                     ColorSlot::Caret => props.caret_color = Some(c),
                     slot => parts
@@ -270,7 +278,7 @@ impl Decl {
                 }
             }
             Decl::Style(decl) => {
-                let _ = decl.apply_at(style, rem_scale);
+                let _ = decl.apply_at(style, given.rem_scale);
             }
             Decl::Part(part) => parts
                 .expect("parts allocated for part decl")
@@ -305,35 +313,34 @@ impl Decl {
                 }
             },
             Decl::Screen(key, fw, fh) => {
-                let parts = parts.expect("parts allocated for screen decl");
-                parts.screen.push((*key, *fw, *fh));
-                parts.touched |= touched::SCREEN;
+                let length = fw * given.cx.window.width.0 + fh * given.cx.window.height.0;
+                let _ = style.set_key(*key, StyleValue::Number(length));
             }
             Decl::Ch(key, n) => {
-                let _ = style.set_key(*key, StyleValue::Number(n * ch));
+                let _ = style.set_key(*key, StyleValue::Number(n * given.ch));
             }
-            Decl::Rem(key, _, value) if rem_scale == 1.0 => {
+            Decl::Rem(key, _, value) if given.rem_scale == 1.0 => {
                 let _ = style.apply_value(*key, value);
             }
             Decl::Rem(key, n, _) => {
-                if let Ok(value) = key.length_value(px(n * REM_SIZE.0 * rem_scale).into()) {
+                if let Ok(value) = key.length_value(px(n * REM_SIZE.0 * given.rem_scale).into()) {
                     let _ = style.apply_value(*key, &value);
                 }
             }
             Decl::LineShift { half, down, cap } => {
                 // Half its height, which is in points, less a part of the
                 // letters' size; one taller than the line counts as that.
-                let by = half.min(cap * rem_scale) - down * rem_scale;
+                let by = half.min(cap * given.rem_scale) - down * given.rem_scale;
                 parts
                     .expect("parts allocated for part decl")
                     .push(Part::TranslateY(Len::Points(by)));
             }
             Decl::Adaptive(key, values) => {
-                let _ = style.apply_value(*key, &values[usize::from(dark)]);
+                let _ = style.apply_value(*key, &values[usize::from(given.cx.env.dark)]);
             }
             Decl::AdaptivePart(pair) => parts
                 .expect("parts allocated for part decl")
-                .push(pair[usize::from(dark)].clone()),
+                .push(pair[usize::from(given.cx.env.dark)].clone()),
         }
     }
 
@@ -434,7 +441,6 @@ impl Decl {
 
 /// Groups of properties [`Parts::finish`] writes.
 pub(crate) mod touched {
-    pub(crate) const SCREEN: u16 = 1;
     pub(crate) const TRANSFORM: u16 = 2;
     pub(crate) const SHADOWS: u16 = 4;
     pub(crate) const GRADIENT: u16 = 8;
@@ -511,8 +517,6 @@ pub(crate) struct Parts {
     text_shadow: Option<Arc<[TextShadow]>>,
     text_shadow_color: Option<Color>,
     text_shadow_alpha: Option<f32>,
-    /// `w-screen` and friends, resolved against the window.
-    pub(crate) screen: Vec<(StyleKey, f32, f32)>,
     /// CSS's `currentColor`: the ring's color when no class sets one.
     pub(crate) current: Color,
     /// The advance of the node font's `0`.
@@ -657,22 +661,15 @@ impl Parts {
     }
 
     /// Writes the built properties of the [`touched`] groups in `only`
-    /// into `style`; `window` resolves window-relative lengths.
+    /// into `style`.
     pub(crate) fn finish(
         &self,
         style: &mut Style,
         props: &mut ClassProps,
         theme: &Theme,
-        window: Size<Points>,
         only: u16,
     ) {
         let has = |group: u16| only & group != 0;
-        for &(key, fw, fh) in self.screen.iter().filter(|_| has(touched::SCREEN)) {
-            let _ = style.set_key(
-                key,
-                crate::style::StyleValue::Number(fw * window.width.0 + fh * window.height.0),
-            );
-        }
         if self.transform_set && has(touched::TRANSFORM) {
             // CSS: `translate`, `rotate`, `scale`, then `transform`
             // (`rotateX() rotateY() rotateZ() skewX() skewY()`, as Tailwind

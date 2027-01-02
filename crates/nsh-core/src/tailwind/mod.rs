@@ -34,7 +34,10 @@ use rustc_hash::FxHashMap;
 
 pub use self::theme::{Theme, ThemeError};
 pub(crate) use self::utilities::{Decl, Len, Part, PropDecl};
-use self::{theme::ClassTokens, utilities::Parts};
+use self::{
+    theme::ClassTokens,
+    utilities::{Given, Parts},
+};
 use crate::{
     geometry::{Points, REM_SIZE, Size},
     props::PointerEvents,
@@ -899,6 +902,12 @@ impl ClassList {
                 }
             }
         }
+        let given = Given {
+            cx,
+            current,
+            ch,
+            rem_scale: theme.rem_scale,
+        };
         // A background color of an interaction state (`active:bg-*`) hides
         // the gradients unless that state sets one too: drawn over the
         // color, they would hide the feedback (CSS would keep them).
@@ -911,16 +920,7 @@ impl ClassList {
             }
             important |= rule.important;
             for decl in rule.decls.iter() {
-                decl.apply(
-                    cx.env.dark,
-                    rule.important,
-                    current,
-                    ch,
-                    theme.rem_scale,
-                    style,
-                    props,
-                    parts.as_mut(),
-                );
+                decl.apply(&given, rule.important, style, props, parts.as_mut());
             }
             if track_interactive_bg {
                 let background = rule.decls.iter().any(Decl::sets_background_color);
@@ -959,7 +959,7 @@ impl ClassList {
         if let Some(p) = parts.as_ref()
             && p.touched != 0
         {
-            p.finish(style, props, theme, cx.window, p.touched);
+            p.finish(style, props, theme, p.touched);
         }
         inline(style);
         if self.deps & deps::CURRENT_COLOR != 0 {
@@ -974,7 +974,6 @@ impl ClassList {
             if let Some(p) = parts.as_mut() {
                 p.touched = 0;
                 p.transform_parts = 0;
-                p.screen.clear();
             }
             for rule in self
                 .rules
@@ -983,23 +982,14 @@ impl ClassList {
             {
                 if rule.cond.matches(cx, data) {
                     for decl in rule.decls.iter() {
-                        decl.apply(
-                            cx.env.dark,
-                            rule.important,
-                            current,
-                            ch,
-                            theme.rem_scale,
-                            style,
-                            props,
-                            parts.as_mut(),
-                        );
+                        decl.apply(&given, rule.important, style, props, parts.as_mut());
                     }
                 }
             }
             if let Some(p) = parts.as_ref()
                 && p.touched != 0
             {
-                p.finish(style, props, theme, cx.window, p.touched);
+                p.finish(style, props, theme, p.touched);
             }
             if self.deps & deps::CURRENT_COLOR != 0 {
                 style.apply_current_color(current);

@@ -1592,6 +1592,30 @@ fn variants() {
     assert_eq!(s.layout.size.height, taffy::Dimension::length(844.0));
 }
 
+/// A length of the window's (`w-screen`, `h-dvh`) takes its place among the
+/// other sizes: a later class or a variant's replaces it.
+#[test]
+fn a_later_size_replaces_one_of_the_window() {
+    use taffy::{Dimension, LengthPercentageAuto};
+    let layout = |classes, window| {
+        let env = ClassEnvironment::default();
+        styled_with(classes, env, window, 0).0.layout
+    };
+    let (phone, tablet) = ((390.0, 844.0), (800.0, 1000.0));
+    let height = |classes, window| layout(classes, window).size.height;
+    assert_eq!(height("h-screen md:h-64", phone), Dimension::length(844.0));
+    assert_eq!(height("h-screen md:h-64", tablet), Dimension::length(256.0));
+    assert_eq!(height("h-dvh md:h-auto", tablet), Dimension::auto());
+    assert_eq!(
+        layout("min-h-screen sm:min-h-0", tablet).min_size.height,
+        LengthPercentageAuto::length(0.0)
+    );
+    let width = |classes, window| layout(classes, window).size.width;
+    assert_eq!(width("w-screen w-10", phone), Dimension::length(40.0));
+    assert_eq!(width("w-10 w-screen", phone), Dimension::length(390.0));
+    assert_eq!(width("!w-screen w-10", phone), Dimension::length(390.0));
+}
+
 #[test]
 fn pointer_and_terminal_variants_follow_the_device() {
     // Tailwind's `pointer-fine:` / `pointer-coarse:` and NSH's `terminal:`,
