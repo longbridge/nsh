@@ -39,7 +39,7 @@ use super::{
     buffer::{Bias, Buffer, Change, LineSpan, map_offset},
     diagnostics::{self, Mark},
     fold::FoldRange,
-    fold_set::{self, LineChange},
+    fold_set::EditedLines,
     line_break::{self, text_break},
     state::Font,
     types::RowLayout,
@@ -638,27 +638,23 @@ impl DisplayMap {
         self.build_tops();
     }
 
-    /// What `changes` (the edit `buffer` just took) replaced, by lines:
-    /// asked before [`Self::edited`], while the rows are still of the text
-    /// before it. `span` is the lines of them all.
-    pub(crate) fn line_changes(
-        &self,
-        buffer: &Buffer,
-        span: LineSpan,
-        changes: &[Change],
-    ) -> Vec<LineChange> {
-        // Typing in a line: nothing to look up.
-        if changes.len() == 1 && span.old_count == 1 && span.new_count == 1 {
-            return vec![LineChange::in_line(span.first)];
-        }
-        fold_set::line_changes(&self.rope, buffer, changes)
+    /// The text laid out: inside an edit, the one before it.
+    pub(crate) fn rope(&self) -> &Rope {
+        &self.rope
     }
 
     /// Lays out again only the lines of `span` (`LineSpan` from the
     /// buffer), shifting the rows after it; folds the edit cut into are
     /// dropped (their lines show again), the others keep to their lines.
-    /// `changes` are the edit's.
-    pub(crate) fn edited(&mut self, buffer: &Buffer, span: LineSpan, changes: &[Change]) {
+    /// `changes` are the edit's, `lines` what they replaced, given where
+    /// there are folds.
+    pub(crate) fn edited(
+        &mut self,
+        buffer: &Buffer,
+        span: LineSpan,
+        changes: &[Change],
+        lines: Option<&EditedLines<'_>>,
+    ) {
         let rope = buffer.rope();
         let old_lines = self.line_rows.len();
         let LineSpan {
@@ -683,7 +679,6 @@ impl DisplayMap {
         // none of them cut into its text.
         let (mut a, mut b) = (first, first + old_count);
         let mut folds = Vec::with_capacity(self.folds.len());
-        let mut lines = None;
         for fold in &self.folds {
             if fold.end < first {
                 folds.push(*fold);
@@ -695,8 +690,7 @@ impl DisplayMap {
             } else {
                 a = a.min(fold.start);
                 b = b.max(fold.end + 1);
-                let lines = lines.get_or_insert_with(|| self.line_changes(buffer, span, changes));
-                folds.extend(fold_set::edited(*fold, lines));
+                folds.extend(lines.and_then(|lines| lines.fold(*fold)));
             }
         }
         self.folds = folds;
@@ -2755,6 +2749,14 @@ mod tests {
         assert_eq!(map.widest_row(), fresh.widest_row());
     }
 
+    impl DisplayMap {
+        /// [`Self::edited`], with what the editor's state passes it.
+        fn follow(&mut self, buffer: &Buffer, span: LineSpan, changes: &[Change]) {
+            let lines = EditedLines::new(self.rope.clone(), buffer, span, changes);
+            self.edited(buffer, span, changes, Some(&lines));
+        }
+    }
+
     fn edit(buffer: &mut Buffer, map: &mut DisplayMap, range: Range<usize>, text: &str) {
         edit_all(buffer, map, vec![(range, text.to_string())]);
     }
@@ -2763,7 +2765,7 @@ mod tests {
         let selections = Selections::default();
         let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span, &changes);
+        map.follow(buffer, span, &changes);
     }
 
     #[test]
@@ -3483,7 +3485,7 @@ mod tests {
                 assert_same_as_rebuilt(&map, &buffer);
                 let (changes, _) = buffer.undo().expect("a step");
                 let span = buffer.last_line_span().expect("a span");
-                map.edited(&buffer, span, &changes);
+                map.follow(&buffer, span, &changes);
                 assert_eq!(map.folds(), &[fold(1, 2), fold(4, 5)]);
                 assert_same_as_rebuilt(&map, &buffer);
             }
@@ -3565,7 +3567,9 @@ mod tests {
                         continue;
                     }
                     let span = buffer.last_line_span().expect("a span");
-                    map.edited(&buffer, span, &changes);
+                    let old = map.rope.clone();
+                    EditedLines::new(old, &buffer, span, &changes).assert_as_by_changes();
+                    map.follow(&buffer, span, &changes);
                     assert_same_as_rebuilt(&map, &buffer);
                     // The folds left are on the text they were on.
                     let after = texts(&buffer, &map);
@@ -3587,7 +3591,7 @@ mod tests {
         let mut buffer = Buffer::new("a\nb");
         let mut map = map(&buffer, None, vec![]);
         buffer.reset("one\ntwo\nthree\nfour");
-        map.edited(
+        map.follow(
             &buffer,
             LineSpan {
                 first: 0,
@@ -3891,7 +3895,7 @@ mod tests {
         );
         map.carry_runs(&changes);
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span, &changes);
+        map.follow(buffer, span, &changes);
     }
 
     /// Every other line of 300 a heading in a font 30 points tall.
@@ -4003,7 +4007,7 @@ mod tests {
         );
         map.carry_blocks(buffer, &changes);
         let span = buffer.last_line_span().expect("a span");
-        map.edited(buffer, span, &changes);
+        map.follow(buffer, span, &changes);
     }
 
     /// The rows' slots after an edit equal those laid out from scratch
@@ -4310,7 +4314,7 @@ mod tests {
             map.carry_runs(&changes);
             map.carry_blocks(buffer, &changes);
             let span = buffer.last_line_span().expect("a span");
-            map.edited(buffer, span, &changes);
+            map.follow(buffer, span, &changes);
         }
         let (mut buffer, mut map) = headings();
         with_blocks(&mut map, &buffer, &[(0, false, 15.0), (4, true, 25.0)]);
@@ -4637,7 +4641,7 @@ mod tests {
             let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
             map.carry_runs(&changes);
             map.adjust_replaced(&changes);
-            map.edited(&buffer, buffer.last_line_span().expect("a span"), &changes);
+            map.follow(&buffer, buffer.last_line_span().expect("a span"), &changes);
             check(&map, &buffer);
         }
     }
@@ -4694,7 +4698,7 @@ mod tests {
                 .expect("wrapped around the edit");
             assert_eq!(moved, 3);
             assert!(again.len() < 40 && laid.rows.len() < 40, "{again:?}");
-            map.edited(&buffer, buffer.last_line_span().expect("a span"), &changes);
+            map.follow(&buffer, buffer.last_line_span().expect("a span"), &changes);
             assert_same_as_rebuilt(&map, &buffer);
         }
     }
@@ -4752,13 +4756,13 @@ mod tests {
                         continue;
                     }
                     let span = buffer.last_line_span().expect("a span");
-                    map.edited(&buffer, span, &changes);
+                    map.follow(&buffer, span, &changes);
                     assert_same_as_rebuilt(&map, &buffer);
                     if next() % 4 == 0
                         && let Some((changes, _)) = buffer.undo()
                     {
                         let span = buffer.last_line_span().expect("a span");
-                        map.edited(&buffer, span, &changes);
+                        map.follow(&buffer, span, &changes);
                         assert_same_as_rebuilt(&map, &buffer);
                     }
                 }

@@ -5,10 +5,12 @@
 //! ([`edited`]); levels of nesting, the folds inside a fold, and the
 //! outermost folds of a set (what the display map hides).
 
+use std::{cell::OnceCell, ops::Range};
+
 use ropey::Rope;
 
 use super::{
-    buffer::{Buffer, Change},
+    buffer::{Buffer, Change, LineSpan},
     edit_log::merge,
     fold::FoldRange,
 };
@@ -102,7 +104,7 @@ pub(crate) fn outermost(folds: &[FoldRange]) -> Vec<FoldRange> {
 
 /// A stretch of the text an edit replaced, as the lines it ran over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LineChange {
+struct LineChange {
     /// The lines it started and ended on, before the edit.
     old: (usize, usize),
     /// The lines what took its place starts and ends on now.
@@ -117,12 +119,50 @@ pub(crate) struct LineChange {
 
 impl LineChange {
     /// A change of the text of `line`, which leaves its line breaks alone.
-    pub(crate) fn in_line(line: usize) -> Self {
+    fn in_line(line: usize) -> Self {
         Self {
             old: (line, line),
             new: (line, line),
             spares_last: false,
             spares_first: false,
+        }
+    }
+
+    /// The whole of an edit that made one change, over the lines of `span`.
+    fn of_one(old: &Rope, buffer: &Buffer, span: LineSpan, change: &Change) -> Self {
+        let was = change.range.clone();
+        let now = was.start..was.start + change.new_len;
+        let last = |count: usize| (span.first, span.first + count - 1);
+        let (before, after) = (last(span.old_count), last(span.new_count));
+        Self::new(old, buffer, (was, now), before, after)
+    }
+
+    /// The bytes `was` of `old`, on the `before` lines, became the bytes
+    /// `now` of `buffer`, on the `after` ones.
+    fn new(
+        old: &Rope,
+        buffer: &Buffer,
+        (was, now): (Range<usize>, Range<usize>),
+        before: (usize, usize),
+        after: (usize, usize),
+    ) -> Self {
+        // The text around the stretch did not change: where nothing was
+        // replaced, a line started or ended if one does now.
+        let (started, ended) = match was.is_empty() {
+            true => (
+                buffer.line_start(after.0) == now.start,
+                buffer.line_end(after.1) == now.end,
+            ),
+            false => (old.byte(was.end - 1) == b'\n', old.byte(was.start) == b'\n'),
+        };
+        let spares_last = started && buffer.line_start(after.1) == now.end;
+        // Two blank lines joined: the one there is now is the last.
+        let joined = spares_last && before.0 < before.1 && after.0 == after.1;
+        Self {
+            old: before,
+            new: after,
+            spares_last,
+            spares_first: ended && !joined && buffer.line_end(after.0) == now.start,
         }
     }
 
@@ -136,7 +176,7 @@ impl LineChange {
 /// What `changes`, the edit that made `buffer`'s text of `old`, replaced, in
 /// order and apart from each other: the lines between two stretches are as
 /// they were.
-pub(crate) fn line_changes(old: &Rope, buffer: &Buffer, changes: &[Change]) -> Vec<LineChange> {
+fn line_changes(old: &Rope, buffer: &Buffer, changes: &[Change]) -> Vec<LineChange> {
     // How many lines the text after the last stretch moved by.
     let mut moved = 0isize;
     merge(changes)
@@ -151,35 +191,146 @@ pub(crate) fn line_changes(old: &Rope, buffer: &Buffer, changes: &[Change]) -> V
             let first = new.0.saturating_add_signed(-moved);
             let last = first + breaks;
             moved = new.1 as isize - last as isize;
-            // The text around the stretch did not change: where nothing was
-            // replaced, a line started or ended if one does now.
-            let (started, ended) = match was.is_empty() {
-                true => (
-                    buffer.line_start(new.0) == now.start,
-                    buffer.line_end(new.1) == now.end,
-                ),
-                false => (old.byte(was.end - 1) == b'\n', old.byte(was.start) == b'\n'),
-            };
-            let spares_last = started && buffer.line_start(new.1) == now.end;
-            // Two blank lines joined: the one there is now is the last.
-            let joined = spares_last && first < last && new.0 == new.1;
-            LineChange {
-                old: (first, last),
-                new,
-                spares_last,
-                spares_first: ended && !joined && buffer.line_end(new.0) == now.start,
-            }
+            LineChange::new(old, buffer, (was, now), (first, last), new)
         })
         .collect()
+}
+
+/// The lines an edit replaced, for the folds and the app's ranges around it.
+///
+/// Most of them are before or after all it touched, which `span` tells: what
+/// each change ran over is looked up once one is not.
+pub(crate) struct EditedLines<'a> {
+    /// The text before the edit.
+    old: Rope,
+    /// The one after it, its changes, and the lines of them all.
+    buffer: &'a Buffer,
+    changes: &'a [Change],
+    span: LineSpan,
+    lines: OnceCell<Vec<LineChange>>,
+}
+
+impl<'a> EditedLines<'a> {
+    pub(crate) fn new(
+        old: Rope,
+        buffer: &'a Buffer,
+        span: LineSpan,
+        changes: &'a [Change],
+    ) -> Self {
+        Self {
+            old,
+            buffer,
+            changes,
+            span,
+            lines: OnceCell::new(),
+        }
+    }
+
+    fn lines(&self) -> &[LineChange] {
+        self.lines.get_or_init(|| match self.changes {
+            [_] if self.stay() => vec![LineChange::in_line(self.span.first)],
+            changes if self.stay() => merge(changes)
+                .into_iter()
+                .map(|(_, now)| LineChange::in_line(self.buffer.line_of(now.start)))
+                .collect(),
+            // The span is the change's own.
+            [change] => vec![LineChange::of_one(
+                &self.old,
+                self.buffer,
+                self.span,
+                change,
+            )],
+            changes => line_changes(&self.old, self.buffer, changes),
+        })
+    }
+
+    /// Whether every line is where it was, as after typing in some.
+    pub(crate) fn stay(&self) -> bool {
+        !self.buffer.last_breaks()
+    }
+
+    /// `line`, one after those touched, after the edit.
+    #[inline]
+    fn shift(&self, line: usize) -> usize {
+        line - self.span.old_count + self.span.new_count
+    }
+
+    /// Where `range` is when it is before or after all that was touched.
+    #[inline]
+    fn apart(&self, range: FoldRange) -> Option<FoldRange> {
+        if range.end < self.span.first {
+            return Some(range);
+        }
+        (range.start >= self.span.first + self.span.old_count).then(|| FoldRange {
+            start: self.shift(range.start),
+            end: self.shift(range.end),
+        })
+    }
+
+    /// Folded range `fold` after the edit: on its lines while that left
+    /// their text alone, unfolded (None) once it cut into it.
+    #[inline]
+    pub(crate) fn fold(&self, fold: FoldRange) -> Option<FoldRange> {
+        self.apart(fold).or_else(|| edited(fold, self.lines()))
+    }
+
+    /// Moves `fold` as [`Self::fold`] says; false once it is unfolded.
+    #[inline]
+    pub(crate) fn keep(&self, fold: &mut FoldRange) -> bool {
+        if fold.end < self.span.first {
+            return true;
+        }
+        let now = self.fold(*fold);
+        *fold = now.unwrap_or(*fold);
+        now.is_some()
+    }
+
+    /// Moves `range`, one of the app's, as [`Self::range`] says; false when
+    /// nothing is left to hide.
+    #[inline]
+    pub(crate) fn carry(&self, range: &mut FoldRange) -> bool {
+        let now = self.range(*range);
+        *range = now.unwrap_or(*range);
+        now.is_some()
+    }
+
+    /// That what the span alone tells of every range is what the changes
+    /// do.
+    #[cfg(test)]
+    pub(crate) fn assert_as_by_changes(&self) {
+        let lines = line_changes(&self.old, self.buffer, self.changes);
+        let count = self.old.len_lines();
+        for start in 0..count {
+            for end in start + 1..count {
+                let range = FoldRange { start, end };
+                let what = (range, self.span, self.changes);
+                assert_eq!(self.fold(range), edited(range, &lines), "{what:?}");
+                assert_eq!(self.range(range), carry(range, &lines), "{what:?}");
+            }
+        }
+    }
+
+    /// The app's range `range` after the edit, kept on its lines until the
+    /// app gives new ones (as diagnostics are). None when nothing is left
+    /// to hide.
+    #[inline]
+    fn range(&self, range: FoldRange) -> Option<FoldRange> {
+        let span = self.span;
+        if range.start < span.first && range.end >= span.first + span.old_count {
+            // Around it all: it grows or shrinks with what is in it.
+            return Some(FoldRange {
+                start: range.start,
+                end: self.shift(range.end),
+            });
+        }
+        self.apart(range).or_else(|| carry(range, self.lines()))
+    }
 }
 
 /// Folded range `fold` after an edit (its [`line_changes`]): on its lines
 /// while the edit left their text alone, unfolded (None) once it cut into
 /// it.
-pub(crate) fn edited(fold: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
-    if let Some(fold) = apart(fold, changes) {
-        return Some(fold);
-    }
+fn edited(fold: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
     let from = changes.partition_point(|c| c.old.1 < fold.start);
     let to = changes.partition_point(|c| c.old.0 <= fold.end);
     let spared = changes[from..to].iter().all(|c| {
@@ -199,31 +350,9 @@ pub(crate) fn edited(fold: FoldRange, changes: &[LineChange]) -> Option<FoldRang
 /// around what was replaced grows or shrinks with it, one after it shifts,
 /// an end (or start) inside it stays, within the new lines. None when
 /// nothing is left to hide.
-pub(crate) fn carry(range: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
-    if let Some(range) = apart(range, changes) {
-        return Some(range);
-    }
+fn carry(range: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
     let (start, end) = (start_of(range.start, changes), end_of(range.end, changes));
     (end > start).then_some(FoldRange { start, end })
-}
-
-/// Whether any line is another one, by its number, after `changes`.
-pub(crate) fn moves_lines(changes: &[LineChange]) -> bool {
-    changes.iter().any(|c| c.old != c.new)
-}
-
-/// Where `range` is after `changes` when it is before or after all of them,
-/// as most are at a keystroke: none is searched for it.
-#[inline]
-fn apart(range: FoldRange, changes: &[LineChange]) -> Option<FoldRange> {
-    let (first, last) = (changes.first()?, changes.last()?);
-    if range.end < first.old.0 {
-        return Some(range);
-    }
-    (range.start > last.old.1).then(|| FoldRange {
-        start: range.start - last.old.1 + last.new.1,
-        end: range.end - last.old.1 + last.new.1,
-    })
 }
 
 /// The line a range starting on `line` starts on after `changes`.
@@ -255,8 +384,6 @@ fn after(line: usize, before: &[LineChange]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-
     use super::*;
     use crate::editor::{buffer::EditKind, fold::fold_ranges, types::Selections};
 
@@ -361,17 +488,19 @@ mod tests {
 
         let old = buffer.rope().clone();
         let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
-        let changes = line_changes(&old, &buffer, &changes);
-        let (fold, range) = (edited(lines, &changes), carry(lines, &changes));
+        let span = buffer.last_line_span().expect("a span");
+        let after = EditedLines::new(old, &buffer, span, &changes);
+        let (fold, range) = (after.fold(lines), after.range(lines));
 
         let old = buffer.rope().clone();
         let (changes, _) = buffer.undo().expect("a step");
-        let changes = line_changes(&old, &buffer, &changes);
+        let span = buffer.last_line_span().expect("a span");
+        let back = EditedLines::new(old, &buffer, span, &changes);
         [
             pair(fold),
             pair(range),
-            pair(fold.and_then(|f| edited(f, &changes))),
-            pair(range.and_then(|r| carry(r, &changes))),
+            pair(fold.and_then(|f| back.fold(f))),
+            pair(range.and_then(|r| back.range(r))),
         ]
     }
 

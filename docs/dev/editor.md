@@ -567,9 +567,9 @@ block (`fold::fold_starting_at`, `fold::fold_for`, `fold::fold_ranges_in`), and 
 The state keeps every folded range, nested ones included (`State::folded`, as VS Code does); the display map hides the
 outermost ones. Folding a block keeps the folds inside it, so unfolding it shows them folded; an edit that unfolds a
 fold (one of its lines changed) leaves the folds inside it folded. Folds follow each change of an edit, by the lines it
-ran over (`fold_set::line_changes`), not the one `LineSpan` around them all: a fold between two carets that type stays
-folded, as does one with a line added, pasted or deleted right above or below it. `fold` on a line no fold starts on
-folds the innermost one around it; `foldRecursive` / `unfoldRecursive` take a fold and every fold inside it,
+ran over (`fold_set::EditedLines`, which looks them up only for a fold or app range that lies among them), not the one
+`LineSpan` around them all: a fold between two carets that type stays folded, as does one with a line added, pasted or
+deleted right above or below it. `fold` on a line no fold starts on folds the innermost one around it; `foldRecursive` / `unfoldRecursive` take a fold and every fold inside it,
 `foldLevel(n)` the folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelection` / `foldRange` any
 lines (a fold crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first
 line; a caret moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are

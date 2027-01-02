@@ -27,7 +27,7 @@ use super::{
     display::{DisplayMap, FontRun, Label},
     edit_log::EditLog,
     fold::{self, FoldRange},
-    fold_set::{self, LineChange},
+    fold_set::{self, EditedLines},
     highlight::{Highlighter, LineEdit, Syntax},
     language::LanguageConfig,
     movement, search,
@@ -641,9 +641,12 @@ impl State {
                 // them all.
                 let has_folds = !self.folded.is_empty()
                     || self.app_folds.as_ref().is_some_and(|r| !r.is_empty());
-                let lines =
-                    has_folds.then(|| self.display.line_changes(&self.buffer, span, changes));
-                self.display.edited(&self.buffer, span, changes);
+                let lines = has_folds.then(|| {
+                    let old = self.display.rope().clone();
+                    EditedLines::new(old, &self.buffer, span, changes)
+                });
+                self.display
+                    .edited(&self.buffer, span, changes, lines.as_ref());
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -666,7 +669,15 @@ impl State {
                     h.edited(&self.buffer, span, changes, edit);
                 }
                 if let Some(lines) = lines {
-                    self.folds_edited(&lines);
+                    self.folded.retain_mut(|f| lines.keep(f));
+                    if let Some(ranges) = &mut self.app_folds
+                        && !lines.stay()
+                    {
+                        ranges.retain_mut(|r| lines.carry(r));
+                        let count = self.buffer.line_count();
+                        *ranges = fold_set::normalize(std::mem::take(ranges), count);
+                    }
+                    self.folds_edited();
                 }
             }
             None => {
@@ -1095,27 +1106,12 @@ impl State {
             });
     }
 
-    /// The folds and the app's ranges after an edit that replaced `lines`,
-    /// the display map's folds already carried ([`DisplayMap::edited`]).
-    fn folds_edited(&mut self, lines: &[LineChange]) {
-        // Whether there is a range still.
-        let replace = |range: &mut FoldRange, now: Option<FoldRange>| {
-            *range = now.unwrap_or(*range);
-            now.is_some()
-        };
-        // Typing leaves every line where it was: the ranges stay.
-        if let Some(ranges) = &mut self.app_folds
-            && fold_set::moves_lines(lines)
-        {
-            ranges.retain_mut(|r| replace(r, fold_set::carry(*r, lines)));
-            let count = self.buffer.line_count();
-            *ranges = fold_set::normalize(std::mem::take(ranges), count);
-        }
+    /// After an edit moved the folds, the display map's own too
+    /// ([`DisplayMap::edited`]).
+    fn folds_edited(&mut self) {
         if self.folded.is_empty() {
             return;
         }
-        self.folded
-            .retain_mut(|f| replace(f, fold_set::edited(*f, lines)));
         // A fold the edit unfolded may have held folds the edit kept: they
         // hide now.
         if fold_set::outermost(&self.folded) != self.display.folds() {
