@@ -92,7 +92,7 @@ pub(crate) struct Raster {
     /// ([`stepped`]); `None` when it is all of its own surface.
     place: Option<Place>,
     /// The layer size (points) and density it was painted for.
-    size: CGSize,
+    pub(super) size: CGSize,
     scale: CGFloat,
     /// What it shows: the item's text and layout, to tell it from another
     /// item of the same view in the batch.
@@ -108,6 +108,15 @@ pub(crate) struct Raster {
 unsafe impl Send for Raster {}
 
 impl Raster {
+    /// The part shown at the top left of the layer, in points.
+    pub(super) fn picture_size(&self) -> CGSize {
+        let (w, h) = match self.place {
+            Some((_, _, w, h)) => (w, h),
+            None => (self.surface.width(), self.surface.height()),
+        };
+        CGSize::new(w as CGFloat / self.scale, h as CGFloat / self.scale)
+    }
+
     /// Whether it shows `text` laid out as `layout`.
     pub(super) fn shows(&self, text: &Arc<AttributedText>, layout: &TextLayout) -> bool {
         Arc::ptr_eq(&self.text, text) && Arc::ptr_eq(&self.layout.0, &layout.0)
@@ -1317,25 +1326,7 @@ impl Job {
         if self.text.text.is_empty() && !self.text.has_backgrounds() {
             return None;
         }
-        if !self.text.text.is_empty()
-            && let Some(tight) = laid.tight_size()
-        {
-            let (pad_x, pad_y) = if laid.ascii_fast().is_some() && self.text.shadow.is_none() {
-                (1.5, 1.5)
-            } else {
-                let (px, py) = super::paint_margins(&self.text);
-                // Underlines can reach past the tight box.
-                (px, py.max(super::underline_overflow(&self.layout) + 2.0))
-            };
-            let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
-                .min(self.size.width)
-                .max(1.0);
-            let h = (self.content.origin.y.0 as CGFloat + tight.height + pad_y)
-                .min(self.size.height)
-                .max(1.0);
-            return Some(CGSize::new(w, h));
-        }
-        Some(self.size)
+        Some(laid.paint_size(&self.text, self.content, self.size))
     }
 
     /// Its picture's size in pixels at `scale`, if it is painted off the
@@ -3490,6 +3481,271 @@ mod tests {
         let b = &rasters.0.get(&b).expect("the second raster").surface;
         assert!(std::ptr::eq(&**a, &**b), "the texts share an atlas");
         &**a as *const IOSurfaceRef
+    }
+
+    #[test]
+    fn a_batch_replacing_the_picture_as_it_narrows_never_switches_the_clip() {
+        use objc2::{AnyThread, DefinedClass, runtime::AnyObject};
+        use objc2_foundation::{
+            NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSString,
+            ns_string,
+        };
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[name = "NshClipChanges"]
+            #[ivars = std::cell::Cell<usize>]
+            struct Changes;
+
+            impl Changes {
+                #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+                fn changed(
+                    &self,
+                    _key: Option<&NSString>,
+                    _layer: Option<&AnyObject>,
+                    _change: Option<&AnyObject>,
+                    _context: *mut std::ffi::c_void,
+                ) {
+                    self.ivars().set(self.ivars().get() + 1);
+                }
+            }
+        );
+
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(707, 0.0, 0.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, 707, "wide", 96.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let layer = mounted_view(&surface, 707).shown_layer().unwrap();
+        let old = layer_contents(&layer).unwrap();
+        let items = vec![
+            frame_item(707, 0.0, 0.0, 80.0, 32.0),
+            positioned_text_item(&engine, 707, "new", 4.0),
+        ];
+        let changes = Changes::alloc().set_ivars(Default::default());
+        // SAFETY: NSObject's initializer.
+        let changes: Retained<Changes> = unsafe { msg_send![super(changes), init] };
+        let key = ns_string!("masksToBounds");
+        // SAFETY: the observer lives through the batch and is removed below.
+        unsafe {
+            layer.addObserver_forKeyPath_options_context(
+                &changes,
+                key,
+                NSKeyValueObservingOptions::New,
+                std::ptr::null_mut(),
+            );
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        // SAFETY: the same observer and key were registered above.
+        unsafe { layer.removeObserver_forKeyPath(&changes, key) };
+        assert_ne!(layer_contents(&layer).unwrap(), old);
+        assert!(!layer.masksToBounds());
+        assert_eq!(changes.ivars().get(), 0);
+    }
+
+    #[test]
+    fn a_shrink_outside_a_batch_clips_at_once_and_a_deleted_text_needs_no_clip() {
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(708, 0.0, 0.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, 708, "wide", 96.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let layer = mounted_view(&surface, 708).shown_layer().unwrap();
+        let narrow = frame_item(708, 0.0, 0.0, 80.0, 32.0);
+        let wide = frame_item(708, 0.0, 0.0, 180.0, 32.0);
+        surface.mounter.borrow_mut().apply(&surface, &narrow);
+        assert!(layer.masksToBounds());
+        surface.mounter.borrow_mut().apply(&surface, &wide);
+        assert!(!layer.masksToBounds());
+        let items = vec![
+            narrow,
+            MountItem::Remove { id: 708 },
+            MountItem::Delete { id: 708 },
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(!surface.mounter.borrow().views.contains_key(&708));
+        assert!(!layer.masksToBounds());
+    }
+
+    #[test]
+    fn a_frame_only_shrink_clips_the_old_picture_until_the_new_raster_arrives() {
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(703, 0.0, -64.0, 180.0, 84.0));
+        let old = positioned_text_item(&engine, 703, "a\nb\nc\nd", 96.0);
+        items.push(old.clone());
+        submit(&surface, &MountBatch { items }, &mut state);
+        let text = mounted_view(&surface, 703);
+        let layer = text.shown_layer().expect("the text layer");
+        let viewport = layer.superlayer().expect("the viewport");
+        assert!(alpha_from(&layer_pixels(&viewport), 90));
+
+        for height in [40.0, 62.0] {
+            let items = vec![frame_item(703, 0.0, -64.0, 180.0, height)];
+            submit(&surface, &MountBatch { items }, &mut state);
+            assert!(!text.is_stale(), "only the frame changed");
+            assert!(!alpha_from(&layer_pixels(&viewport), 90));
+        }
+        submit(&surface, &MountBatch { items: vec![old] }, &mut state);
+        assert!(!alpha_from(&layer_pixels(&viewport), 90));
+
+        let items = vec![
+            frame_item(703, 0.0, 0.0, 180.0, 62.0),
+            positioned_text_item(&engine, 703, "new", 4.0),
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        let pixels = layer_pixels(&viewport);
+        assert!(alpha_before(&pixels, 70));
+        assert!(!alpha_from(&pixels, 90));
+        assert!(!layer.masksToBounds(), "the fresh raster needs no clip");
+    }
+
+    #[test]
+    fn narrowing_a_text_whose_lines_still_fit_keeps_its_picture_without_a_clip() {
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(704, 0.0, 0.0, 180.0, 32.0));
+        let mut text = positioned_text_item(&engine, 704, "same", 4.0);
+        if let MountItem::Text { content, .. } = &mut text {
+            content.size.width = Points(176.0);
+        }
+        items.push(text.clone());
+        submit(&surface, &MountBatch { items }, &mut state);
+        let layer = mounted_view(&surface, 704).shown_layer().unwrap();
+        let old = layer_contents(&layer).unwrap();
+        for (width, live) in [(104.0, false), (84.0, true)] {
+            surface.live_resize(live);
+            if let MountItem::Text { content, .. } = &mut text {
+                content.size.width = Points(width - 4.0);
+            }
+            let items = vec![frame_item(704, 0.0, 0.0, width, 32.0), text.clone()];
+            submit(&surface, &MountBatch { items }, &mut state);
+            assert_eq!(layer.bounds().size.width, width as f64);
+            assert_eq!(layer_contents(&layer), Some(old));
+            assert!(!layer.masksToBounds());
+        }
+        surface.live_resize(false);
+        assert_eq!(layer_contents(&layer), Some(old));
+        assert!(!layer.masksToBounds());
+    }
+
+    #[test]
+    fn a_label_drawn_by_the_layer_needs_no_clip_when_it_still_fits() {
+        use nsh_core::TextAlign;
+
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        for align in [TextAlign::Left, TextAlign::Right, TextAlign::Center] {
+            check_fitting_label(&engine, align);
+        }
+    }
+
+    fn check_fitting_label(engine: &CoreTextEngine, align: nsh_core::TextAlign) {
+        let surface = mounted_surface();
+        let mut items = Vec::from(create_and_insert(706, 0.0, 0.0, 180.0, 32.0));
+        let mut label = positioned_text_item(engine, 706, "same", 4.0);
+        if let MountItem::Text {
+            text,
+            layout,
+            content,
+            ..
+        } = &mut label
+        {
+            Arc::make_mut(text).align = align;
+            let prepared = engine.prepare(text);
+            content.size = engine.measure(&prepared, Some(Points(72.0)));
+            content.size.width = Points(72.0);
+            *layout = engine.layout(&prepared, content.size);
+        }
+        items.push(label.clone());
+        apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+        let layer = mounted_view(&surface, 706).shown_layer().unwrap();
+        layer.displayIfNeeded();
+        let old = layer_contents(&layer).expect("drawn by Core Animation");
+
+        if let MountItem::Text { content, .. } = &mut label {
+            content.size.width = Points(100.0);
+        }
+        let items = vec![frame_item(706, 0.0, 0.0, 104.0, 32.0), label];
+        apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+        assert_eq!(layer_contents(&layer), Some(old));
+        assert!(
+            !layer.masksToBounds(),
+            "the same lines still fit: {align:?}"
+        );
+
+        let items = vec![frame_item(706, 0.0, 0.0, 84.0, 32.0)];
+        apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+        assert_eq!(layer_contents(&layer), Some(old));
+        assert!(!layer.masksToBounds(), "only the frame changed: {align:?}");
+
+        if align != nsh_core::TextAlign::Left {
+            let viewport = layer.superlayer().unwrap();
+            assert!(alpha_from(&layer_pixels(&viewport), 48));
+            let items = vec![frame_item(706, 0.0, 0.0, 48.0, 32.0)];
+            apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+            assert!(!alpha_from(&layer_pixels(&viewport), 48));
+        }
+    }
+
+    #[test]
+    fn a_column_shrinking_to_the_left_of_the_viewport_cannot_overpaint_its_neighbor() {
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(705, -64.0, 0.0, 180.0, 32.0));
+        let old = positioned_text_item(&engine, 705, "wide", 96.0);
+        items.push(old.clone());
+        submit(&surface, &MountBatch { items }, &mut state);
+        let text = mounted_view(&surface, 705);
+        let layer = text.shown_layer().unwrap();
+        let viewport = layer.superlayer().unwrap();
+        assert!(alpha_before(&layer_pixels(&viewport), 70));
+
+        let items = vec![frame_item(705, -64.0, 0.0, 80.0, 32.0)];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(!text.is_stale(), "still visible, only the width changed");
+        assert!(!alpha_before(&layer_pixels(&viewport), 70));
+
+        let items = vec![frame_item(705, -64.0, 0.0, 180.0, 32.0)];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(alpha_before(&layer_pixels(&viewport), 70));
+        assert!(!layer.masksToBounds());
+
+        layer.setNeedsDisplay();
+        layer.displayIfNeeded();
+        assert!(alpha_before(&layer_pixels(&viewport), 70));
+        let items = vec![frame_item(705, -64.0, 0.0, 80.0, 32.0)];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(!alpha_before(&layer_pixels(&viewport), 70));
+        layer.setNeedsDisplay();
+        layer.displayIfNeeded();
+        assert!(!layer.masksToBounds());
+
+        let label = positioned_text_item(&engine, 705, "new", 4.0);
+        let items = vec![
+            frame_item(705, -64.0, 0.0, 160.0, 32.0),
+            old,
+            frame_item(705, -64.0, 0.0, 62.0, 32.0),
+            label.clone(),
+            label.clone(),
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(text.is_stale());
+        assert!(!layer.masksToBounds(), "an empty layer needs no clip");
+        assert!(!alpha_before(&layer_pixels(&viewport), 70));
+        let items = vec![label];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(!alpha_before(&layer_pixels(&viewport), 70));
     }
 
     fn wrapped_text_item(

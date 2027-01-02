@@ -621,10 +621,30 @@ pub(crate) struct CoreTextLayout {
 }
 
 impl CoreTextLayout {
-    /// Tight ink size from the top-left of the content box when known without
-    /// forcing layout, or `None` when the full view box must be painted.
-    pub(super) fn tight_size(&self) -> Option<CGSize> {
-        self.tight
+    /// The part of the layer that can receive ink, from its top left.
+    fn paint_size(
+        &self,
+        text: &AttributedText,
+        content: nsh_core::Bounds<nsh_core::Points>,
+        layer: CGSize,
+    ) -> CGSize {
+        let Some(tight) = self.tight.filter(|_| !text.text.is_empty()) else {
+            return layer;
+        };
+        let (pad_x, pad_y) = if self.ascii_fast().is_some() && text.shadow.is_none() {
+            (1.5, 1.5)
+        } else {
+            let (px, py) = paint_margins(text);
+            // Underlines can reach past the tight box.
+            (px, py.max(self.underline_reach.ceil() + 2.0))
+        };
+        let w = (content.origin.x.0 as CGFloat + tight.width + pad_x)
+            .min(layer.width)
+            .max(1.0);
+        let h = (content.origin.y.0 as CGFloat + tight.height + pad_y)
+            .min(layer.height)
+            .max(1.0);
+        CGSize::new(w, h)
     }
 
     /// Single-line ASCII fast-path layout, if eligible.
@@ -2819,6 +2839,8 @@ pub(crate) struct DrawnText {
     /// `LayoutAnimation` frame): its picture misses what passes that
     /// layer, so it draws again as it grows.
     pub(crate) cut: std::cell::Cell<bool>,
+    /// Extent of the picture still on the layer, not the next layout's box.
+    pub(crate) picture: std::cell::Cell<CGSize>,
     /// The selection of selectable text, kept across new content.
     selection: Option<Selection>,
     /// The part of a selectable view's selection in this text
@@ -2860,6 +2882,7 @@ impl DrawnText {
             layout,
             content,
             cut: std::cell::Cell::new(false),
+            picture: Default::default(),
             selection: None,
             area_range: std::cell::Cell::new(None),
             raster: std::cell::Cell::new(None),
@@ -2935,6 +2958,7 @@ pub(crate) fn set(
     let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());
+    let picture = old.as_ref().map(|o| o.picture.get()).unwrap_or_default();
     // Its link keeps the focus while it is there (`input::release_hidden_focus`).
     let focused_link = old.as_ref().and_then(|o| o.focused_link.get());
     let link_ring = old.as_ref().and_then(|o| o.link_ring.borrow_mut().take());
@@ -2971,6 +2995,7 @@ pub(crate) fn set(
         layout: layout.clone(),
         content,
         cut: std::cell::Cell::new(cut),
+        picture: std::cell::Cell::new(picture),
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
@@ -3201,7 +3226,9 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
-    drawn.cut.set(cut(drawn.content, layer.bounds().size));
+    drawn.picture.set(raster.picture_size());
+    view.clear_picture_clip(layer);
+    drawn.cut.set(cut(drawn.content, raster.size));
     true
 }
 
@@ -3279,6 +3306,17 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         );
     }
     paint(cx, &drawn.text, text, drawn.content, selected, color);
+    // An inline selection can reach the edge even where the glyphs do not.
+    drawn.picture.set(if selected.is_some() {
+        layer
+    } else if text.tight.is_none() && text.lines.len() == 1 {
+        // An aligned label has no tight measure. Its line is laid out now.
+        let reach = text.hanging_reach() + paint_margins(&drawn.text).0;
+        let width = hanging_width(drawn.content, reach, 0.0);
+        CGSize::new(width.min(layer.width), layer.height)
+    } else {
+        text.paint_size(&drawn.text, drawn.content, layer)
+    });
 }
 
 /// `backgroundClip: "text"`: paints the view's background (a box of
@@ -7407,6 +7445,7 @@ mod tests {
             layout,
             content: Bounds::new(Point::default(), size),
             cut: Cell::new(false),
+            picture: Default::default(),
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),

@@ -1033,6 +1033,13 @@ impl Ivars {
     /// Something outside the tree keeps a weak reference to it: once
     /// deleted it is not reused for another node ([`NshView::recycle`]).
     const FLAG_WEAKLY_HELD: u8 = 1 << 4;
+    const FLAG_CLIP_PENDING: u8 = 1 << 5;
+    const FLAG_PICTURE_CLIPPED: u8 = 1 << 6;
+
+    fn take_picture_clip(&self) -> bool {
+        self.set_flag(Self::FLAG_CLIP_PENDING, false);
+        self.replace_flag(Self::FLAG_PICTURE_CLIPPED, false)
+    }
 
     fn flag(&self, bit: u8) -> bool {
         self.flags.get() & bit != 0
@@ -1269,6 +1276,8 @@ define_class!(
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
+            } else if state.text.is_some() {
+                view.clear_picture_clip(layer);
             }
         }
 
@@ -2896,6 +2905,12 @@ define_class!(
 );
 
 impl ViewObj {
+    pub(crate) fn clear_picture_clip(&self, layer: &CALayer) {
+        if self.ivars().take_picture_clip() {
+            layer.setMasksToBounds(false);
+        }
+    }
+
     // Only the root stores a surface. A focused child (a Tab stop) uses its
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
@@ -3923,6 +3938,23 @@ thread_local! {
     /// ([`NshView::insert_leaf`]); `None` outside one, when each gets its
     /// layer as it goes in.
     static BARE_LEAVES: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+    static PENDING_CLIPS: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A frame may precede a new picture in the same batch. Clip only the old
+/// pictures left after drawing, not those the batch replaced.
+pub(crate) fn clip_retained_pictures(mounted: impl Fn(&NshView) -> bool) {
+    for view in PENDING_CLIPS.take() {
+        let ivars = view.ivars();
+        if ivars.flag(Ivars::FLAG_CLIP_PENDING)
+            && mounted(&view)
+            && let Some((layer, _)) = ivars.content.borrow().as_deref()
+        {
+            ivars.set_flag(Ivars::FLAG_CLIP_PENDING, false);
+            ivars.set_flag(Ivars::FLAG_PICTURE_CLIPPED, true);
+            layer.setMasksToBounds(true);
+        }
+    }
 }
 
 /// A batch starts: its new texts may go in with no layer until
@@ -4688,7 +4720,7 @@ impl NshView {
                 clip.removeFromSuperlayer();
             }
         }
-        self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
+        self.forget_picture();
         self.clear_canvas_painted();
         crate::text::clear_selection_layer(self);
     }
@@ -4968,6 +5000,22 @@ impl NshView {
 
     /// Puts its content layer at `bounds` ([`NshView::content_frame`]).
     fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
+        if let Some(text) = &self.state().text {
+            let picture = text.picture.get();
+            let clip = picture.width > bounds.size.width || picture.height > bounds.size.height;
+            let ivars = self.ivars();
+            if !clip {
+                self.clear_picture_clip(layer);
+            } else if !ivars.flag(Ivars::FLAG_CLIP_PENDING | Ivars::FLAG_PICTURE_CLIPPED) {
+                if BARE_LEAVES.with_borrow(Option::is_some) {
+                    ivars.set_flag(Ivars::FLAG_CLIP_PENDING, true);
+                    PENDING_CLIPS.with_borrow_mut(|views| views.push(self.clone()));
+                } else {
+                    ivars.set_flag(Ivars::FLAG_PICTURE_CLIPPED, true);
+                    layer.setMasksToBounds(true);
+                }
+            }
+        }
         if self.is_leaf_layer() {
             layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
         } else {
@@ -5082,8 +5130,8 @@ impl NshView {
     /// ([`crate::mount::Mounter::revisit`]).
     ///
     /// Text content layers use `kCAGravityBottomLeft` (unscaled, pinned to the
-    /// visual top left) and leave `masksToBounds` off unless the view clips
-    /// (#5335, #5341). Keeping an outdated bitmap on a deferred text lets a previously
+    /// visual top left) and normally leave `masksToBounds` off (#5335, #5341).
+    /// Keeping an outdated bitmap on a deferred text lets a previously
     /// taller or wider picture protrude past a resized box into the viewport,
     /// and keeps pinning its shared atlas or pooled `IOSurface`.
     pub(crate) fn drop_stale_content(&self) {
@@ -5112,7 +5160,19 @@ impl NshView {
             }
         }
         if is_text {
-            self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
+            self.forget_picture();
+        }
+    }
+
+    fn forget_picture(&self) {
+        self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
+        if let Some(text) = &self.state().text {
+            text.picture.set(CGSize::ZERO);
+            if self.ivars().take_picture_clip()
+                && let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+            {
+                layer.setMasksToBounds(false);
+            }
         }
     }
 
