@@ -45,15 +45,30 @@ final class PickedPaths {
 
     /** The caller owns the stream. Never replaces a file or leaves a partial copy on failure. */
     static void copy(InputStream in, File file) throws IOException {
+        copy(in, file, Long.MAX_VALUE);
+    }
+
+    /**
+     * Copies at most {@code maxBytes} from {@code in} into a new {@code file}, returning the bytes written.
+     * The caller owns the stream. Never replaces a file or leaves a partial copy on failure.
+     */
+    static long copy(InputStream in, File file, long maxBytes) throws IOException {
         if (in == null) throw new IOException("no stream for picked file");
+        if (maxBytes < 0) throw new IOException("larger than " + maxBytes + " bytes");
         if (!file.createNewFile()) throw new IOException("duplicate document name");
         boolean complete = false;
+        long total = 0;
         try {
             try (FileOutputStream out = new FileOutputStream(file)) {
                 byte[] buffer = new byte[64 * 1024];
-                for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+                for (int n; (n = in.read(buffer)) != -1; ) {
+                    if (n > maxBytes - total) throw new IOException("larger than " + maxBytes + " bytes");
+                    out.write(buffer, 0, n);
+                    total += n;
+                }
             }
             complete = true;
+            return total;
         } finally {
             if (!complete && !file.delete()) file.deleteOnExit();
         }
