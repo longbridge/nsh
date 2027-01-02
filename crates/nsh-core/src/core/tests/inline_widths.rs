@@ -1,10 +1,12 @@
 //! Views in a line of text that take another width later: the text is as wide,
 //! and they wrap, as if they had been so from the start.
 
-use super::inline_margins::{
-    LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+use super::{
+    inline_margins::{
+        LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+    },
+    *,
 };
-use super::*;
 
 const LABEL_TEXT: NodeId = 12;
 const LABELS: [&str; 6] = [
@@ -1052,4 +1054,87 @@ fn a_page_made_in_the_place_of_a_fitted_text_keeps_its_command() {
     assert!(c.item_held(PAGE));
     c.commit();
     assert!(c.item_held(PAGE));
+}
+
+/// A text out of sight is laid out again once it shows, so its views do not keep
+/// the room it had before its maximum went.
+#[test]
+fn a_view_that_changes_in_a_text_out_of_sight_is_not_cut_once_it_shows() {
+    const LIST: u32 = 2000;
+    let long = "a label on several lines";
+    // Beside one wider than the maximum, beside one that fits, and alone.
+    for beside in [Some("hello world"), Some("x"), None] {
+        let shown = |view: &str, label: &str| {
+            let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+            let mut ops = Vec::new();
+            ops.extend(create(LIST, Tag::Scroll, "h-[100px]"));
+            ops.extend(create(1000, Tag::View, "items-start"));
+            ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+            ops.extend(labelled(20, label));
+            if let Some(beside) = beside {
+                ops.extend(labelled(30, beside));
+            }
+            ops.push(class_op(20, view));
+            ops.extend([
+                insert(1000, TEXT),
+                insert(LIST, 1000),
+                insert(ROOT_ID, LIST),
+            ]);
+            for id in LIST + 1..LIST + 61 {
+                ops.extend(create(id, Tag::View, "h-[100px]"));
+                ops.push(insert(LIST, id));
+            }
+            apply(&mut c, ops);
+            while c.commit().is_some() {}
+            c
+        };
+        let scroll = |c: &mut Core<_>, y: f32| {
+            c.set_scroll_offset(LIST, point(Points::ZERO, Points(y)), u32::MAX);
+            while c.commit().is_some() {}
+        };
+        let mut c = shown("px-1", "a");
+        scroll(&mut c, 2000.0);
+        scroll(&mut c, 5000.0);
+        let text = c.key(TEXT).unwrap();
+        assert!(!c.nodes[text as usize].created, "its view is given back");
+        for ops in [
+            vec![
+                class_op(TEXT, "text-[10px] max-w-[50px]"),
+                Op::SetText {
+                    id: 24,
+                    text: long.into(),
+                },
+            ],
+            vec![class_op(TEXT, "text-[10px]"), class_op(20, "px-2")],
+        ] {
+            apply(&mut c, ops);
+            while c.commit().is_some() {}
+        }
+        scroll(&mut c, 0.0);
+        let fresh = shown("px-2", long);
+        let width = |c: &Core<_>, id| c.measure(id).unwrap().frame.size.width;
+        for id in [TEXT, 20] {
+            assert_eq!(width(&c, id), width(&fresh, id), "{id} beside {beside:?}");
+        }
+    }
+}
+
+/// So is the only view of a hidden text, whose maximum goes as it shows.
+#[test]
+fn the_only_view_of_a_hidden_text_is_not_cut_once_it_shows() {
+    let long = "hello world and more";
+    let (mut c, mut sent) = paragraph(LongestLine, "items-start", "max-w-[50px]", "", "", "hi");
+    for ops in [
+        vec![class_op(TEXT, "text-[10px] max-w-[50px] hidden")],
+        vec![Op::SetText {
+            id: LABEL_TEXT,
+            text: long.into(),
+        }],
+        vec![class_op(TEXT, "text-[10px]"), class_op(VIEW, "px-1")],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let (_, fresh) = paragraph(LongestLine, "items-start", "", "", "px-1", long);
+    assert_eq!(frames(&sent), frames(&fresh));
 }

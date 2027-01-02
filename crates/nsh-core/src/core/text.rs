@@ -1031,7 +1031,7 @@ impl<M: TextEngine> Core<M> {
             let (cut, need) = (cx.cut, cx.attachments_need);
             match cut {
                 Cut::Around => (width, need),
-                Cut::Own
+                Cut::Own | Cut::Widened
                     if self.layout.dirty(l)
                         && self.layout.style(l).max_size.width.is_auto()
                         && self.forget_lost_limit(key, l, keys) =>
@@ -1148,9 +1148,9 @@ impl<M: TextEngine> Core<M> {
             }
             if limited {
                 cx.attachments_fit = fit;
-                // One that is hidden is not laid out now: what is around it may
-                // be another by the time it shows.
-                let hidden = hidden.unwrap_or(false);
+                // One that is hidden or not made is not laid out now: what is
+                // around it may be another by the time it shows.
+                let hidden = !created || hidden.unwrap_or(false);
                 if let Some(room) = width.filter(|&w| !hidden || !stay || had_need <= w) {
                     // Those that stay are as they would be in it, if it is no
                     // less than they need. Else all are fitted again.
