@@ -1045,8 +1045,8 @@ While the document can be edited:
 
 - On desktops, the right border of each column and the bottom border of each row resize them: the pointer shows the
   resize cursor and the `tableResizeHandle` line, the table follows the drag, and the release sets `colwidth` or
-  `height` in one step that undo takes back. `resizable: false` turns this off, `lastColumnResizable: false` keeps the
-  last column's width.
+  `height` in one step that undo takes back. The focus and the caret stay where they are. `resizable: false`
+  turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
   (`tableDropIndicator`) and moves it there on release.

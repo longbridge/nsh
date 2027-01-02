@@ -617,6 +617,97 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
     }
 }
 
+/// A field that says whether it has the focus, over the editor.
+#[component]
+fn FieldOverTable(props: HarnessProps) -> impl IntoElement {
+    let focused = signal(false);
+    view()
+        .child(
+            nsh_base::input()
+                .test_id("field")
+                .w(px(200.0))
+                .h(px(32.0))
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false)),
+        )
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(600.0)).child(
+                rich_editor()
+                    .editor(props.session.clone().expect("a session"))
+                    .size_full(),
+            ),
+        )
+        .child(text(move || {
+            if focused.get() {
+                "In the field"
+            } else {
+                "Elsewhere"
+            }
+        }))
+}
+
+/// A press on a resize handle is for the size only. A second one right after
+/// it, a double click, resizes again: it selects no word.
+#[test]
+fn resizing_a_table_leaves_the_focus_and_the_selection() {
+    let session = session_with_content(json!([
+        {"type": "paragraph", "content": [{"type": "text", "text": "above"}]},
+        table(&[&["a1", "a2"], &["b1", "b2"]]),
+    ]));
+    let held = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<FieldOverTable>(
+            move || HarnessProps {
+                session: Some(session.clone()),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Elsewhere");
+    app.type_text("id:field", "").unwrap();
+    see(&mut app, "In the field");
+    app.wait_until("the handles", Duration::from_secs(5), |s| {
+        column_bands(s).len() == 2
+    })
+    .unwrap();
+
+    let before = held.state().selection().clone();
+    let cell_attr = |name: &str| {
+        held.state().doc().to_json()["content"][1]["content"][0]["content"][0]["attrs"][name]
+            .clone()
+    };
+    let row_height =
+        || held.state().doc().to_json()["content"][1]["content"][0]["attrs"]["height"].clone();
+
+    drag_band(&mut app, 0, 30.0);
+    let once = cell_attr("colwidth")[0].as_f64().expect("a width");
+    drag_band(&mut app, 0, 30.0);
+    let twice = cell_attr("colwidth")[0].as_f64().unwrap();
+    assert!((twice - once - 30.0).abs() < 1.0, "{once}, then {twice}");
+
+    let row = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .find(|n| n.bounds.size.height.0 == 6.0 && n.bounds.size.width.0 != 6.0)
+        .map(|n| format!("view:{}", n.id))
+        .expect("a row's handle");
+    app.drag(&row, Point::new(px(0.0), px(20.0)), DragOptions::default())
+        .unwrap();
+    assert!(row_height().is_number(), "{}", row_height());
+
+    see(&mut app, "In the field");
+    assert!(!held.is_focused());
+    assert!(before.eq(held.state().selection()), "the selection stays");
+
+    app.press("text:a1").unwrap();
+    see(&mut app, "Elsewhere");
+    assert!(held.is_focused(), "a press in a cell takes the focus");
+}
+
 /// A table whose header cells have a typed background (`StyleRefinement`,
 /// as a Rust app types it) or the same in declarations.
 #[derive(Clone, PartialEq, Props)]
