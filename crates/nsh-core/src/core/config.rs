@@ -117,6 +117,7 @@ impl<M: TextEngine> Core<M> {
             sticky_scrollers: Vec::new(),
             pinning_scrolls: 0,
             anchor_paths_epoch: 0,
+            anchor_moves: 0,
             anchor_paths: Default::default(),
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),

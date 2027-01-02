@@ -482,21 +482,37 @@ pub(super) struct Pin {
     crosses_scroll: bool,
 }
 
-/// Only a percentage needs the view's current size at each placement.
+/// A translation in the view's own points, before scroll zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PinTranslation {
     None,
     Fixed(f32, f32),
-    Fraction,
+    /// The resolved distances and the frame size they depend on.
+    Fraction(f32, f32, Size<Points>),
     Unknown,
 }
 
 impl Pin {
-    /// A shift in the anchor's own points until its style changes.
+    /// A shift at the anchor's scale until the style or a relevant size changes.
     pub(super) fn fixed(&self) -> bool {
-        !self.crosses_scroll
-            && self.view == NO_KEY
-            && matches!(self.translation, PinTranslation::Fixed(..))
+        !self.crosses_scroll && self.view == NO_KEY && self.translation != PinTranslation::Unknown
+    }
+
+    pub(super) fn has_size(&self) -> bool {
+        matches!(self.translation, PinTranslation::Fraction(..))
+    }
+
+    /// One unknown transform leaves only sticky shifts on this path.
+    /// Its percentages need no watching until the transform changes.
+    pub(super) fn without_unknown(pins: &mut [Pin]) {
+        if pins
+            .iter()
+            .any(|pin| pin.translation == PinTranslation::Unknown)
+        {
+            for pin in pins {
+                pin.translation = PinTranslation::None;
+            }
+        }
     }
 }
 
@@ -1527,6 +1543,39 @@ impl<M: TextEngine> Core<M> {
         Some(bounds)
     }
 
+    pub(super) fn pins_resized(&self, pins: &[Pin]) -> bool {
+        pins.iter().any(|pin| {
+            matches!(pin.translation, PinTranslation::Fraction(_, _, size)
+                if self.nodes[pin.key as usize].frame.size != size)
+        })
+    }
+
+    pub(super) fn pin_scale(&self, pin: &Pin) -> f32 {
+        self.page_origin(pin.key).scale
+    }
+
+    fn pin_translation(&self, node: &Node) -> PinTranslation {
+        let transform = &node.view_style.transform;
+        if transform.ops().is_empty() {
+            PinTranslation::None
+        } else if let Some((x, y)) = self.translation_of(node) {
+            if transform.has_fractions() {
+                PinTranslation::Fraction(x, y, node.frame.size)
+            } else {
+                PinTranslation::Fixed(x, y)
+            }
+        } else {
+            PinTranslation::Unknown
+        }
+    }
+
+    /// The path is unchanged. Read the distances again without walking the tree.
+    pub(super) fn refresh_pins(&self, pins: &mut [Pin]) {
+        for pin in pins {
+            pin.translation = self.pin_translation(&self.nodes[pin.key as usize]);
+        }
+    }
+
     /// Calls `f` with `key` and the views around it up to its root view, and
     /// the [`Pin`] of one with a transform or that a scroll view may hold.
     pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
@@ -1548,23 +1597,12 @@ impl<M: TextEngine> Core<M> {
                 NO_KEY
             };
             let transformed = !node.view_style.transform.ops().is_empty();
-            let pin = (transformed || sticky || view != NO_KEY).then(|| {
-                let translation = if !transformed {
-                    PinTranslation::None
-                } else if node.view_style.transform.has_fractions() {
-                    PinTranslation::Fraction
-                } else if let Some((x, y)) = self.translation_of(node) {
-                    PinTranslation::Fixed(x, y)
-                } else {
-                    PinTranslation::Unknown
-                };
-                Pin {
-                    key,
-                    cell: node.id,
-                    view,
-                    translation,
-                    crosses_scroll: std::mem::take(&mut crosses_scroll),
-                }
+            let pin = (transformed || sticky || view != NO_KEY).then(|| Pin {
+                key,
+                cell: node.id,
+                view,
+                translation: self.pin_translation(node),
+                crosses_scroll: std::mem::take(&mut crosses_scroll),
             });
             f(key, pin);
             if last {
@@ -1574,8 +1612,8 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// A changed translation or animation needs a fresh pin. Only adding
-    /// or removing the transform changes the count and the cull column.
+    /// Only adding or removing a transform changes the path. Changing its
+    /// value or animation binding keeps the same pins, even while hidden.
     #[inline]
     pub(super) fn transform_changed(&mut self, key: Key, had: bool, has: bool) {
         if had != has {
@@ -1585,16 +1623,15 @@ impl<M: TextEngine> Core<M> {
                 self.overlay_state.transformed -= 1;
             }
             self.invalidate_parent_column(key);
-        }
-        if self.overlay_state.shown != 0 {
             self.anchor_path_changed(key);
+        } else if self.anchor_paths.get_mut().contains(key) {
+            self.anchor_moves += 1;
         }
     }
 
     /// Something about `key` changed that says what is around an anchor in it
     /// or may move it: its parent, kind, sticky style or transform.
-    /// Overlays look again if it is on the way up from one of their anchors,
-    /// and nothing is kept once none is shown.
+    /// Overlays look again if it is on the way up from one of their anchors.
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
         if self.anchor_paths.get_mut().contains(key) {
             self.forget_anchor_paths();
@@ -1630,8 +1667,7 @@ impl<M: TextEngine> Core<M> {
                 || *scale.get_or_insert_with(|| self.page_origin(pin.key).scale);
             if let Some(by) = &mut translation {
                 let distance = match pin.translation {
-                    PinTranslation::Fixed(x, y) => Some((x, y)),
-                    PinTranslation::Fraction => self.translation_of(&self.nodes[pin.key as usize]),
+                    PinTranslation::Fixed(x, y) | PinTranslation::Fraction(x, y, _) => Some((x, y)),
                     PinTranslation::Unknown => None,
                     PinTranslation::None => Some((0.0, 0.0)),
                 };

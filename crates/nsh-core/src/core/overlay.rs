@@ -198,8 +198,11 @@ struct Held {
     /// by, whose own sticky ranges come after it ([`Core::place_overlays`]).
     shift: Point<Points>,
     /// When all pins are fixed, the scales and axis that gave `shift`.
-    /// A content anchor has no measured scale and always recomputes it.
     fixed_at: Option<([Option<f32>; 2], bool)>,
+    /// Whether any translation depends on its view's size.
+    sized: bool,
+    /// The value of [`Core::anchor_moves`] when the translations were read.
+    moves: u64,
 }
 
 /// At least one [`Pin`], mostly just that: only more take a list.
@@ -220,6 +223,13 @@ impl Pins {
         })
     }
 
+    fn as_mut_slice(&mut self) -> &mut [Pin] {
+        match self {
+            Self::One(pin) => std::slice::from_mut(pin),
+            Self::More(pins) => pins,
+        }
+    }
+
     fn as_slice(&self) -> &[Pin] {
         match self {
             Self::One(pin) => std::slice::from_ref(pin),
@@ -229,6 +239,17 @@ impl Pins {
 }
 
 impl Held {
+    /// Each side of a `Beside` can still translate when the other cannot.
+    /// Cache the sum at the actual scale. Summing before scaling would round differently.
+    fn translations_read(&mut self) {
+        let pins = self.may_stick.as_mut_slice();
+        let (n, e) = pins.split_at_mut(self.edges as usize);
+        Pin::without_unknown(n);
+        Pin::without_unknown(e);
+        self.sized = pins.iter().any(Pin::has_size);
+        self.fixed_at = pins.iter().all(Pin::fixed).then(Default::default);
+    }
+
     /// Those around its anchor, and those around a `Beside` edge view.
     fn pins(&self) -> (&[Pin], &[Pin]) {
         self.may_stick.as_slice().split_at(self.edges as usize)
@@ -853,11 +874,6 @@ impl<M: TextEngine> Core<M> {
     fn overlay_hidden(&mut self, key: Key) {
         self.overlay_state.shown -= 1;
         self.overlay_state.shown_overlays.retain(|&k| k != key);
-        // Forget once here so changes to individual views only need to
-        // check their own bit in the paths.
-        if self.overlay_state.shown == 0 && !self.anchor_paths.get_mut().is_empty() {
-            self.forget_anchor_paths();
-        }
     }
 
     /// Overlay `key` is released: forgets it in O(1) via back-indexes and
@@ -3304,7 +3320,7 @@ impl<M: TextEngine> Core<M> {
         &self,
         state: &OverlayState,
         around: [NodeId; 2],
-        scales: [Option<f32>; 2],
+        mut scales: [Option<f32>; 2],
         placement: Placement,
     ) -> Option<Point<Points>> {
         let mut held = state.anchor_held.0.take();
@@ -3314,7 +3330,21 @@ impl<M: TextEngine> Core<M> {
             held = self.look_up_held(held, around);
         }
         let mut held = held?;
+        if held.moves != self.anchor_moves
+            || held.sized && self.pins_resized(held.may_stick.as_slice())
+        {
+            self.refresh_held(&mut held);
+        }
         if let Some(last) = &mut held.fixed_at {
+            // A content anchor can be measured by another view. Its fixed
+            // pins share the scale of the first one.
+            if scales[0].is_none() {
+                scales[0] = held
+                    .may_stick
+                    .as_slice()
+                    .first()
+                    .map(|pin| self.pin_scale(pin));
+            }
             let at = (scales, placement.is_horizontal());
             if scales[0].is_some() && *last == at {
                 let shift = held.shift;
@@ -3341,6 +3371,13 @@ impl<M: TextEngine> Core<M> {
         Some(shift)
     }
 
+    #[inline(never)]
+    fn refresh_held(&self, held: &mut Held) {
+        self.refresh_pins(held.may_stick.as_mut_slice());
+        held.translations_read();
+        held.moves = self.anchor_moves;
+    }
+
     /// Looks up the views and rows that may hold the views `around` an
     /// overlay, into the box of the last ones `held`.
     fn look_up_held(&self, held: Option<Box<Held>>, around: [NodeId; 2]) -> Option<Box<Held>> {
@@ -3361,17 +3398,15 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
-        let may_stick = may_stick?;
-        // With several translations, keep the result of adding them at
-        // their actual scale. Summing before scaling would round differently.
-        let fixed =
-            matches!(may_stick, Pins::More(_)) && may_stick.as_slice().iter().all(Pin::fixed);
-        let found = Held {
-            may_stick,
+        let mut found = Held {
+            may_stick: may_stick?,
             edges,
             shift: Point::default(),
-            fixed_at: fixed.then(Default::default),
+            fixed_at: None,
+            sized: false,
+            moves: self.anchor_moves,
         };
+        found.translations_read();
         Some(match held {
             Some(mut held) => {
                 *held = found;
@@ -3393,6 +3428,7 @@ impl<M: TextEngine> Core<M> {
                 assert!(paths.contains(key), "{key} is not noted");
                 now.extend(pin);
             });
+            Pin::without_unknown(&mut now);
             now
         };
         let (around, epoch) = state.looked_up.get();

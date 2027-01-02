@@ -2408,6 +2408,26 @@ fn an_overlay_resolves_a_percentage_again_when_the_anchor_resizes() {
 }
 
 #[test]
+fn a_content_anchor_scales_its_translation_at_the_current_zoom() {
+    use crate::overlay::OverlayAnchor;
+    let mut c = beside_a_zoomed_anchor(1.0, OverlayAnchor::Content(4), |c| {
+        add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        apply(c, vec![class_op(4, "translate-x-1/2")]);
+    });
+    for (zoom, width) in [(2.0, 48.0), (2.0, 80.0), (0.5, 80.0)] {
+        c.set_zoom(2, zoom);
+        apply(&mut c, vec![style_op(4, &at(20.0, 30.0, width, 24.0))]);
+        c.commit();
+        let placed = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
+        let x = 30.0 + (20.0 + width / 2.0) * zoom;
+        assert_eq!(
+            placed.bounds,
+            rect(x, 50.0 + 30.0 * zoom, width * zoom, 24.0 * zoom)
+        );
+    }
+}
+
+#[test]
 fn an_open_overlay_follows_a_translation_bound_to_a_signal() {
     use crate::{element::Root, overlay::OverlayAnchor, prelude::*};
 
@@ -2467,6 +2487,17 @@ fn a_beside_anchor_reuses_fixed_shifts_only_at_the_same_zoom_and_axis() {
                 rect(30.0 + x * zoom, 50.0 + y * zoom, 48.0 * zoom, 24.0 * zoom)
             );
         }
+    }
+    // The rotation drops the trigger's whole translation, but the
+    // wrapper's own path still gives the translated vertical edges.
+    c.set_zoom(2, 1.0);
+    let epoch = c.anchor_paths_epoch;
+    for (transform, x) in [("rotate-45", 50.0), ("translate-x-1", 62.0)] {
+        apply(&mut c, vec![class_op(4, transform)]);
+        c.commit();
+        let placed = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
+        assert_eq!(placed.bounds, rect(x, 84.0, 48.0, 24.0));
+        assert_eq!(c.anchor_paths_epoch, epoch);
     }
 }
 
@@ -2927,19 +2958,20 @@ fn a_layout_that_leaves_a_stuck_anchor_in_place_tells_the_platform_no_other_anch
 }
 
 #[test]
-fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
+fn a_hidden_overlay_keeps_its_anchor_path_and_refreshes_its_translations() {
     let mut c = sectioned_page();
     apply(&mut c, vec![class_op(12, "translate-x-2")]);
     popup_below(&mut c, crate::overlay::OverlayAnchor::Node(8));
     let (parent, child, before) = (ROOT_ID, 90, None);
+    let epoch = c.anchor_paths_epoch;
     apply(&mut c, vec![Op::Remove { parent, child }]);
     c.commit();
-    assert!(c.anchor_paths.borrow().is_empty());
-    // The last transformed view goes while the overlay is closed.
+    assert!(c.anchor_paths.borrow().contains(c.key(8).unwrap()));
+    // The last transformed view goes while the overlay is closed. It
+    // is outside the anchor's path.
     assert_eq!(c.overlay_state.transformed, 1);
     apply(&mut c, vec![Op::Release { id: 12 }]);
     assert_eq!(c.overlay_state.transformed, 0);
-    assert!(c.anchor_paths.borrow().is_empty());
     let insert = Op::Insert {
         parent,
         child,
@@ -2947,11 +2979,13 @@ fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
     };
     apply(&mut c, vec![insert]);
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 110.0), (20.0, 64.0));
+    assert_eq!(c.anchor_paths_epoch, epoch);
 
     // A fixed translation on the anchor can change while it is hidden.
     apply(&mut c, vec![class_op(8, "translate-x-1")]);
     c.commit();
     assert_eq!(shown_at(&c, 90).origin.x, px(24.0));
+    let epoch = c.anchor_paths_epoch;
     apply(&mut c, vec![Op::Remove { parent, child }]);
     c.commit();
     apply(&mut c, vec![class_op(8, "translate-x-2")]);
@@ -2965,6 +2999,7 @@ fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
     );
     c.commit();
     assert_eq!(shown_at(&c, 90).origin.x, px(28.0));
+    assert_eq!(c.anchor_paths_epoch, epoch);
 }
 
 #[test]
