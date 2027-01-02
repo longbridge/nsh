@@ -9,7 +9,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::ThreadId,
 };
@@ -349,6 +349,8 @@ struct Shared {
     composing: AtomicBool,
     focused: AtomicBool,
     editable: AtomicBool,
+    views_rendered: AtomicU64,
+    first_rendered: AtomicUsize,
 }
 
 /// This thread is applying a transaction to the session while it lives:
@@ -403,6 +405,8 @@ impl EditorSession {
             composing: AtomicBool::new(false),
             focused: AtomicBool::new(false),
             editable: AtomicBool::new(true),
+            views_rendered: AtomicU64::new(0),
+            first_rendered: AtomicUsize::new(usize::MAX),
         }))
     }
 
@@ -1086,6 +1090,29 @@ impl EditorSession {
         self.0.composing.store(composing, Ordering::Relaxed);
     }
 
+    /// How many times an app's JS was given a node view or a view decoration
+    /// to render. The commit after that lays out what it made.
+    pub(crate) fn views_rendered(&self) -> u64 {
+        self.0.views_rendered.load(Ordering::Relaxed)
+    }
+
+    /// Where the first of them in the document is since
+    /// [`Self::forget_first_rendered`].
+    pub(crate) fn first_rendered(&self) -> usize {
+        self.0.first_rendered.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn forget_first_rendered(&self) {
+        self.0.first_rendered.store(usize::MAX, Ordering::Relaxed);
+    }
+
+    /// An app's JS is given the view at `pos` to render.
+    pub(crate) fn view_rendered(&self, pos: Option<usize>) {
+        self.0.views_rendered.fetch_add(1, Ordering::Relaxed);
+        let first = &self.0.first_rendered;
+        first.fetch_min(pos.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// Registers a view's handler of requests.
     pub(crate) fn attach_view(&self, hook: ViewHook) -> SubscriptionId {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1233,8 +1260,6 @@ pub(crate) fn paste_transaction(state: &EditorState, slice: Slice) -> Transactio
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
     use crate::rich_editor::{
         commands::{command, tiptap},

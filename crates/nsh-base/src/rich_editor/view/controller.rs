@@ -781,6 +781,9 @@ struct ScrollWait {
     position_scroll: Option<PositionScroll>,
     /// Editable node-view slots whose async origin measurement is in flight.
     measuring_slots: u32,
+    /// The app's views rendered by the time the request last looked at the
+    /// layout ([`EditorSession::views_rendered`]).
+    views: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -810,6 +813,7 @@ impl Default for ScrollWait {
             unlaid_since: None,
             position_scroll: None,
             measuring_slots: 0,
+            views: 0,
         }
     }
 }
@@ -5913,6 +5917,8 @@ impl Rv {
     fn schedule_scroll(&self, fresh_request: bool) {
         let mut wait = self.scroll_wait.get();
         let target = if fresh_request {
+            self.session.forget_first_rendered();
+            wait.views = self.session.views_rendered();
             wait.epoch = wait.epoch.wrapping_add(1).max(1);
             wait.epoch
         } else {
@@ -5931,11 +5937,34 @@ impl Rv {
                     wait.queued_epoch = 0;
                     rv.scroll_wait.set(wait);
                 }
-                if wait.epoch == target {
+                if wait.epoch != target {
+                    return;
+                }
+                // An app's view is rendered after the commit that places it,
+                // and moves what is around and below it as it is laid out.
+                let views = rv.session.views_rendered();
+                if wait.views != views && rv.session.first_rendered() < rv.scroll_target_end() {
+                    wait.views = views;
+                    rv.scroll_wait.set(wait);
+                    rv.schedule_scroll(false);
+                } else {
                     rv.apply_scroll(false);
                 }
             });
         });
+    }
+
+    /// Where what cannot move the pending scroll's target starts: the blocks
+    /// after the one that has the cursor.
+    fn scroll_target_end(&self) -> usize {
+        match self.scroll_wait.get().target {
+            Some(ScrollTarget::Selection) => {
+                let state = self.st.borrow();
+                state.selection().resolved_head().after(1)
+            }
+            // How far it scrolls can depend on all that follows.
+            _ => usize::MAX,
+        }
     }
 
     /// Marks an editable node-view slot origin measurement as in flight until
