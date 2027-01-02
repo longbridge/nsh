@@ -400,8 +400,9 @@ whole.
 
 `html/` reads fragments and whole pages (their body) through html5ever, so unclosed and misplaced tags build the tree a
 browser builds. It walks the tree in block or inline context (runs of inline content between blocks become
-paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
-metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
+paragraphs), puts a link or formatting element that is around blocks (a card's `<a href>`) around the content of each
+(`Reader::around`), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show
+(`DROPPED`: metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
 checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
