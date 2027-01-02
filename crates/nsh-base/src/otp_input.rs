@@ -298,6 +298,10 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let echoes = stored(Vec::<String>::new());
     let edits = stored(0u64);
     let correction = stored(None::<Spawned<()>>);
+    // While an input method is composing, edits and selection changes belong
+    // to the marked range and wait until the composition ends.
+    let composing = stored(false);
+    let pending_text = stored(None::<String>);
     let owner = Owner::current();
     let focused = signal(false);
     let blink = Blink::new();
@@ -308,6 +312,35 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         disabled,
     });
 
+    let abort_composition = move || {
+        composing.replace(false);
+        let drifted = pending_text.replace(None);
+        let shown = typed.get();
+        let before = field.get_untracked();
+        if shown != before {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            field.set(shown);
+        } else if let Some(drifted) = drifted
+            && drifted != shown
+        {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            field.set(drifted);
+            let task = owner.run(|| {
+                spawn(async move {
+                    if composing.get() {
+                        return;
+                    }
+                    field.set(typed.get());
+                })
+            });
+            correction.replace(Some(task));
+        }
+    };
+
     // Turning disabled while focused drops the keyboard focus, hides the
     // caret and stops blinking immediately so no platform can leave a stale
     // focus or running blink animation behind.
@@ -315,6 +348,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         if disabled.get() {
             untracked(move || {
                 blink.stop();
+                abort_composition();
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
@@ -334,6 +368,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 return;
             }
             echoes.with(Vec::clear);
+            pending_text.replace(None);
             typed.replace(value.clone());
             if field.get() != value {
                 field.set(value);
@@ -357,6 +392,10 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     };
 
     let changed = move |text: &str| {
+        if composing.get() {
+            pending_text.replace(Some(text.to_owned()));
+            return;
+        }
         if let Some(task) = correction.replace(None) {
             task.cancel();
         }
@@ -421,6 +460,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             // back, in a run of its own, so the field gets the code.
             field.set(text.to_owned());
             let task = spawn(async move {
+                if composing.get() {
+                    return;
+                }
                 field.set(next.clone());
                 if !disabled.get_untracked() {
                     field_ref.set_selection(utf16_len(&next), utf16_len(&next));
@@ -449,7 +491,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                         }
                         typed.replace(current.clone());
                         field.set(current.clone());
-                        if !disabled.get_untracked() {
+                        if !disabled.get_untracked() && !composing.get() {
                             field_ref.set_selection(utf16_len(&current), utf16_len(&current));
                         }
                     }
@@ -559,8 +601,40 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
-                .on_selection_change(move |selection: &Selection| {
+                .on_composition_change(move |c: &Composition| {
                     if disabled.get_untracked() {
+                        abort_composition();
+                        return;
+                    }
+                    if c.composing {
+                        composing.replace(true);
+                        if let Some(task) = correction.replace(None) {
+                            task.cancel();
+                        }
+                        return;
+                    }
+                    let was_composing = composing.replace(false);
+                    if let Some(text) = pending_text.replace(None) {
+                        changed(&text);
+                        if was_composing
+                            && !disabled.get_untracked()
+                            && correction.with(|task| task.is_none())
+                            && text == field.get_untracked()
+                        {
+                            let end = utf16_len(&field.get_untracked());
+                            field_ref.set_selection(end, end);
+                        }
+                    } else if was_composing {
+                        let shown = typed.get();
+                        if field.get_untracked() != shown {
+                            field.set(shown);
+                        }
+                        let end = utf16_len(&field.get_untracked());
+                        field_ref.set_selection(end, end);
+                    }
+                })
+                .on_selection_change(move |selection: &Selection| {
+                    if disabled.get_untracked() || composing.get() {
                         return;
                     }
                     // The caret stays at the end: nothing is edited in the
@@ -584,6 +658,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     cx.emit(OtpInputEvent::Focus);
                 })
                 .on_blur(move || {
+                    abort_composition();
                     let was_focused = focused.get_untracked();
                     focused.set(false);
                     blink.stop();
