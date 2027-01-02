@@ -271,22 +271,18 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     private void forwardTaps(android.view.MotionEvent e, boolean selecting) {
         boolean handled = press != null && (mounter.handlesTap(id) || press.spanHandlesTap());
-        if (selecting || (press != null && press.isLongPressed())) taps.longPressed();
-        else taps.forward(e, handled, press != null && press.wants(Native.LONG_PRESS), mounter);
+        if (selecting || (press != null && press.isLongPressed())) {
+            taps.longPressed();
+            return;
+        }
+        boolean held = press != null && press.wants(Native.LONG_PRESS);
+        boolean down = e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN;
+        taps.forward(e, handled, held, down && !held && mounter.inLinkMenu(this), mounter);
     }
 
     /** A link span's long press fired: cancel any enclosing tap box forwarded by {@link #taps}. */
     void spanLongPressed() {
         taps.longPressed();
-    }
-
-    /**
-     * Whether {@link #taps} forwarded the current touch to a link-menu wrapper {@link Box}
-     * (a linked custom {@code renderImage} whose {@code contextMenu} matches this link).
-     */
-    boolean tapsLinkMenu() {
-        Box to = taps.target();
-        return to != null && mounter.isLinkMenuBox(to.id);
     }
 
     /** Hands the touch to the press listeners, or cancels their press once a selection took over. */
