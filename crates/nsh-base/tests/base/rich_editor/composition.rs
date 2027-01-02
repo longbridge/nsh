@@ -6,7 +6,10 @@ use nsh_base::rich_editor::state::{
     AllSelection, Plugin, PluginKey, PluginSpec, TextSelection, Transaction,
 };
 
-use super::*;
+use super::{
+    typing::{bold, plain, text_doc},
+    *,
+};
 
 #[derive(Clone, PartialEq, Props)]
 struct CompositionProps {
@@ -189,13 +192,16 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
 /// in between, once it is committed and when it is cancelled.
 #[test]
 fn a_composed_correction_leaves_what_stands_after_the_word() {
-    use serde_json::json;
-    let text = |text: &str| json!({"type": "text", "text": text});
-    let bold = |text: &str| json!({"type": "text", "text": text, "marks": [{"type": "bold"}]});
+    let weight = |app: &Headless, text: &str| {
+        let span = app
+            .screen()
+            .span_style(&format!("id:editor >> text:{text}"));
+        span.unwrap().font_weight
+    };
     let mention = json!({"type": "mention", "attrs": {"id": "a", "label": "Ann"}});
     for (content, caret, old, new, after, line) in [
         (
-            json!([text("x helllo "), bold("now"), text(" "), mention]),
+            json!([plain("x helllo "), bold("now"), plain(" "), mention]),
             15,
             "helllo",
             "hello",
@@ -203,7 +209,7 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
             r#""x @ ", bold("now"), " ", mention"#,
         ),
         (
-            json!([text("x "), bold("teh"), text(" now")]),
+            json!([plain("x "), bold("teh"), plain(" now")]),
             10,
             "teh",
             "the",
@@ -212,7 +218,7 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
         ),
         // A letter more, right before the mention.
         (
-            json!([text("x yo"), mention]),
+            json!([plain("x yo"), mention]),
             6,
             "yo",
             "you",
@@ -220,7 +226,6 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
             r#""x @", mention"#,
         ),
     ] {
-        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]});
         let tree = |word: &str| format!("doc(paragraph({}))", line.replace('@', word));
         for (os, end) in [
             (Os::Ios, new),
@@ -228,18 +233,18 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
             (Os::Android, new),
             (Os::Android, old),
         ] {
-            let made = session(doc.clone());
-            let editor = made.clone();
-            let mut app = start_session(move || made.clone(), os, false, Idiom::Desktop);
-            app.type_text("id:editor", "").unwrap();
-            keys(&mut app, &["end"]);
-            see(&mut app, &format!("Sel {caret}-{caret}"));
+            let (mut app, editor) = composing_in(os, text_doc(content.clone()), caret);
+            let changes = changes_of(&editor);
             compose(&mut app, true, new);
             sink_text(&mut app, &format!("x {new}{after}"));
+            if after.contains("now") {
+                assert_ne!(weight(&app, new), weight(&app, "now"), "{os:?}");
+            }
             assert_eq!(editor.state().doc().to_string(), tree(new), "{os:?}");
             sink_text(&mut app, &format!("x {after}"));
             sink_text(&mut app, &format!("x {end}{after}"));
             assert_eq!(editor.state().doc().to_string(), tree(end), "{os:?}");
+            assert!(changes.lock().unwrap().is_empty(), "{os:?}");
             compose(&mut app, false, "");
             see(&mut app, &format!("Tree {}", tree(end)));
             assert!(!editor.composing(), "{os:?}");
@@ -508,12 +513,17 @@ fn reads(app: &mut Headless, editor: &EditorSession, expected: &str) {
 
 /// The harness's editor on `os`, focused with the caret at its end.
 fn composing_on(os: Os, line: &str) -> (Headless, EditorSession) {
-    let made = session(paragraphs(&[line]));
+    composing_in(os, paragraphs(&[line]), line.encode_utf16().count() + 1)
+}
+
+/// The harness's editor with `doc`, focused with the caret at `end`, where its
+/// first line ends.
+fn composing_in(os: Os, doc: serde_json::Value, end: usize) -> (Headless, EditorSession) {
+    let made = session(doc);
     let editor = made.clone();
     let mut app = start_session(move || made.clone(), os, os == Os::MacOs, Idiom::Desktop);
     app.type_text("id:editor", "").unwrap();
     keys(&mut app, &["end"]);
-    let end = line.encode_utf16().count() + 1;
     see(&mut app, &format!("Sel {end}-{end}"));
     (app, editor)
 }
@@ -929,6 +939,36 @@ fn a_composition_goes_in_once_where_the_app_commits_later() {
         editor.update_state(editor.state().apply(tr).unwrap());
     }
     reads(&mut app, &editor, "ab你");
+}
+
+/// Also a correction further back than the caret, which the input method
+/// changes before it ends.
+#[test]
+fn a_composed_correction_goes_in_once_where_the_app_commits_later() {
+    for os in [Os::Ios, Os::Android] {
+        let line = json!([plain("x "), bold("teh"), plain(" now")]);
+        let (mut app, editor) = composing_in(os, text_doc(line), 10);
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let taken = held.clone();
+        editor.set_dispatch_transaction(Some(std::sync::Arc::new(move |_, tr| {
+            taken.lock().unwrap().push(tr);
+        })));
+        for word in ["the", "that"] {
+            compose(&mut app, true, word);
+            sink_text(&mut app, &format!("x {word} now"));
+            reads(&mut app, &editor, &format!("x {word} now"));
+        }
+        assert!(held.lock().unwrap().is_empty(), "{os:?}");
+        compose(&mut app, false, "");
+        app.wait(Duration::from_millis(80)).unwrap();
+        let trs = std::mem::take(&mut *held.lock().unwrap());
+        assert_eq!(trs.len(), 1, "{os:?}");
+        for tr in trs {
+            editor.update_state(editor.state().apply(tr).unwrap());
+        }
+        let tree = r#"doc(paragraph("x ", bold("that"), " now"))"#;
+        assert_eq!(editor.state().doc().to_string(), tree, "{os:?}");
+    }
 }
 
 /// The document's text at each change the session tells its listeners of.
@@ -1549,6 +1589,43 @@ fn a_plugin_that_takes_the_text_keeps_composed_text_out() {
             // The next text goes on from there.
             sink_text(&mut app, &format!("{held}你3"));
             reads(&mut app, &editor, &after.replace("12", "123"));
+        }
+    }
+}
+
+/// It keeps out what a composed correction changes, and not what stands
+/// between that and the caret.
+#[test]
+fn a_plugin_that_takes_a_composed_correction_leaves_what_stands_after_it() {
+    for os in [Os::Ios, Os::Android] {
+        for changes in [false, true] {
+            let schema = starter::schema();
+            let mut plugins = vec![std::sync::Arc::new(Digits) as Plugin];
+            plugins.extend(starter::plugins(&schema));
+            let line = text_doc(json!([plain("12"), bold("34")]));
+            let doc = schema.node_from_json(&line).unwrap();
+            let state =
+                EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins));
+            let editor = EditorSession::new(state.unwrap(), NodeViews::new());
+            let made = editor.clone();
+            let mut app = start_session(move || made.clone(), os, false, Idiom::Desktop);
+            app.type_text("id:editor", "").unwrap();
+            keys(&mut app, &["end"]);
+            app.settle();
+            compose(&mut app, true, "1a34");
+            sink_text(&mut app, "1a34");
+            let mut expected = r#"doc(paragraph("12", bold("34")))"#;
+            if changes {
+                // Takes the correction in, and the 2 is gone with it.
+                let mut tr = editor.state().tr();
+                tr.set_meta("cursor", true.into());
+                editor.dispatch(tr).unwrap();
+                app.settle();
+                expected = r#"doc(paragraph("1", bold("34")))"#;
+            }
+            compose(&mut app, false, "");
+            app.wait(Duration::from_millis(80)).unwrap();
+            assert_eq!(editor.state().doc().to_string(), expected, "{os:?}");
         }
     }
 }

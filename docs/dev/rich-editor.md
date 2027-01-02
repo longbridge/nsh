@@ -337,10 +337,11 @@ text change: `handle_text_input` with its range, else `insert_text` over it, whi
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
 take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
 a tap further along the line moves the caret, in the text the sink is set to for the new caret. Letters that are only
-added to a word go in after it as if typed there (`insert_over`): they have the word's marks, and the space or the
+added to a word go in after it as if typed there (`replacement`): they have the word's marks, and the space or the
 mention after the word stays as it is. The plugins are asked with what changed, so a correction does not complete a rule
 that stands after the word (`**wrd**` to `**word**`, `1, ` to `1. `); `. ` for two spaces is typed, and does. A
-correction an input method makes as a composition goes in the same way (`composed_transaction`). iOS says what a
+correction an input method makes as a composition is drawn, and goes in, the same way: what it did not change is not part
+of what it typed (`Composition::kept`). iOS says what a
 correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
 against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
 "I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in

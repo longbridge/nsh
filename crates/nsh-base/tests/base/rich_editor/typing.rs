@@ -18,15 +18,15 @@ fn tree(s: &str) -> String {
     format!("Tree {s}")
 }
 
-fn text_doc(content: Value) -> Value {
+pub(super) fn text_doc(content: Value) -> Value {
     json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]})
 }
 
-fn bold(t: &str) -> Value {
+pub(super) fn bold(t: &str) -> Value {
     json!({"type": "text", "text": t, "marks": [{"type": "bold"}]})
 }
 
-fn plain(t: &str) -> Value {
+pub(super) fn plain(t: &str) -> Value {
     json!({"type": "text", "text": t})
 }
 
