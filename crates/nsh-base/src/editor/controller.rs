@@ -1605,16 +1605,7 @@ impl Ed {
     fn insert_plain_now(&self, text: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
-            if st.options.read_only {
-                return;
-            }
-            let ranges: Vec<_> = st
-                .selections
-                .all()
-                .iter()
-                .map(|s| (s.range(), text.to_owned()))
-                .collect();
-            st.editing(1, |e| e.replace(ranges))
+            st.editing(1, |e| e.insert_plain(text))
         };
         self.after(outcome);
     }
