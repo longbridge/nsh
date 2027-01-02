@@ -337,8 +337,25 @@ fn a_row_wider_than_measured_keeps_its_last_word() {
     }
 }
 
+/// CoreText draws the space between `ー` and `é` where the user's languages
+/// have Chinese. It reads them once per process, so this is a run of its own.
 #[test]
 fn a_caret_at_the_end_of_a_full_row_stays_there_up_and_down() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["a_caret_at_the_end_of_a_row_wider_than_its_room", "--exact"])
+        .args(["--ignored", "--nocapture", "--"])
+        .args(["-AppleLanguages", "(\"zh-Hans\")"])
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "a_caret_at_the_end_of_a_full_row_stays_there_up_and_down runs it"]
+fn a_caret_at_the_end_of_a_row_wider_than_its_room() {
     // The first line is one row drawn wider than its room, which the spaces
     // between `ー` and `é` take it over: rows wrap by those beside ASCII
     // alone.
