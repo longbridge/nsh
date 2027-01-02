@@ -177,7 +177,7 @@ pub fn revoke(
 }
 
 /// Persisted state of a trust store.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
     /// The newest revocation list accepted (as signed).
@@ -270,8 +270,10 @@ impl TrustStore {
                 have,
             });
         }
-        self.state.revocations = Some(list);
-        self.save()?;
+        let mut next = self.state.clone();
+        next.revocations = Some(list);
+        self.save_state(&next)?;
+        self.state = next;
         Ok(body.sequence)
     }
 
@@ -349,15 +351,21 @@ impl TrustStore {
             return Err(Error::Revoked(format!("package {}", receipt.sha256)));
         }
         let build = receipt.app.build;
-        let highest = self.state.builds.entry(receipt.app.id.clone()).or_insert(0);
-        let by_root = self
+        if self
             .state
+            .builds_by_root
+            .get(&receipt.app.id)
+            .and_then(|by_root| by_root.get(&receipt.root_id))
+            .is_some_and(|&b| b >= build)
+        {
+            return Ok(());
+        }
+        let mut next = self.state.clone();
+        let highest = next.builds.entry(receipt.app.id.clone()).or_insert(0);
+        let by_root = next
             .builds_by_root
             .entry(receipt.app.id.clone())
             .or_default();
-        if by_root.get(&receipt.root_id).is_some_and(|&b| b >= build) {
-            return Ok(());
-        }
         // Recorded by a runtime that knows no roots. Even when it is this
         // build's number, another root may have certified one near it.
         let known = by_root.values().max().copied().unwrap_or(0);
@@ -366,7 +374,9 @@ impl TrustStore {
         }
         by_root.insert(receipt.root_id.clone(), build);
         *highest = build.max(*highest);
-        self.save()
+        self.save_state(&next)?;
+        self.state = next;
+        Ok(())
     }
 
     /// The highest build of app `id` accepted so far, of those a root the
@@ -389,10 +399,10 @@ impl TrustStore {
             .max()
     }
 
-    fn save(&self) -> Result<(), Error> {
+    fn save_state(&self, state: &State) -> Result<(), Error> {
         let Some(dir) = &self.dir else { return Ok(()) };
         std::fs::create_dir_all(dir).map_err(|e| Error::State(e.to_string()))?;
-        let json = serde_json::to_vec_pretty(&self.state).expect("serializable");
+        let json = serde_json::to_vec_pretty(state).expect("serializable");
         write_whole(dir, STATE_FILE, &json).map_err(|e| Error::State(e.to_string()))?;
         // The state is saved: without this copy only a damaged file is lost.
         let _ = write_whole(dir, BACKUP_FILE, &json);
@@ -427,5 +437,87 @@ impl Certified {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{App, Contents, build};
+
+    fn signed_pkg(root: &SecretKey, release: &SecretKey, build_no: u64) -> Vec<u8> {
+        let cert = certify(root, &release.public(), &["*".into()], 0, u64::MAX);
+        let app = App {
+            id: "a.b".into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: build_no,
+        };
+        build(&Contents::new(app, "console.log(1)"), release, &cert).unwrap()
+    }
+
+    fn open_store(dir: &Path, root: &SecretKey) -> TrustStore {
+        let mut store = TrustStore::open(dir).unwrap();
+        store.add_root(root.public());
+        store
+    }
+
+    fn fixture(name: &str) -> (PathBuf, SecretKey, SecretKey, TrustStore) {
+        let dir = std::env::temp_dir().join(format!("nsh-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
+        let root = SecretKey::generate().unwrap();
+        let release = SecretKey::generate().unwrap();
+        let store = open_store(&dir, &root);
+        (dir, root, release, store)
+    }
+
+    #[test]
+    fn accept_receipt_does_not_mutate_memory_when_save_fails() {
+        let (dir, root, release, mut store) = fixture("accept-save-fail");
+        let p1 = signed_pkg(&root, &release, 1);
+        let p2 = signed_pkg(&root, &release, 2);
+        let r1 = store.verify(&p1, "bc").unwrap().receipt();
+        let r2 = store.verify(&p2, "bc").unwrap().receipt();
+        std::fs::write(&dir, b"blocker").unwrap();
+        assert!(matches!(store.accept_receipt(&r2), Err(Error::State(_))));
+        assert_eq!(store.accepted_build("a.b"), None);
+        assert!(store.state.builds.is_empty() && store.state.builds_by_root.is_empty());
+        assert!(store.verify(&p1, "bc").is_ok());
+
+        std::fs::remove_file(&dir).unwrap();
+        store.accept_receipt(&r1).unwrap();
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        store.accept_receipt(&r1).unwrap();
+        assert!(matches!(store.accept_receipt(&r2), Err(Error::State(_))));
+        assert_eq!(store.accepted_build("a.b"), Some(1));
+        assert!(store.verify(&p1, "bc").is_ok());
+
+        std::fs::remove_dir(&tmp).unwrap();
+        store.accept_receipt(&r2).unwrap();
+        let reopened = open_store(&dir, &root);
+        assert_eq!(reopened.accepted_build("a.b"), Some(2));
+        let err = reopened.verify(&p1, "bc");
+        assert!(matches!(err, Err(Error::Rollback { accepted: 2, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_revocations_does_not_mutate_memory_when_save_fails() {
+        let (dir, root, release, mut store) = fixture("revoke-save-fail");
+        let pkg = signed_pkg(&root, &release, 1);
+        let sha = store.verify(&pkg, "bc").unwrap().sha256;
+        let list = revoke(&root, 1, &[], std::slice::from_ref(&sha));
+        std::fs::write(&dir, b"blocker").unwrap();
+        let err = store.update_revocations(list.clone());
+        assert!(matches!(err, Err(Error::State(_))));
+        assert!(store.state.revocations.is_none());
+        assert!(store.verify(&pkg, "bc").is_ok());
+
+        std::fs::remove_file(&dir).unwrap();
+        assert_eq!(store.update_revocations(list).unwrap(), 1);
+        let err = open_store(&dir, &root).verify(&pkg, "bc");
+        assert!(matches!(err, Err(Error::Revoked(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
