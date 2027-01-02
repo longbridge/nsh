@@ -998,7 +998,7 @@ final class Mounter {
                     float dx = b.getFloat(), dy = b.getFloat();
                     if (v instanceof ScrollBox) {
                         ScrollBox box = (ScrollBox) v;
-                        if (box.scrollByPx(px(dx), px(dy)) && !missed.contains(box)) missed.add(box);
+                        if (box.scrollByPx(dx * density, dy * density) && !missed.contains(box)) missed.add(box);
                     }
                     break;
                 }
