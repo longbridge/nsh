@@ -181,8 +181,6 @@ struct Term {
     pending_focus: Rc<Cell<bool>>,
     sink_ready: Rc<Cell<bool>>,
     focused: Signal<bool>,
-    /// Whether an input method is composing in the hidden input.
-    composing: Signal<bool>,
     input_rev: Signal<u64>,
     /// What an input method is composing in the hidden input (empty
     /// before it shows any text), `None` when nothing is: drawn at the
@@ -582,9 +580,6 @@ impl Term {
     /// what it committed.
     fn sink_composed(&self, c: &Composition, live: bool) {
         let active = c.composing && !self.read_only.get_untracked();
-        if self.composing.get_untracked() != active {
-            self.composing.set(active);
-        }
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
             .set((active && !live).then(|| c.text.clone()));
@@ -633,7 +628,7 @@ impl Term {
     fn bind_keys(&self) {
         let term = self.clone();
         effect(move || {
-            if term.read_only.get() || !term.focused.get() || term.composing.get() {
+            if term.read_only.get() || !term.focused.get() {
                 return;
             }
             let table = keys::shared_bindings(apple_keys());
@@ -768,7 +763,6 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         pending_focus: Rc::default(),
         sink_ready: Rc::default(),
         focused: signal(false),
-        composing: signal(false),
         input_rev: signal(0),
         composition: signal(None),
         rows_frame: signal(Bounds::default()),
@@ -788,7 +782,6 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                 term.blur();
                 untracked(|| {
                     term.focused.set(false);
-                    term.composing.set(false);
                     term.composition.set(None);
                 });
                 *term.sink_text.borrow_mut() = SinkText::default();
@@ -1437,9 +1430,6 @@ fn sink(
         })
         .on_blur(move || {
             blur.focused.set(false);
-            if blur.composing.get_untracked() {
-                blur.composing.set(false);
-            }
             if untracked(|| blur.composition.with(Option::is_some)) {
                 blur.composition.set(None);
             }

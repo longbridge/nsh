@@ -6,7 +6,10 @@
 //! platform's order of events, and nothing of one cancelled.
 
 use std::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,8 +19,8 @@ use nsh_base::{
     VtEmulator, terminal,
 };
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind, element::measure_text,
-    prelude::*,
+    EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size, ViewKind,
+    element::measure_text, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -491,8 +494,9 @@ fn an_emptying_refused_while_composing_repeats_no_letter() {
     assert_sent(&mut app, &["ls", "\r", "你", "\r", "x", "y"]);
 }
 
-/// Bound terminal keys must neither send VT bytes nor clear the hidden input
-/// while an input method is composing, and must resume once composition ends.
+/// Bound terminal keys and submit events must neither send VT bytes nor clear
+/// the hidden input while an input method is composing, must not rebuild the
+/// keymap on composition transitions, and must resume once composition ends.
 #[test]
 fn bound_keys_do_not_fire_during_composition_and_resume_after() {
     let mut app = start("$ abc");
@@ -500,6 +504,15 @@ fn bound_keys_do_not_fire_during_composition_and_resume_after() {
     app.type_text("label:Shell", "").unwrap();
     sink.change(&mut app, "a");
     assert_sent(&mut app, &["a"]);
+    let keymaps = Arc::new(AtomicUsize::new(0));
+    let seen = keymaps.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if matches!(item, MountItem::Keymap(_)) {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
     sink.compose(&mut app, true, "ni");
     app.wait_for("text:ni").unwrap();
     for key in [
@@ -513,12 +526,28 @@ fn bound_keys_do_not_fire_during_composition_and_resume_after() {
     ] {
         app.press_key(key).unwrap();
     }
+    // A software keyboard submit arriving mid-composition is also ignored.
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "a".to_owned(),
+            count: sink.count,
+        },
+    );
+    app.wait(Duration::from_millis(20)).unwrap();
     assert_sent(&mut app, &["a"]);
     sink.change(&mut app, "a你");
     sink.compose(&mut app, false, "");
     assert_sent(&mut app, &["a", "你"]);
-    // Deleting back to empty still reaches the program, confirming Enter
-    // mid-composition did not queue a `clear_input()` emptying for `"a"`.
+    assert_eq!(
+        keymaps.load(Ordering::Relaxed),
+        0,
+        "composition start and end must not rebuild the terminal keymap"
+    );
+    // Deleting back to empty still reaches the program, confirming Enter and
+    // SubmitEditing mid-composition did not queue a `clear_input()` emptying
+    // for `"a"`.
     sink.change(&mut app, "a");
     sink.change(&mut app, "");
     assert_sent(&mut app, &["a", "你", "\u{7f}", "\u{7f}"]);
