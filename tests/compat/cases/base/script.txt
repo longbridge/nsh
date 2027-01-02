@@ -5872,6 +5872,7 @@ expect Navigate: true true
 expect Fix: false
 expect DeleteTable: true none
 expect Markdown: *a|*b/c|d 3
+expect SoftBreak: "*a|*b/one\ntwo|x  y"
 expect CodeCell: one||  two
 expect Text: "a\tb\nc\td"
 expect Configure: true

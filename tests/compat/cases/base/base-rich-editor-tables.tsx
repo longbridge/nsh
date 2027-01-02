@@ -152,9 +152,13 @@ function App() {
       format: "markdown",
     });
     step("Markdown", () => `${shapeOf(md.getJSON() as NodeJSON)} ${md.getMarkdown().trim().split("\n").length}`);
+    const table = (content: string) =>
+      createRichEditor({ extensions: [StarterKit, TableKit], content, format: "markdown" });
+    step("SoftBreak", () => {
+      const source = table("| a | b |\n| --- | --- |\n| one&#10;two | x  y |\n");
+      return JSON.stringify(shapeOf(table(source.getMarkdown()).getJSON() as NodeJSON));
+    });
     step("CodeCell", () => {
-      const table = (content: string) =>
-        createRichEditor({ extensions: [StarterKit, TableKit], content, format: "markdown" });
       const source = table("<table><tr><td><pre><code>one&#10;&#10;  two</code></pre></td></tr></table>");
       return shapeOf(table(source.getMarkdown()).getJSON() as NodeJSON).replace(/\n/g, "|");
     });
