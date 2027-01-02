@@ -4,32 +4,40 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-Watch lookup indexing and dirty-gated relation sync (`nsh-core` `element/watch.rs`, `element/element_ref.rs`,
-`core/watch.rs`, `core/relations.rs`, `core/nodes.rs`, 2027-01-02, Linux x86-64, release without LTO,
-`codegen-units = 16`, one pinned CPU, against `d8cae00ba`): `scroll_at`, `focus_at`, and `measure_at` check
-both ends before binary-searching sorted watch lists; `tree_paths` keeps the allocation-free last-parent
-shortcut with cursor continuation (`last_pos +/- 1`) and builds a per-parent child map only once linear scans
-in that parent exceed its build cost; `sync_measure_watches` indexes `measure_ran` and `measure_runs`; and
-`sync_relations` is gated by `relations_dirty` with `ElementTarget::watch_relations()` and invalidation hooks
-across mutators. Medians of five alternating pairs:
+Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
+ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
+positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.
+Measure watches track runs by id. The core resolves relations again when a target, tree or relevant property
+changes, including labels read through an ancestor.
+
+Medians of 30 alternating pairs on one pinned CPU, against `3cdce3c6d` with the `old_parent` build fix
+from #9855 applied to both builds. Release without LTO, 16 codegen units, `bench_watch_lookups` and
+`bench_relations_dirty_gate`. Brackets give zero-based child positions in watch order.
 
 | Case | Before | After | Speedup |
 |---|---:|---:|---:|
-| `tree_paths` (1 of 4) | 0.022 µs | 0.017 µs | 1.29× |
-| `tree_paths` (3 of 3) | 0.038 µs | 0.037 µs | 1.03× |
-| `tree_paths` (8 of 8) | 0.093 µs | 0.091 µs | 1.02× |
-| `tree_paths` (16 of 16) | 0.194 µs | 0.169 µs | 1.15× |
-| `tree_paths` (100 of 100) | 3.320 µs | 1.780 µs | 1.87× |
-| `tree_paths` (1 of 2,000, first) | 0.021 µs | 0.017 µs | 1.24× |
-| `tree_paths` (3 of 2,000, last) | 1.200 µs | 0.430 µs | 2.79× |
-| `tree_paths` (12 rows × 1, depth 6) | 0.320 µs | 0.320 µs | 1.00× |
-| `tree_paths` (100 rows × 4, depth 6) | 10.600 µs | 10.000 µs | 1.06× |
-| `tree_paths` (2,000 in order) | 458.3 µs | 39.8 µs | 11.5× |
-| `tree_paths` (2,000 reverse) | 432.0 µs | 42.3 µs | 10.2× |
-| `tree_paths` (2,000 shuffled) | 427.9 µs | 58.2 µs | 7.35× |
-| `measure_watches(400)` | 471.6 µs | 405.2 µs | 1.16× |
-| `remove_measure(400, FIFO)` | 54.5 µs | 54.8 µs | 0.99× |
-| `relations: 500 unrelated commits w/ 400 relators` | 31623.7 µs | 401.7 µs | 78.7× |
+| `tree_paths` (1 of 4) | 0.0303 µs | 0.0209 µs | 1.45× |
+| `tree_paths` (3 of 3) | 0.0549 µs | 0.0495 µs | 1.11× |
+| `tree_paths` (8 of 8) | 0.1193 µs | 0.1149 µs | 1.04× |
+| `tree_paths` (16 of 16) | 0.2453 µs | 0.2209 µs | 1.11× |
+| `tree_paths` (100 of 100) | 3.46 µs | 2.22 µs | 1.56× |
+| `tree_paths` (1 of 2,000, first) | 0.0301 µs | 0.0211 µs | 1.43× |
+| `tree_paths` (3 of 2,000, last) | 1.22 µs | 0.81 µs | 1.51× |
+| `tree_paths` ([2, 0, 1] of 2,000) | 0.0548 µs | 0.0491 µs | 1.12× |
+| `tree_paths` ([4, 2, 0] of 2,000) | 0.0543 µs | 0.0510 µs | 1.07× |
+| `tree_paths` ([0, 4, 2] of 2,000) | 0.0546 µs | 0.0502 µs | 1.09× |
+| `tree_paths` ([6, 4, 2, 0] of 2,000) | 0.0669 µs | 0.0670 µs | 1.00× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.3468 µs | 0.3499 µs | 0.99× |
+| `tree_paths` (100 rows × 4, depth 6) | 12.01 µs | 11.62 µs | 1.03× |
+| `tree_paths` (2,000 in order) | 452.4 µs | 47.9 µs | 9.45× |
+| `tree_paths` (2,000 reverse) | 441.3 µs | 52.3 µs | 8.43× |
+| `tree_paths` (2,000 shuffled) | 443.0 µs | 68.8 µs | 6.44× |
+| `measure_watches(400)` | 545.4 µs | 456.4 µs | 1.20× |
+| `remove_measure(400, FIFO)` | 55.52 µs | 55.58 µs | 1.00× |
+| `relations: 500 unrelated commits w/ 400 relators` | 32170.3 µs | 512.2 µs | 62.80× |
+
+Debug `nsh test examples/counter/App.tsx --trace` (30 alternating pairs). The median commit took 720.5 → 716.5 µs
+and the first frame 4745 → 4764.5 µs. Both builds sent 50 ops and 50 mount items for 15 nodes.
 
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
 release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
