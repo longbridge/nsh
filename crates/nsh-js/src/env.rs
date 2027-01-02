@@ -410,8 +410,12 @@ unsafe extern "C" fn set_theme(
     }
     if let Some(tokens) = tokens {
         // As the core will: a theme without a base font size keeps it.
-        let tokens = Arc::new(tokens).keeping_base_font_size(&e.tokens.borrow());
-        set_tokens(cx, tokens);
+        let mut tokens = tokens;
+        let before = e.tokens.borrow().number("font-size");
+        if let (None, Some(size)) = (tokens.number("font-size"), before) {
+            tokens.set_number("font-size", size);
+        }
+        set_tokens(cx, Arc::new(tokens));
     }
     reactive::finish_value(cx, UNDEFINED)
 }

@@ -22,12 +22,11 @@ use rustc_hash::FxHashMap;
 use super::{
     AdaptiveColor, Environment, Memo, Owner, Signal, SignalEquals, Tokens, cleanup, computed,
     reactive::with_data,
-    signal, signal_with,
+    signal_with,
     task::{
         self, Action, Answer, ClipboardImage, ClipboardItem, ClipboardWrite, DialogAnswer,
         Executor, FileAnswer, ImageSize,
     },
-    untracked,
 };
 use crate::{
     AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
@@ -54,8 +53,6 @@ pub(crate) struct Ambient {
     executor: Option<Rc<Executor>>,
     env: Option<EnvSignals>,
     tokens: Option<Signal<Arc<Tokens>>>,
-    /// Their base font size, once something read it ([`base_font_size`]).
-    base_font_size: Option<Signal<Points>>,
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
@@ -403,10 +400,7 @@ impl super::Runtime {
     /// The design tokens now: what read them runs again.
     pub(crate) fn set_tokens(&self, tokens: Arc<Tokens>) {
         let _entered = self.enter();
-        let (signal, size) = with_data(|d| (d.ambient.tokens, d.ambient.base_font_size));
-        if let Some(size) = size {
-            size.set(tokens.base_font_size());
-        }
+        let signal = with_data(|d| d.ambient.tokens);
         match signal {
             Some(signal) => signal.set(tokens),
             None => {
@@ -915,19 +909,6 @@ pub fn tokens() -> Arc<Tokens> {
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()
-}
-
-/// The base font size of [`tokens`], the size of one `rem`: reading it
-/// subscribes to it alone, not to the other tokens.
-#[doc(hidden)]
-pub fn base_font_size() -> Points {
-    if let Some(size) = with_data(|d| d.ambient.base_font_size) {
-        return size.get();
-    }
-    let now = untracked(|| tokens().base_font_size());
-    let size = Owner::detached().run(|| signal(now));
-    with_data(|d| d.ambient.base_font_size = Some(size));
-    size.get()
 }
 
 /// Draws the app with the design tokens `tokens` (the app's own, which an

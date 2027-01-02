@@ -342,8 +342,7 @@ impl Tokens {
 
     /// `self` with the base font size of `before` when it sets none:
     /// another theme keeps the size the app is shown at.
-    #[doc(hidden)]
-    pub fn keeping_base_font_size(self: Arc<Self>, before: &Tokens) -> Arc<Self> {
+    pub(crate) fn keeping_base_font_size(self: Arc<Self>, before: &Tokens) -> Arc<Self> {
         match before.number(FONT_SIZE) {
             Some(size) if self.number(FONT_SIZE).is_none() => {
                 let mut tokens = Arc::unwrap_or_clone(self);

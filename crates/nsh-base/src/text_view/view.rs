@@ -3602,11 +3602,7 @@ impl Cx {
                 // sits nearer to the bottom of its line, which is all its own.
                 let shift = move |height| inline_image_shift(height, scaled(line));
                 let el = match (width, height) {
-                    // `shift(h)`, which follows the base font size without a
-                    // binding of its own.
-                    (_, Some(ImageLength::Points(h))) => {
-                        el.__line_shift(h / 2.0, px(0.35 * (line / 1.7)), px(line) / 2.0)
-                    }
+                    (_, Some(ImageLength::Points(h))) => el.translate_y(move || shift(h)),
                     (Some(ImageLength::Points(w)), _) => {
                         el.translate_y(move || shift(w / aspect()))
                     }
@@ -3934,7 +3930,18 @@ fn scaled(points: f32) -> f32 {
     if is_terminal() {
         return points;
     }
-    points * (nsh_core::element::base_font_size() / REM_SIZE)
+    let scale = untracked(|| global::<TextScale>().with(|scale| scale.0));
+    points * scale.get()
+}
+
+/// The theme's base font size over the default one: a memo of its own, so
+/// what reads it does not run again when only other tokens change.
+struct TextScale(Memo<f32>);
+
+impl Default for TextScale {
+    fn default() -> Self {
+        Self(computed(|| theme().font_size / REM_SIZE))
+    }
 }
 
 /// The text's line height, a multiple of its size.

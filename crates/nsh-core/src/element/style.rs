@@ -450,8 +450,6 @@ pub(crate) enum Declaration {
     /// One step of the transform the styles compose (CSS's order:
     /// translate, rotate, scale, then the 3D rotations and skews).
     Transform(TransformKind, Bits),
-    /// A picture's move down in its line ([`Styled::__line_shift`]).
-    LineShift([Bits; 3]),
     /// `transform: none` (the 3D rotations and the skews).
     TransformNone,
     /// `translate: none`, `scale: none`, `rotate: none`.
@@ -659,11 +657,6 @@ impl Declaration {
                 };
                 out.extend(parts.iter().cloned().map(Decl::Part));
             }
-            Declaration::LineShift([half, down, cap]) => out.push(Decl::LineShift {
-                half: half.0,
-                down: down.0,
-                cap: cap.0,
-            }),
             Declaration::TransformNone => part(out, Part::TransformNone),
             Declaration::TranslateNone => part(out, Part::TranslateNone),
             Declaration::ScaleNone => part(out, Part::ScaleNone),
@@ -1342,10 +1335,7 @@ impl StyleRefinement {
             if *v != default_variant {
                 return None;
             }
-            if matches!(
-                d,
-                Declaration::Transform(TransformKind::Perspective, _) | Declaration::LineShift(_)
-            ) {
+            if matches!(d, Declaration::Transform(TransformKind::Perspective, _)) {
                 return None;
             }
             if new_bg.is_some() && matches!(d, Declaration::Gradient(_) | Declaration::GradientNone)
@@ -3828,16 +3818,6 @@ pub trait Styled: Sized {
                 TransformKind::TranslateYFraction,
             )
         })
-    }
-
-    /// Moves vertically by the smaller of `half` and `cap`, less `down`:
-    /// `half` is in points, the others are at the default base font size,
-    /// which they follow. (A picture in a line of text, by half its height.)
-    #[doc(hidden)]
-    fn __line_shift(mut self, half: Points, down: Points, cap: Points) -> Self {
-        let shift = Declaration::LineShift([half, down, cap].map(|n| Bits(n.0)));
-        self.style().push(shift);
-        self
     }
 
     /// Rotates by `angle`, clockwise.

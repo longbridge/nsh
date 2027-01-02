@@ -190,14 +190,6 @@ pub(crate) enum Decl {
     /// points once applied, so it follows the base font size. The value
     /// is the one at the default size.
     Rem(StyleKey, f32, PropertyValue),
-    /// Moves a picture in a line down by the smaller of `half` and
-    /// `cap`, less `down`: `half` is in points, the others are at the
-    /// default base font size, which they follow.
-    LineShift {
-        half: f32,
-        down: f32,
-        cap: f32,
-    },
 }
 
 /// What a declaration's value may depend on, the same for a whole class list.
@@ -233,10 +225,8 @@ impl Decl {
 
     #[inline]
     pub(crate) fn needs_parts(&self) -> bool {
-        matches!(
-            self,
-            Decl::Part(_) | Decl::AdaptivePart(_) | Decl::LineShift { .. }
-        ) || matches!(self, Decl::CurrentPart(slot, _) if !matches!(slot, ColorSlot::Caret))
+        matches!(self, Decl::Part(_) | Decl::AdaptivePart(_))
+            || matches!(self, Decl::CurrentPart(slot, _) if !matches!(slot, ColorSlot::Caret))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -326,14 +316,6 @@ impl Decl {
                 if let Ok(value) = key.length_value(px(n * REM_SIZE.0 * given.rem_scale).into()) {
                     let _ = style.apply_value(*key, &value);
                 }
-            }
-            Decl::LineShift { half, down, cap } => {
-                // Half its height, which is in points, less a part of the
-                // letters' size; one taller than the line counts as that.
-                let by = half.min(cap * given.rem_scale) - down * given.rem_scale;
-                parts
-                    .expect("parts allocated for part decl")
-                    .push(Part::TranslateY(Len::Points(by)));
             }
             Decl::Adaptive(key, values) => {
                 let _ = style.apply_value(*key, &values[usize::from(given.cx.env.dark)]);
@@ -432,7 +414,7 @@ impl Decl {
             {
                 deps::REM | deps::CURRENT_COLOR
             }
-            Decl::Rem(..) | Decl::LineShift { .. } => deps::REM,
+            Decl::Rem(..) => deps::REM,
             Decl::Style(StyleDecl::Set(_, value)) if value.reads_rem() => deps::REM,
             _ => 0,
         }
