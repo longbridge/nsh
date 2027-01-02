@@ -212,7 +212,9 @@ mod syntect_highlighter {
 
     use super::{SharedTokens, spans};
     use crate::{
-        syntax::{Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes},
+        syntax::{
+            Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes, without_loops,
+        },
         text_view::CodeBlock,
     };
 
@@ -575,7 +577,8 @@ mod syntect_highlighter {
                 // A line syntect cannot parse keeps the scopes it started
                 // with; the next line starts over from them.
                 let Parse { state, scopes } = &mut self.parse;
-                if let Some(operations) = parse_line(state, line, set) {
+                let read = without_loops(self.syntax, line);
+                if let Some(operations) = parse_line(state, &read, set) {
                     let mut cursor = 0;
                     for (index, operation) in operations {
                         let range = offset + cursor..offset + index;
@@ -667,20 +670,69 @@ mod syntect_highlighter {
             assert_eq!(check("rs", rs), tokens);
         }
 
-        /// two-face 0.4.5's JavaScript never left these lines (#9771).
-        #[test]
-        fn a_comment_after_an_increment_in_javascript_ends() {
+        /// Runs `f` on a thread of its own, and fails when it does not end
+        /// in a minute: the parser can go round for good (#9771).
+        fn ends(f: impl FnOnce() + Send + 'static) {
             let (done, ended) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                for line in ["i++ /* next */", "i-- /* next */"] {
-                    let tokens = check("js", line);
-                    assert_eq!(token_of(&tokens, line, "/* next */"), Some(Token::Comment));
-                }
+                f();
                 done.send(()).unwrap();
             });
             ended
                 .recv_timeout(std::time::Duration::from_secs(60))
                 .expect("the lines are highlighted");
+        }
+
+        /// two-face 0.4.5's JavaScript never left these lines (#9771).
+        #[test]
+        fn a_comment_after_an_increment_in_javascript_ends() {
+            ends(|| {
+                for line in ["i++ /* next */", "i-- /* next */"] {
+                    let tokens = check("js", line);
+                    assert_eq!(token_of(&tokens, line, "/* next */"), Some(Token::Comment));
+                }
+            });
+        }
+
+        /// The Scala syntax never left a type followed by `@` and an
+        /// operator (#9771).
+        #[test]
+        fn an_at_sign_before_an_operator_in_scala_ends() {
+            ends(|| {
+                for line in ["class a@&", "val x: Int @+ = 1", "class a @∂ b"] {
+                    let code = format!("{line}\nval s = \"text\" // end\n");
+                    let tokens = check("scala", &code);
+                    assert_eq!(token_of(&tokens, &code, "\"text\""), Some(Token::String));
+                    assert_eq!(token_of(&tokens, &code, "// end"), Some(Token::Comment));
+                }
+            });
+        }
+
+        #[test]
+        fn scala_annotations_and_operators_keep_their_colors() {
+            let scala = "// me@+home\n@tailrec def load(id: Int @@ Tag): String = \"a@+b\"\n";
+            let tokens = check("scala", scala);
+            assert_eq!(
+                token_of(&tokens, scala, "// me@+home"),
+                Some(Token::Comment)
+            );
+            assert_eq!(token_of(&tokens, scala, "def"), Some(Token::Keyword));
+            assert_eq!(token_of(&tokens, scala, "load"), Some(Token::Title));
+            assert_eq!(token_of(&tokens, scala, "\"a@+b\""), Some(Token::String));
+
+            let scala_syntax = find_syntax("scala").unwrap();
+            for line in [
+                "@tailrec def a",
+                "a @ b",
+                "Int @@ Tag",
+                "a @=> b",
+                "a@",
+                "é",
+            ] {
+                assert_eq!(without_loops(scala_syntax, line), line);
+            }
+            assert_eq!(without_loops(scala_syntax, "é@& @@@"), "é~& ~@@");
+            assert_eq!(without_loops(find_syntax("rs").unwrap(), "a@&"), "a@&");
         }
 
         #[test]

@@ -853,7 +853,9 @@ mod syntect_lines {
     use syntect::parsing::{ScopeStack, SyntaxReference, SyntaxSet};
 
     use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens, Tokens, splice};
-    use crate::syntax::{Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes};
+    use crate::syntax::{
+        Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes, without_loops,
+    };
 
     /// The parser and the scopes open at a line's start.
     type State = Parse;
@@ -1066,7 +1068,7 @@ mod syntect_lines {
                         .clone()
                         .unwrap_or_else(|| Parse::new(syntax)),
                 };
-                out.push(index, parse(&mut state, &self.line, content, set));
+                out.push(index, parse(&mut state, syntax, &self.line, content, set));
                 let line = &mut self.lines[index];
                 if !line.done {
                     self.undone -= 1;
@@ -1176,7 +1178,7 @@ mod syntect_lines {
                 if !newline {
                     self.line.push('\n');
                 }
-                tokens.push(index, parse(&mut state, &self.line, content, set));
+                tokens.push(index, parse(&mut state, syntax, &self.line, content, set));
                 offset += len;
                 if !newline {
                     break;
@@ -1194,7 +1196,13 @@ mod syntect_lines {
 
     /// The tokens of `line` (with its line break; `content` is its length
     /// without), parsed on from `state`, which it leaves at the line's end.
-    fn parse(state: &mut State, line: &str, content: usize, set: &SyntaxSet) -> Tokens {
+    fn parse(
+        state: &mut State,
+        syntax: &SyntaxReference,
+        line: &str,
+        content: usize,
+        set: &SyntaxSet,
+    ) -> Tokens {
         let mut tokens = Vec::new();
         if content > MAX_LINE_CHARS && line[..content].chars().count() > MAX_LINE_CHARS {
             return tokens;
@@ -1205,7 +1213,7 @@ mod syntect_lines {
         } = state;
         // A line syntect cannot parse keeps the scopes it started with;
         // the next line starts over from them.
-        let Some(operations) = parse_line(parser, line, set) else {
+        let Some(operations) = parse_line(parser, &without_loops(syntax, line), set) else {
             return tokens;
         };
         let mut cursor = 0;
@@ -1645,6 +1653,30 @@ mod tests {
             assert_eq!(token_of(&highlighter, rs, 1, "42"), Some(Token::Number));
             assert_eq!(token_of(&highlighter, rs, 1, "// ü"), Some(Token::Comment));
             assert!(highlighter.tokens(3).is_none());
+        }
+
+        /// The Scala syntax never left the first line (#9771).
+        #[test]
+        fn an_at_sign_before_an_operator_in_scala_ends() {
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let text = "class a@&\nval s = \"text\" // end\n";
+                let highlighter = highlighted("scala", text);
+                all_tokens(&highlighter, text);
+                done.send([
+                    token_of(&highlighter, text, 0, "class"),
+                    token_of(&highlighter, text, 1, "\"text\""),
+                    token_of(&highlighter, text, 1, "// end"),
+                ])
+                .unwrap();
+            });
+            let tokens = ended
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the lines are highlighted");
+            assert_eq!(
+                tokens,
+                [Token::Keyword, Token::String, Token::Comment].map(Some)
+            );
         }
 
         #[test]
