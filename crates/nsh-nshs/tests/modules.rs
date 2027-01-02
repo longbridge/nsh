@@ -154,9 +154,7 @@ pub struct OwnProps {
 #[component(methods = InputApi)]
 pub fn Input(props: OwnProps, cx: Scope<NoEvent>) -> impl IntoElement {
     let field = element_ref();
-    cx.methods(InputApi {
-        field,
-    });
+    cx.methods(InputApi { field });
     view().element_ref(&field).child(props.children)
 }
 

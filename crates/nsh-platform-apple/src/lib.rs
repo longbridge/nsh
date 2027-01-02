@@ -44,6 +44,11 @@ pub mod generations;
 #[doc(hidden)]
 pub mod gradient_layer;
 pub mod handoff;
+// How far glyphs reach below a box under a fixed `lineHeight`, for the macOS
+// and iOS text engines, no API of apps': hidden from the docs, so it stays
+// out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod ink;
 // Keeping every window of an AppKit app off the screen while it draws, for
 // the macOS and GPUI development hosts' `--headless`, no API of apps': hidden
 // from the docs, so it stays out of what NSH keeps compatible.

@@ -255,9 +255,9 @@ pub(crate) struct TextViewIvars {
     /// (`text_access.rs`).
     pub(crate) access: RefCell<Option<std::rc::Rc<crate::text_access::Snapshot>>>,
     /// The layer a `whitespace-nowrap` line laid out past the box draws in,
-    /// wider than the view (its own backing store stops at its bounds), and
-    /// its delegate. `overflow` is visible; `overflow-hidden` clips the
-    /// view's sublayers.
+    /// wider than the view (its own backing store stops at its bounds), or
+    /// only what reaches under it, and its delegate. `overflow` is visible;
+    /// `overflow-hidden` clips the view's sublayers.
     overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
     /// The size of the layer the text draws in, or would without its
     /// shadow: nothing but the shadow shows past it.
@@ -449,8 +449,8 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: CGRect) {
-            // A line past the box draws in its overflow layer instead.
-            if self.ivars().overflow.borrow().is_some() {
+            // A line past the box's side draws in its overflow layer instead.
+            if self.overflow_draws_all() {
                 return;
             }
             if let Some(cx) = UIGraphicsGetCurrentContext() {
@@ -464,10 +464,10 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
             // A box that changed size without a new layout: its line may
             // now fit, or reach past it.
-            let had = self.ivars().overflow.borrow().is_some();
+            let had = self.overflow_draws_all();
             let plain = self.ivars().plain.get();
             self.sync_overflow();
-            let has = self.ivars().overflow.borrow().is_some();
+            let has = self.overflow_draws_all();
             // A shadow's picture is cut to the box the text has without it.
             let recut = has && plain != self.ivars().plain.get() && self.has_shadow();
             if had != has || recut {
@@ -842,44 +842,61 @@ impl TextView {
             }
         };
         let size = self.bounds().size;
-        // Underlines can reach under a box sized to its text: drawn there too, as a browser draws decorations
-        // outside the box (`overflow-hidden` still clips them).
-        let under = {
+        // Underlines and descenders can reach under a box sized to its text:
+        // drawn there too, as a browser draws text and decorations outside
+        // the box (`overflow-hidden` still clips them). The view's own
+        // picture keeps the text, and the layer has only what is under it: a
+        // layer's picture has 4 bytes a pixel, where the view's of a text in
+        // one gray has 1.
+        let scale = self.contentScaleFactor();
+        // Where the ink ends decides whether there is a layer; where it is
+        // rounded to is how far down the layer goes.
+        let (ink, under) = {
             let layout = self.ivars().layout.borrow();
-            layout.as_ref().map_or(0.0, |(layout, content)| {
-                layout
-                    .downcast::<CoreTextLayout>()
-                    .filter(|l| l.underline_bottom > 0.0)
-                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.underline_bottom)
-            })
+            layout
+                .as_ref()
+                .and_then(|(layout, content)| {
+                    let layout = layout.downcast::<CoreTextLayout>()?;
+                    let top = CGFloat::from(content.origin.y.0);
+                    (layout.ink_bottom > 0.0)
+                        .then(|| (top + layout.ink_bottom, layout.drawn_bottom(top, scale)))
+                })
+                .unwrap_or_default()
         };
-        let tall = self.passes(under, size.height);
-        let reach = match reach {
-            Some((w, h)) => Some((w, h.max(under))),
-            None if tall => Some((size.width, under)),
+        let tall = self.passes(ink, size.height);
+        let drawn = match reach.filter(|&(w, _)| self.passes(w, size.width)) {
+            Some((w, h)) => Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(w.ceil(), size.height.max(h.max(under).ceil())),
+            )),
+            None if tall => Some(CGRect::new(
+                CGPoint::new(0.0, size.height),
+                CGSize::new(size.width, under - size.height),
+            )),
             None => None,
         };
-        let plain = reach
-            .filter(|&(w, _)| self.passes(w, size.width) || tall)
-            .map_or(size, |(width, height)| {
-                CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil()))
-            });
-        // A shadow falls past the box on any side.
+        // What the text draws in without its shadow.
+        let plain = drawn.map_or(size, |drawn| {
+            CGSize::new(drawn.size.width, drawn.origin.y + drawn.size.height)
+        });
+        self.ivars().plain.set(plain);
+        // A shadow falls past the box on any side: one layer has all of it,
+        // and the glyphs that cast it.
         let clipped = self.has_shadow() && self.clips();
         self.ivars().clipped.set(clipped);
-        let frame = match (&*self.ivars().text.borrow(), &*self.ivars().layout.borrow()) {
+        let shadowed = match (&*self.ivars().text.borrow(), &*self.ivars().layout.borrow()) {
             (Some(text), Some((_, content))) if !clipped => {
-                shadowed_box(text, *content, None, under, plain)
+                let shadowed = shadowed_box(text, *content, None, under, plain);
+                (shadowed != CGRect::new(CGPoint::new(0.0, 0.0), plain)).then_some(shadowed)
             }
-            _ => CGRect::new(CGPoint::new(0.0, 0.0), plain),
+            _ => None,
         };
-        self.ivars().plain.set(plain);
-        if frame.size == size {
+        let Some(drawn) = shadowed.or(drawn) else {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
             return;
-        }
+        };
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
             // SAFETY: a view is made and used on the main thread alone. Not
@@ -889,9 +906,10 @@ impl TextView {
             let drawer = OverflowDrawer::new(self, mtm);
             let layer = CALayer::new();
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
-            layer.setContentsScale(self.contentScaleFactor());
-            layer.setFrame(frame);
-            layer.setBounds(frame);
+            layer.setContentsScale(scale);
+            layer.setBounds(drawn);
+            layer.setPosition(drawn.origin);
+            layer.setNeedsDisplay();
             // Where the view's own picture is: under its other sublayers.
             self.layer().insertSublayer_atIndex(&layer, 0);
             // Last: Core Animation asks it for an action at every change, and
@@ -899,14 +917,15 @@ impl TextView {
             layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
             (layer, drawer)
         });
-        let scale = self.contentScaleFactor();
         if layer.contentsScale() != scale {
             layer.setContentsScale(scale);
         }
-        if layer.frame() != frame {
-            layer.setFrame(frame);
-            // Its space stays the view's.
-            layer.setBounds(frame);
+        // Its bounds are the part of the view it shows, so that what draws the
+        // view's text draws it in place.
+        if layer.bounds() != drawn {
+            layer.setBounds(drawn);
+            layer.setPosition(drawn.origin);
+            layer.setNeedsDisplay();
         }
     }
 
@@ -929,6 +948,15 @@ impl TextView {
             self.sync_overflow();
             self.setNeedsDisplay();
         }
+    }
+
+    /// Whether the overflow layer draws the whole text, not only what is
+    /// under the box: the view's own picture stays empty then.
+    fn overflow_draws_all(&self) -> bool {
+        let overflow = self.ivars().overflow.borrow();
+        overflow
+            .as_ref()
+            .is_some_and(|(layer, _)| layer.bounds().origin.y <= 0.0)
     }
 
     /// Whether text that ends at `end` needs a pixel past a box of `size`.
@@ -1304,6 +1332,98 @@ mod tests {
             let action = action.expect("not the default animation");
             assert_eq!(action.class().name(), c"NSNull", "{key}");
         }
+    }
+
+    /// An underline that ends past the box's last whole point, but in its last
+    /// pixel, has no layer: the box here is 73 pixels, 24 1/3 points.
+    #[test]
+    fn an_underline_in_the_last_pixel_of_the_box_has_no_layer() {
+        use nsh_core::{ResolvedTextStyle, TextEngine as _};
+        use nsh_platform_apple::core_text::DeviceScale;
+        const SCALE: CGFloat = 3.0;
+        const HEIGHT: CGFloat = 73.0 / SCALE;
+        let engine = crate::text::CoreTextEngine::on_screen(DeviceScale::new(SCALE));
+        let (text, layout, size) = (0..80)
+            .find_map(|step| {
+                let mut text = AttributedText::default();
+                let style = ResolvedTextStyle {
+                    line_height: Points(24.3),
+                    ..ResolvedTextStyle::default()
+                };
+                text.push("Home", style);
+                text.spans[0].style.decoration.underline = true;
+                text.spans[0].style.underline_offset = Some(Points(step as f32 * 0.1));
+                let prepared = engine.prepare(&text);
+                let mut size = engine.measure(&prepared, None);
+                size.height = Points(HEIGHT as f32);
+                let layout = engine.layout(&prepared, size);
+                let ink = layout.downcast::<CoreTextLayout>()?.ink_bottom;
+                (ink > 24.0 && ink < HEIGHT).then_some((text, layout, size))
+            })
+            .expect("an underline that ends there");
+        // SAFETY: the view is made, used and dropped on this thread alone, in
+        // no window.
+        let view = TextView::new(unsafe { MainThreadMarker::new_unchecked() });
+        view.setContentScaleFactor(SCALE);
+        let bounds = CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat);
+        view.setBounds(CGRect::new(CGPoint::ZERO, bounds));
+        let content = Bounds {
+            size,
+            ..Bounds::default()
+        };
+        view.set_layout(Arc::new(text), layout, content);
+        assert!(view.ivars().overflow.borrow().is_none());
+    }
+
+    /// Descenders under a tight `lineHeight` draw in a layer that has only
+    /// them, and with a shadow in the one that has the whole text, which
+    /// clips the glyphs no higher.
+    #[test]
+    fn descenders_and_a_shadow_share_a_layer() {
+        use nsh_core::{ResolvedTextStyle, TextEngine as _};
+        let engine = crate::text::CoreTextEngine::default();
+        // Whether the layer draws all of the text, and how low it reaches
+        // without the shadow.
+        let drawn = |shadow: Option<nsh_core::TextShadow>| {
+            let mut text = AttributedText {
+                shadow,
+                ..AttributedText::default()
+            };
+            let style = ResolvedTextStyle {
+                font_size: Points(20.0),
+                line_height: Points(14.0),
+                ..ResolvedTextStyle::default()
+            };
+            text.push("gyp", style);
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            // SAFETY: the view is made, used and dropped on this thread alone,
+            // in no window.
+            let view = TextView::new(unsafe { MainThreadMarker::new_unchecked() });
+            let bounds = CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat);
+            view.setBounds(CGRect::new(CGPoint::ZERO, bounds));
+            let content = Bounds {
+                size,
+                ..Bounds::default()
+            };
+            view.set_layout(text, layout, content);
+            assert!(view.ivars().overflow.borrow().is_some());
+            let plain = view.ivars().plain.get();
+            assert!(plain.height > bounds.height);
+            (view.overflow_draws_all(), plain)
+        };
+        let (all, below) = drawn(None);
+        assert!(!all);
+        let (all, plain) = drawn(Some(nsh_core::TextShadow {
+            color: nsh_core::Color(0x0000_00ff),
+            offset_x: Points(0.0),
+            offset_y: Points(4.0),
+            radius: Points(2.0),
+        }));
+        assert!(all);
+        assert_eq!(plain, below);
     }
 
     /// A text's shadow shows past a view as large as the text, as in a

@@ -438,12 +438,13 @@ fn a_destination_that_left_hears_no_leave() {
 
 #[test]
 fn a_destination_is_asked_once_it_is_in_the_tree() {
-    use PointerType::Mouse;
-    use StyleValue::Number;
     use std::sync::{
         Arc,
         atomic::{AtomicU32, Ordering::Relaxed},
     };
+
+    use PointerType::Mouse;
+    use StyleValue::Number;
     let insert = |parent, child| Op::Insert {
         parent,
         child,

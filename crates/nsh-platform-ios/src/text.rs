@@ -60,6 +60,7 @@ type FontKey = (
 #[derive(Default)]
 struct FontCache {
     fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
+    inks: nsh_platform_apple::ink::InkDescents,
 }
 
 impl FontCache {
@@ -84,6 +85,7 @@ impl FontCache {
 
     fn clear(&self) {
         self.fonts.borrow_mut().clear();
+        self.inks.clear();
     }
 }
 
@@ -378,6 +380,11 @@ pub struct Prepared {
     strut_shift: CGFloat,
     /// The root strut font's size.
     strut_size: CGFloat,
+    /// The furthest its glyphs can reach below a baseline with a fixed
+    /// `lineHeight` (`ink::FixedLine::reach_past`; 0: none passes its line). A
+    /// line's own typographic bounds do not say: CoreText fits them to the
+    /// height.
+    reach: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
@@ -763,10 +770,14 @@ pub(crate) struct CoreTextLayout {
     line_height: CGFloat,
     /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
-    /// How far below the box's top its underlines reach (0: none): a
-    /// last line's can go under a box sized to its text, and its view
-    /// draws them there ([`crate::text_view::TextView`]'s overflow layer).
-    pub(crate) underline_bottom: CGFloat,
+    /// How far below the box's top it draws when that may be under the box
+    /// (0: all of it is inside): a last line's underline, or descenders under
+    /// a `lineHeight` too short for their font. Its view draws them there
+    /// ([`crate::text_view::TextView`]'s overflow layer).
+    pub(crate) ink_bottom: CGFloat,
+    /// Its glyphs were looked at: [`Self::ink_bottom`] has them, not only the
+    /// underlines.
+    glyphs_read: bool,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -777,6 +788,23 @@ pub(crate) struct CoreTextLayout {
 unsafe impl Send for CoreTextLayout {}
 // SAFETY: see `Send`.
 unsafe impl Sync for CoreTextLayout {}
+
+impl CoreTextLayout {
+    /// How far below the top of its view it draws, with its box `top` under that:
+    /// to the device pixel (`scale` per point) that its last row of ink is in, or to
+    /// the whole point if its glyphs were taken to stay inside, not looked at.
+    pub(crate) fn drawn_bottom(&self, top: CGFloat, scale: CGFloat) -> CGFloat {
+        if self.ink_bottom <= 0.0 {
+            return 0.0;
+        }
+        let bottom = top + self.ink_bottom;
+        if self.glyphs_read {
+            (bottom * scale - 1e-3).ceil() / scale
+        } else {
+            bottom.ceil()
+        }
+    }
+}
 
 /// [`TextEngine`] backed by CoreText.
 #[derive(Default)]
@@ -1687,8 +1715,17 @@ fn prepare_options(
             )
         })
         .collect();
-    let (strut_up, strut_shift, may_undermeasure_last_line) = if lh > 0.0 {
+    let (strut_up, strut_shift, may_undermeasure_last_line, reach) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
+        // Most texts have the strut's font: it is looked up once.
+        let strut_key = FontCache::key(&strut_style);
+        let font = |style: &ResolvedTextStyle| {
+            if FontCache::key(style) == strut_key {
+                strut_font.clone()
+            } else {
+                engine.fonts.get(style)
+            }
+        };
         // SAFETY: a valid font.
         let (ascent, descent) = unsafe { (strut_font.ascent(), strut_font.descent()) };
         // CoreText reports fixed-height line ascents in whole
@@ -1714,10 +1751,17 @@ fn prepare_options(
                 || text
                     .spans
                     .iter()
-                    .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
-        (Some(up), shift, near)
+                    .any(|span| is_near_natural_line_height(&font(&span.style), lh)));
+        let line = nsh_platform_apple::ink::FixedLine {
+            height: lh,
+            strut: (ascent, descent),
+            baseline: up + shift,
+            scale: engine.scale.get(),
+        };
+        let reach = line.reach_past(text, &engine.fonts.inks, font);
+        (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false)
+        (None, 0.0, false, 0.0)
     };
     Prepared {
         framesetter,
@@ -1736,6 +1780,7 @@ fn prepare_options(
         may_undermeasure_last_line,
         compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
+        reach,
         strut_up,
         strut_shift,
         attachments,
@@ -2137,9 +2182,27 @@ impl TextEngine for CoreTextEngine {
         } else {
             0.0
         };
+        // Glyphs that pass the box under a fixed `lineHeight`. A text whose
+        // glyphs stay inside needs no overflow layer, whatever its fonts'
+        // descents.
+        let mut ink_bottom = underline_bottom;
+        if prepared.reach > 0.0 {
+            let over = nsh_platform_apple::ink::ink_overhang(
+                lines.iter().map(|line| (&*line.line, line.origin.y)),
+                prepared.reach,
+                prepared.line_height,
+                height,
+                self.scale.get(),
+                &self.fonts.inks,
+            );
+            if over > 0.0 {
+                ink_bottom = ink_bottom.max(height + over);
+            }
+        }
         TextLayout(std::sync::Arc::new(CoreTextLayout {
             strikethrough,
-            underline_bottom,
+            ink_bottom,
+            glyphs_read: prepared.reach > 0.0,
             lines,
             height,
             line_height: prepared.line_height,
@@ -3006,6 +3069,518 @@ mod first_baseline {
                 }
             }
         }
+    }
+
+    /// Draws `text` as wide as `width` at most, at `scale` with all the space
+    /// it may want around it: how many pixel rows under its box it inks down to,
+    /// how many its layer has there, and how far its glyphs reach (points).
+    fn under(
+        text: &AttributedText,
+        width: Option<f32>,
+        scale: f64,
+        up: bool,
+    ) -> (usize, usize, CGFloat) {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        const AROUND: CGFloat = 80.0;
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+        let prepared = engine.prepare(text);
+        let mut size = engine.measure(&prepared, width.map(Points));
+        // The core rounds the box's edges to device pixels, either way.
+        let pixels = f64::from(size.height.0) * scale;
+        let pixels = if up { pixels.ceil() } else { pixels.floor() };
+        size.height = Points((pixels / scale) as f32);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().expect("CoreText");
+        let (w, h) = (size.width.0 as CGFloat, size.height.0 as CGFloat);
+        let pw = ((w + 2.0 * AROUND) * scale).ceil() as usize;
+        let ph = ((h + 2.0 * AROUND) * scale).ceil() as usize;
+        // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+        // pixels (null data) and frees them with the context.
+        let cx = unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        }
+        .expect("a bitmap context");
+        let c = Some(&*cx);
+        // CoreText's y up space from the box's bottom, as the view draws it.
+        CGContext::scale_ctm(c, scale, scale);
+        CGContext::translate_ctm(c, AROUND, ph as CGFloat / scale - AROUND - h);
+        for line in &laid.lines {
+            CGContext::set_text_position(c, line.origin.x, line.origin.y);
+            // SAFETY: a valid line and context.
+            unsafe { line.line.draw(&cx) };
+        }
+        let stride = CGBitmapContextGetBytesPerRow(c);
+        // SAFETY: the context's `stride * ph` bytes, which it keeps.
+        let pixels = unsafe {
+            std::slice::from_raw_parts(CGBitmapContextGetData(c).cast::<u8>(), stride * ph)
+        };
+        let inked = |y: usize| (0..pw).any(|x| pixels[y * stride + x * 4 + 3] > 8);
+        let bottom = ((AROUND + h) * scale).round() as usize;
+        let ink = (bottom..ph)
+            .rfind(|&y| inked(y))
+            .map_or(0, |y| y + 1 - bottom);
+        // As `TextView`'s overflow layer rounds it.
+        let over = (laid.ink_bottom - h).max(0.0);
+        let room = ((laid.drawn_bottom(0.0, scale) - h) * scale)
+            .round()
+            .max(0.0) as usize;
+        (ink, room, over)
+    }
+
+    /// A text of spans (content, size, italic, baseline shift) at a fixed
+    /// `line_height`.
+    fn tight(spans: &[(&str, f32, bool, f32)], line_height: f32, max_lines: u32) -> AttributedText {
+        let spans: Vec<Span> = (spans.iter())
+            .map(|&(content, size, italic, shift)| (content, size, italic, shift, 400, None))
+            .collect();
+        styled(&spans, line_height, max_lines)
+    }
+
+    /// (content, font size, italic, baseline shift, weight, family)
+    type Span<'a> = (&'a str, f32, bool, f32, u16, Option<&'a str>);
+
+    /// [`tight`] with a weight and a family for each span. Neighbors of one
+    /// style become one span, so they are told apart here.
+    fn styled(spans: &[Span], line_height: f32, max_lines: u32) -> AttributedText {
+        let mut text = AttributedText::default();
+        for &(content, size, italic, shift, weight, family) in spans {
+            text.push(
+                content,
+                ResolvedTextStyle {
+                    font_size: Points(size),
+                    font_weight: weight,
+                    font_family: family.map(nsh_core::FontFamily::new),
+                    line_height: Points(line_height),
+                    italic,
+                    baseline_shift: Points(shift),
+                    color: nsh_core::Color(0x0000_00ff),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+        }
+        text.max_lines = max_lines;
+        text
+    }
+
+    /// Glyphs under the box get room, and only they: text `main` drew whole
+    /// keeps its layer, whatever its fonts' descents.
+    #[test]
+    fn only_glyphs_under_the_box_get_room() {
+        let one = |content: &'static str, size: f32| [(content, size, false, 0.0)];
+        // (spans, line height, width, `numberOfLines`)
+        for (spans, line_height, width, max_lines) in [
+            (&one("1234 Home", 48.0)[..], 48.0, None, 0),
+            (&one("Home", 16.0), 16.0, None, 0),
+            (&one("Home", 16.0), 14.0, None, 0),
+            (&one("国家中文", 16.0), 16.0, None, 0),
+            (&one("gjpqy\nHome", 16.0), 16.0, None, 0),
+            (&one("gjpqy gjpqy", 16.0), 24.0, None, 0),
+            (&one("Home Home gjpqy", 16.0), 16.0, Some(60.0), 1),
+            // A lowered span makes its line taller.
+            (
+                &[("a", 16.0, false, 0.0), ("g", 16.0, false, -4.0)],
+                20.0,
+                None,
+                0,
+            ),
+        ] {
+            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0, true);
+            assert_eq!((ink, room), (0, 0), "{spans:?} in {line_height}");
+        }
+        for (spans, line_height, width, max_lines) in [
+            (&one("Sign in", 16.0)[..], 16.0, None, 0),
+            (&one("Sign in", 16.0), 14.0, None, 0),
+            // The tail of a comma.
+            (&one("1,234", 48.0), 44.0, None, 0),
+            (&one("Home\ngjpqy", 16.0), 16.0, None, 0),
+            (&one("gjpqy gjpqy gjpqy", 16.0), 16.0, Some(60.0), 2),
+            (&[("gjpqy", 24.0, true, 0.0)], 22.0, None, 0),
+            (&one("ญฐ ผู้ ญู", 24.0), 24.0, None, 0),
+            (&one("عيج يحج", 24.0), 22.0, None, 0),
+            (&one("😀🎉", 24.0), 18.0, None, 0),
+            // The system draws an emoji larger in small text.
+            (&one("😀🎉", 11.0), 10.0, None, 0),
+            // A larger span lowers the baseline of its line.
+            (
+                &[("a ", 22.0, false, 0.0), ("g", 30.0, false, 0.0)],
+                26.0,
+                None,
+                0,
+            ),
+        ] {
+            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0, true);
+            assert!(ink > 0, "{spans:?} in {line_height}: under the box");
+            assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
+        }
+    }
+
+    /// Glyphs that go deeper than their characters or their font tell get
+    /// room: those a feature picks, and those a named font draws below the
+    /// descent it states.
+    #[test]
+    fn glyphs_deeper_than_their_font_tells_get_room() {
+        for (content, family, feature, line_height) in [
+            ("1234", None, "'subs'", 14.0),
+            ("1234", Some("Avenir Next"), "'onum'", 13.0),
+            ("g", Some("Hiragino Sans"), "normal", 17.0),
+        ] {
+            let mut text = tight(&[(content, 16.0, false, 0.0)], line_height, 0);
+            let style = &mut text.spans[0].style;
+            style.font_family = family.map(nsh_core::FontFamily::new);
+            style.font_feature_settings =
+                nsh_core::FontFeatureSettings::parse(feature).expect("settings");
+            let (ink, room, _) = under(&text, None, 2.0, true);
+            assert!(
+                ink > 0 && ink <= room,
+                "{content} of {family:?} {feature}: {ink} of {room}"
+            );
+        }
+    }
+
+    /// Texts that only one of the allowances of `FixedLine::reach_past` tells
+    /// of, as random ones showed them.
+    #[test]
+    fn rarely_lowered_glyphs_get_room() {
+        let one = |content: &'static str, size: f32| -> Span<'static> {
+            (content, size, false, 0.0, 400, None)
+        };
+        // (spans, line height, width, scale, box rounded up, locale)
+        type Case = (
+            Vec<Span<'static>>,
+            f32,
+            Option<f32>,
+            f64,
+            bool,
+            Option<&'static str>,
+        );
+        let cases: [Case; 11] = [
+            // Lines of a fractional height.
+            (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
+            // A baseline shifted between two pixels.
+            (
+                vec![("Home", 14.0, false, -5.25, 400, None)],
+                21.0,
+                None,
+                2.0,
+                true,
+                None,
+            ),
+            // The heaviest `_`, below its font's descent.
+            (
+                vec![("(Q_)", 48.0, true, 0.0, 900, None)],
+                57.0,
+                Some(199.0),
+                3.0,
+                true,
+                Some("ko-KR"),
+            ),
+            (
+                vec![one("設置 Home 中心", 13.0), one("설정 gjpqy", 14.0)],
+                17.0,
+                None,
+                2.0,
+                true,
+                None,
+            ),
+            // Heavy Japanese lowers its line. (No text is known to be cut here
+            // without its rule; on macOS this one is.)
+            (
+                vec![("gjpqy 国", 28.0, true, 0.0, 800, None)],
+                39.5,
+                None,
+                2.0,
+                false,
+                Some("ja-JP"),
+            ),
+            // Lines lowered with the strut's baseline to a device pixel: by a
+            // larger font, and by a shift.
+            (
+                vec![
+                    ("(Q_)", 22.0, false, 0.0, 900, None),
+                    ("(Q_)", 24.0, false, 0.0, 800, None),
+                ],
+                28.0,
+                None,
+                3.0,
+                true,
+                None,
+            ),
+            (
+                vec![("Sign in", 10.5, true, 0.75, 900, None)],
+                13.0,
+                None,
+                2.0,
+                false,
+                None,
+            ),
+            // Shifted Chinese, lowered by its fallback font.
+            (
+                vec![("帍蚃廲蝥瀌", 21.5, false, -0.75, 400, None)],
+                25.0,
+                Some(116.0),
+                2.0,
+                true,
+                Some("zh-Hant"),
+            ),
+            // A lowered emoji.
+            (
+                vec![("😀🎉", 16.5, false, -2.0, 400, None)],
+                24.0,
+                Some(51.0),
+                3.0,
+                true,
+                None,
+            ),
+            // The blurred edge of an emoji's picture.
+            (
+                vec![one("한국어", 24.0), one("😀🎉", 24.0)],
+                16.75,
+                Some(114.0),
+                1.0,
+                true,
+                None,
+            ),
+            // A line without the deeper font of the first.
+            (
+                vec![
+                    ("\n", 30.0, false, 0.0, 400, Some("Avenir Next")),
+                    ("1,234", 30.0, true, 0.0, 100, None),
+                    ("1,234", 30.0, false, 0.0, 700, None),
+                ],
+                30.5,
+                Some(193.0),
+                2.0,
+                true,
+                None,
+            ),
+        ];
+        for (spans, line_height, width, scale, up, locale) in cases {
+            let mut text = styled(&spans, line_height, 0);
+            text.locale = locale.and_then(nsh_core::platform::Locale::parse);
+            let (ink, room, _) = under(&text, width, scale, up);
+            assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
+        }
+        // The ellipsis of a cut text that has nothing else to draw.
+        let blank = [("\n", 39.0, false, 0.0), ("\n", 25.5, false, -1.5)];
+        let (ink, room, _) = under(&tight(&blank, 32.25, 1), Some(113.0), 3.0, true);
+        assert!(ink <= room, "an ellipsis: {ink} of {room}");
+    }
+
+    /// An underline and the glyphs around it both get their room: the box
+    /// makes it for whichever reaches further.
+    #[test]
+    fn an_underline_and_descenders_share_the_room() {
+        let room = |content: &str, offset: Option<f32>| {
+            let mut text = tight(&[(content, 16.0, false, 0.0)], 16.0, 0);
+            text.spans[0].style.decoration.underline = offset.is_some();
+            text.spans[0].style.underline_offset = offset.map(Points);
+            under(&text, None, 2.0, true).1
+        };
+        let (glyphs, line) = (room("gjpqy", None), room("Home", Some(9.0)));
+        assert!(glyphs > 0 && line > glyphs, "{glyphs} and {line}");
+        // The line's own room, but for its rounding: that text's glyphs are read.
+        assert!(line.abs_diff(room("gjpqy", Some(9.0))) <= 1);
+        assert!(room("gjpqy", Some(0.0)) >= glyphs);
+    }
+
+    /// Under a text whose glyphs were not looked at, an underline has its layer end
+    /// at a whole point; under one whose were, at a device pixel.
+    #[test]
+    fn an_underline_alone_has_room_to_the_whole_point() {
+        let mut between = 0;
+        for scale in [1.0, 2.0, 3.0] {
+            let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+            for size in [13.0, 16.0, 17.0] {
+                for offset in [6.0, 7.3, 8.6] {
+                    let bottom = |content: &str, line_height: f32, top: CGFloat| {
+                        let mut text = tight(&[(content, size, false, 0.0)], line_height, 0);
+                        text.spans[0].style.decoration.underline = true;
+                        text.spans[0].style.underline_offset = Some(Points(offset));
+                        let prepared = engine.prepare(&text);
+                        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                        let laid = layout.downcast::<CoreTextLayout>().expect("CoreText");
+                        let bottom = top + laid.ink_bottom;
+                        (laid.glyphs_read, bottom, laid.drawn_bottom(top, scale))
+                    };
+                    for top in [0.0, 1.0 / scale] {
+                        for (content, line_height) in [
+                            ("Home", size),
+                            ("设置中心", (size * 1.6).ceil()),
+                            ("gjpqy", 0.0),
+                        ] {
+                            let (read, bottom, drawn) = bottom(content, line_height, top);
+                            let of = format!("{content} {size}, {offset}, {scale}x: {bottom}");
+                            assert!(!read && bottom > 0.0, "{of}");
+                            assert_eq!(drawn, bottom.ceil(), "{of}");
+                            let pixel = (bottom * scale - 1e-3).ceil() / scale;
+                            between += usize::from(pixel < drawn);
+                        }
+                        let (read, bottom, drawn) = bottom("gjpqy", size - 3.0, top);
+                        assert!(read && drawn >= bottom - 1e-3, "{drawn} of {bottom}");
+                        assert!(drawn - bottom < 1.0 / scale, "{drawn} of {bottom}");
+                    }
+                }
+            }
+        }
+        assert!(between > 0, "every underline ends at a whole point");
+    }
+
+    /// Random texts, sizes, line heights and widths: no pixel is drawn under
+    /// the room a text gets, and a text with none under its box gets none.
+    #[test]
+    fn random_tight_texts_are_drawn_whole() {
+        const WORDS: [&str; 24] = [
+            "Sign in",
+            "gjpqy",
+            "1,234",
+            "Home",
+            "国家中文",
+            "設定，",
+            "한국어",
+            "ぱジ",
+            "😀🎉",
+            "مرحبا عيج",
+            "ญฐ ผู้",
+            "हिन्दी",
+            "Ģç",
+            "│┃",
+            "(Q_)",
+            "ខ្ញុំ",
+            "\n",
+            "བསྒྲུབ",
+            "1234 Total",
+            "設置 Home 中心",
+            "帍蚃廲蝥瀌",
+            "e\u{323}ş q\u{323}",
+            "カナ。",
+            "각힣 (중)",
+        ];
+        let cases = 300;
+        let mut seed = 8706_u64;
+        let mut random = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut passed, mut inside) = (0, 0);
+        for case in 0..cases {
+            let size = 10.0 + random(77) as f32 / 2.0;
+            let line_height = (size * (0.7 + random(90) as f32 / 100.0) * 4.0).round() / 4.0;
+            let mut spans = Vec::new();
+            for _ in 0..1 + random(4) {
+                let size = match random(4) {
+                    0 => (size * (0.6 + random(120) as f32 / 100.0)).round(),
+                    _ => size,
+                };
+                let shift = if random(6) == 0 {
+                    random(49) as f32 / 4.0 - 6.0
+                } else {
+                    0.0
+                };
+                let weight = [400, 400, 100, 700, 800, 900][random(6) as usize];
+                // Some of these leave a gap between lines.
+                let family = match random(12) {
+                    0 => Some("Helvetica Neue"),
+                    1 => Some("Hiragino Sans"),
+                    2 => Some("Georgia"),
+                    _ => None,
+                };
+                let word = WORDS[random(24) as usize];
+                spans.push((word, size, random(5) == 0, shift, weight, family));
+            }
+            let width = (random(2) == 0).then(|| 40.0 + random(200) as f32);
+            let max_lines = [0, 0, 1, 2][random(4) as usize];
+            let scale = 1.0 + random(3) as f64;
+            let up = random(2) == 0;
+            let mut text = styled(&spans, line_height, max_lines);
+            // Korean takes Chinese characters from its own font.
+            text.locale = match random(6) {
+                0 => nsh_core::platform::Locale::parse("ko-KR"),
+                1 => nsh_core::platform::Locale::parse("ja-JP"),
+                _ => None,
+            };
+            let language = text.locale;
+            let (ink, room, over) = under(&text, width, scale, up);
+            let of = format!(
+                "{case}: {spans:?}, {language:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
+            );
+            assert!(
+                ink <= room,
+                "{of}: {ink} pixels under the box, room for {room}"
+            );
+            // A sliver may leave no visible pixel, nor the empty edge of an
+            // emoji's picture.
+            let emoji = spans.iter().any(|(word, ..)| word.contains('😀'));
+            assert!(
+                over * scale < 0.5 || ink > 0 || emoji,
+                "{of}: room for {over} unused"
+            );
+            if ink > 0 { passed += 1 } else { inside += 1 }
+        }
+        assert!(
+            passed > cases / 10 && inside > cases / 10,
+            "{passed} and {inside}"
+        );
+    }
+
+    /// A `lineHeight` too short for the font's descent has its view draw
+    /// below the box; one with room for it does not, nor do lines past a
+    /// box too short for the text.
+    #[test]
+    fn a_tight_line_height_draws_below_the_box() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        let ink = |content: &str, line_height: f32, height: Option<f32>| {
+            let mut text = AttributedText::default();
+            text.push(
+                content,
+                ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            let prepared = engine.prepare(&text);
+            let mut size = engine.measure(&prepared, None);
+            if let Some(height) = height {
+                size.height = Points(height);
+            }
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<CoreTextLayout>().expect("CoreText");
+            (layout.ink_bottom, layout.height)
+        };
+        assert_eq!(ink("gjpqy", 24.0, None).0, 0.0);
+        for line_height in [16.0, 14.0] {
+            let (bottom, height) = ink("gjpqy", line_height, None);
+            assert!(
+                bottom > height && bottom < height + 4.0,
+                "{line_height}: {bottom} of {height}"
+            );
+        }
+        assert_eq!(
+            ink("gjpqy", 24.0, Some(4.0)).0,
+            0.0,
+            "the baseline is outside"
+        );
+        // Nothing reaches under the box, whatever the font's descent.
+        for line_height in [16.0, 14.0] {
+            assert_eq!(ink("1234 Home", line_height, None).0, 0.0, "{line_height}");
+        }
+        // Only the last line can.
+        assert_eq!(ink("gjpqy\nHome", 16.0, None).0, 0.0);
+        assert!(ink("Home\ngjpqy", 16.0, None).0 > 32.0);
     }
 
     /// An attachment moves with the text it stands on, and one as tall as
