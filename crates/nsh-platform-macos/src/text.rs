@@ -23,12 +23,12 @@ use nsh_platform_apple::{
         background_boxes, background_key, clamped_last_line, decoration_key, ellipsis_key,
         ellipsis_reaching_past, ellipsis_token, ends_paragraph, fallback_system_font,
         fallback_ui_font, fixed_line_tops, flush_factor, is_near_natural_line_height,
-        left_to_right_extent, line_ends_at_break, line_ends_paragraph, line_metrics,
-        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
-        run_visual_span, segment_content_end, slant_fallbacks, space_before_run, starts_rtl,
-        strikethrough_key, stroke_decoration, stroke_underline, strut_baseline, styled_face,
-        trailing_whitespace, trimmed_line_width, truncated_line_growth, truncated_rest,
-        underline_key,
+        left_to_right_extent, line_ends_at_break, line_ends_paragraph, line_metrics, line_rise,
+        line_underlines, lines_with_room, measure_last_line_deficit, placed_line_ascent,
+        reaches_past, run_visual_span, segment_content_end, slant_fallbacks, space_before_run,
+        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
+        styled_face, trailing_whitespace, trimmed_line_width, truncated_line_growth,
+        truncated_rest, underline_key,
     },
     generations::Generations,
     text_shadow::{glyph_clip, glyph_rise, in_text_space, shadowed_box},
@@ -502,6 +502,10 @@ pub(super) struct CorePrepared {
     /// How far below that a browser has it on this screen
     /// ([`strut_baseline`]): all lines move by it, down or (negative) up.
     strut_shift: CGFloat,
+    /// How far a line's ascent can pass the line's bottom under a fixed
+    /// `lineHeight` ([`line_rise`]): room CoreText needs below the last line
+    /// of a box, or it drops that line.
+    rise: CGFloat,
     /// The root strut font's size.
     strut_size: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
@@ -1949,6 +1953,11 @@ fn prepare_core_from_ascii(ascii: &ascii::AsciiPrepared) -> CorePrepared {
         strut_size: ascii.style.font_size.0 as CGFloat,
         strut_up,
         strut_shift,
+        rise: if lh > 0.0 {
+            line_rise(ascii.plan.ascent, ascii.plan.descent, lh)
+        } else {
+            0.0
+        },
         attachments: Vec::new(),
         indent: 0.0,
         flush_left: matches!(ascii.align, TextAlign::Auto | TextAlign::Left),
@@ -2019,6 +2028,20 @@ fn prepare_core(
     } else {
         (None, 0.0, false)
     };
+    // Only a font larger than the line can pass it.
+    let rise = if lh > 0.0 && max_line_height <= lh {
+        text.spans
+            .iter()
+            .filter(|span| span.style.font_size.0 as CGFloat > lh)
+            .map(|span| {
+                let font = engine.fonts.get(&span.style);
+                // SAFETY: a valid font.
+                unsafe { line_rise(font.ascent(), font.descent(), lh) }
+            })
+            .fold(0.0, CGFloat::max)
+    } else {
+        0.0
+    };
     CorePrepared {
         framesetter,
         pixel: engine.scale.get().recip(),
@@ -2038,6 +2061,7 @@ fn prepare_core(
         strut_size: strut_style.font_size.0 as CGFloat,
         strut_up,
         strut_shift,
+        rise,
         attachments,
         indent: indent.map_or(0.0, |indent| indent.0 as CGFloat),
         flush_left: matches!(text.align, TextAlign::Auto | TextAlign::Left)
@@ -2570,51 +2594,26 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
         typesetting.measured = None;
     }
     let reused = measured.is_some();
-    let mut frame_height = if reused {
-        MEASURE_HEIGHT
-    } else {
-        prepared.layout_height(height)
-    };
-    let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, frame_height));
-        // SAFETY: a valid rectangle path and whole-string range.
+    let box_height = prepared.layout_height(height);
+    let typeset = |range, height| {
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
+        // SAFETY: a valid rectangle path and a range within the string.
         unsafe {
             let path = CGPath::with_rect(rect, std::ptr::null());
-            prepared.framesetter.frame(WHOLE, &path, None)
+            prepared.framesetter.frame(range, &path, None)
         }
-    });
-    // CoreText drops the first line when its metrics exceed an explicit box
-    // height, even by a fraction of a point (a box rounded to device pixels
-    // around a line whose ascent reaches above its measured height). Keep
-    // that line at its normal top position; the view's bounds still control
-    // drawing and clipping.
-    // SAFETY: valid framesetter, frame and a range within the string.
-    unsafe {
-        if !reused
-            && width > 0.0
-            && height > 0.0
-            && prepared.length > 0
-            && frame.lines().count() == 0
-        {
-            let range = CFRange {
-                location: 0,
-                length: prepared.lines_length(1, width),
-            };
-            let first = prepared.framesetter.suggest_frame_size_with_constraints(
-                range,
-                None,
-                CGSize::new(width, CGFloat::MAX),
-                std::ptr::null_mut(),
-            );
-            frame_height = height.max(first.height.ceil());
-            let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, frame_height));
-            let path = CGPath::with_rect(rect, std::ptr::null());
-            frame = prepared.framesetter.frame(range, &path, None);
+    };
+    let (frame, frame_height) = match measured {
+        Some(frame) => (frame, MEASURE_HEIGHT),
+        None => {
+            let rise = if height > 0.0 { prepared.rise } else { 0.0 };
+            let height = box_height + rise;
+            (typeset(WHOLE, height), height)
         }
-    }
+    };
     let attributed: &CFAttributedString = &prepared.string;
     // SAFETY: the frame's own line array (of CTLines) and origins.
-    let mut lines = unsafe {
+    let lines_of = |frame: &CTFrame, frame_height: CGFloat| unsafe {
         let array = frame.lines();
         let count = array.count();
         let mut origins = vec![CGPoint::new(0.0, 0.0); count as usize];
@@ -2642,6 +2641,36 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
             })
             .collect::<Vec<_>>()
     };
+    let mut lines = lines_of(&frame, frame_height);
+    // CoreText drops a line whose metrics pass an explicit box's height: the
+    // first, even by a fraction of a point (a box rounded to device pixels
+    // around a line whose ascent reaches above its measured height), and the
+    // last, under a fixed `lineHeight` too small for a font that stands in
+    // for one of the text's (`rise` is the room for those). Typeset in a box
+    // as tall as any text, the lines this box has room for are all there, at
+    // their normal places from the top; the view's bounds still control
+    // drawing and clipping. A measured frame is as tall: it dropped nothing.
+    if !reused && width > 0.0 && height > 0.0 && prepared.length > 0 {
+        let fixed = prepared.fixed_height().then_some(prepared.line_height);
+        let room = lines_with_room(box_height, fixed, prepared.max_lines);
+        let end = lines
+            .last()
+            .map_or(0, |l| l.range.location + l.range.length);
+        let dropped = lines.len() < room && end < prepared.length;
+        if dropped {
+            let range = CFRange {
+                location: 0,
+                length: prepared.lines_length(room as u32, width),
+            };
+            let tall = box_height.max(MEASURE_HEIGHT);
+            lines = lines_of(&typeset(range, tall), tall);
+        }
+        // Lines without the largest font can leave room for one more, and an
+        // indent can break the characters of these into one more.
+        if dropped || prepared.rise > 0.0 {
+            lines.truncate(room);
+        }
+    }
     if prepared.max_lines > 0 {
         lines.truncate(prepared.max_lines as usize);
     }
@@ -11018,6 +11047,69 @@ mod frame_measure {
         out
     }
 
+    /// Under a `lineHeight` so small that a line's ascent passes its own
+    /// bottom, CoreText drops the last line of a box as tall as the lines.
+    /// Laid out without the frame it was measured with (the core knew its
+    /// size), a text keeps every line its box has room for.
+    #[test]
+    fn a_tight_line_height_keeps_the_lines_its_box_has_room_for() {
+        let engine = CoreTextEngine::default();
+        let text = |spans: &[(&str, f32)], line_height: f32| {
+            let mut text = AttributedText::default();
+            for &(s, size) in spans {
+                text.push(
+                    s,
+                    ResolvedTextStyle {
+                        font_size: Points(size),
+                        line_height: Points(line_height),
+                        ..Default::default()
+                    },
+                );
+            }
+            text
+        };
+        let long = "A tight headline that takes three lines here";
+        for (spans, line_height) in [
+            (&[("fÉÂ clipped gjf", 34.0)][..], 24.0),
+            (&[(long, 34.0)][..], 24.0),
+            (&[(long, 34.0)][..], 9.3),
+            (&[("第一行标题\n第二行标题", 34.0)][..], 20.0),
+            // A number larger than the text around it, over its line height.
+            (
+                &[("Price ", 15.0), ("128", 34.0), (" today", 15.0)][..],
+                20.0,
+            ),
+            (&[("Price\n", 15.0), ("128", 128.0)][..], 20.0),
+        ] {
+            for indent in [None, Some(Points(60.0))] {
+                let text = text(spans, line_height);
+                let prepared = prepare_options(&engine, &text, &Default::default(), indent);
+                let size = engine.measure(&prepared, Some(Points(300.0)));
+                let count = (size.height.0 / line_height).round() as usize;
+                let fresh = |height: f32| {
+                    *prepared.as_core().typesetting.lock().unwrap() = Typesetting::default();
+                    lay_out(prepared.as_core(), Size::new(Points(300.0), Points(height)))
+                };
+                let of = format!("{spans:?} at {line_height}, {indent:?}");
+                engine.measure(&prepared, Some(Points(300.0)));
+                let wide = Size::new(Points(300.0), size.height);
+                let measured = lay_out(prepared.as_core(), wide);
+                assert_eq!(measured.lines.len(), count, "{of}");
+                assert_eq!(shown(&fresh(size.height.0)), shown(&measured), "{of}");
+                assert!(fresh(0.0).lines.is_empty(), "{of}");
+                // Cut by its box, it shows the lines that fit and an ellipsis.
+                for lines in 1..count {
+                    let height = line_height * lines as f32;
+                    let cut = fresh(height);
+                    assert_eq!(cut.lines.len(), lines, "{of}, {lines} lines");
+                    assert_eq!(cut.lines[lines - 1].hit_end, prepared.as_core().length);
+                    let from_top = |laid: &LaidLines| laid.height - laid.lines[0].origin.y;
+                    assert!((from_top(&cut) - from_top(&measured)).abs() < 0.01, "{of}");
+                }
+            }
+        }
+    }
+
     /// Laid out as wide as it measured, a text keeps the lines it was
     /// measured with, though CoreText breaks one of them on more than the
     /// width it takes (#6694: a `，` after Latin letters in a line of Han).
@@ -11111,7 +11203,13 @@ mod frame_measure {
         ];
         let (mut cases, mut reused) = (0, 0);
         for text in texts {
-            for (lh, multiple, spacing) in [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (0.0, 1.5, 0.3)] {
+            for (lh, multiple, spacing) in [
+                (0.0, 0.0, 0.0),
+                (20.0, 0.0, 0.0),
+                (0.0, 1.5, 0.3),
+                // Less than the font's ascent is above its descent.
+                (9.0, 0.0, 0.0),
+            ] {
                 for align in [
                     TextAlign::Auto,
                     TextAlign::Center,
@@ -11196,6 +11294,10 @@ mod frame_measure {
                                             ),
                                         ];
                                         for size in boxes {
+                                            // Nothing of a tight line shows there.
+                                            if lh == 9.0 && size.width.0 == 0.0 {
+                                                continue;
+                                            }
                                             engine.measure(&p, width);
                                             let core = p.as_core();
                                             reused += core
