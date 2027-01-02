@@ -555,6 +555,144 @@ mount(() => (
     }
 }
 
+/// An element the app keeps from a cell may be shown by another one later,
+/// after the views of its cell showed other rows; what a signal changed in a
+/// cell stays with its row.
+#[test]
+fn tsx_data_table_kept_parts_and_changed_cells_show_their_own_row() {
+    let source = r##"
+import { type JSX, mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const on = signal(false);
+const kept = new Map<number, JSX.Element>();
+const keep = (row: number) => {
+  let el = kept.get(row);
+  if (!el) kept.set(row, (el = <View class="p-1"><Text>{`kept-${row}`}</Text></View>));
+  return el;
+};
+const named = (row: number) => ({ testID: `cell-${Math.floor(row / 20)}` });
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `row-${r}` }));
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="flip" onPress={() => on.update((o) => !o)}><Text>Flip</Text></View>
+    <DataTable
+      testID="table"
+      style={{ width: 860, height: 280 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[
+        { key: "a", title: "A", width: 140, renderCell: (c) => <View>{keep(c.row)}</View> },
+        {
+          key: "b",
+          title: "B",
+          width: 140,
+          renderCell: (c) => (
+            <View>
+              {on() ? <Text>{`on-${c.row}`}</Text> : null}
+              <Text>{`b-${c.row}`}</Text>
+            </View>
+          ),
+        },
+        {
+          key: "c",
+          title: "C",
+          width: 140,
+          renderCell: (c) => (
+            <Text testID={`own-${c.row % 3}`} {...named(c.row)}>
+              {() => `c-${c.row}-${on()}`}
+            </Text>
+          ),
+        },
+        {
+          key: "d",
+          title: "D",
+          width: 140,
+          renderCell: (c) => (c.row % 3 === 0 ? <Text>{`d-${c.row}`}</Text> : <View><Text>{`d-${c.row}`}</Text></View>),
+        },
+        {
+          key: "f",
+          title: "F",
+          width: 140,
+          renderCell: (c) => <Text style={{ opacity: on() && c.row % 3 === 0 ? 0.5 : 1 }}>{`f-${c.row}`}</Text>,
+        },
+        {
+          key: "e",
+          title: "E",
+          width: 140,
+          renderCell: (c) => (c.row % 2 === 0 ? <View>{keep(c.row)}</View> : <Text>none</Text>),
+        },
+      ]}
+      data={data}
+    />
+  </View>
+));
+"##;
+    let mut app = start_tsx(source, Size::new(px(900.0), px(400.0)));
+    app.wait_for("text:kept-0").unwrap();
+    let check = |app: &Headless, on: bool, after: &str| {
+        let screen = app.screen();
+        let texts = screen.texts();
+        let of = |name: &str| {
+            let rows: Vec<usize> = texts
+                .iter()
+                .filter_map(|t| t.strip_prefix(name)?.parse().ok())
+                .collect();
+            let mut once = rows.clone();
+            once.sort_unstable();
+            once.dedup();
+            assert_eq!(once.len(), rows.len(), "{after}, {name} twice: {texts:?}");
+            once
+        };
+        // (Of the first and the last row, what the table does not cut off.)
+        let rows = of("kept-");
+        let inner = &rows[1..rows.len() - 1];
+        assert!(inner.len() > 1, "{after}: {texts:?}");
+        for name in ["kept-", "b-", "d-", "on-"] {
+            let shown = of(name);
+            if name == "on-" && !on {
+                assert!(shown.is_empty(), "{after}: {texts:?}");
+                continue;
+            }
+            assert!(
+                inner.iter().all(|r| shown.contains(r))
+                    && shown.windows(2).all(|w| w[0] + 1 == w[1]),
+                "{after}, {name}: {texts:?}"
+            );
+        }
+        for row in inner {
+            let text = format!("c-{row}-{on}");
+            assert!(texts.contains(&text.as_str()), "{after}: {texts:?}");
+            let cell = app.screen().view_style(&format!("text:f-{row}"));
+            let opacity = cell.unwrap().expect("the cell").opacity;
+            assert_eq!(
+                opacity,
+                if on && row % 3 == 0 { 0.5 } else { 1.0 },
+                "{after}"
+            );
+        }
+        // The last of two values of a prop counts.
+        for id in ["id:own-0", "id:own-1", "id:own-2"] {
+            assert!(matches!(screen.view_style(id), Ok(None)), "{after}: {id}");
+        }
+    };
+    let mut on = false;
+    check(&app, on, "at first");
+    for (turn, steps) in [40, -35, 45, -30, 20, -40].into_iter().enumerate() {
+        for _ in 0..i32::abs(steps) {
+            let by = px(37.0 * steps.signum() as f32);
+            app.wheel("id:table", point(px(0.0), by)).unwrap();
+            app.settle();
+            check(&app, on, &format!("turn {turn}"));
+        }
+        app.press("id:flip").unwrap();
+        app.settle();
+        on = !on;
+        check(&app, on, &format!("flipped in turn {turn}"));
+    }
+}
+
 #[test]
 fn tsx_data_table_an_element_rendered_again_stays_where_it_is() {
     let source = r##"
@@ -682,6 +820,52 @@ mount(() => (
     }
     app2.wait_for("text:CaughtScroll:Error: scroll-boom")
         .unwrap();
+}
+
+/// A cell whose function throws is empty until its next value, which shows
+/// whatever the cell drew before the throw.
+#[test]
+fn tsx_data_table_a_cell_that_throws_shows_its_next_value() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const turn = signal(0);
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="next" onPress={() => turn.update((n) => n + 1)}><Text>Next</Text></View>
+    <DataTable
+      style={{ width: 320, height: 200 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={[0, 1, 2].map((r) => ({ name: `row-${r}-${turn()}` }))}
+      renderCell={(c) => {
+        if (c.row === 1 && c.text === "row-1-3") throw new Error("boom");
+        return <View><Text>{c.text}</Text></View>;
+      }}
+    />
+  </View>
+));
+"##;
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    for turn in 0..7 {
+        let screen = app.screen();
+        let rows: Vec<_> = screen
+            .texts()
+            .into_iter()
+            .filter(|t| t.starts_with("row-"))
+            .collect();
+        let expected: Vec<_> = (0..3)
+            .filter(|&row| (row, turn) != (1, 3))
+            .map(|row| format!("row-{row}-{turn}"))
+            .collect();
+        assert_eq!(rows, expected, "in turn {turn}");
+        // (The press reports what the app threw.)
+        assert_eq!(app.press("id:next").is_err(), turn == 2);
+        app.settle();
+    }
 }
 
 #[test]
@@ -1387,6 +1571,55 @@ mount(() => (
     }
     app_mo.press("id:m-Mix-39").unwrap();
     app_mo.wait_for("text:Hit=Mix-39:0").unwrap();
+}
+
+/// The app may hold an element a `ref` was given, which is that of its own row
+/// for good: no other row shows in its views.
+#[test]
+fn tsx_data_table_cells_with_a_ref_do_not_recycle_across_rows() {
+    for cell in [
+        "<View ref={(v) => held.push(v)}><Text>{c.text}</Text></View>",
+        "<View><Text ref={(v) => held.push(v)}>{c.text}</Text></View>",
+        "(() => { let v: any; const cell = <View><Text ref={v}>{c.text}</Text></View>; held.push(v); return cell; })()",
+        "(() => { const v = signal<any>(null); held.push(v); return <View><Text ref={v}>{c.text}</Text></View>; })()",
+    ] {
+        let source = r#"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const held: any[] = [];
+const data = Array.from({ length: 120 }, (_, r) => ({ name: `Ref-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 180 }}
+    rowHeight={40}
+    rowHeader={false}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => CELL}
+  />
+));
+"#
+        .replace("CELL", cell);
+        let mut app = start_tsx(&source, Size::new(px(400.0), px(300.0)));
+        app.wait_for("text:Ref-0").unwrap();
+        app.scroll("id:table", px(1200.0)).unwrap();
+        app.settle();
+        let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+        let into = seen.clone();
+        app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+        app.scroll("id:table", px(1200.0)).unwrap();
+        app.settle();
+        let items = seen.lock().unwrap();
+        let creates = items
+            .iter()
+            .filter(|i| matches!(i, MountItem::Create { .. }))
+            .count();
+        // (30 rows come in sight, of a view and a text at least.)
+        assert!(creates >= 30, "{creates} views made for {cell}");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Props)]

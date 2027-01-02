@@ -505,9 +505,18 @@ impl Mounter {
         // show it since (`crate::sight::moved`) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         // No picture waits for it: one kept would hold its whole atlas
-        // until the view shows, if ever.
+        // until the view shows, if ever. But the batch that changes a text
+        // may bring it in sight, as a table does with a row it uses again:
+        // its picture waits until the batch is applied.
         if view.is_stale() {
-            crate::text::drop_raster(view);
+            if self.batching.get()
+                && crate::text::has_raster(view)
+                && let Ok(mut drawn) = self.drawn.try_borrow_mut()
+            {
+                drawn.push((view.clone(), Damage::All));
+            } else {
+                crate::text::drop_raster(view);
+            }
             return;
         }
         // A batch's texts change by the hundred (a table's quotes): each
@@ -581,13 +590,45 @@ impl Mounter {
                 })
                 .collect(),
         };
+        let mut back = Vec::new();
         for (view, damage, shown) in decided {
-            // Put off by an earlier change of the same batch.
+            // Put off by an earlier batch, or an earlier change of this one.
             if view.is_stale() {
-                crate::text::drop_raster(&view);
+                if shown {
+                    back.push(view);
+                } else {
+                    crate::text::drop_raster(&view);
+                }
                 continue;
             }
             self.draw_or_wait(&view, damage, shown);
+        }
+        if back.is_empty() {
+            return;
+        }
+        // Without the stale list there is no telling them from those a pass
+        // is still to draw: they wait for it, without their pictures.
+        let Ok(mut stale) = self.stale.try_borrow_mut() else {
+            back.iter().for_each(crate::text::drop_raster);
+            return;
+        };
+        // Once each, whatever changed it.
+        back.retain(|view| view.set_stale(false));
+        stale.retain(NshView::is_stale);
+        drop(stale);
+        self.draw_back(&back);
+    }
+
+    /// Draws `views`, no longer stale, now that they show.
+    fn draw_back(&self, views: &[NshView]) {
+        crate::text::paint_shown(views, |view| view.used_again(&self.views));
+        for view in views {
+            view.redraw();
+            // A picture taken while drawing was deferred lacks this content.
+            crate::shader::ui_changed(view);
+            crate::shader::shown(view);
+            crate::gpu_view::shown(view);
+            crate::transition::shown(view);
         }
     }
 
@@ -623,7 +664,7 @@ impl Mounter {
         // what it resolves stays true until it ends.
         sights.clear();
         let tree = MounterViews::new(&self.views);
-        let shown: Vec<NshView> = stale
+        let mut shown: Vec<NshView> = stale
             .extract_if(.., |v| {
                 let id = v.id();
                 self.views.get(&id) != Some(v) || sights.shows(&tree, &id)
@@ -632,17 +673,10 @@ impl Mounter {
         sights.clear();
         drop(sights);
         drop(stale);
-        for view in shown {
-            view.set_stale(false);
-            if self.alive(&view) {
-                view.redraw();
-                // A picture taken while drawing was deferred lacks this content.
-                crate::shader::ui_changed(&view);
-                crate::shader::shown(&view);
-                crate::gpu_view::shown(&view);
-                crate::transition::shown(&view);
-            }
-        }
+        // One drawn since it was put off, or here twice (`adopt_stale`),
+        // has nothing left to draw.
+        shown.retain(|view| view.set_stale(false) && self.alive(view));
+        self.draw_back(&shown);
         true
     }
 
@@ -760,6 +794,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        crate::view::next_batch();
         self.changed_panels = changed_panels(&self.views, items);
         crate::view::begin_bare_leaves();
         self.selection_dirty.set(
@@ -781,10 +816,17 @@ impl Mounter {
                 }
             }
         });
+        let mut translucent = rustc_hash::FxHashSet::default();
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
             let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
+                if let MountItem::ViewStyle { id, style } = item
+                    && style.opacity < 1.0
+                    && !self.views.contains_key(id)
+                {
+                    translucent.insert(*id);
+                }
                 let (id, view) = match item {
                     MountItem::Create {
                         id,
@@ -834,6 +876,7 @@ impl Mounter {
                 }
             }
         });
+        crate::view::TRANSLUCENT_IDS.set(translucent);
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -879,6 +922,7 @@ impl Mounter {
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::TRANSLUCENT_IDS.take();
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(&id) {
@@ -1228,6 +1272,9 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                if old.origin != frame.origin {
+                    view.note_moved();
+                }
                 if view.scroll_count() > 0
                     && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
                 {

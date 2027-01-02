@@ -13,7 +13,7 @@ import {
   templateText,
 } from "native:nsh";
 import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, given, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, enterEventOf, growing, hold, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { ViewNode, dropPlaceholder, enterEventOf, growing, hold, live, newIds, ownOutput, placeholder, placed, refGiven } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -471,6 +471,7 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
  * it cannot be assigned. */
 // (Generic: a component's ref gives what the component does, a `ListRef`.)
 export function ref<T>(target: any, node: T, name?: string): boolean {
+  refGiven();
   if (typeof target === "function") {
     give(target, node);
     if (node instanceof ViewNode) hold(node);

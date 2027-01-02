@@ -810,33 +810,8 @@ fn paint(
     for atlas in &atlases {
         // SAFETY: the atlas is this thread's alone until the batch's
         // rasters leave it (new, or a pooled one nothing holds or shows).
-        if unsafe {
-            atlas
-                .surface
-                .lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
-        } != 0
-        {
+        if !unsafe { atlas.open() } {
             continue;
-        }
-        // A pooled atlas can hold what it showed before. Clear the entire used
-        // vertical band (including all places and horizontal/vertical gaps) in
-        // one contiguous vectorized `write_bytes` before paint threads start,
-        // avoiding thousands of fragmented row-by-row clears inside each place.
-        // SAFETY: the atlas is locked above, its rows are `bytes_per_row` bytes,
-        // `used_rows <= surface.height()`, and no paint thread has started yet.
-        unsafe {
-            let row = atlas.surface.bytes_per_row();
-            let base = atlas.surface.base_address().as_ptr().cast::<u8>();
-            let used_rows = atlas
-                .jobs
-                .iter()
-                .map(|(_, (_, y, _, h))| y + h + ATLAS_GAP)
-                .max()
-                .unwrap_or(0)
-                .min(atlas.surface.height());
-            if used_rows > 0 {
-                std::ptr::write_bytes(base, 0, used_rows * row);
-            }
         }
         locked.push(atlas);
         for (job, place) in &atlas.jobs {
@@ -1063,6 +1038,44 @@ struct Atlas {
 }
 
 impl Atlas {
+    /// Locks it for writing and clears the rows its texts take; whether it
+    /// could. [`unlock`] ends it.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else holds or shows its surface.
+    unsafe fn open(&self) -> bool {
+        // SAFETY: as the caller's.
+        if unsafe {
+            self.surface
+                .lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
+        } != 0
+        {
+            return false;
+        }
+        // A pooled atlas can hold what it showed before. Clear the entire used
+        // vertical band (including all places and horizontal/vertical gaps) in
+        // one contiguous vectorized `write_bytes` before paint threads start,
+        // avoiding thousands of fragmented row-by-row clears inside each place.
+        // SAFETY: the atlas is locked above, its rows are `bytes_per_row` bytes,
+        // `used_rows <= surface.height()`, and no paint thread has started yet.
+        unsafe {
+            let row = self.surface.bytes_per_row();
+            let base = self.surface.base_address().as_ptr().cast::<u8>();
+            let used_rows = self
+                .jobs
+                .iter()
+                .map(|(_, (_, y, _, h))| y + h + ATLAS_GAP)
+                .max()
+                .unwrap_or(0)
+                .min(self.surface.height());
+            if used_rows > 0 {
+                std::ptr::write_bytes(base, 0, used_rows * row);
+            }
+        }
+        true
+    }
+
     /// Packs the small texts of `jobs` into atlases, in shelves of the
     /// tallest first; the rest, to paint into surfaces of their own.
     fn pack(jobs: Vec<Job>, scale: CGFloat) -> (Vec<Atlas>, Vec<Job>) {
@@ -2187,6 +2200,76 @@ fn collect_after(delay: Duration) {
 /// untouched.
 pub(crate) fn trim_idle() {
     POOL.collect(now(), true);
+}
+
+/// A text without a shadow that comes in sight, for [`paint_shown`]: what it
+/// shows, and the size of its content layer (points).
+pub(super) struct Shown {
+    pub(super) id: NodeId,
+    pub(super) text: Arc<AttributedText>,
+    pub(super) layout: TextLayout,
+    pub(super) content: nsh_core::Bounds<Points>,
+    pub(super) size: CGSize,
+}
+
+/// The most texts [`paint_shown`] puts in one atlas: no [`State`] knows
+/// these atlases, so nothing moves the texts that stay out of one the
+/// others left ([`State::moves`]).
+const SHOWN_MAX: usize = 32;
+
+/// The most pixels a text of those has, for the same reason: what one that
+/// stays can hold is then at most a few megabytes.
+const SHOWN_PIXELS: usize = 1 << 15;
+
+/// Paints `texts` on this thread into atlases they share: the texts that
+/// come in sight in one frame, with no picture from the engine thread. One
+/// alone, or one larger than [`SHOWN_PIXELS`], is left to Core Animation.
+pub(super) fn paint_shown(texts: Vec<Shown>, scale: CGFloat) -> FxHashMap<NodeId, Raster> {
+    let mut rasters = FxHashMap::default();
+    let mut jobs: Vec<Job> = texts
+        .into_iter()
+        .map(|text| Job {
+            id: text.id,
+            created: false,
+            text: text.text,
+            layout: text.layout,
+            content: text.content,
+            size: text.size,
+            // Only a shadow depends on it, and these have none.
+            clips: false,
+        })
+        .filter(|job| {
+            job.pixels(scale)
+                .is_some_and(|(w, h)| w * h <= SHOWN_PIXELS)
+        })
+        .collect();
+    while jobs.len() > 1 {
+        let rest = jobs.split_off(jobs.len().min(SHOWN_MAX));
+        let (atlases, _) = Atlas::pack(std::mem::replace(&mut jobs, rest), scale);
+        for atlas in &atlases {
+            // SAFETY: the atlas is this thread's alone until its rasters
+            // leave (new, or a pooled one nothing holds or shows).
+            if !unsafe { atlas.open() } {
+                continue;
+            }
+            rasters.extend(paint_share(
+                atlas
+                    .jobs
+                    .iter()
+                    .map(|(job, place)| Target {
+                        job,
+                        atlas: Some((atlas, *place)),
+                    })
+                    .collect::<Vec<_>>()
+                    .iter(),
+                scale,
+            ));
+            unlock(&[atlas]);
+        }
+    }
+    // The pool looks at the surfaces once these texts let go of them.
+    POOL.batch(now(), collect_after);
+    rasters
 }
 
 /// Shows `raster` in `layer`, the content layer of a text drawn with
@@ -3958,20 +4041,6 @@ mod tests {
             .clone()
     }
 
-    /// Whether the view still holds a raster it has not shown. The raster is
-    /// put back: `Cell` has no read-only inspection, and no drawing reenters
-    /// this test helper while it is taken.
-    fn has_pending_raster(view: &crate::view::NshView) -> bool {
-        let state = view.state();
-        let Some(drawn) = &state.text else {
-            return false;
-        };
-        let raster = drawn.raster.take();
-        let has = raster.is_some();
-        drawn.raster.set(raster);
-        has
-    }
-
     fn layer_contents(layer: &CALayer) -> Option<*const IOSurfaceRef> {
         // SAFETY: only the object identity is read.
         unsafe { layer.contents() }.map(|object| Retained::as_ptr(&object).cast())
@@ -4167,7 +4236,7 @@ mod tests {
             &mut state,
         );
         assert!(hidden.is_stale(), "the hidden text waits to be drawn again");
-        assert!(!has_pending_raster(&hidden));
+        assert!(!crate::text::has_raster(&hidden));
         assert_eq!(
             layer_contents(&hidden_layer),
             None,
@@ -4191,7 +4260,7 @@ mod tests {
         apply_rasters(&surface, &batch, rasters);
 
         assert!(
-            !has_pending_raster(&hidden),
+            !crate::text::has_raster(&hidden),
             "the stale hidden text keeps no unshown atlas raster"
         );
         assert!(hidden.is_stale(), "it still waits to be drawn again");
@@ -4230,6 +4299,190 @@ mod tests {
             alpha_from(&shown, 90),
             "the first frame shows the latest text at the right"
         );
+    }
+
+    /// Two texts out of sight, each waiting to be drawn with what a batch
+    /// gave it there: "old" at the left, then "changed".
+    fn two_stale(
+        surface: &Rc<crate::surface::Surface>,
+        engine: &CoreTextEngine,
+        ids: [u32; 2],
+        state: &mut State,
+    ) -> [crate::view::NshView; 2] {
+        let mut items = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            items.extend(create_and_insert(id, 0.0, 44.0 * i as f32, 180.0, 32.0));
+            items.push(positioned_text_item(engine, id, "old", 4.0));
+        }
+        submit(surface, &MountBatch { items }, state);
+        let items = ids.map(|id| hidden_item(id, true)).into();
+        submit(surface, &MountBatch { items }, state);
+        let items = ids
+            .map(|id| positioned_text_item(engine, id, "changed", 96.0))
+            .into();
+        submit(surface, &MountBatch { items }, state);
+        let views = ids.map(|id| mounted_view(surface, id));
+        for view in &views {
+            assert!(view.is_stale() && !crate::text::has_raster(view));
+        }
+        views
+    }
+
+    /// A batch that changes texts out of sight and brings them back, as a
+    /// table does with a row it uses again, shows the pictures the engine
+    /// thread painted for it.
+    #[test]
+    fn texts_changed_as_they_come_back_show_their_rasters() {
+        let _guard = detached_views_lock();
+        const IDS: [u32; 2] = [721, 722];
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let views = two_stale(&surface, &engine, IDS, &mut state);
+
+        let mut items: Vec<MountItem> = IDS
+            .map(|id| positioned_text_item(&engine, id, "again", 96.0))
+            .into();
+        items.extend(IDS.map(|id| hidden_item(id, false)));
+        let batch = MountBatch { items };
+        let rasters = prerender(&batch, 2.0, &mut state);
+        let atlas = shared_atlas(&rasters, IDS[0], IDS[1]);
+        // Held, so that no other picture can be painted into it.
+        let _held = rasters.0[&IDS[0]].surface.clone();
+        apply_rasters(&surface, &batch, rasters);
+        for view in &views {
+            assert!(!view.is_stale() && !crate::text::has_raster(view));
+            let layer = view.shown_layer().expect("a text layer");
+            assert_eq!(layer_contents(&layer), Some(atlas));
+            assert!(!layer.needsDisplay());
+        }
+    }
+
+    /// A batch that gives texts in sight, drawn cut, another size and then
+    /// other text draws each once: what the resize put off is done by then.
+    #[test]
+    fn texts_resized_and_changed_in_a_batch_show_their_rasters() {
+        let _guard = detached_views_lock();
+        const IDS: [u32; 2] = [741, 742];
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::new();
+        for (i, id) in IDS.into_iter().enumerate() {
+            items.extend(create_and_insert(id, 0.0, 44.0 * i as f32, 180.0, 12.0));
+            items.push(positioned_text_item(&engine, id, "old", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+
+        let mut items = Vec::new();
+        for (i, id) in IDS.into_iter().enumerate() {
+            items.push(frame_item(id, 0.0, 44.0 * i as f32, 180.0, 32.0));
+            items.push(positioned_text_item(&engine, id, "changed", 96.0));
+        }
+        let batch = MountBatch { items };
+        let rasters = prerender(&batch, 2.0, &mut state);
+        let atlas = shared_atlas(&rasters, IDS[0], IDS[1]);
+        let _held = rasters.0[&IDS[0]].surface.clone();
+        apply_rasters(&surface, &batch, rasters);
+        for id in IDS {
+            let view = mounted_view(&surface, id);
+            assert!(!view.is_stale());
+            let layer = view.shown_layer().expect("a text layer");
+            assert_eq!(layer_contents(&layer), Some(atlas));
+        }
+    }
+
+    /// The two texts `id + 3` and `id + 4` of row `id`, each in a view that is
+    /// a table's cell or not: drawn, changed out of sight by a batch that may
+    /// move the row, and back in sight after another. Their layers.
+    fn back_in_sight(
+        surface: &Rc<crate::surface::Surface>,
+        id: u32,
+        cells: bool,
+        moves: bool,
+    ) -> [Retained<CALayer>; 2] {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        let put = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let view = |id| MountItem::Create {
+            id,
+            kind: ViewKind::View,
+        };
+        let mut items = vec![view(id), frame_item(id, 0.0, 0.0, 300.0, 32.0)];
+        for i in 0..2 {
+            let (cell, text) = (id + 1 + i, id + 3 + i);
+            items.extend([
+                view(cell),
+                frame_item(cell, 150.0 * i as f32, 0.0, 150.0, 32.0),
+            ]);
+            if cells {
+                let mut props = Box::<nsh_core::ViewProps>::default();
+                props.accessibility.role = nsh_core::AccessibilityRole::Cell;
+                items.push(MountItem::ViewProps { id: cell, props });
+            }
+            let [create, frame, _] = create_and_insert(text, 0.0, 0.0, 140.0, 32.0);
+            items.extend([create, frame, put(cell, text), put(id, cell)]);
+            items.push(positioned_text_item(&engine, text, "old", 4.0));
+        }
+        items.push(put(ROOT_ID, id));
+        submit(surface, &MountBatch { items }, &mut state);
+        let items = vec![hidden_item(id, true)];
+        submit(surface, &MountBatch { items }, &mut state);
+
+        let texts = [id + 3, id + 4];
+        let mut items: Vec<MountItem> = texts
+            .map(|text| positioned_text_item(&engine, text, "changed", 70.0))
+            .into();
+        if moves {
+            items.push(frame_item(id, 0.0, 96.0, 300.0, 32.0));
+        }
+        submit(surface, &MountBatch { items }, &mut state);
+        let views = texts.map(|text| mounted_view(surface, text));
+        for view in &views {
+            assert!(view.is_stale() && !crate::text::has_raster(view));
+        }
+        let items = vec![hidden_item(id, false)];
+        submit(surface, &MountBatch { items }, &mut state);
+        views.map(|view| {
+            assert!(!view.is_stale());
+            view.shown_layer().expect("a text layer")
+        })
+    }
+
+    /// Texts that come in sight together in a row a table uses again, changed
+    /// by an earlier batch, are painted into one atlas.
+    #[test]
+    fn texts_of_a_row_used_again_share_an_atlas() {
+        let _guard = detached_views_lock();
+        let surface = mounted_surface();
+        let layers = back_in_sight(&surface, 731, true, true);
+        let atlas = layer_contents(&layers[0]).expect("its picture");
+        for layer in &layers {
+            assert_eq!(layer_contents(layer), Some(atlas));
+            let pixels = layer_pixels(layer);
+            assert!(!alpha_before(&pixels, 50) && alpha_from(&pixels, 70));
+        }
+    }
+
+    /// Core Animation draws the texts of any other row as it did: a surface
+    /// for the few that come in sight in a frame would cost more, and the row
+    /// keeps it.
+    #[test]
+    fn texts_of_other_rows_are_left_to_core_animation() {
+        let _guard = detached_views_lock();
+        let surface = mounted_surface();
+        // A row of a page that moves as others grow, and a table's that only
+        // has new texts.
+        for (id, cells, moves) in [(741, false, true), (751, true, false)] {
+            for layer in back_in_sight(&surface, id, cells, moves) {
+                assert_eq!(layer_contents(&layer), None, "row {id}");
+                assert!(layer.needsDisplay());
+            }
+        }
     }
 
     /// A text can become stale after its item was applied in the same batch
@@ -4283,7 +4536,7 @@ mod tests {
             "the same-batch resize and hide left it stale"
         );
         assert!(
-            !has_pending_raster(&hidden),
+            !crate::text::has_raster(&hidden),
             "the end-of-batch stale skip drops the unshown raster"
         );
         assert_eq!(

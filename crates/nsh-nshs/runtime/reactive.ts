@@ -628,6 +628,13 @@ export function run(c: Computation): void {
   }
 }
 
+let computations = 0;
+
+/** How many computations were made so far. */
+export function computationsMade(): number {
+  return computations;
+}
+
 /** The owner of views alone, for how long they are the app's ([`madeHere`],
  * [`heldUnder`]). */
 class Views extends Owner {}
@@ -672,6 +679,7 @@ export function heldUnder(from: Owner | null): Owner {
 /** A computation owned by the current owner. */
 export function computation(fn: () => void, user: boolean): Computation {
   const c = new Computation(owner, fn, user);
+  computations++;
   if (owner !== null) {
     if (owner.owned === null) owner.owned = [c];
     else owner.owned.push(c);

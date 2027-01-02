@@ -6,7 +6,7 @@ use nsh_core::{NodeId, Op};
 use nshs::{HostModule, Root, TsFunc};
 
 use crate::{
-    Shared, calls, command, environment, errors, list,
+    Shared, calls, command, environment, errors, list, redraw,
     shared::{Dispatcher, Held, HostListener},
     tree,
 };
@@ -17,6 +17,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = list::natives(module, shared);
     let module = calls::natives(module, shared);
     let module = tree::natives(module, shared);
+    let module = redraw::natives(module, shared);
     let module = environment::natives(module, shared);
     // (Constructed for each node made: the core frees it with the object.)
     let released = shared.borrow().released.clone();

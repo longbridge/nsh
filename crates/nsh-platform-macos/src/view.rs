@@ -765,6 +765,11 @@ pub(crate) struct Ivars {
     /// Packed boolean flags (`FLAG_*`) so `ViewIvars` stays within the 448-byte
     /// tiny-zone budget alongside `tracking`.
     flags: Cell<u8>,
+    /// The batch ([`BATCH`]) that last moved it in its parent or, for a text,
+    /// the one that last dropped its picture out of sight (0: none did):
+    /// together they tell whether a table used a row again
+    /// ([`NshView::used_again`]). Two bytes, to fit beside `flags`.
+    marked_in: Cell<u16>,
     /// Deferred drawing and placement marks in this subtree, including
     /// this view. Only their transforms can reveal deferred work.
     waiting: Cell<u32>,
@@ -786,9 +791,6 @@ pub(crate) struct Ivars {
     /// The parent's [`NodeId`], mirrored from [`Ivars::parent`] so visibility
     /// passes walk the tree without weak-reference loads or Objective-C calls.
     parent_id: Cell<ParentId>,
-    /// A unit test's answer for a root in no window ([`NshView::top_shown`]).
-    #[cfg(test)]
-    test_top_shown: Cell<Option<bool>>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
     /// The address of the parent whose [`LeafChildren::leaves`] holds this view as
@@ -920,6 +922,16 @@ const _: () = assert!(std::mem::size_of::<ViewIvars>() <= 448);
 // `Drop for ViewObj` sets `deallocating` first and drops `inner` explicitly.
 const _: () = assert!(!std::mem::needs_drop::<ViewIvars>());
 
+thread_local! {
+    /// The batch being applied, or the last one ([`next_batch`]).
+    static BATCH: Cell<u16> = const { Cell::new(0) };
+}
+
+/// A batch is about to be applied.
+pub(crate) fn next_batch() {
+    BATCH.set(BATCH.get().wrapping_add(1).max(1));
+}
+
 /// Wrapper around [`Ivars`] stored in `ViewObj`'s Objective-C ivar slot.
 ///
 /// `objc2`'s generated `dealloc` drops `T::Ivars` before calling
@@ -1034,6 +1046,12 @@ impl Ivars {
     /// Something outside the tree keeps a weak reference to it: once
     /// deleted it is not reused for another node ([`NshView::recycle`]).
     const FLAG_WEAKLY_HELD: u8 = 1 << 4;
+    /// A unit test answers for a root in no window
+    /// ([`NshView::top_shown`]), and its answer.
+    #[cfg(test)]
+    const FLAG_TEST_TOP: u8 = 1 << 5;
+    #[cfg(test)]
+    const FLAG_TEST_TOP_SHOWN: u8 = 1 << 6;
 
     fn flag(&self, bit: u8) -> bool {
         self.flags.get() & bit != 0
@@ -1070,13 +1088,12 @@ impl Ivars {
             content: RefCell::new(None),
             canvas_layers: RefCell::new(None),
             flags: Cell::new(0),
+            marked_in: Cell::new(0),
             waiting: Cell::new(0),
             scrolls: Cell::new(Scrolls::own(id, kind)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
             parent_id: Cell::new(ParentId::NONE),
-            #[cfg(test)]
-            test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             leaf_of: Cell::new(0),
             leaf_kids: RefCell::new(None),
@@ -1101,6 +1118,7 @@ impl Ivars {
             content,
             canvas_layers,
             flags,
+            marked_in,
             waiting,
             scrolls,
             sharpened,
@@ -1115,8 +1133,6 @@ impl Ivars {
             box_paint,
             box_sides,
             backed,
-            #[cfg(test)]
-            test_top_shown,
         } = new;
         self.state.replace(state.into_inner());
         self.measured.clear();
@@ -1126,6 +1142,7 @@ impl Ivars {
         self.content.replace(content.into_inner());
         self.canvas_layers.replace(canvas_layers.into_inner());
         self.flags.replace(flags.into_inner());
+        self.marked_in.replace(marked_in.into_inner());
         self.waiting.replace(waiting.into_inner());
         self.scrolls.replace(scrolls.into_inner());
         self.sharpened.replace(sharpened.into_inner());
@@ -1140,8 +1157,6 @@ impl Ivars {
         self.box_paint.replace(box_paint.into_inner());
         self.box_sides.replace(box_sides.into_inner());
         self.backed.replace(backed.into_inner());
-        #[cfg(test)]
-        self.test_top_shown.set(test_top_shown.get());
     }
 
     fn has_surface(&self) -> bool {
@@ -4044,6 +4059,12 @@ thread_local! {
     /// their `Insert` too, and one made a leaf meanwhile would become a view
     /// again, its siblings with it (#2066).
     pub(crate) static VIEW_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+
+    /// The views the batch being applied makes, translucent from the start.
+    /// One in a box could be a box too, but a listener it gets later would
+    /// make it a view then, and all others like it: it is one at once
+    /// ([`NshView::settle_leaf`]).
+    pub(crate) static TRANSLUCENT_IDS: RefCell<rustc_hash::FxHashSet<NodeId>> = RefCell::default();
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -4933,6 +4954,12 @@ impl NshView {
         Some((layer, true))
     }
 
+    /// The size and density of its content layer ([`Self::content_layer`]).
+    pub(crate) fn content_size(&self) -> Option<(CGSize, CGFloat)> {
+        let (layer, _) = self.content_layer()?;
+        Some((layer.bounds().size, layer.contentsScale()))
+    }
+
     /// A new content layer at `bounds` (in no layer), kept as its content.
     fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
         let mtm = content_delegate_mtm(&self.0);
@@ -5121,7 +5148,11 @@ impl NshView {
                 // bitmap / `IOSurface` and also takes back any pending
                 // `setNeedsDisplay` so Core Animation does not draw while
                 // waiting out of sight.
-                if layer.needsDisplay() || unsafe { layer.contents() }.is_some() {
+                let shown = unsafe { layer.contents() }.is_some();
+                if shown {
+                    self.ivars().marked_in.set(BATCH.get());
+                }
+                if shown || layer.needsDisplay() {
                     unsafe { layer.setContents(None) };
                 }
                 // It shows no atlas place any more: what Core Animation draws
@@ -5141,6 +5172,41 @@ impl NshView {
         if is_text {
             self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
         }
+    }
+
+    /// The batch being applied gives it another place in its parent.
+    pub(crate) fn note_moved(&self) {
+        // A text's mark is that of its picture, and no table moves one alone.
+        if self.kind() != ViewKind::Text {
+            self.ivars().marked_in.set(BATCH.get());
+        }
+    }
+
+    /// Whether this text, which comes in sight, is in a row a table uses
+    /// again: in a cell, drawn before, and a view it is in, up to what
+    /// scrolls, has moved in the batch that dropped its picture or since. A
+    /// row that shows for the first time, or only has new texts, is not. (A
+    /// mark that wrapped around may tell wrong: the text is then drawn the
+    /// other way, and looks the same.)
+    pub(crate) fn used_again(&self, views: &FxHashMap<NodeId, NshView>) -> bool {
+        let dropped = self.ivars().marked_in.get();
+        if dropped == 0 {
+            return false;
+        }
+        let (mut cell, mut moved) = (false, false);
+        let mut inside = self.parent_id().and_then(|id| views.get(&id));
+        while let Some(view) = inside
+            && view.kind() != ViewKind::Scroll
+        {
+            let mark = view.ivars().marked_in.get();
+            moved |= mark != 0 && mark.wrapping_sub(dropped) < 1 << 15;
+            cell |= view.state().props().accessibility.role == nsh_core::AccessibilityRole::Cell;
+            if cell && moved {
+                return true;
+            }
+            inside = view.parent_id().and_then(|id| views.get(&id));
+        }
+        false
     }
 
     /// Its content layer, made (empty, at its size) if it has none: what
@@ -5336,7 +5402,7 @@ impl NshView {
 
     /// Device pixels per root point, including the host's bounds scale.
     /// NSH's own scroll zooms are counted by `inherited_scale` instead.
-    fn backing_scale(&self) -> CGFloat {
+    pub(crate) fn backing_scale(&self) -> CGFloat {
         let mut root = self.clone();
         while let Some(parent) = root.parent_view() {
             root = parent;
@@ -6907,6 +6973,12 @@ impl NshView {
 
     /// [`Self::box_ok`] but for its child views.
     fn box_style_ok(&self, need_cell: bool) -> bool {
+        self.stays_box(need_cell) && self.state().opacity() >= 1.0
+    }
+
+    /// [`Self::box_style_ok`] with any opacity, which a box takes as its
+    /// view's layer would.
+    fn stays_box(&self, need_cell: bool) -> bool {
         if self.kind() != ViewKind::View || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id())) {
             return false;
         }
@@ -6935,7 +7007,6 @@ impl NshView {
             && s.natives().is_empty()
             && s.input_count == 0
             && s.scroll.is_none()
-            && s.opacity() >= 1.0
     }
 
     /// A text with no listener (but [`leaf_events`]), props, tracked states,
@@ -7179,13 +7250,21 @@ impl NshView {
         let ok = match self.kind() {
             ViewKind::Text => self.leaf_eligible(),
             ViewKind::View => {
-                let mixed = !parent.is_cell_leaf()
+                // What is in a box stays one as it turns translucent: a table
+                // gives a cell to another row as it scrolls, whose style may
+                // differ, and in time each would become a view.
+                let in_box = parent.is_cell_leaf();
+                let mixed = !in_box
                     && parent
                         .container()
                         .subviews()
                         .iter()
                         .any(|v| is_child_view(&v));
-                self.box_ok(mixed)
+                if in_box && !TRANSLUCENT_IDS.with_borrow(|ids| ids.contains(&self.id())) {
+                    self.container().subviews().count() == 0 && self.stays_box(mixed)
+                } else {
+                    self.box_ok(mixed)
+                }
             }
             _ => false,
         };
@@ -7599,8 +7678,8 @@ impl NshView {
     /// and neither it nor any host ancestor is hidden.
     pub(crate) fn top_shown(&self) -> bool {
         #[cfg(test)]
-        if let Some(shown) = self.ivars().test_top_shown.get() {
-            return shown;
+        if self.ivars().flag(Ivars::FLAG_TEST_TOP) {
+            return self.ivars().flag(Ivars::FLAG_TEST_TOP_SHOWN);
         }
         let ns = self.ns();
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
@@ -7609,7 +7688,8 @@ impl NshView {
     /// Answers as though this root were in a window, for unit tests that open none.
     #[cfg(test)]
     pub(crate) fn set_test_top_shown(&self, shown: bool) {
-        self.ivars().test_top_shown.set(Some(shown));
+        self.ivars().set_flag(Ivars::FLAG_TEST_TOP, true);
+        self.ivars().set_flag(Ivars::FLAG_TEST_TOP_SHOWN, shown);
         crate::sight::moved();
     }
 
@@ -8103,6 +8183,49 @@ mod tests {
         other.restyle();
         assert!(shown(&cell) == shown(&other));
         assert!(shown(&cell) != red);
+    }
+
+    /// What a table's cell holds keeps its box as the cell goes from a row
+    /// that is solid to one that is translucent.
+    #[test]
+    fn a_box_in_a_cell_that_turns_translucent_stays_a_leaf() {
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let style = |v: &NshView, opacity: f32, color: nsh_core::Color| {
+            let mut s = v.state_mut();
+            s.style_box_mut().opacity = opacity;
+            s.style_box_mut().background_color = color;
+            drop(s);
+            v.place();
+            v.settle_leaf();
+        };
+        let opacity = |v: &NshView| v.shown_layer().expect("a layer").opacity();
+        let red = nsh_core::Color::rgba(255, 0, 0, 255);
+        let blue = nsh_core::Color::rgba(0, 0, 255, 255);
+        let row = NshView::new(mtm, 1, ViewKind::View);
+        let cell = NshView::mounted(mtm, 2, ViewKind::View);
+        cell.state_mut().props_mut().accessibility.role = nsh_core::AccessibilityRole::Cell;
+        cell.insert_before(&row, None);
+        let pill = NshView::mounted(mtm, 3, ViewKind::View);
+        pill.insert_before(&cell, None);
+        let text = NshView::mounted(mtm, 4, ViewKind::Text);
+        text.insert_before(&pill, None);
+        assert!(pill.is_leaf_layer() && text.is_leaf_layer());
+        style(&pill, 0.5, red);
+        assert!(cell.is_leaf_layer() && pill.is_leaf_layer() && text.is_leaf_layer());
+        assert_eq!(opacity(&pill), 0.5);
+        style(&pill, 1.0, blue);
+        assert!(pill.is_leaf_layer());
+        assert_eq!(opacity(&pill), 1.0);
+
+        // Something else makes it a view, whose layer then has the opacity
+        // alone.
+        style(&pill, 0.5, red);
+        pill.state_mut().tracked = 1;
+        pill.settle_leaf();
+        assert!(!pill.is_leaf_layer());
+        assert_eq!(pill.ns().layer().expect("its layer").opacity(), 0.5);
+        assert!(pill.ivars().cell_box.borrow().is_none());
     }
 
     #[test]

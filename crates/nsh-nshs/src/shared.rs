@@ -7,7 +7,7 @@ use nshs::{Root, TsFunc};
 
 use crate::{
     OnError, animation, bridge, calls, canvas, coverage, desktop, extensions, intl, keymap, limits,
-    list, ui_sets, web,
+    list, redraw, ui_sets, web,
 };
 
 /// The function the runtime gives events to: `(id, handler name, payload
@@ -45,6 +45,8 @@ pub(crate) struct Shared {
     /// (`keepTemplate`), and the one described last.
     pub(crate) templates: Vec<Rc<nsh_core::Template>>,
     pub(crate) template: nsh_core::Template,
+    /// What render functions drew, to draw in again.
+    pub(crate) drawings: redraw::Drawings,
     /// The nodes collected since the last [`App::take_ops`].
     pub(crate) released: Released,
     /// How many views were taken out since a collection for them

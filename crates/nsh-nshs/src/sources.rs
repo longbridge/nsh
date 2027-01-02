@@ -14,6 +14,7 @@ pub(crate) const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 pub(crate) const DOM: &str = include_str!("../runtime/dom.ts");
 pub(crate) const TOUCH: &str = include_str!("../runtime/touch.ts");
 pub(crate) const LIST: &str = include_str!("../runtime/list.ts");
+pub(crate) const REDRAW: &str = include_str!("../runtime/redraw.ts");
 pub(crate) const EXTENSIONS: &str = include_str!("../runtime/extensions.ts");
 pub(crate) const RT: &str = include_str!("../runtime/rt.ts");
 pub(crate) const NSH: &str = include_str!("../runtime/nsh.ts");
@@ -162,6 +163,7 @@ pub(crate) fn add(
         ("nsh:dom", DOM),
         ("nsh:touch", TOUCH),
         ("nsh:list", LIST),
+        ("nsh:redraw", REDRAW),
         ("nsh:rt", RT),
         ("nsh:components", COMPONENTS),
         ("nsh:navigation", NAVIGATION),

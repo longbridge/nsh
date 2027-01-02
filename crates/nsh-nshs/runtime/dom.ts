@@ -15,6 +15,7 @@ import {
   measureNode,
   nodeCommand,
   evaluateScript,
+  restore,
   setForget,
   Held,
 } from "native:nsh";
@@ -65,6 +66,7 @@ class Handler {
 }
 
 export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef, WebViewRef, VideoRef {
+  /** Negative while the core does not have it ([`restored`]). */
   id: number;
   tag: string;
   /** Tells the core to free its node when this one is collected. */
@@ -100,11 +102,14 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   /** What Rust reads a view by, where one is passed as a value
    * (`<Scrollbar scroll={ref} />`; `JsonHost::node`). */
   toJSON(): { id: number; tag: string } {
+    if (this.id < 0) restored(this);
     return { id: this.id, tag: this.tag };
   }
   /** Sends command `name` to the node's view, in order with the changes
    * made before it. */
   private send(name: string, arg?: unknown): void {
+    if (this.id < 0) restored(this);
+    named(this);
     const refused = nodeCommand(this.id, name, arg);
     if (refused !== "") throw new TypeError(refused);
   }
@@ -227,6 +232,11 @@ export function newIds(count: number): number {
   return id;
 }
 
+/** The id the next node gets. */
+export function nextNode(): number {
+  return nextId;
+}
+
 function newId(): number {
   return newIds(1);
 }
@@ -314,7 +324,7 @@ export function renderRows(ids: number[]): void {
 // ----- the tree -----
 
 /** Takes `child` out of the list of its parent's children. */
-function unlink(child: ViewNode): void {
+export function unlink(child: ViewNode): void {
   const parent = child.parent;
   if (parent === null) return;
   const next = child.next;
@@ -358,7 +368,7 @@ export function placed(parent: ViewNode, child: ViewNode): void {
 }
 
 /** Links `child`, which is in no node, into `parent` before `before`. */
-function link(parent: ViewNode, child: ViewNode, before: ViewNode | null): void {
+export function link(parent: ViewNode, child: ViewNode, before: ViewNode | null): void {
   const previous = before === null ? parent.last : before.previous;
   child.parent = parent;
   child.next = before;
@@ -378,9 +388,26 @@ function textIn(parent: ViewNode, value: any, before: ViewNode | null): ViewNode
   return node;
 }
 
+/** Has the core make `node` and the nodes it was drawn with: its views show
+ * what a render function drew after it (`nsh:redraw`), yet the app kept it
+ * and uses it again. */
+function restored(node: ViewNode): void {
+  restore(-node.id);
+  let top = node;
+  while (top.parent !== null) top = top.parent;
+  known(top);
+}
+
+/** The core has `node` and what is in it, by the ids kept for them. */
+function known(node: ViewNode): void {
+  node.id = -node.id;
+  for (let c = node.first; c !== null; c = c.next) known(c);
+}
+
 /** Puts `child` in `parent` before `before` (`null`: at the end), wherever
  * it was. */
 export function insertBefore(into: ViewNode, child: ViewNode, before: ViewNode | null): void {
+  if (child.id < 0) restored(child);
   const parent = holderOf(into, child);
   unlink(child);
   link(parent, child, before);
@@ -585,7 +612,7 @@ export function slotContent(value: any): any {
 }
 
 /** The nodes a place of a parent shows now. */
-class Shown {
+export class Shown {
   nodes: ViewNode[] = NONE;
   /** Where the row rendered last is ([`renderRows`]). */
   rendered: number = -1;
@@ -597,6 +624,14 @@ class Shown {
   }
   show(value: any): void {
     const current = this.nodes;
+    // One node in the place of another, as most are.
+    if (value instanceof ViewNode && current.length === 1 && value.tag !== "#placeholder" && !touchesFollowed()) {
+      if (current[0] === value) return;
+      remove(this.parent, current[0]);
+      insertBefore(this.parent, value, this.marker);
+      this.nodes = [value];
+      return;
+    }
     const next: ViewNode[] = [];
     if (!isText(value)) {
       collect(value, next);
@@ -622,12 +657,13 @@ class Shown {
   }
 }
 
-/** Children, followed when they may change. */
-export function insert(parent: ViewNode, value: any, marker?: ViewNode): void {
+/** Children, followed when they may change: their place. */
+export function insert(parent: ViewNode, value: any, marker?: ViewNode): Shown {
   const shown = new Shown(parent, marker === undefined ? null : marker);
   if (typeof value === "function") follow(value, shown);
   else if (changes(value)) followItems(value, shown);
   else shown.show(value);
+  return shown;
 }
 
 /** Shows what `get` gives, by an effect. A function it gives (a component
@@ -703,6 +739,7 @@ export function nodeOf(id: number): ViewNode | undefined {
 
 /** Finds `node` by its id from now on ([`nodeOf`]): Rust has it. */
 export function crossed(node: ViewNode): void {
+  if (node.id < 0) restored(node);
   if (!listening.has(node.id)) listening.set(node.id, new WeakRef<ViewNode>(node));
 }
 
@@ -823,6 +860,7 @@ function kindOf(name: string): number {
 }
 
 export function prop(node: ViewNode, name: string, value: any): void {
+  if (node.id < 0) restored(node);
   const kind = kindOf(name);
   if (kind >= HANDLER) {
     changeHandler(node, name, value, kind === TOUCH_HANDLER);
@@ -843,6 +881,7 @@ function propOf(node: ViewNode, name: string, kind: number, value: any): void {
     prop(node, name, value);
     return;
   }
+  if (node.id < 0) restored(node);
   const animated = setProp(node.id, name, value);
   if (animated || node.kept !== null) keep(node, name, animated ? value : undefined);
 }
@@ -861,10 +900,26 @@ const HELD: Set<string> = new Set<string>([
   "dragPreview",
 ]);
 
+/** Rust has `node` by its id, which no other element takes (`nsh:redraw`). */
+export function named(node: ViewNode): void {
+  if (node.kept === null) node.kept = new Map<string, any>();
+}
+
 /** Keeps `value` with `node`, in place of what it kept as `name` (nothing,
  * for a value that is no object). */
 export function keep(node: ViewNode, name: string, value: any): void {
   if (typeof value === "object" && value !== null) {
+    if (value instanceof ViewNode) {
+      if (value.id < 0) restored(value);
+      named(value);
+    } else if (Array.isArray(value)) {
+      const items: any[] = value;
+      for (const item of items) {
+        if (!(item instanceof ViewNode)) continue;
+        if (item.id < 0) restored(item);
+        named(item);
+      }
+    }
     if (node.kept === null) node.kept = new Map<string, any>();
     node.kept.set(name, value);
   } else if (node.kept !== null) {
@@ -946,11 +1001,24 @@ const special: Set<string> = new Set<string>([
   "desktop",
 ]);
 
+/** How many elements the app was given. */
+let refs = 0;
+
+export function refsGiven(): number {
+  return refs;
+}
+
+/** The app is given an element, by a `ref`. */
+export function refGiven(): void {
+  refs++;
+}
+
 /** Sets a [`special`] prop; `false` when it is sent too. */
 function specialProp(node: ViewNode, name: string, value: any): boolean {
   switch (name) {
     case "ref":
       if (typeof value === "function") {
+        refGiven();
         give(value, node);
         hold(node);
       }

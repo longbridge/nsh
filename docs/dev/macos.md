@@ -239,8 +239,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
-  that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
-  going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
+  that a view or text a leaf's layer cannot show goes in as a view at once. A box in a box (what a table's cell holds)
+  stays one as it turns translucent, for a cell goes from row to row; one that is mounted translucent is a view
+  (`TRANSLUCENT_IDS`). A text that only hears the mouse coming and going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
   never was more than a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
   costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
@@ -476,7 +477,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   another size or density, a selection, an animated or transitioning color, and every later redraw. A text out of sight
   when its batch is applied (or resized while `cut`) drops its pending raster and clears its content layer's outdated
   `contents` (resetting `contentsRect` to the unit rect), so an unscaled `kCAGravityBottomLeft` picture cannot protrude
-  past a resized box into the viewport or keep pinning an old atlas. The surfaces come from a pool by pixel size (up to 64 MB; making one is a
+  past a resized box into the viewport or keep pinning an old atlas. If the batch also brings it back in sight, as a table does
+  with a row it uses again, it shows its raster. Texts that come in sight in one frame without one are painted into an atlas on the
+  main thread (`text::paint_shown`). The surfaces come from a pool by pixel size (up to 64 MB; making one is a
   call into the kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the
   window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
   closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is
