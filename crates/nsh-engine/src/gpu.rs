@@ -87,17 +87,15 @@ struct Device {
 
 fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> Option<Device> {
     let order = crate::shader::backend_order();
+    let mut first = None;
     let mut last = None;
     for (i, &backends) in order.iter().enumerate() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            // Release-build flags in every build: keep indirect-call
-            // validation (renderers are app code), but never enable backend
-            // validation layers; D3D12's debug layer is process-wide and
-            // removes the shaders' existing device.
-            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        // Release-build flags in every build: keep indirect-call validation
+        // (renderers are app code), but never enable backend validation
+        // layers; D3D12's debug layer is process-wide and removes the
+        // shaders' existing device.
+        let flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env();
+        let instance = crate::shader::instance(backends, flags, &mut first);
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: crate::shader::power_preference(

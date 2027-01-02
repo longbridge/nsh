@@ -289,6 +289,30 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
+/// An instance for the entry `backends` of [`backend_order`]. On Windows
+/// `first` keeps the first entry's for the last one, which asks for the same
+/// backend again: opening one takes milliseconds.
+pub(crate) fn instance(
+    backends: wgpu::Backends,
+    flags: wgpu::InstanceFlags,
+    first: &mut Option<(wgpu::Backends, wgpu::Instance)>,
+) -> wgpu::Instance {
+    if let Some((of, instance)) = first
+        && *of == backends
+    {
+        return instance.clone();
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    if cfg!(windows) {
+        first.get_or_insert_with(|| (backends, instance.clone()));
+    }
+    instance
+}
+
 /// Adapter power preference for entry `i` of [`backend_order`].
 ///
 /// On Windows the first one's `PowerPreference::None` preserves DXGI's
@@ -415,20 +439,18 @@ impl Renderer {
         let mut opened = None;
         let mut last = None;
         let order = backend_order();
+        let mut first = None;
         for (i, &backends) in order.iter().enumerate() {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends,
-                // None, in debug builds as in release ones (wgpu's `WGPU_*`
-                // variables still turn them on). Shader views never draw or
-                // dispatch indirectly, and the validation of indirect calls
-                // needs compute shaders: an OpenGL context that has them
-                // as an extension only (NVIDIA's driver) would refuse the
-                // device, wgpu logging its pipeline's failure as an error.
-                // The backends' validation layers are for wgpu's own development: OpenGL's debug
-                // output logs the driver's performance notes as warnings.
-                flags: wgpu::InstanceFlags::empty().with_env(),
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
+            // None, in debug builds as in release ones (wgpu's `WGPU_*`
+            // variables still turn them on). Shader views never draw or
+            // dispatch indirectly, and the validation of indirect calls
+            // needs compute shaders: an OpenGL context that has them
+            // as an extension only (NVIDIA's driver) would refuse the
+            // device, wgpu logging its pipeline's failure as an error.
+            // The backends' validation layers are for wgpu's own development: OpenGL's debug
+            // output logs the driver's performance notes as warnings.
+            let flags = wgpu::InstanceFlags::empty().with_env();
+            let instance = instance(backends, flags, &mut first);
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: power_preference(i, wgpu::PowerPreference::LowPower),
