@@ -159,3 +159,68 @@ fn keymap_binds_runs_and_unbinds() {
     let ops = press(&mut app, k.id);
     assert_eq!(log(&ops), "");
 }
+
+/// As on QuickJS (`a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys`
+/// of `nsh-js`): a view starts with no rule, so a `captureKeys` that names no
+/// keys sends nothing until there is one to take back.
+#[test]
+fn a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys() {
+    let source = r#"import { mount, signal, View } from "nsh";
+const values: any[] = [["down"], undefined, undefined, "none", null, "all", false, ["up"], ["down"], null];
+const at = signal(-1);
+function Pad(props: { keys?: any }) { return <View captureKeys={props.keys} />; }
+mount(() => <View onPress={() => at.set(at() + 1)}>
+  <View captureKeys={undefined} />
+  {([undefined, null, false] as any[]).map((none: any) => <View>
+    <View captureKeys={none} />
+    <View {...{ captureKeys: none }} />
+    <Pad keys={none} />
+  </View>)}
+  <Pad />
+  <View captureKeys={at() < 0 ? undefined : values[at()]} />
+  <View {...{ captureKeys: at() < 0 ? undefined : values[at()] }} />
+</View>);
+"#;
+    let mut app = nsh_nshs::App::start_with("App.tsx", source, &[], &Environment::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    /// Whether each rule sent names no keys.
+    fn rules(ops: &[Op]) -> Vec<bool> {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    prop: Prop::KeyCapture(rule),
+                    ..
+                } => Some(rule.is_none()),
+                _ => None,
+            })
+            .collect()
+    }
+    let ops = take(&mut app);
+    assert_eq!(rules(&ops), [] as [bool; 0]);
+    let root = (ops.iter())
+        .find_map(|op| match op {
+            Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a view that is pressed");
+    for (value, sent) in [
+        ("[down]", Some(false)),
+        ("undefined", Some(true)),
+        ("undefined again", None),
+        ("none", Some(true)),
+        ("null", None),
+        ("all", Some(false)),
+        ("false", Some(true)),
+        ("[up]", Some(false)),
+        ("[down]", Some(false)),
+        ("null", Some(true)),
+    ] {
+        app.dispatch_event(root, EventKind::Press, &EventPayload::None);
+        let sent: Vec<bool> = sent.into_iter().flat_map(|s| [s, s]).collect();
+        assert_eq!(rules(&take(&mut app)), sent, "{value}");
+    }
+}

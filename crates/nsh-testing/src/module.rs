@@ -1380,18 +1380,10 @@ impl JsValue for DragTo {
 impl DragTo {
     /// How far the pointer moves from the middle of what `from` names.
     fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
-        let target = match self {
-            Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
-            Self::Onto(target) => target,
-        };
-        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
-            let l = app
-                .layout(selector)?
-                .ok_or_else(|| format!("no view matches `{selector}`"))?;
-            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
-        };
-        let (a, b) = (middle(from)?, middle(&target)?);
-        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+        match self {
+            Self::By(by) => Ok(nsh_core::geometry::point(by.x, by.y)),
+            Self::Onto(target) => app.drag_distance(from, &target),
+        }
     }
 }
 
@@ -2893,14 +2885,14 @@ impl App {
         step(&this, move |app| app.wheel(&selector, delta)).await
     }
 
-    /// Drags what `selector` names: a finger lands on its middle, rests for
+    /// Drags what `selector` names: a finger lands on its drawn middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
     /// mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`),
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
-    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// `by` may be a selector instead: the drag ends on the drawn middle of what
     /// it names (a drop on a destination).
     pub async fn drag(
         this: Instance<Self>,
@@ -4769,6 +4761,42 @@ mod tests {
     #[test]
     fn every_export_is_documented() {
         assert_eq!(registry().undocumented(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_drag_uses_both_layout_boxes_when_one_view_has_no_native_bounds() {
+        use nsh_dev::protocol::{SceneQuery, TestStep};
+
+        // The parent moves both views 80 points right. Only the first has native bounds.
+        struct Translated;
+
+        impl crate::Host for Translated {
+            fn step(&self, step: TestStep, _: Duration) -> Result<JsonValue, String> {
+                match step {
+                    TestStep::Scene {
+                        query: SceneQuery::Pick { selector, .. },
+                    } => Ok(json!({ "one": if selector == "view" { 2 } else { 3 } })),
+                    TestStep::Scene {
+                        query: SceneQuery::Bounds { id: 2 },
+                    } => Ok(json!([80, 0, 40, 40])),
+                    TestStep::Scene {
+                        query: SceneQuery::Bounds { id: 3 },
+                    }
+                    | TestStep::Quit => Ok(JsonValue::Null),
+                    TestStep::Layout { selector } => Ok(json!({
+                        "x": if selector == "view" { 0 } else { 120 }, "y": 0,
+                        "width": 40, "height": 40, "hidden": false, "clipped": false
+                    })),
+                    other => Err(format!("unexpected step: {other:?}")),
+                }
+            }
+        }
+
+        let mut app = crate::driver::Remote::new(Box::new(Translated), Arc::default(), false);
+        for (from, to, x) in [("view", "node", 120.0), ("node", "view", -120.0)] {
+            let by = DragTo::Onto(to.into()).resolve(&mut app, from).unwrap();
+            assert_eq!(by, Point::new(px(x), px(0.0)));
+        }
     }
 
     /// Runs `checks`, a module importing `expect` from `nsh/test`, on a VM

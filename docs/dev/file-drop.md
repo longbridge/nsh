@@ -57,14 +57,15 @@ the read files in `files` or classified web links in `links` at the drop, and
   drag comes over the destination, moves in it, or a modifier key changes
   while it rests there. It repeats no files: entry told them, and a drag can
   carry thousands. The systems repeat a resting drag's updates (OLE's
-  `DragOver`, AppKit's `draggingUpdated:`, the DOM's `dragover`), so each
-  backend sends one only when `nsh_core::input::file_drag_moved` says it is
-  new, and nothing is read or converted for a destination that does not
-  listen. The engine merges them as mouse moves: the latest per frame, and
-  always before the event after it (`State::mouse_moves`). Android tells a
-  drag's place only as it moves (`ACTION_DRAG_LOCATION`) and never the keys,
-  so `modifiers` is empty there (`FileDrops.over`). iOS and the GPUI backend
-  do not raise it.
+  `DragOver`, AppKit's `draggingUpdated:`, UIKit's
+  `dropInteraction:sessionDidUpdate:`, the DOM's `dragover`), so each backend
+  sends one only when `nsh_core::input::file_drag_moved` says it is new, and
+  nothing is read or converted for a destination that does not listen. The
+  engine merges them as mouse moves: the latest per frame, and always before
+  the event after it (`State::mouse_moves`). Android (`ACTION_DRAG_LOCATION`,
+  `FileDrops.over`) and iOS (`dropInteraction:sessionDidUpdate:`) report a
+  drag's place with no modifier keys, so `modifiers` is empty there. The GPUI
+  backend does not raise it.
 - `Interactive::on_file_drop(listener)` receives
   `FileDropEvent { uris, mime_types, page_position, files, links, modifiers }`.
   `modifiers` are the keys held at the release: OLE's `grfKeyState` of

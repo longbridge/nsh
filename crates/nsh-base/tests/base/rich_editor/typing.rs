@@ -18,15 +18,15 @@ fn tree(s: &str) -> String {
     format!("Tree {s}")
 }
 
-fn text_doc(content: Value) -> Value {
+pub(super) fn text_doc(content: Value) -> Value {
     json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]})
 }
 
-fn bold(t: &str) -> Value {
+pub(super) fn bold(t: &str) -> Value {
     json!({"type": "text", "text": t, "marks": [{"type": "bold"}]})
 }
 
-fn plain(t: &str) -> Value {
+pub(super) fn plain(t: &str) -> Value {
     json!({"type": "text", "text": t})
 }
 
@@ -1671,6 +1671,49 @@ fn a_correction_keeps_the_marks_after_the_word() {
         );
         see(&mut app, "Sel 16-16");
     }
+}
+
+/// A letter a correction adds at a word's end has the word's marks, not
+/// those of what stands after the word, and a mention there stays one.
+#[test]
+fn a_letter_a_correction_adds_has_the_words_marks() {
+    let mention = json!({"type": "mention", "attrs": {"id": "a", "label": "Ann"}});
+    let content = json!([bold("wil"), plain(" now "), bold("yo"), mention]);
+    for os in [Os::Ios, Os::Android] {
+        let (mut app, _) = start_corrected(text_doc(content.clone()), os, Some(true), None);
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 12-12");
+        assert_eq!(sink(&app).as_deref(), Some("wil now yo\u{fffc}"), "{os:?}");
+        let mut correct = |range: (u32, u32), word, text| {
+            if os == Os::Ios {
+                sink_replacing(&mut app, range.0, range.1, word);
+            }
+            sink_text(&mut app, text);
+        };
+        correct((8, 10), "you", "wil now you\u{fffc}");
+        correct((0, 3), "will", "will now you\u{fffc}");
+        see(
+            &mut app,
+            &tree(r#"doc(paragraph(bold("will"), " now ", bold("you"), mention))"#),
+        );
+        see(&mut app, "Sel 14-14");
+    }
+}
+
+/// The period two spaces make after a list's number is typed, not a letter
+/// of the word before: with the space it makes the list.
+#[test]
+fn two_spaces_after_a_number_make_a_list() {
+    let (mut app, _) = start_corrected(paragraphs(&["1 "]), Os::Ios, Some(true), None);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    sink_correct(&mut app, 1, 2, ". ", "1. ");
+    see(
+        &mut app,
+        &tree("doc(orderedList(listItem(paragraph)), paragraph)"),
+    );
 }
 
 /// A textblock's first word corrected whole ("hte" to "the") is replaced,

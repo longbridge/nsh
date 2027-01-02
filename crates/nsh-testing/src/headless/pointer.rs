@@ -13,8 +13,8 @@ use nsh_core::{
     EventKind, EventPayload, NodeId, Point, Points, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
     geometry::point,
     input::{
-        self, Candidate, Gate, Grab, GrabOptions, PAN_SLOP, PRESS_RETENTION, PRESS_SLOP,
-        SCROLL_PRESS_DELAY, VELOCITY_WINDOW, VelocityTracker,
+        self, Candidate, Gate, Grab, GrabOptions, PAN_SLOP, PRESS_SLOP, SCROLL_PRESS_DELAY,
+        VELOCITY_WINDOW, VelocityTracker,
     },
 };
 
@@ -66,8 +66,6 @@ pub(super) struct Finger {
     down: f64,
     velocity: VelocityTracker,
     target: NodeId,
-    /// Where the target's bounds start in the root, for touches' locations.
-    origin: Point<Points>,
     path: Vec<NodeId>,
     reporting: bool,
     candidates: Vec<(NodeId, Candidate)>,
@@ -195,11 +193,10 @@ impl Headless {
         self.input_with(nsh_core::platform::InputModality::Pointer);
         let pick = self.screen.view(&parsed);
         let target = self.picked(pick, selector, "view")?;
-        let bounds = self
+        let start = self
             .screen
-            .bounds_in_root(target)
+            .drawn_center(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
-        let start = bounds.center();
         let chain = self.screen.chain(target);
         // A finger going down ends what a responder held before.
         self.screen.reset_js_block();
@@ -262,7 +259,6 @@ impl Headless {
             down: self.event_time(self.clock.now()),
             velocity: VelocityTracker::default(),
             target,
-            origin: bounds.origin,
             reporting: !path.is_empty(),
             path,
             candidates,
@@ -512,13 +508,13 @@ impl Headless {
                     if let Some(kind) = press.press_in() {
                         self.send(press.target(kind), kind, EventPayload::None);
                     }
-                    let inside = self.screen.bounds_in_root(press.view).is_some_and(|b| {
-                        let r = PRESS_RETENTION;
-                        finger.at.x >= b.origin.x - r
-                            && finger.at.y >= b.origin.y - r
-                            && finger.at.x <= b.origin.x + b.size.width + r
-                            && finger.at.y <= b.origin.y + b.size.height + r
-                    });
+                    let inside = self
+                        .screen
+                        .local_point(press.view, finger.at)
+                        .zip(self.screen.bounds_in_root(press.view))
+                        .is_some_and(|(at, b)| {
+                            input::released_inside(at, b.size, Default::default())
+                        });
                     for kind in press.press_out(inside) {
                         self.send(press.target(kind), kind, EventPayload::None);
                     }
@@ -546,7 +542,11 @@ impl Headless {
                     Vec::new()
                 },
                 page: finger.at,
-                location: point(finger.at.x - finger.origin.x, finger.at.y - finger.origin.y),
+                // The parent still hears the touch after its target leaves the tree.
+                location: self
+                    .screen
+                    .local_point(finger.target, finger.at)
+                    .unwrap_or(finger.at),
                 changed: true,
                 pointer_type: finger.pointer,
                 pressure: nsh_core::TouchPoint::default_pressure(phase, true),

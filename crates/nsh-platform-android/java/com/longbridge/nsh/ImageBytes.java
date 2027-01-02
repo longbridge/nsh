@@ -3,6 +3,7 @@ package com.longbridge.nsh;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.function.LongConsumer;
 
@@ -41,7 +42,11 @@ final class ImageBytes {
         ByteArrayOutputStream out =
                 new ByteArrayOutputStream(length > 0 ? (int) Math.min(length, MAX_RESERVED) : 1 << 16);
         byte[] buffer = new byte[1 << 15];
-        for (int n; (n = in.read(buffer)) > 0; ) {
+        while (true) {
+            // File and content streams may ignore the interrupt from Download.cancel.
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("cancelled");
+            int n = in.read(buffer);
+            if (n <= 0) break;
             long read = (long) out.size() + n;
             if (read > limit) throw new TooLarge(limit, read);
             out.write(buffer, 0, n);
