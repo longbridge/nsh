@@ -10,9 +10,8 @@
 //! right, as `Slider` does (React Aria's color area and slider too): the
 //! smallest value (the area's least saturation) at the right, the thumb
 //! placed from there, the colors drawn so, a press picking the value under
-//! the pointer and Left and Right trading places
-//! ([`bind_while_directed`]). The direction is the surface's, read as it
-//! changes.
+//! the pointer and Left and Right trading places. The slider follows
+//! the track's layout direction and the area follows the surface's.
 //!
 //! In a terminal the area, the sliders and the swatches are Cells filled
 //! with their colors (`tui.rs`, [`crate::terminal`]).
@@ -635,7 +634,7 @@ pub struct ColorSliderProps {
 /// An in-flight pointer drag on a [`ColorSlider`].
 #[derive(Clone, Copy)]
 struct SliderDrag {
-    /// Where the drag started along the track, in points from its start.
+    /// Points from the left or bottom, even if the direction changes mid-drag.
     from: f64,
     /// Whether this drag has published a [`ColorPickerEvent::Change`].
     changed: bool,
@@ -696,32 +695,36 @@ impl SliderCtl {
         f64::from(rail.size.along(self.axis).0)
     }
 
-    /// Points along the track from its start of `at`, a point in the
-    /// slider (bottom up on a vertical one, right to left on a mirrored
-    /// one).
+    /// Points along the track from the left or bottom.
     fn along(self, at: Point<Points>) -> f64 {
         let rail = self.rail.get_untracked();
         f64::from(match self.axis {
-            Axis::Horizontal if self.mirrored.get_untracked() => {
-                (rail.origin.x + rail.size.width - at.x).0
-            }
             Axis::Horizontal => (at.x - rail.origin.x).0,
             Axis::Vertical => (rail.origin.y + rail.size.height - at.y).0,
         })
     }
 
-    /// How far a drag went toward the track's end.
+    /// How far a drag went to the right or up.
     fn offset(self, e: &ResponderEvent) -> f64 {
         f64::from(match self.axis {
-            Axis::Horizontal if self.mirrored.get_untracked() => -e.gesture.delta.x.0,
             Axis::Horizontal => e.gesture.delta.x.0,
             Axis::Vertical => -e.gesture.delta.y.0,
         })
     }
 
+    /// Converts between distance from the left and distance from the minimum.
+    fn directed(self, points: f64, length: f64) -> f64 {
+        if self.mirrored.get_untracked() {
+            length - points
+        } else {
+            points
+        }
+    }
+
     fn set_at(self, points: f64) -> bool {
         let length = self.length();
         if length > 0.0 {
+            let points = self.directed(points, length);
             self.set(untracked(|| self.spec()).at(points / length))
         } else {
             false
@@ -762,7 +765,8 @@ impl SliderCtl {
         if untracked(|| self.disabled()) {
             return;
         }
-        let from = untracked(|| self.fraction()) * self.length();
+        let length = self.length();
+        let from = self.directed(untracked(|| self.fraction()) * length, length);
         self.drag.replace(Some(SliderDrag {
             from,
             changed: false,
@@ -829,12 +833,18 @@ impl SliderCtl {
 /// through.
 #[component]
 pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+    let axis = props.axis.get_untracked();
+    let terminal = crate::terminal::is_terminal();
+    let focus_ref = element_ref();
+    let track_ref =
+        (axis == Axis::Horizontal).then(|| if terminal { focus_ref } else { element_ref() });
+    let rtl = track_ref.map(|track| track.layout_rtl());
     let ctl = SliderCtl {
         picker: Picker::find("ColorSlider"),
         space: props.color_space,
         channel: props.channel,
-        axis: props.axis.get_untracked(),
-        mirrored: computed(move || props.axis.get_untracked() == Axis::Horizontal && layout_rtl()),
+        axis,
+        mirrored: computed(move || rtl.is_some_and(|rtl| rtl.get().unwrap_or_else(layout_rtl))),
         disabled: props.disabled,
         rail: signal(Bounds::default()),
         drag: stored(None),
@@ -846,7 +856,6 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         }
     });
     let focused = signal(false);
-    let focus_ref = element_ref();
     // Disabling ends any active drag (emitting `ChangeEnd` if a `Change` was
     // already published) and drops keyboard focus immediately.
     effect(move || {
@@ -860,23 +869,16 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
             });
         }
     });
-    let axis = ctl.axis;
     // A horizontal slider runs along the reading direction, a vertical one
     // keeps Right raising (WAI-ARIA's keys).
-    match axis {
-        Axis::Horizontal => bind_while_directed(
-            move || focused.get() && !ctl.disabled(),
-            SLIDER_KEYS,
-            move |n| ctl.nudge(n),
-        ),
-        Axis::Vertical => bind_while(
-            move || focused.get() && !ctl.disabled(),
-            SLIDER_KEYS,
-            move |n| ctl.nudge(n),
-        ),
+    let active = move || focused.get() && !ctl.disabled();
+    let nudge = move |n| ctl.nudge(n);
+    match rtl {
+        Some(rtl) => crate::keys::bind_while_directed_in(active, rtl, SLIDER_KEYS, nudge),
+        None => bind_while(active, SLIDER_KEYS, nudge),
     }
     // A terminal's slider: a row of the track's colors ([`tui::slider`]).
-    if crate::terminal::is_terminal() {
+    if terminal {
         return tui::slider(ctl, focused, focus_ref, props.accessibility_label);
     }
     // The track's colors from its start to its end, computed once per
@@ -927,6 +929,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         })
         .children((0..MAX_SEGMENTS).map(segment));
     let track = view()
+        .when_some(track_ref, |view, track| view.element_ref(&track))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .project_disabled(move || ctl.disabled())

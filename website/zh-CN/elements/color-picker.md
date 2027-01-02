@@ -278,7 +278,7 @@ Rust 中 `ColorPickerEvent::Change(Hsla, SharedString)` 和 `ColorPickerEvent::C
 | Page Up、Page Down | 十步 | 明度十步 |
 | Home、End | 通道的两端 | |
 
-在从右到左的布局里，横向滑块和区域从右边开始，最小值（饱和度最低处）在右端：Left 增加一步，Right 减少一步，点按或拖动按绘制出的位置取指针下的值。垂直滑块仍是 Right、Up 增加一步；区域上的 Up、Down 仍调节明度。
+横向滑块跟随轨道的布局方向，包括从祖先继承的 `direction`。区域跟随窗口的布局方向。从右到左布局时，最小值（区域中饱和度最低处）在右端。左键增加一步，右键减少一步。点按或拖动时取指针所在位置的值。垂直滑块仍用右键或上键增加数值，区域仍用上下键调节明度。
 
 色板接受 Space 和 Return。每次按键先报告 `onChange`，再报告 `onChangeEnd`；按住方向键会重复。
 

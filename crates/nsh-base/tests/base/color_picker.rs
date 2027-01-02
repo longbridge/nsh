@@ -231,23 +231,10 @@ fn Keys(props: KeysProps) -> impl IntoElement {
         .child(text(move || format!("Ends {}", ends.get().join(", "))))
 }
 
-/// The ends `keys` report on the area's thumb (`area`) or the hue's, which
-/// Tab gives the keyboard focus first (past the preview swatch), in a left-to-right or right-to-left
-/// layout (on a headless macOS surface, where Tab stops at them).
-fn ends_after_keys(area: bool, rtl: bool, keys: &[&str]) -> Vec<String> {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(400.0), px(844.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<Keys>(move || KeysProps {
-            area,
-        }))
-    };
-    config.environment.os = Os::MacOs;
-    config.environment.rtl = rtl;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.wait_for("text:Ends").unwrap();
+fn focus_thumb(app: &mut Headless, selector: &str) {
     let thumb = app
         .screen()
-        .press_target("label:Part")
+        .press_target(selector)
         .unwrap()
         .expect("a thumb");
     let opacity = Arc::new(Mutex::new(1.0_f32));
@@ -268,6 +255,23 @@ fn ends_after_keys(area: bool, rtl: bool, keys: &[&str]) -> Vec<String> {
         move |_| *opacity.lock().unwrap() < 1.0,
     )
     .unwrap();
+}
+
+/// The ends `keys` report on the area's thumb (`area`) or the hue's, which
+/// Tab gives the keyboard focus first (past the preview swatch), in a left-to-right or right-to-left
+/// layout (on a headless macOS surface, where Tab stops at them).
+fn ends_after_keys(area: bool, rtl: bool, keys: &[&str]) -> Vec<String> {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Keys>(move || KeysProps {
+            area,
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.rtl = rtl;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ends").unwrap();
+    focus_thumb(&mut app, "label:Part");
     for key in keys {
         app.press_key(key).unwrap();
     }
@@ -325,6 +329,77 @@ fn right_to_left_left_and_right_trade_places_on_a_horizontal_slider() {
         ends_after_keys(false, true, &["left"]),
         ends_after_keys(false, true, &["right"]),
     );
+}
+
+#[test]
+fn a_focused_color_slider_follows_its_own_direction_and_its_parent() {
+    #[component]
+    fn DirectedSlider() -> impl IntoElement {
+        let direction = signal(LayoutDirection::Inherit);
+        on_key("f2", move |_| direction.set(LayoutDirection::Ltr));
+        on_key("f3", move |_| direction.set(LayoutDirection::Inherit));
+        let ends = signal(Vec::<String>::new());
+        view()
+            .p(px(20.0))
+            .direction(LayoutDirection::Rtl)
+            .child(
+                color_picker()
+                    .on_change_end(move |event: &ColorPickerEvent| {
+                        if let ColorPickerEvent::ChangeEnd(_, formatted) = event {
+                            ends.update(|log| log.push(formatted.to_string()));
+                        }
+                    })
+                    .child(
+                        color_slider()
+                            .test_id("slider")
+                            .direction(move || direction.get())
+                            .color_space(ColorSpace::Rgb)
+                            .channel(ColorChannel::Red)
+                            .accessibility_label("Red")
+                            .w(px(200.0))
+                            .h(px(20.0))
+                            .track_style(|s| s.h(px(10.0)))
+                            .thumb_class("focus:opacity-50")
+                            .thumb_style(|s| s.size(px(10.0))),
+                    ),
+            )
+            .child(text(move || format!("Ends {}", ends.get().join(", "))))
+    }
+
+    for surface_rtl in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<DirectedSlider>());
+        config.environment.os = Os::MacOs;
+        config.environment.rtl = surface_rtl;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("label:Red").unwrap();
+        let wait_for_direction = |app: &mut Headless, rtl: bool| {
+            app.wait_until(
+                "the thumb moves with the track",
+                Duration::from_secs(5),
+                |s| {
+                    let bounds = |selector| s.layout(selector).unwrap().unwrap().bounds;
+                    let x = bounds("label:Red").left() - bounds("id:slider").left();
+                    if rtl { x > px(190.0) } else { x < px(10.0) }
+                },
+            )
+            .unwrap();
+        };
+        wait_for_direction(&mut app, true);
+        focus_thumb(&mut app, "label:Red");
+        app.press_key("left").unwrap();
+        app.wait_for("text:Ends #010000").unwrap();
+        app.press_key("f2").unwrap();
+        wait_for_direction(&mut app, false);
+        app.press_key("right").unwrap();
+        app.wait_for("text:Ends #010000, #020000").unwrap();
+        app.press_key("f3").unwrap();
+        wait_for_direction(&mut app, true);
+        app.press_key("shift+left").unwrap();
+        app.wait_for("text:Ends #010000, #020000, #0c0000").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("text:Ends #010000, #020000, #0c0000, #0b0000")
+            .unwrap();
+    }
 }
 
 #[test]
