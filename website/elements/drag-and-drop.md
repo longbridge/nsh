@@ -112,8 +112,8 @@ and nothing is dropped. During a drag, that Escape comes before the app's shortc
 A disabled view starts no drag and takes no drop.
 
 The source can leave the tree during its drag, as a tab does when holding it over another group shows that group's tabs:
-the drag goes on and drops its value, only without its preview. (On Windows and in a terminal, removing the source
-cancels the drag for now.) Clearing its `dragValue`, or closing the window or dialog it was in, cancels the drag.
+the drag goes on and drops its value, only without its preview. Clearing its `dragValue`, or closing the window or
+dialog it was in, cancels the drag.
 
 ## canDrop
 

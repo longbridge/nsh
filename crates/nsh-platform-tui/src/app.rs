@@ -598,8 +598,14 @@ impl AppView {
             .resolve(self.environment.color_scheme)
     }
 
-    /// Gives or removes the surface's keyboard focus.
+    /// Gives or removes the surface's keyboard focus. Without it the surface
+    /// takes no keys; the control focused in it stays so, as in a desktop's
+    /// inactive window, and has the keys again with the surface.
     pub fn set_focused(&mut self, focused: bool) {
+        if focused && !self.focused {
+            // The focused field shows its cursor again.
+            self.surface.wake.notify();
+        }
         self.focused = focused;
         if !focused {
             self.minibuffer.end();
@@ -609,7 +615,6 @@ impl AppView {
             self.bar_drag = None;
             self.selection.clear();
             if let Some(engine) = &self.surface.engine {
-                self.keyboard.focus(None, &mut self.tree, &engine.control());
                 self.pointer.leave(&mut crate::input::PointerContext {
                     area: self.area,
                     cells: self.options.cells,

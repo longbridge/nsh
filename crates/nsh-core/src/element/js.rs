@@ -515,6 +515,7 @@ impl<'a> JsIn<'a> {
     }
 
     /// The bytes it stands for when it is of a large file, unread.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn as_pieces(&self) -> Option<crate::pieces::Pieces> {
         self.host.pieces(self.raw)
     }

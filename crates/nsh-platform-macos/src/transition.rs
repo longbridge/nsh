@@ -274,10 +274,20 @@ pub(crate) fn frame_changed(
 }
 
 /// `view` clipped its children to its moving frame ([`frame_changed`]) and may
-/// have let go of them, which shows what lay outside the frame.
+/// have let go of them, which shows what lay outside the frame: of a text
+/// drawn meanwhile, what its shadow reaches past it.
 fn uncovered(view: &NshView) {
     if view.has_waiting() {
         crate::sight::moved();
+    }
+    let recut = {
+        let state = view.state();
+        let shadowed = |t: &crate::text::DrawnText| t.text.shadow.is_some();
+        state.text.as_deref().is_some_and(shadowed) && !state.clips()
+    };
+    // One out of sight draws once it shows.
+    if recut && !view.is_stale() {
+        view.redraw();
     }
 }
 

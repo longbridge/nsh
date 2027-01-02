@@ -2667,7 +2667,7 @@ can claim `mailto` ([Email links](#email-links)).
 | --- | --- |
 | macOS | `CFBundleURLTypes` in the app's `Info.plist`; the system opens the app, or hands the link to the one that runs |
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
-| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, checked when it starts. A system entry in `XDG_DATA_DIRS` (such as `/usr/share/applications`) that already starts this executable with its schemes is left unshadowed (and any stale NSH-generated copy in `~/.local/share/applications` is removed); otherwise NSH writes or updates `~/.local/share/applications/<app id>.desktop`. An entry an installer or the user put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
 
@@ -2737,7 +2737,7 @@ Until it does, the system opens the links in the browser.
 | --- | --- |
 | iOS | `applinks:<host>` in the `com.apple.developer.associated-domains` entitlement `nsh package` signs the app with, after those `ios.entitlements` lists; a device build's provisioning profile must grant Associated Domains. The link that launched the app and those that come while it runs |
 | macOS | The same entitlement, which macOS honors only under a provisioning profile: an unsigned or ad hoc signed app (`nsh package` without `--sign`, or `--sign -`) leaves it out, so list it in `macos.entitlements` and sign the app with a profile that grants it. The app then takes the links |
-| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; a link reaches the running app |
 | Web | The page is the link: `nsh package` leaves `links` out, with a warning |
 | Windows, Linux | No app links: the browser opens them, and `nsh package` leaves `links` out, with a warning |
 
@@ -4038,7 +4038,9 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS, Android and the web today; the other platforms show their style and children while their support lands.
+
+On the web, a published app draws with WebGPU, and with WebGL 2 in browsers without it: only they download the code for it. WebGL 2 has no compute passes or storage buffers. A renderer that needs them reports `onError` there instead of drawing; one that can do without them reads `cx.adapter()`'s `get_info().backend` and `cx.device().limits()` in `prepare`. A view with a side longer than `max_texture_dimension_2d` pixels also reports `onError` there, and draws again once it is smaller.
 
 ## Accessibility
 

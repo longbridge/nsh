@@ -1,6 +1,6 @@
 // The conversations: a new one, a search, and the rest by day. Rows have set
 // heights, so one selection can slide from row to row behind them.
-import { computed, LayoutAnimation, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { computed, Keyboard, LayoutAnimation, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import { ContextMenu, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { LucideIcon, type LucideIconName } from "../../icons";
 import { Button, colors, focusRing, follow, menuItemGlyph, menuItemLabel, menuItemLook, menuPopup, menuSeparator, motion, radius, Spinner, terminal, TERMINAL_COLUMN, TERMINAL_ROW, wholeRows } from "../../ui";
@@ -89,6 +89,8 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
         trigger={
           <View
             onPress={() => {
+              // Another row's rename ends: a press on a desktop leaves a field editing.
+              if (renaming() && renaming() !== c) Keyboard.dismiss();
               store.open(c);
               props.onChoose?.();
             }}

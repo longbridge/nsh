@@ -212,7 +212,7 @@ impl<M: TextEngine> Core<M> {
                     self.components.js_child_hosts.remove(&id);
                 }
                 if !self.components.left_each.is_empty() {
-                    self.components.left_each.remove(&id);
+                    self.forget_left(id);
                 }
                 None
             }
@@ -365,8 +365,19 @@ impl<M: TextEngine> Core<M> {
                 let node = &mut self.nodes[key as usize];
                 let before = node.events;
                 node.events.set(event, enabled);
+                // Nobody is told of the end of a composition any more.
+                if !enabled && event == EventKind::CompositionChange {
+                    self.composition_told(id, false);
+                }
                 if PRESSES.contains(&event) || HANDLED.contains(&event) {
                     self.sync_grid_role(key);
+                }
+                if event == EventKind::Press && enabled != before.contains(event) {
+                    if enabled {
+                        self.note_tab_stop(key);
+                    } else {
+                        self.tab_beside.goes_stale();
+                    }
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
