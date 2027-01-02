@@ -1290,7 +1290,13 @@ impl Mounter {
                 view.moved();
                 crate::decor::style_changed(view, old);
                 // `backgroundClip: "text"` paints in the text's own picture.
-                if view.state().text.is_some() && text_background_changed(old, style) {
+                // A view that starts or stops clipping cuts or shows what
+                // its text's shadow reaches past it.
+                let redraws = view.state().text.as_ref().is_some_and(|t| {
+                    text_background_changed(old, style)
+                        || (old.overflow_hidden != style.overflow_hidden && t.text.shadow.is_some())
+                });
+                if redraws {
                     self.draw_when_shown(view, Damage::All);
                 }
                 // A leaf that gets a decoration becomes a view (#2066).
@@ -1330,6 +1336,10 @@ impl Mounter {
                     }
                     if damage != Damage::None {
                         self.draw_when_shown(view, damage);
+                    }
+                    // Put off, its new shadow may reach into sight.
+                    if text.shadow.is_some() && view.is_stale() && view.shown() {
+                        crate::sight::moved();
                     }
                     crate::access::text_changed(view);
                 }
@@ -1586,7 +1596,9 @@ impl Mounter {
                 _ => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::input::in_place(|| crate::text_input::focus(view));
+                }
                 Some(view) if view.kind() == ViewKind::WebView => {
                     crate::native::command(surface, view, command);
                 }
@@ -1757,6 +1769,10 @@ impl crate::sight::Tree for MounterViews<'_> {
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
         self.views.get(node)?.sight_overflow()
     }
+
+    fn drawn(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        self.views.get(node)?.sight_drawn()
+    }
 }
 
 /// [`MounterViews`] with planned frames (placed or waiting to be placed) for
@@ -1799,6 +1815,10 @@ impl crate::sight::Tree for MounterPlanned<'_> {
 
     fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
         self.0.overflow(node)
+    }
+
+    fn drawn(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        self.0.drawn(node)
     }
 }
 

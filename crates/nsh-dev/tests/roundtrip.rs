@@ -1586,6 +1586,32 @@ fn tester(
     client
 }
 
+#[test]
+fn accessibility_form_states_round_trip_and_default_when_absent() {
+    use nsh_dev::protocol::{AccessibilityNode, StepOutcome, TestStep};
+
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    let _client = tester(&server, |step| {
+        assert!(matches!(step, TestStep::Accessibility { selector: None }));
+        let mut field = AccessibilityNode::default();
+        field.required = true;
+        field.invalid = true;
+        let mut root = AccessibilityNode::default();
+        root.children.push(field);
+        StepOutcome::Done {
+            value: serde_json::to_value(root).unwrap(),
+        }
+    });
+    let value = server
+        .step(TestStep::Accessibility { selector: None }, TIMEOUT)
+        .unwrap();
+    assert!(value.get("required").is_none() && value.get("invalid").is_none());
+    let root: AccessibilityNode = serde_json::from_value(value).unwrap();
+    assert!(!root.required && !root.invalid);
+    assert!(root.children[0].required && root.children[0].invalid);
+}
+
 /// A paste of `files` into `#field`.
 fn paste(files: Vec<nsh_dev::protocol::TestFile>) -> nsh_dev::protocol::TestStep {
     nsh_dev::protocol::TestStep::Paste {
