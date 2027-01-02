@@ -505,7 +505,8 @@ impl Mounter {
         // show it since (`crate::sight::moved`) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         // No picture waits for it: one kept would hold its whole atlas
-        // until the view shows, if ever.
+        // until the view shows, if ever. (Those painted a step before it
+        // shows are, `text::keep_ahead`.)
         if view.is_stale() {
             crate::text::drop_raster(view);
             return;
@@ -890,8 +891,15 @@ impl Mounter {
         // the pictures of items it did not apply (their views gone) go.
         let mut rasters = std::mem::take(&mut self.rasters);
         let painting = rasters.painting();
+        let ahead = rasters.take_ahead();
         self.show_moved(rasters);
         self.draw_shown();
+        // After the changed texts out of sight dropped their pictures.
+        for (id, raster) in ahead {
+            if let Some(view) = self.get(id) {
+                crate::text::keep_ahead(view, raster);
+            }
+        }
         crate::view::dress_shown_leaves();
         // The engine thread may still paint the pictures just shown: they
         // are done before anything below, or Core Animation's commit, reads
@@ -901,6 +909,7 @@ impl Mounter {
             .unwrap_or_default()
         {
             if let Some(view) = self.get(id) {
+                crate::text::drop_raster(view);
                 self.draw_when_shown(view, Damage::All);
             }
         }

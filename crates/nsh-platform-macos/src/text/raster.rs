@@ -31,11 +31,17 @@
 //! redraw). A raster is shown once when its text draws; every later redraw
 //! (selection, colors, density) is Core Animation's again, and a text out
 //! of sight when its batch is applied drops its raster
-//! ([`super::drop_raster`]), so no picture waits for a view that may never
+//! ([`super::drop_raster`]): its atlas would stay for as long as it does not
 //! show.
+//!
+//! A list binds its rows a viewport before they show. Their short texts wait
+//! ([`State::waiting`]) until the scroll is a step away, are painted into
+//! small atlases of their own ([`Strips`]), and only then does a picture wait
+//! for its view to show ([`super::keep_ahead`]).
 
 use std::{
     any::Any,
+    collections::hash_map::Entry,
     sync::{
         Arc, LazyLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -45,8 +51,8 @@ use std::{
 
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use nsh_core::{
-    AttributedText, Bounds, Command, MountBatch, MountItem, NodeId, Points, TextLayout, ViewKind,
-    desktop::DesktopCommand,
+    AttributedText, Bounds, Command, MountBatch, MountItem, NodeId, Point, Points, TextLayout,
+    ViewKind, desktop::DesktopCommand,
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -128,10 +134,16 @@ impl Raster {
     }
 }
 
-/// The rasters of a batch's texts, by view, and of the texts it moves out
-/// of sparse atlases ([`State::moves`]).
+/// The rasters of a batch's texts, by view, of the texts it moves out of
+/// sparse atlases ([`State::moves`]), and of texts of earlier batches about to
+/// come in sight ([`State::nearing`]).
 #[derive(Default)]
-pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>, Option<Painting>);
+pub(crate) struct Rasters(
+    FxHashMap<NodeId, Raster>,
+    Vec<Moved>,
+    Option<Painting>,
+    Vec<(NodeId, Raster)>,
+);
 
 /// The painting of a batch handed over before its texts were painted
 /// ([`HAND_OVER`]). The engine thread holds the lock from before the batch
@@ -156,7 +168,12 @@ pub(crate) type Moved = (NodeId, Raster, usize);
 impl Rasters {
     /// Whether it painted nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty() && self.1.is_empty()
+        self.0.is_empty() && self.1.is_empty() && self.3.is_empty()
+    }
+
+    /// The rasters of texts about to come in sight.
+    pub(crate) fn take_ahead(&mut self) -> Vec<(NodeId, Raster)> {
+        std::mem::take(&mut self.3)
     }
 
     /// The raster of `id`'s text, if it was painted for `text` and
@@ -242,8 +259,8 @@ pub(crate) struct State {
     /// Tests share batches smaller than [`PER_THREAD`] texts a thread.
     #[cfg(test)]
     per_thread: Option<usize>,
-    /// Last known `MountItem::Frame` of each live node (origin + size).
-    frames: FxHashMap<NodeId, Bounds<Points>>,
+    /// Last known `MountItem::Frame` of each live node.
+    frames: FxHashMap<NodeId, Seat>,
     /// Parent of each live node in the mounted tree, for off-screen culling.
     parents: FxHashMap<NodeId, NodeId>,
     /// Nodes that clip descendants (`ViewKind::Scroll` or clipping `Overflow`).
@@ -254,6 +271,15 @@ pub(crate) struct State {
     transformed: FxHashSet<NodeId>,
     /// Latest known scroll offset `(x, y)` per scroll container (`NaN` = unknown/zoomed).
     scrolls: FxHashMap<NodeId, (f32, f32)>,
+    /// How far each scroll container last moved between two batches, and
+    /// the batch before that.
+    steps: FxHashMap<NodeId, ((f32, f32), u64)>,
+    /// The texts out of sight that scrolling on brings in sight, at the
+    /// scale of `waiting_scale`.
+    waiting: Vec<Waiting>,
+    waiting_scale: CGFloat,
+    /// Whether a scroll container moved since [`State::nearing`] last looked.
+    scrolled: bool,
     /// Weak handle to the last pre-rendered `TextLayout` of each live text
     /// node, so colors-only updates that keep the same layout
     /// (`super::damage` partial redraws) do not re-rasterize the whole text
@@ -268,6 +294,38 @@ pub(crate) struct State {
     batches: u64,
     /// When the last batch came ([`now`]), for [`State::compaction_due`].
     last_batch: u64,
+}
+
+/// Where a view is.
+struct Seat {
+    /// Origin and size.
+    frame: Bounds<Points>,
+    /// The batch that moved it there, and the last one its text joined
+    /// [`State::waiting`] in.
+    moved: u32,
+    waited: u32,
+}
+
+/// A text not painted yet, on the way into the viewport of `clip`.
+struct Waiting {
+    clip: NodeId,
+    /// Its box in `clip`'s content.
+    at: Bounds<Points>,
+    job: Job,
+    /// Its picture's size in pixels.
+    pixels: (usize, usize),
+    /// How many more steps bring it in sight ([`steps_until`]).
+    steps: f32,
+}
+
+/// A text out of the viewport of `clip` ([`State::off_screen`]).
+struct Outside {
+    clip: NodeId,
+    /// Its box in `clip`'s content.
+    at: Bounds<Points>,
+    /// The batch that moved it there, and the last one it waited from there.
+    moved: u32,
+    waited: u32,
 }
 
 /// A text in an atlas, as [`State::homes`] knows it.
@@ -336,6 +394,66 @@ fn origin_of(layer: CGRect) -> [i16; 2] {
 /// deep off-screen virtual-list overscan rows are skipped.
 const OFFSCREEN_MARGIN: f32 = 64.0;
 
+/// A scroll container counts as scrolling on for this many batches after the
+/// last one it moved before: a text that changes out of sight while nothing
+/// scrolls is not painted each time.
+const SCROLLING: u64 = 8;
+
+/// The most pixels of a text painted before it is in sight ([`Strips`]): about
+/// 65 × 20 points at 2x. Measured in lists of short and long rows: up to this
+/// size a picture takes no more memory than what Core Animation keeps of a
+/// text it draws itself, and a longer one does.
+const AHEAD_PIXELS: usize = 5_500;
+
+/// Whether `layout`'s text can be that small at `scale`.
+fn may_wait(layout: &TextLayout, scale: CGFloat) -> bool {
+    layout
+        .downcast::<CoreTextLayout>()
+        .and_then(CoreTextLayout::tight_size)
+        .is_some_and(|size| {
+            size.width * size.height * scale * scale <= AHEAD_PIXELS as CGFloat
+                && size.height * scale <= STRIP_HEIGHT as CGFloat
+        })
+}
+
+/// The tallest text that goes into a [`Strips`] strip, in pixels, and the step
+/// strips are as tall as their texts in.
+const STRIP_HEIGHT: usize = 64;
+const STRIP_STEP: usize = 16;
+
+/// How many steps of `step` a viewport of `view` points has to move before
+/// `at`..`at + len`, from its start, comes in sight: 0 if it is, or within
+/// [`OFFSCREEN_MARGIN`] of it, and `None` if it is behind, or a step that long
+/// goes past it.
+fn steps_to(at: f32, len: f32, view: f32, step: f32) -> Option<f32> {
+    if at + len >= -OFFSCREEN_MARGIN && at <= view + OFFSCREEN_MARGIN {
+        return Some(0.0);
+    }
+    if step == 0.0 {
+        return None;
+    }
+    let (at, step) = if step > 0.0 {
+        (at, step)
+    } else {
+        (view - at - len, -step)
+    };
+    if at < 0.0 {
+        return None;
+    }
+    let n = ((at - view) / step).max(0.0);
+    (at + len - n.ceil().max(1.0) * step >= 0.0).then_some(n)
+}
+
+/// A scroll container's last step, its offset and its viewport's size.
+type Motion = ((f32, f32), (f32, f32), nsh_core::Size<Points>);
+
+/// How many more steps bring `at`, in the content that moves, in sight.
+fn steps_until(((dx, dy), (sx, sy), view): Motion, at: &Bounds<Points>) -> Option<f32> {
+    let x = steps_to(at.origin.x.0 - sx, at.size.width.0, view.width.0, dx)?;
+    let y = steps_to(at.origin.y.0 - sy, at.size.height.0, view.height.0, dy)?;
+    Some(x.max(y))
+}
+
 impl State {
     /// Copies the latest main-thread scroll offsets from `shared`.
     pub(crate) fn sync_scrolls(
@@ -344,49 +462,59 @@ impl State {
     ) {
         let map = shared.lock().unwrap_or_else(|err| err.into_inner());
         for (&id, &offset) in map.iter() {
-            self.scrolls.insert(id, offset);
+            if let Some(was) = self.scrolls.insert(id, offset)
+                && was != offset
+            {
+                let step = (offset.0 - was.0, offset.1 - was.1);
+                if step.0.is_finite() && step.1.is_finite() {
+                    self.steps.insert(id, (step, self.batches));
+                    self.scrolled = true;
+                }
+            }
         }
     }
 
-    /// Whether node `id` is strictly outside the visible bounds (plus
-    /// [`OFFSCREEN_MARGIN`]) of some clipping ancestor. Returns `false`
-    /// conservatively whenever geometry is incomplete, zoomed, or transformed.
-    fn off_screen(&self, id: NodeId) -> bool {
+    /// Where node `id` is if it is strictly outside the visible bounds (plus
+    /// [`OFFSCREEN_MARGIN`]) of some clipping ancestor; with `but`, once it is
+    /// in the viewport of that one. `None` conservatively whenever geometry is
+    /// incomplete, zoomed, or transformed.
+    fn off_screen(&self, id: NodeId, but: Option<NodeId>) -> Option<Outside> {
         if self.clips.is_empty() {
-            return false;
+            return None;
         }
-        let Some(&frame) = self.frames.get(&id) else {
-            return false;
-        };
+        let seat = self.frames.get(&id)?;
+        let (frame, mut moved, waited) = (seat.frame, seat.moved, seat.waited);
         if !(frame.size.width.0 > 0.0 && frame.size.height.0 > 0.0) {
-            return false;
+            return None;
         }
         let mut x = frame.origin.x.0;
         let mut y = frame.origin.y.0;
-        let w = frame.size.width.0;
-        let h = frame.size.height.0;
+        let mut w = frame.size.width.0;
+        let mut h = frame.size.height.0;
         let mut cur = id;
         for _ in 0..64 {
             if self.transformed.contains(&cur) {
-                return false;
+                return None;
             }
-            let Some(&parent) = self.parents.get(&cur) else {
-                return false;
-            };
+            let &parent = self.parents.get(&cur)?;
             if self.transformed.contains(&parent) {
-                return false;
+                return None;
             }
+            let at = Point::new(Points(x), Points(y));
             if let Some(&(sx, sy)) = self.scrolls.get(&parent) {
                 if !(sx.is_finite() && sy.is_finite()) {
-                    return false;
+                    return None;
                 }
                 x -= sx;
                 y -= sy;
             }
-            let Some(&pframe) = self.frames.get(&parent) else {
-                return false;
-            };
-            if self.clips.get(&parent).copied().unwrap_or(false)
+            let seat = self.frames.get(&parent)?;
+            let pframe = seat.frame;
+            if but == Some(parent) {
+                // Where it comes in sight.
+                (x, y) = (0.0, 0.0);
+                (w, h) = (pframe.size.width.0, pframe.size.height.0);
+            } else if self.clips.get(&parent).copied().unwrap_or(false)
                 && pframe.size.width.0 > 0.0
                 && pframe.size.height.0 > 0.0
                 && (x + w < -OFFSCREEN_MARGIN
@@ -394,13 +522,87 @@ impl State {
                     || y + h < -OFFSCREEN_MARGIN
                     || y > pframe.size.height.0 + OFFSCREEN_MARGIN)
             {
-                return true;
+                return Some(Outside {
+                    clip: parent,
+                    at: Bounds::new(at, frame.size),
+                    moved,
+                    waited,
+                });
             }
+            moved = moved.max(seat.moved);
             x += pframe.origin.x.0;
             y += pframe.origin.y.0;
             cur = parent;
         }
-        false
+        None
+    }
+
+    /// The last step of `clip`, its offset and its viewport's size.
+    fn motion(&self, clip: NodeId) -> Option<Motion> {
+        let &(step, _) = self.steps.get(&clip)?;
+        let view = self.frames.get(&clip)?.frame.size;
+        Some((step, *self.scrolls.get(&clip)?, view))
+    }
+
+    /// [`State::motion`] while `clip` scrolls on, in a batch that `resized`
+    /// some views: all rows of a list move while its window is resized.
+    fn scrolling(&self, clip: NodeId, resized: &FxHashSet<NodeId>) -> Option<Motion> {
+        let &(_, batch) = self.steps.get(&clip)?;
+        (self.batches - batch <= SCROLLING && !resized.contains(&clip))
+            .then(|| self.motion(clip))
+            .flatten()
+    }
+
+    /// Takes the waiting texts to paint with this batch: none until the next
+    /// step brings one in sight, then those it brings and as many of the ones
+    /// after them as their last strip has room for.
+    fn nearing(&mut self) -> Strips {
+        let mut due = false;
+        // Mostly the rows of one list.
+        let mut last: Option<(NodeId, Option<Motion>)> = None;
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.retain_mut(|w| {
+            let motion = match last {
+                Some((clip, motion)) if clip == w.clip => motion,
+                _ => last.insert((w.clip, self.motion(w.clip))).1,
+            };
+            let steps = motion.and_then(|motion| steps_until(motion, &w.at));
+            w.steps = steps.unwrap_or_default();
+            due |= steps.is_some_and(|steps| steps <= 1.0);
+            steps.is_some()
+        });
+        let mut strips = Strips::default();
+        if !due {
+            self.waiting = waiting;
+            return strips;
+        }
+        waiting.sort_by(|a, b| a.steps.total_cmp(&b.steps));
+        let mut full = false;
+        for w in waiting {
+            if w.steps > 1.0 {
+                full = full || !strips.fits(w.pixels);
+                if full {
+                    self.waiting.push(w);
+                    continue;
+                }
+            }
+            let id = w.job.id;
+            // Deleted or changed, resized, or out of sight for another reason.
+            if self
+                .layouts
+                .get(&id)
+                .is_none_or(|last| !std::ptr::addr_eq(last.as_ptr(), Arc::as_ptr(&w.job.layout.0)))
+                || self
+                    .frames
+                    .get(&id)
+                    .is_none_or(|seat| seat.frame.size != w.at.size)
+                || self.off_screen(id, Some(w.clip)).is_some()
+            {
+                continue;
+            }
+            strips.add(w.job, w.pixels);
+        }
+        strips
     }
 
     /// Whether node `id` clips.
@@ -559,13 +761,19 @@ pub(crate) fn prerender_into<B: std::borrow::Borrow<MountBatch>>(
     state: &mut State,
     hand_over: impl FnOnce(B, Rasters),
 ) {
-    let (jobs, moves) = jobs(batch.borrow(), scale, state);
-    if jobs.is_empty() && moves.is_empty() {
+    let (jobs, moves, ahead) = jobs(batch.borrow(), scale, state);
+    if jobs.is_empty() && moves.is_empty() && ahead.ids.is_empty() {
         hand_over(batch, Rasters::default());
     } else {
-        paint(jobs, moves, per_thread(state), scale, state, |rasters| {
-            hand_over(batch, rasters)
-        });
+        paint(
+            jobs,
+            moves,
+            ahead,
+            per_thread(state),
+            scale,
+            state,
+            |rasters| hand_over(batch, rasters),
+        );
     }
     // Once painted: a compaction waiting for the state then sees a batch
     // that just came, and leaves its fresh atlases alone.
@@ -592,20 +800,29 @@ pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
         return Rasters::default();
     }
     let mut rasters = Rasters::default();
-    paint(Vec::new(), moves, per_thread(state), scale, state, |r| {
-        rasters = r
-    });
+    let ahead = Strips::default();
+    paint(
+        Vec::new(),
+        moves,
+        ahead,
+        per_thread(state),
+        scale,
+        state,
+        |r| rasters = r,
+    );
     // The old atlases go back to the pool once the main thread shows the
     // new ones: the pool looks at them when this keeps quiet too.
     POOL.batch(now(), collect_after);
     rasters
 }
 
-/// The texts of `batch` to paint, and those to move out of sparse atlases.
-fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec<Move>) {
+/// The texts of `batch` to paint, those to move out of sparse atlases, and
+/// those about to come in sight.
+fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec<Move>, Strips) {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     let mut created: FxHashSet<NodeId> = FxHashSet::default();
+    let mut deleted = false;
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, kind } => {
@@ -616,6 +833,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 state.parents.remove(id);
                 state.transformed.remove(id);
                 state.scrolls.remove(id);
+                state.steps.remove(id);
                 if *kind == ViewKind::Scroll {
                     state.scroll_views.insert(*id);
                     state.clips.insert(*id, true);
@@ -669,7 +887,24 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 _ => {}
             },
             MountItem::Frame { id, frame } => {
-                let prev = state.frames.insert(*id, *frame).map(|b| b.size);
+                let batch = state.batches as u32 + 1;
+                let prev = match state.frames.entry(*id) {
+                    Entry::Occupied(mut at) => {
+                        let seat = at.get_mut();
+                        if seat.frame.origin != frame.origin {
+                            seat.moved = batch;
+                        }
+                        Some(std::mem::replace(&mut seat.frame, *frame).size)
+                    }
+                    Entry::Vacant(at) => {
+                        at.insert(Seat {
+                            frame: *frame,
+                            moved: batch,
+                            waited: 0,
+                        });
+                        None
+                    }
+                };
                 if prev != Some(frame.size) {
                     resized.insert(*id);
                     state.leave(*id);
@@ -679,12 +914,16 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 texts.insert(*id, i);
             }
             MountItem::Delete { id } => {
+                deleted = true;
                 state.frames.remove(id);
                 state.parents.remove(id);
                 state.clips.remove(id);
                 state.scroll_views.remove(id);
                 state.transformed.remove(id);
                 state.scrolls.remove(id);
+                if state.steps.remove(id).is_some() {
+                    state.waiting.retain(|w| w.clip != *id);
+                }
                 state.layouts.remove(id);
                 state.leave(*id);
                 texts.remove(id);
@@ -709,8 +948,23 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             state.leave(*id);
         }
     }
+    // One that waits is another by now, moved in its box or gone: it waits
+    // again below, or is drawn when it shows.
+    if !state.waiting.is_empty() && (deleted || !texts.is_empty()) {
+        let frames = &state.frames;
+        state.waiting.retain(|w| {
+            let id = &w.job.id;
+            !texts.contains_key(id) && frames.contains_key(id)
+        });
+    }
     state.batches += 1;
     let moves = state.moves(MOVE_AGE);
+    if state.waiting_scale != scale {
+        state.waiting_scale = scale;
+        state.waiting.clear();
+    }
+    // The list of the last text out of sight, mostly that of the next too.
+    let mut list_of: Option<(NodeId, Option<Motion>)> = None;
     let jobs: Vec<Job> = texts
         .into_iter()
         .filter_map(|(id, i)| {
@@ -723,13 +977,12 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             else {
                 return None;
             };
-            let size = state.frames.get(&id)?.size;
+            let size = state.frames.get(&id)?.frame.size;
+            // The weak handle keeps the address from being another layout's.
             let same_layout = state
                 .layouts
-                .get(&id)
-                .and_then(Weak::upgrade)
-                .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
-            state.layouts.insert(id, Arc::downgrade(&layout.0));
+                .insert(id, Arc::downgrade(&layout.0))
+                .is_some_and(|prev| std::ptr::addr_eq(prev.as_ptr(), Arc::as_ptr(&layout.0)));
             if same_layout && !resized.contains(&id) {
                 return None;
             }
@@ -737,36 +990,65 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             // virtual-list overscan rows): the main thread drops their rasters
             // immediately, so painting them only wastes CPU and pins dead pixels
             // inside shared atlases held by visible texts.
-            if state.off_screen(id) {
-                return None;
+            let out = state.off_screen(id, None);
+            let mut steps = 0.0;
+            if let Some(out) = &out {
+                // It waits once for each place: a text that changes again and
+                // again before it shows is drawn when it does.
+                if out.moved <= out.waited {
+                    return None;
+                }
+                let motion = match list_of {
+                    Some((clip, motion)) if clip == out.clip => motion,
+                    _ => {
+                        list_of
+                            .insert((out.clip, state.scrolling(out.clip, &resized)))
+                            .1
+                    }
+                };
+                steps = steps_until(motion?, &out.at)?;
+                if !may_wait(layout, scale) {
+                    return None;
+                }
             }
-            // A text that clips keeps its underlines inside its box
-            // (`view.rs` `desired_content_bounds`).
             let clips = state.clips(id);
-            let below = if clips {
-                0.0
-            } else {
-                super::underline_overflow(layout)
-            };
-            Some(Job {
+            let job = Job::new(
                 id,
-                created: created.contains(&id),
+                created.contains(&id),
+                text,
+                layout,
+                *content,
+                size,
                 clips,
-                text: text.clone(),
-                layout: layout.clone(),
-                content: *content,
-                // Its content layer's size: a nowrap line past the box
-                // widens it, and underlines below the box lengthen
-                // it, unless the view clips (not known here: such a
-                // text draws on the main thread, `show` refusing the size).
-                size: CGSize::new(
-                    super::overflow_width(text, *content, size.width.0 as CGFloat, false),
-                    size.height.0 as CGFloat + below,
-                ),
-            })
+            );
+            let Some(Outside { clip, at, .. }) = out else {
+                return Some(job);
+            };
+            if let Some((w, h)) = job.pixels(scale)
+                && w <= ATLAS_WIDTH
+                && h <= STRIP_HEIGHT
+                && w * h <= AHEAD_PIXELS
+                && let Some(seat) = state.frames.get_mut(&id)
+            {
+                seat.waited = state.batches as u32;
+                state.waiting.push(Waiting {
+                    clip,
+                    at,
+                    job,
+                    pixels: (w, h),
+                    steps,
+                });
+                state.scrolled = true;
+            }
+            None
         })
         .collect();
-    (jobs, moves)
+    let ahead = if std::mem::take(&mut state.scrolled) && !state.waiting.is_empty() {
+        state.nearing()
+    } else {
+        Strips::default()
+    };
+    (jobs, moves, ahead)
 }
 
 /// Paints `jobs` and `moves` (texts that stay, into atlases of their own),
@@ -775,6 +1057,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
 fn paint(
     jobs: Vec<Job>,
     moves: Vec<Move>,
+    mut ahead: Strips,
     per_thread: usize,
     scale: CGFloat,
     state: &mut State,
@@ -804,6 +1087,10 @@ fn paint(
         .collect();
     let (more, alone) = Atlas::pack(moving, scale);
     atlases.extend(more);
+    jobs.extend(alone);
+    let ids = std::mem::take(&mut ahead.ids);
+    let (strips, alone) = ahead.atlases();
+    atlases.extend(strips);
     jobs.extend(alone);
     let mut targets: Vec<Target<'_>> = Vec::with_capacity(jobs.len());
     let mut locked: Vec<&Atlas> = Vec::new();
@@ -857,11 +1144,12 @@ fn paint(
         );
         state.settle(&atlases, &rasters);
         let moved = take_moves(&moves, &mut rasters);
+        let coming = take_ahead(&ids, &mut rasters);
         let painting = Painting(Arc::default());
         let failed = painting.0.clone();
         let mut failed = failed.lock().unwrap_or_else(|err| err.into_inner());
         failed.extend(targets.iter().map(|target| target.job.id));
-        hand_over(Rasters(rasters, moved, Some(painting)));
+        hand_over(Rasters(rasters, moved, Some(painting), coming));
         let painted = paint_all(targets, per_thread, scale);
         unlock(&locked);
         failed.retain(|id| !painted.contains_key(id));
@@ -872,7 +1160,8 @@ fn paint(
     unlock(&locked);
     state.settle(&atlases, &rasters);
     let moved = take_moves(&moves, &mut rasters);
-    hand_over(Rasters(rasters, moved, None));
+    let coming = take_ahead(&ids, &mut rasters);
+    hand_over(Rasters(rasters, moved, None, coming));
 }
 
 /// The fewest texts with new views, in atlases, for a batch to leave before
@@ -888,6 +1177,76 @@ fn take_moves(moves: &[Move], rasters: &mut FxHashMap<NodeId, Raster>) -> Vec<Mo
         .iter()
         .filter_map(|m| Some((m.id, rasters.remove(&m.id)?, m.from)))
         .collect()
+}
+
+/// The rasters of the texts `ids`, taken out of `rasters`.
+fn take_ahead(ids: &[NodeId], rasters: &mut FxHashMap<NodeId, Raster>) -> Vec<(NodeId, Raster)> {
+    ids.iter()
+        .filter_map(|id| Some((*id, rasters.remove(id)?)))
+        .collect()
+}
+
+/// Texts to paint before they are in sight, side by side in low, wide
+/// atlases: a strip goes back to the pool soon after its few rows do, for a
+/// later one of the same size however fast the list scrolls.
+#[derive(Default)]
+struct Strips {
+    ids: Vec<NodeId>,
+    strips: Vec<Strip>,
+}
+
+struct Strip {
+    height: usize,
+    /// The next free x.
+    end: usize,
+    jobs: Vec<(Job, Place)>,
+}
+
+impl Strips {
+    /// Whether a picture of `w` × `h` pixels fits in the last strip.
+    fn fits(&self, (w, h): (usize, usize)) -> bool {
+        self.strips
+            .last()
+            .is_some_and(|strip| h <= strip.height && strip.end + w <= ATLAS_WIDTH)
+    }
+
+    /// Adds `job`, in another strip if it does not fit in the last.
+    fn add(&mut self, job: Job, (w, h): (usize, usize)) {
+        self.ids.push(job.id);
+        if !self.fits((w, h)) {
+            self.strips.push(Strip {
+                height: h.div_ceil(STRIP_STEP) * STRIP_STEP,
+                end: 0,
+                jobs: Vec::new(),
+            });
+        }
+        if let Some(strip) = self.strips.last_mut() {
+            strip.jobs.push((job, (strip.end, 0, w, h)));
+            strip.end += w + ATLAS_GAP;
+        }
+    }
+
+    /// Its atlases, and the texts to paint into surfaces of their own.
+    fn atlases(self) -> (Vec<Atlas>, Vec<Job>) {
+        let (mut atlases, mut alone) = (Vec::new(), Vec::new());
+        for Strip { height, end, jobs } in self.strips {
+            // Two widths: the pool has one of them again more often than one
+            // of many, and half a strip is not worth a whole one's memory.
+            let w = if end <= ATLAS_WIDTH / 2 + ATLAS_GAP {
+                ATLAS_WIDTH / 2
+            } else {
+                ATLAS_WIDTH
+            };
+            let surface = (jobs.len() > 1)
+                .then(|| POOL.take_fit(w, height, height, height))
+                .flatten();
+            match surface {
+                Some(surface) => atlases.push(Atlas { surface, jobs }),
+                None => alone.extend(jobs.into_iter().map(|(job, _)| job)),
+            }
+        }
+        (atlases, alone)
+    }
 }
 
 /// Ends the writing into atlases [`paint`] locked.
@@ -1354,6 +1713,41 @@ struct Job {
 }
 
 impl Job {
+    /// The job of `text` in a view of `size`, which `clips` or not.
+    fn new(
+        id: NodeId,
+        created: bool,
+        text: &Arc<AttributedText>,
+        layout: &TextLayout,
+        content: nsh_core::Bounds<Points>,
+        size: nsh_core::Size<Points>,
+        clips: bool,
+    ) -> Job {
+        // A text that clips keeps its underlines inside its box
+        // (`view.rs` `desired_content_bounds`).
+        let below = if clips {
+            0.0
+        } else {
+            super::underline_overflow(layout)
+        };
+        Job {
+            id,
+            created,
+            clips,
+            text: text.clone(),
+            layout: layout.clone(),
+            content,
+            // Its content layer's size: a nowrap line past the box
+            // widens it, and underlines below the box lengthen
+            // it, unless the view clips (not known here: such a
+            // text draws on the main thread, `show` refusing the size).
+            size: CGSize::new(
+                super::overflow_width(text, content, size.width.0 as CGFloat, false),
+                size.height.0 as CGFloat + below,
+            ),
+        }
+    }
+
     /// Its content layer's bounds (points): past the view's top left, its
     /// origin is negative. Not kept: few texts have a shadow, and every text
     /// of a batch is moved about as it is packed.
@@ -2250,11 +2644,12 @@ mod tests {
     };
     use objc2_io_surface::{IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
+    use rustc_hash::FxHashMap;
 
     use super::{
         super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, HAND_OVER, MOVE_AGE, POOL,
-        Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
-        prerender, prerender_into, stepped, surface_key,
+        Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SCROLLING, SURFACE_STEP_X, State,
+        compact, prerender, prerender_into, stepped, steps_to, surface_key,
     };
     use crate::test_appkit::lock as detached_views_lock;
 
@@ -3320,6 +3715,275 @@ mod tests {
             next.0.contains_key(&offscreen_id),
             "scrolled-in text prerenders off-thread"
         );
+    }
+
+    #[test]
+    fn steps_to_count_the_steps_that_bring_a_span_in_sight() {
+        // In sight, or within the margin.
+        assert_eq!(steps_to(0.0, 20.0, 300.0, 40.0), Some(0.0));
+        assert_eq!(steps_to(360.0, 20.0, 300.0, 0.0), Some(0.0));
+        assert_eq!(steps_to(-80.0, 20.0, 300.0, 40.0), Some(0.0));
+        // Ahead, either way.
+        assert_eq!(steps_to(500.0, 20.0, 300.0, 100.0), Some(2.0));
+        assert_eq!(steps_to(-220.0, 20.0, 300.0, -100.0), Some(2.0));
+        // Behind, or standing still.
+        assert_eq!(steps_to(500.0, 20.0, 300.0, -100.0), None);
+        assert_eq!(steps_to(-220.0, 20.0, 300.0, 100.0), None);
+        assert_eq!(steps_to(500.0, 20.0, 300.0, 0.0), None);
+        // A step longer than the viewport goes past some.
+        assert_eq!(steps_to(500.0, 20.0, 300.0, 1000.0), None);
+        assert!(steps_to(1100.0, 20.0, 300.0, 1000.0).is_some_and(|n| n <= 1.0));
+    }
+
+    /// A list of rows in a scroll view of 400 × 300 points, as the engine
+    /// binds them: each batch after the scroll it follows.
+    struct Scrolled {
+        engine: CoreTextEngine,
+        state: State,
+    }
+
+    impl Scrolled {
+        const LIST: u32 = 5_100;
+
+        fn new() -> Self {
+            let mut list = Scrolled {
+                engine: CoreTextEngine::default(),
+                state: State::default(),
+            };
+            let kind = ViewKind::Scroll;
+            let id = Self::LIST;
+            list.batch(
+                0.0,
+                vec![
+                    MountItem::Create { id, kind },
+                    frame_item(id, 0.0, 0.0, 400.0, 300.0),
+                ],
+            );
+            // A new view has no offset yet.
+            list.batch(0.0, vec![]);
+            list
+        }
+
+        /// A new row at `y`.
+        fn row(&self, id: u32, y: f32) -> Vec<MountItem> {
+            let [create, frame, _] = create_and_insert(id, 0.0, y, 100.0, 24.0);
+            let insert = MountItem::Insert {
+                parent: Self::LIST,
+                child: id,
+                before: None,
+            };
+            vec![create, frame, insert, self.text(id)]
+        }
+
+        fn text(&self, id: u32) -> MountItem {
+            positioned_text_item(&self.engine, id, "row", 0.0)
+        }
+
+        /// The texts painted with a batch at offset `y`, before they show.
+        fn batch(&mut self, y: f32, items: Vec<MountItem>) -> Vec<u32> {
+            let offsets = FxHashMap::from_iter([(Self::LIST, (0.0, y))]);
+            self.state.sync_scrolls(&std::sync::Mutex::new(offsets));
+            let mut rasters = prerender(&MountBatch { items }, 2.0, &mut self.state);
+            assert!(rasters.0.is_empty(), "nothing in sight changes");
+            let mut ids: Vec<u32> = rasters.take_ahead().iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    /// The texts of a list's new rows are painted with the batch a step before
+    /// they show, with the next ones while there is room.
+    #[test]
+    fn rows_are_painted_a_step_before_they_show() {
+        let mut list = Scrolled::new();
+        let rows: Vec<MountItem> = (0..60)
+            .flat_map(|i| list.row(6_000 + i, 600.0 + 24.0 * i as f32))
+            .collect();
+        assert!(list.batch(100.0, rows).is_empty(), "two steps away");
+        let first = list.batch(200.0, vec![]);
+        // 100 points to go to the first, 200 after this step.
+        assert!(
+            first.contains(&6_000) && first.contains(&6_004),
+            "{first:?}"
+        );
+        assert!(first.len() < 60, "one strip of them: {first:?}");
+        let n = first.len() as u32;
+        assert_eq!(first, (6_000..6_000 + n).collect::<Vec<_>>());
+        // The rest, once the scroll is a step before them.
+        let mut y = 200.0;
+        let next = loop {
+            y += 100.0;
+            let next = list.batch(y, vec![]);
+            if !next.is_empty() {
+                break next;
+            }
+        };
+        assert_eq!(next[0], 6_000 + n);
+        let top = 600.0 + 24.0 * n as f32;
+        assert!(top > y + 300.0 && top <= y + 400.0, "{top} at {y}");
+    }
+
+    /// A text that waits and is moved in its box is not painted where it was.
+    #[test]
+    fn a_waiting_text_moved_in_its_box_is_not_painted_where_it_was() {
+        let mut list = Scrolled::new();
+        let rows = list.row(6_000, 700.0);
+        let mut moved = rows.last().cloned().expect("its text");
+        assert!(list.batch(100.0, rows).is_empty());
+        if let MountItem::Text { content, .. } = &mut moved {
+            content.origin.x = Points(12.0);
+        }
+        assert!(list.batch(200.0, vec![moved]).is_empty());
+        assert!(list.batch(400.0, vec![]).is_empty());
+    }
+
+    /// Rows that change places and texts with each step wait once each, and
+    /// not at all once they are gone.
+    #[test]
+    fn a_row_that_moves_and_changes_waits_once() {
+        let mut list = Scrolled::new();
+        let rows = [list.row(6_000, 600.0), list.row(6_001, 624.0)].concat();
+        list.batch(1.0, rows);
+        for i in 2..=40u8 {
+            let (a, b) = if i % 2 == 0 {
+                (624.0, 600.0)
+            } else {
+                (600.0, 624.0)
+            };
+            let items = vec![
+                frame_item(6_000, 0.0, a, 100.0, 24.0),
+                list.text(6_000),
+                frame_item(6_001, 0.0, b, 100.0, 24.0),
+                list.text(6_001),
+            ];
+            list.batch(f32::from(i), items);
+            assert_eq!(list.state.waiting.len(), 2);
+        }
+        list.batch(40.0, vec![MountItem::Delete { id: 6_001 }]);
+        assert_eq!(list.state.waiting.len(), 1);
+    }
+
+    /// What is not painted ahead: rows behind, rows a long step goes past,
+    /// rows that came while nothing scrolls or the viewport changes its size,
+    /// long texts, and a text that changes before it shows.
+    #[test]
+    fn other_rows_out_of_sight_are_not_painted() {
+        let two =
+            |list: &Scrolled, y: f32| [list.row(6_000, y), list.row(6_001, y + 24.0)].concat();
+        let ahead = vec![6_000, 6_001];
+
+        let mut list = Scrolled::new();
+        let rows = two(&list, 480.0);
+        assert_eq!(list.batch(100.0, rows), ahead, "the next step");
+
+        let mut list = Scrolled::new();
+        let rows = two(&list, 480.0);
+        assert!(list.batch(0.0, rows).is_empty(), "nothing scrolls");
+
+        let mut list = Scrolled::new();
+        list.batch(1000.0, vec![]);
+        let rows = two(&list, 780.0);
+        assert_eq!(list.batch(900.0, rows.clone()), ahead, "upwards");
+        let mut list = Scrolled::new();
+        list.batch(900.0, vec![]);
+        assert!(list.batch(1000.0, rows).is_empty(), "behind");
+        assert!(list.state.waiting.is_empty());
+
+        let mut list = Scrolled::new();
+        let rows = two(&list, 1400.0);
+        assert!(list.batch(1000.0, rows).is_empty(), "gone past");
+        assert!(list.state.waiting.is_empty());
+
+        let mut list = Scrolled::new();
+        let mut rows = two(&list, 480.0);
+        rows.push(frame_item(Scrolled::LIST, 0.0, 0.0, 390.0, 300.0));
+        assert!(list.batch(100.0, rows).is_empty(), "a window resized");
+
+        // It stopped some batches ago.
+        let mut list = Scrolled::new();
+        list.batch(100.0, vec![]);
+        for _ in 0..SCROLLING {
+            list.batch(100.0, vec![]);
+        }
+        let rows = two(&list, 480.0);
+        assert!(list.batch(100.0, rows).is_empty(), "it stands still");
+
+        // The list's own viewport out of sight, or in it, in an outer one.
+        for (top, painted) in [(0.0, ahead.clone()), (400.0, vec![])] {
+            const CARD: u32 = 5_101;
+            let mut list = Scrolled::new();
+            let mut style = Box::<ViewStyle>::default();
+            style.overflow_hidden = true;
+            let mut rows = vec![
+                MountItem::Create {
+                    id: CARD,
+                    kind: ViewKind::View,
+                },
+                MountItem::ViewStyle { id: CARD, style },
+                frame_item(CARD, 0.0, 0.0, 400.0, 300.0),
+                MountItem::Insert {
+                    parent: CARD,
+                    child: Scrolled::LIST,
+                    before: None,
+                },
+                frame_item(Scrolled::LIST, 0.0, top, 400.0, 300.0),
+            ];
+            rows.extend(two(&list, 480.0));
+            assert_eq!(list.batch(100.0, rows), painted, "list at {top}");
+        }
+
+        // Another density: it was measured at the old one.
+        let mut list = Scrolled::new();
+        let rows = two(&list, 700.0);
+        list.batch(100.0, rows);
+        assert_eq!(list.state.waiting.len(), 2);
+        prerender(&MountBatch { items: vec![] }, 1.0, &mut list.state);
+        assert!(list.state.waiting.is_empty());
+
+        // A list that is gone leaves none.
+        let mut list = Scrolled::new();
+        let rows = two(&list, 700.0);
+        list.batch(100.0, rows);
+        list.batch(100.0, vec![MountItem::Delete { id: Scrolled::LIST }]);
+        assert!(list.state.waiting.is_empty());
+
+        // A text that changes waits no more, in its first place.
+        let mut list = Scrolled::new();
+        let rows = two(&list, 700.0);
+        assert!(list.batch(100.0, rows).is_empty());
+        assert_eq!(list.state.waiting.len(), 2);
+        let changed = vec![list.text(6_000)];
+        assert!(list.batch(200.0, changed).is_empty());
+        assert_eq!(list.batch(400.0, vec![]), [6_001]);
+        let moved = vec![frame_item(6_000, 0.0, 880.0, 100.0, 24.0), list.text(6_000)];
+        assert_eq!(list.batch(500.0, moved), [6_000], "in another place");
+
+        // Longer than a picture is worth.
+        let mut list = Scrolled::new();
+        let mut rows = two(&list, 480.0);
+        let long = "a row with a good many words in it, far too many";
+        rows.push(wide_text_item(&list.engine, 6_001, long));
+        rows.push(frame_item(6_001, 0.0, 504.0, 400.0, 24.0));
+        assert_eq!(list.batch(100.0, rows), [6_000]);
+    }
+
+    fn wide_text_item(engine: &CoreTextEngine, id: u32, label: &str) -> MountItem {
+        let mut text = AttributedText::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(15.0),
+            line_height: Points(20.0),
+            ..ResolvedTextStyle::default()
+        };
+        text.push(label, style);
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(400.0)));
+        MountItem::Text {
+            id,
+            text,
+            layout: engine.layout(&prepared, size),
+            content: Bounds::new(Point::default(), size),
+        }
     }
 
     /// A batch waiting behind another lets go of the texts the later one
@@ -4520,6 +5184,57 @@ mod tests {
         assert!(surface.needs_revisit(), "it may show now");
         surface.revisit_if_moved();
         assert!(!label.is_stale() && label.has_layer(), "it shows");
+    }
+
+    /// A view out of sight keeps the picture painted ahead of its text, and
+    /// shows it once it comes in sight instead of drawing. A picture of a text
+    /// it no longer has is not kept, nor one its text changed after.
+    #[test]
+    fn a_picture_painted_ahead_shows_when_its_view_does() {
+        let _guard = detached_views_lock();
+        const LABEL: u32 = 771;
+        let engine = CoreTextEngine::default();
+        let painted = |items: &[MountItem]| {
+            let items = items.to_vec();
+            let mut rasters = prerender(&MountBatch { items }, 2.0, &mut State::default());
+            let raster = rasters.0.remove(&LABEL).expect("its picture");
+            Rasters(
+                FxHashMap::default(),
+                Vec::new(),
+                None,
+                vec![(LABEL, raster)],
+            )
+        };
+        for (other, changes) in [(false, false), (true, false), (false, true)] {
+            let surface = mounted_surface();
+            // The surface is 200 points high.
+            let mut items = create_and_insert(LABEL, 0.0, 260.0, 180.0, 32.0).to_vec();
+            items.push(positioned_text_item(&engine, LABEL, "row", 4.0));
+            let of = if other {
+                let mut of = items.clone();
+                of.push(positioned_text_item(&engine, LABEL, "old", 4.0));
+                painted(&of)
+            } else {
+                painted(&items)
+            };
+            apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+            let label = mounted_view(&surface, LABEL);
+            apply_rasters(&surface, &MountBatch { items: vec![] }, of);
+            assert!(label.is_stale(), "still out of sight");
+            if changes {
+                let items = vec![positioned_text_item(&engine, LABEL, "new", 4.0)];
+                apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+            }
+
+            let items = vec![frame_item(LABEL, 0.0, 60.0, 180.0, 32.0)];
+            apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+            let layer = label.shown_layer().expect("its layer");
+            assert!(!label.is_stale());
+            let draws = other || changes;
+            assert_eq!(layer.needsDisplay(), draws, "{other} {changes}");
+            // SAFETY: a test-thread read of its contents.
+            assert_eq!(unsafe { layer.contents() }.is_some(), !draws);
+        }
     }
 
     /// A scale taken away and given back while the text had no layer, or
