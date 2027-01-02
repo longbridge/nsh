@@ -1411,9 +1411,11 @@ unsafe extern "C" fn modal_run(
             // with it.
             let slide = slides_popup(cx, props);
             if slide {
-                // SAFETY: a new string the prop takes.
+                // SAFETY: a new string borrowed by `set_prop_value` and freed below.
                 let fade = unsafe { qjs::JS_NewStringLen(cx, c"fade".as_ptr(), 4) };
-                dom::set_prop_value(cx, node, "animation", fade)?;
+                let r = dom::set_prop_value(cx, node, "animation", fade);
+                free(cx, fade);
+                r?;
             } else {
                 let read = reader(cx, props, "animation");
                 let r = dom::bind_prop_with(cx, node, "animation", read);
@@ -1802,4 +1804,82 @@ fn close_attempt(
         reactive::set_signal(cx, tick, qjs::JS_NewFloat64(n + 1.0));
         reactive::finish_value(cx, UNDEFINED)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Op,
+        animation::{AnimationOp, Finished},
+    };
+
+    use crate::{Host, HostOptions};
+
+    #[test]
+    fn backdrop_dialog_open_close_does_not_leak_fade_animation_string() {
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"import { mount, signal } from "nsh";
+            import { component } from "nsh:rt";
+            import { Dialog } from "nsh/base";
+            const open = signal(false);
+            globalThis.step = () => {
+                for (let i = 0; i < 100; i++) {
+                    open.set(true);
+                    open.set(false);
+                }
+            };
+            mount(() => component(Dialog, {
+                get open() { return open(); },
+                backdropClass: "bg-black/50",
+            }));"#,
+        )
+        .unwrap();
+
+        let settle = || -> usize {
+            let finished: Vec<_> = host
+                .take_ops()
+                .ops
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::Animation(AnimationOp::Start { animation, .. }) => {
+                        Some(Finished::new(animation, true))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let count = finished.len();
+            host.animations_finished(&finished);
+            host.collect_garbage();
+            count
+        };
+
+        // Warm up caches, internal tables, and first-use allocations.
+        host.eval_script("step.js", "step()").unwrap();
+        assert_eq!(
+            settle(),
+            100,
+            "slide dialog must start popup timing per open"
+        );
+        let (bytes_before, objs_before) = host.heap_usage();
+
+        for _ in 0..5 {
+            host.eval_script("step.js", "step()").unwrap();
+            assert_eq!(settle(), 100);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+
+        assert_eq!(
+            objs_after, objs_before,
+            "repeated Dialog open/close must not leak JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "repeated Dialog open/close must not leak JS heap bytes (fade JSString)"
+        );
+    }
 }
