@@ -2122,8 +2122,8 @@ pub trait Interactive: Element {
     /// A local file drag moved over this drop destination (an element with
     /// [`Interactive::on_file_drop`]), or a modifier key changed while it
     /// rests there: where, in it and in its root view, and with which
-    /// modifier keys, at most once per frame, on the desktops, Android and the
-    /// Web.
+    /// modifier keys, at most once per frame, on the desktops, iOS, Android
+    /// and the Web.
     /// The files are those [`Interactive::on_file_drag_enter`] told.
     fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
