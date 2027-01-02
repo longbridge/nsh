@@ -120,141 +120,142 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// become one by a rule for the root. In every other page the body is a box
 /// already. No style can tell these pages apart, so the script looks at them
 /// as they are: when the body appears, before it is drawn, once the document
-/// is parsed, and when its style sheets have loaded. It doesn't follow later
-/// changes.
+/// is parsed, and when its style sheets have loaded.
 ///
 /// A host may run it again at any time. A page that was told the same before
 /// does nothing, unless it has come further without hearing of it: with its
 /// scripts off a page calls no listener.
 ///
 /// Chromium goes through the whole page when a sheet comes, goes or changes. So
-/// there is one, whose rules fit most pages and stay as they are: a look turns
-/// them by an attribute of the two elements. They weigh nine ids, so their
-/// `!important` comes before those in the page's sheets; it is an id with a
-/// space, which no element may have.
+/// there is one whose rules stay as they are, and a look turns them by an
+/// attribute of the two elements. They weigh three ids, so their `!important`
+/// comes before those in the page's sheets; it is an id with a space, which no
+/// element may have. The rules are in a `<style>` element, which a page that sets
+/// its `adoptedStyleSheets` anew leaves alone, and only where the page's policy
+/// refuses that in a constructed sheet.
 ///
-/// A constructed sheet has the rules, as no policy of the page refuses it. But a
-/// page can drop it, by setting its `adoptedStyleSheets` anew. So once the page
-/// is parsed, the `style` attributes of both elements hold it too; these also
-/// come before a layer of the page's own. They get `overflow-inline` and
+/// Most pages give their body no `overflow`. On Android such a page gets the
+/// rule for the root and nothing else, as an attribute more already shows in the
+/// time it takes to load. The user can scroll it once one of its scripts gives
+/// the body an `overflow` after the last look.
+///
+/// On Windows and Linux (`later`) such a change has no effect. Once the page is
+/// parsed, the `style` attributes of both elements get `overflow-inline` and
 /// `overflow-block`, which hardly any page sets there itself: what a page reads
-/// and writes as `overflow` stays its own. They wait for the parser: it drops an
-/// attribute of a late `<html>` or `<body>` tag that the element has already. An
-/// `!important` that a script of the page sets there after the last look lets
-/// the user scroll.
-///
-/// Engines older than Chromium 135 and Safari 26 do not know these two. There a
-/// `<style>` element has the rules, which such a page leaves alone, and the
-/// constructed sheet only if the page's policy refuses the element. It is an SVG
-/// one, which styles the whole page too: Chromium gives an HTML `<style>` a
-/// `load` event, in a task of its own that the page's `load` waits for.
+/// and writes as `overflow` stays its own. They also come before a cascade layer
+/// of the page's own. They wait for the parser, as it drops an attribute of a
+/// late `<html>` or `<body>` tag that the element has already. An `!important`
+/// that a script of the page sets there after the last look lets the user
+/// scroll. Engines older than Chromium 135 and Safari 26 do not know the two:
+/// there the body has the attribute.
 ///
 /// Android 8 came with Chromium 58: the script keeps to the syntax it knows, and
 /// the rules are in no cascade layer.
 #[doc(hidden)]
 pub fn scroll_script(scrolls: bool) -> String {
-    format!("({SCROLL_SCRIPT})({scrolls});")
+    let later = !cfg!(target_os = "android");
+    format!("({SCROLL_SCRIPT})({scrolls}, {later});")
 }
 
-const SCROLL_SCRIPT: &str = r"function (scrolls) {
-  // By a symbol, as a form of the page may have any name.
+const SCROLL_SCRIPT: &str = r"function hold(scrolls, later) {
+  // By a symbol, as the page may use any name.
   const key = Symbol.for('nsh.noScroll');
-  const hold = document[key] = document[key] || { scrolls: true, sides: [] };
-  // It looks once in each state, by itself or, without scripts of its own, as the host runs this.
-  if (hold.scrolls === scrolls && (scrolls || hold.state === document.readyState)) return;
-  hold.scrolls = scrolls;
-  hold.state = document.readyState;
-  const most = ':not(#no\\ id)'.repeat(9);
-  const rules = `
+  let root = document.documentElement;
+  // Windows runs this before the parser begins.
+  if (!root) return when(document, () => document.documentElement, () => hold(scrolls, later));
+  if (root[key]) return root[key](scrolls);
+  if (scrolls) return;
+  const most = ':not(#no\\ id)'.repeat(3);
+  const style = document.createElement('style');
+  style.textContent = `
     html${most}:not([nsh-overflow]) { overflow: hidden !important; }
-    body${most}:not([nsh-overflow]) { overflow: visible !important; }
+    body${most}[nsh-overflow=visible] { overflow: visible !important; }
     body${most}[nsh-overflow=hidden] { overflow: hidden !important; }`;
-  const put = (logical) => {
-    if (!logical && !hold.sheet) {
-      if (!hold.element) {
-        // The page's `load` would wait for that of an HTML one.
-        hold.element = document.createElementNS('http://www.w3.org/2000/svg', 'style');
-        hold.element.textContent = rules;
-      }
-      const element = hold.element;
-      if (!element.isConnected) document.documentElement.appendChild(element);
-      if (element.sheet || !document.adoptedStyleSheets) return;
-      // The page's policy refuses it, or it is no `<style>` in a document of another kind.
-      element.remove();
+  const sides = [];
+  let sheet, state;
+  document.addEventListener('readystatechange', look);
+  look();
+  // A document of another kind than HTML may have no body.
+  if (!document.body && state === 'loading') when(root, () => document.body, look);
+
+  // By the children of one node: to watch all that the parser adds costs much more.
+  function when(parent, there, then) {
+    new MutationObserver((_, observer) => {
+      if (!there()) return;
+      observer.disconnect();
+      then();
+    }).observe(parent, { childList: true });
+  }
+
+  // It looks once in each state, by itself or, in a page without scripts, as the host runs this.
+  function turn(to) {
+    if (to === scrolls && (to || state === document.readyState)) return;
+    scrolls = to;
+    look();
+  }
+
+  function look() {
+    const body = document.body;
+    state = document.readyState;
+    for (const [element, side, value] of sides.splice(0)) {
+      if (element.style.getPropertyValue(side) === value) element.style.removeProperty(side);
     }
-    if (!hold.sheet) {
-      hold.sheet = new CSSStyleSheet();
-      hold.sheet.replaceSync(rules);
+    if (body) body.removeAttribute('nsh-overflow');
+    if (scrolls) return take();
+    put();
+    // Most pages end here on Android.
+    const plain = !body || getComputedStyle(body).overflow === 'visible';
+    if (plain && !later) return;
+    const value = plain ? 'visible' : overflowOf(body);
+    const parsed = later && state !== 'loading', logical = parsed && 'overflowInline' in (root.style || {});
+    if (logical) {
+      for (const side of ['overflow-inline', 'overflow-block']) {
+        set(root, side, 'hidden');
+        if (body && value) set(body, side, value);
+      }
+    }
+    if (body && value && (!plain || parsed && !logical)) body.setAttribute('nsh-overflow', value);
+  }
+
+  function put() {
+    // The document may have another root than it had.
+    root = document.documentElement;
+    root[key] = turn;
+    if (!sheet) {
+      if (!style.isConnected) root.appendChild(style);
+      if (style.sheet || !document.adoptedStyleSheets) return;
+      // The page's policy refuses it, or it is no `<style>` in a document of another kind.
+      style.remove();
+      sheet = new CSSStyleSheet();
+      sheet.replaceSync(style.textContent);
     }
     const sheets = document.adoptedStyleSheets;
-    if (!sheets.includes(hold.sheet)) document.adoptedStyleSheets = [...sheets, hold.sheet];
-  };
-  const take = () => {
-    const { element, sheet } = hold;
-    if (element) element.remove();
+    if (!sheets.includes(sheet)) document.adoptedStyleSheets = [...sheets, sheet];
+  }
+
+  function take() {
+    style.remove();
     if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((other) => other !== sheet);
-    if (document.body) document.body.removeAttribute('nsh-overflow');
-  };
-  const set = (element, side, value) => {
-    const style = element.style;
+  }
+
+  // What a body with an `overflow` of its own gets.
+  function overflowOf(body) {
+    root.setAttribute('nsh-overflow', 'own');
+    const [of, its] = [root, body].map((element) => getComputedStyle(element));
+    // Whether the viewport takes it.
+    const taken = of.overflow === 'visible'
+      && [of, its].every(({ contain, containerType = 'normal', contentVisibility = 'visible' }) =>
+        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
+    // With `clip` the user cannot scroll it.
+    const value = taken ? 'visible' : /visible|clip/.test(its.overflowX) ? '' : 'hidden';
+    root.removeAttribute('nsh-overflow');
+    return value;
+  }
+
+  function set(element, side, value) {
     // One that the page sets stays: the sheet holds it.
-    if (style.getPropertyValue(side)) return;
-    style.setProperty(side, value, 'important');
-    hold.sides.push([style, side, value]);
-  };
-  // The style that an element has without the rules.
-  const own = (element) => {
-    element.setAttribute('nsh-overflow', 'own');
-    return getComputedStyle(element);
-  };
-  const look = () => {
-    const root = document.documentElement, body = document.body;
-    hold.state = document.readyState;
-    for (const [style, side, value] of hold.sides.splice(0)) {
-      if (style.getPropertyValue(side) === value) style.removeProperty(side);
-    }
-    if (hold.scrolls) return take();
-    // Whether the engine knows `overflow-inline` and `overflow-block`.
-    const logical = 'overflowInline' in (root.style || {});
-    put(logical);
-    let [x, y, inline, block] = ['visible', 'visible', 'visible', 'visible'];
-    if (body) {
-      const styles = [own(body)];
-      if (styles[0].overflow !== 'visible') {
-        styles.push(own(root));
-        // Whether the viewport takes the body's.
-        const taken = styles[1].overflow === 'visible'
-          && styles.every(({ contain, containerType = 'normal', contentVisibility = 'visible' }) =>
-            contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
-        if (!taken) {
-          [x, y, inline, block] = ['overflowX', 'overflowY', 'overflowInline', 'overflowBlock']
-            .map((side) => (styles[0][side] || '').replace(/auto|scroll/, 'hidden'));
-        }
-        root.removeAttribute('nsh-overflow');
-      }
-      // Without the attribute it gets `visible`; with `clip` it keeps its own.
-      if (x === 'hidden') body.setAttribute('nsh-overflow', 'hidden');
-      else if (x === 'visible' && y === 'visible') body.removeAttribute('nsh-overflow');
-    }
-    if (logical && document.readyState !== 'loading') {
-      set(root, 'overflow-inline', 'hidden');
-      set(root, 'overflow-block', 'hidden');
-      if (body) {
-        set(body, 'overflow-inline', inline);
-        set(body, 'overflow-block', block);
-      }
-    }
-  };
-  // One listener, though the script runs at each change of `scrollable`.
-  document.removeEventListener('readystatechange', hold.look);
-  document.addEventListener('readystatechange', hold.look = look);
-  // A document of another kind than HTML may have no body.
-  if (document.body || document.readyState !== 'loading') return look();
-  // The body is a child of the root: to watch all that the parser adds costs much more.
-  const wait = (_, observer) => {
-    if (!document.body) return observer.observe(document.documentElement || document, { childList: true });
-    observer.disconnect();
-    look();
-  };
-  wait(null, new MutationObserver(wait));
+    if (element.style.getPropertyValue(side)) return;
+    element.style.setProperty(side, value, 'important');
+    sides.push([element, side, value]);
+  }
 }";
