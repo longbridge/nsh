@@ -14341,6 +14341,7 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
 
     // Pinch local position and pagePosition both report logical points.
     view.isConnected = true;
+    player.pointers = new Map();
     player.pinchEvent(
       {
         target: view,

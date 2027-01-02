@@ -298,7 +298,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scroll views) and kept from the pinch's start to its end (`input::WheelLatch`, one per surface): macOS
   `magnifyWithEvent:` (`input.rs` `pinch_event`), Linux GDK's touchpad pinch (its absolute scale turned into changes),
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
-  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
+  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`; iOS Safari sends them for two fingers on the screen too, which
+  raise none). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
 - **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
   `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
