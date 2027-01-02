@@ -705,9 +705,12 @@ impl<'p> Reader<'p> {
             });
         rows.extend(foot);
         let mut spanning = (Vec::new(), Vec::new());
+        // Only the alignments of a header and of the first row below it are
+        // used: the others' are not read.
         let mut rows = rows
             .into_iter()
-            .map(|(row, below)| self.row(&row, below, &mut spanning, depth + 1));
+            .enumerate()
+            .map(|(i, (row, below))| self.row(&row, below, i < 2, &mut spanning, depth + 1));
         let (head, head_align) = match head_row {
             true => match rows.next() {
                 Some(head) => head,
@@ -715,8 +718,6 @@ impl<'p> Reader<'p> {
             },
             false => (Vec::new(), Vec::new()),
         };
-        // Only the first row's alignments are used: the others' are dropped as
-        // they are read, as spans can make them long.
         let mut first_align = None;
         let rows: Vec<_> = rows
             .map(|(row, align)| {
@@ -765,11 +766,12 @@ impl<'p> Reader<'p> {
     /// The cells of row `node`, and their alignments. Where a cell of the
     /// rows before it is still `spanning`, the row has an empty cell, so its
     /// own cells stay in their columns. `below` rows follow it in its part of
-    /// the table.
+    /// the table. Only an `aligned` row's alignments are read.
     fn row(
         &mut self,
         node: &Handle,
         below: usize,
+        aligned: bool,
         (spanning, before): &mut (Vec<Spanning>, Vec<Spanning>),
         depth: usize,
     ) -> (Vec<TableCell>, Vec<ColumnAlign>) {
@@ -795,7 +797,9 @@ impl<'p> Reader<'p> {
                         colspan: (covered > 1).then_some(covered as u32),
                         ..Default::default()
                     });
-                    align.extend(std::iter::repeat_n(ColumnAlign::None, covered));
+                    if aligned {
+                        align.extend(std::iter::repeat_n(ColumnAlign::None, covered));
+                    }
                     column += covered;
                 }
                 if s.rows > 1 {
@@ -818,12 +822,13 @@ impl<'p> Reader<'p> {
                 spanning.push(Spanning { column, span, rows });
             }
             column += span;
-            let a = element_align(cell);
+            if aligned {
+                // Each column it spans takes its alignment.
+                align.extend(std::iter::repeat_n(element_align(cell), span));
+            }
             let mut c = TableCell::new(self.inline_content(cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
-            // Each column it spans takes its alignment.
-            align.extend(std::iter::repeat_n(a, span));
         }
         spanning.extend(above.filter(|s| s.rows > 1).map(|s| Spanning {
             rows: s.rows - 1,
@@ -1058,6 +1063,9 @@ fn collapse(inlines: Vec<Inline>, ws: &mut Whitespace) -> Vec<Inline> {
                     // `push_text`, but a text of its own is not copied.
                     Some(Inline::Text { text: last }) => last.push_str(&collapsed),
                     _ if collapsed.is_empty() => {}
+                    // The buffer has room for the whitespace left out: a page
+                    // with indented source would hold much more than it shows.
+                    _ if collapsed.len() < text.len() => out.push(Inline::text(&*collapsed)),
                     _ => out.push(Inline::text(collapsed)),
                 }
             }
@@ -1306,17 +1314,28 @@ fn display_none(value: &str) -> Option<bool> {
 
 /// Where the colons of `text` are, the last one first. A style has one every
 /// few words, too close together for `str::rmatch_indices` to pay off: this
-/// takes eight bytes at a time.
+/// takes eight bytes at a time, and leaves only a long stretch without one
+/// (an image's `data:` URL) to `str::rfind`.
 fn colons(text: &str) -> impl Iterator<Item = usize> {
     const EACH: u64 = u64::from_le_bytes([1; 8]);
     let mut end = text.len();
-    let mut chunks = text.as_bytes().rchunks(8);
-    // The high bit of each byte of the chunk at `end` that is a colon.
+    // The high bit of each byte from `end` on that is a colon.
     let mut found = 0_u64;
     std::iter::from_fn(move || {
+        let mut without = 0;
         while found == 0 {
-            let chunk = chunks.next()?;
-            end -= chunk.len();
+            if without >= 16
+                && let Some(before) = text.get(..end)
+            {
+                end = before.rfind(':')? + 1;
+            }
+            without += 1;
+            let start = end.saturating_sub(8);
+            let chunk = &text.as_bytes()[start..end];
+            if chunk.is_empty() {
+                return None;
+            }
+            end = start;
             let bytes = chunk.try_into().unwrap_or_else(|_| {
                 let mut bytes = [0; 8];
                 bytes[..chunk.len()].copy_from_slice(chunk);
@@ -1336,9 +1355,31 @@ fn colons(text: &str) -> impl Iterator<Item = usize> {
 fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
     with_attr(node, &local_name!("style"), |style| {
         let mut last = None;
+        let ending = property.as_bytes()[property.len() - 1];
         // Only the colons are looked for: most follow another property,
         // and a declaration's ends matter only for the one asked for.
-        for colon in colons(style) {
+        let mut left = colons(style);
+        let (mut passed, mut from) = (0, style.len());
+        while let Some(mut colon) = left.next() {
+            passed += 1;
+            if passed == 4 {
+                passed = 0;
+                // No end among the last four, as in a list of URLs: on to the
+                // declaration's first colon.
+                if style.as_bytes()[colon..from].contains(&b';') {
+                    from = colon;
+                } else {
+                    let start = style[..colon].rfind(';').map_or(0, |at| at + 1);
+                    colon = start + style[start..=colon].find(':').unwrap_or_default();
+                    left = colons(&style[..start]);
+                    from = start.saturating_sub(1);
+                }
+            }
+            // The letter before it tells most of the other properties.
+            let letter = style.as_bytes()[..colon].last();
+            if letter.is_some_and(|l| l.is_ascii_graphic() && !l.eq_ignore_ascii_case(&ending)) {
+                continue;
+            }
             let key = style[..colon].trim_end().as_bytes();
             let Some(start) = key.len().checked_sub(property.len()) else {
                 break;
