@@ -748,6 +748,9 @@ pub(crate) fn error_value(cx: Ctx, thrown: &Thrown) -> V {
     error
 }
 
+/// A new error of `class`. (Inlined: [`error_value`] is on the path of each call
+/// that fails, also of an app without a library.)
+#[inline(always)]
 fn new_error(cx: Ctx, class: nsh_core::element::ErrorClass, message: &str) -> V {
     use nsh_core::element::ErrorClass;
     let _ = match class {
