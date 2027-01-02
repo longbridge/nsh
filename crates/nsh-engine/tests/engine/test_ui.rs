@@ -20,6 +20,7 @@ pub(crate) fn registry() -> Registry {
         .register::<Card>()
         .register::<Disclosure>()
         .register::<Field>()
+        .register::<TitledCard>()
         .register::<Group>()
         .register::<ListView>()
         .register::<Measured>()
@@ -226,6 +227,23 @@ pub(crate) fn Field(props: FieldProps) -> impl IntoElement {
         .child(props.label.place(|label| label))
         .child(view().w(px(50.0)).h(px(20.0)))
         .child(props.hint.place(|hint| hint.px_2()))
+}
+
+// --- TitledCard: a slot among the children of another component -------------
+
+/// A title the app passes, in a [`Card`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct TitledCardProps {
+    /// Above the line.
+    pub(crate) title: Prop<Option<Slot>>,
+}
+
+/// A [`Card`] holding the title, placed as it is, and a line of its own.
+#[component]
+pub(crate) fn TitledCard(props: TitledCardProps) -> impl IntoElement {
+    card()
+        .child(props.title.place(|title| title))
+        .child(text("Line"))
 }
 
 // --- Group: children placed one by one --------------------------------------

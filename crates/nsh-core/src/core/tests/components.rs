@@ -1989,6 +1989,257 @@ fn a_slot_passed_on_shows_again_once_it_is_filled_again() {
     check::<PassedOnHeard>();
 }
 
+/// A box around its children, with a slot named as [`DisclosureProps`]'s.
+#[derive(Clone, PartialEq, Props)]
+struct FrameProps {
+    trigger: crate::element::Prop<Option<Slot>>,
+    children: crate::element::Prop<Children>,
+}
+
+#[component]
+fn Frame(props: FrameProps) -> impl IntoElement {
+    view()
+        .child(props.trigger.place(|t| t))
+        .child(view().child(props.children))
+}
+
+/// Passes its children on to [`Frame`].
+#[component]
+fn DeepFrame(props: FrameProps) -> impl IntoElement {
+    frame().child(props.children)
+}
+
+/// Its children one by one.
+#[component]
+fn EachFrame(props: FrameProps) -> impl IntoElement {
+    view().children_each(props.children, |child, _| view().child(child))
+}
+
+/// A slot among the children of another component.
+#[component]
+fn InFrame(props: DisclosureProps) -> impl IntoElement {
+    frame()
+        .child(view().h(px(1.0)))
+        .child(props.trigger.place(|t| {
+            t.role(crate::AccessibilityRole::Button)
+                .focusable(true)
+                .accessibility_state(crate::AccessibilityState {
+                    expanded: Some(false),
+                    ..crate::AccessibilityState::default()
+                })
+                .on_press(|| HEARD.with(|h| h.set(h.get() + 1)))
+        }))
+        .child(view().h(px(2.0)))
+}
+
+#[component]
+fn InDeepFrame(props: DisclosureProps) -> impl IntoElement {
+    deep_frame()
+        .child(view().h(px(1.0)))
+        .child(props.trigger.place(|t| t))
+        .child(view().h(px(2.0)))
+}
+
+#[component]
+fn InEachFrame(props: DisclosureProps) -> impl IntoElement {
+    each_frame()
+        .child(view().h(px(1.0)))
+        .child(props.trigger.place(|t| t))
+        .child(view().h(px(2.0)))
+}
+
+/// A slot that comes and goes among the children of another component.
+#[component]
+fn InFrameWhen(props: DisclosureProps) -> impl IntoElement {
+    let placed = signal(true);
+    PLACED.with(|p| p.set(Some(placed)));
+    frame()
+        .child(view().h(px(1.0)))
+        .child(when(
+            move || placed.get(),
+            move || props.trigger.place(|t| t),
+        ))
+        .child(view().h(px(2.0)))
+}
+
+/// Whether `id` is in the tree the root shows.
+fn in_tree(c: &Core<FakeEngine>, id: NodeId) -> bool {
+    let mut key = c.key(id).unwrap();
+    while c.nodes[key as usize].parent != NO_KEY {
+        key = c.nodes[key as usize].parent;
+    }
+    c.nodes[key as usize].id == ROOT_ID
+}
+
+/// How far down the app's element in the slot is shown: after the first
+/// child (1pt), before the last.
+fn slot_top(c: &Core<FakeEngine>) -> f32 {
+    let mut key = c.key(6).unwrap();
+    let mut y = 0.0;
+    while c.nodes[key as usize].parent != NO_KEY {
+        y += c.nodes[key as usize].frame.origin.y.0;
+        key = c.nodes[key as usize].parent;
+    }
+    y
+}
+
+/// A slot put among the children of a nested component is a child of it,
+/// in its place, and not what fills that one's own slot of the same name.
+/// It goes as the app empties it and comes back as it fills it.
+#[test]
+fn a_slot_among_the_children_of_another_component_is_shown() {
+    fn check<C: Component>() {
+        let name = std::any::type_name::<C>();
+        let mut c = mount_host::<C>();
+        for _ in 0..2 {
+            apply(&mut c, fill_trigger());
+            c.commit().unwrap();
+            assert!(in_tree(&c, 6), "{name}");
+            assert_eq!(slot_top(&c), 1.0, "{name}");
+            for _ in 0..2 {
+                let (parent, child, before) = (4, 6, None);
+                apply(&mut c, vec![Op::Remove { parent, child }]);
+                c.commit();
+                assert!(!in_tree(&c, 4), "{name}: emptied");
+                let insert = Op::Insert {
+                    parent,
+                    child,
+                    before,
+                };
+                apply(&mut c, vec![insert]);
+                c.commit();
+                assert!(in_tree(&c, 6), "{name}: filled again");
+                assert_eq!(slot_top(&c), 1.0, "{name}: filled again");
+            }
+            // The app stops passing it, then passes another.
+            let (parent, child) = (2, 4);
+            apply(
+                &mut c,
+                vec![
+                    Op::Remove { parent, child },
+                    Op::Release { id: 4 },
+                    Op::Release { id: 6 },
+                ],
+            );
+            c.commit();
+            assert!(c.key(4).is_err(), "{name}");
+        }
+    }
+    check::<InFrame>();
+    check::<InDeepFrame>();
+    check::<InEachFrame>();
+    check::<InFrameWhen>();
+}
+
+/// What the component gives the slot goes to the app's element there too.
+#[test]
+fn a_slot_among_the_children_of_another_component_gives_its_props() {
+    let mut c = mount_host::<InFrame>();
+    HEARD.with(|h| h.set(0));
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    assert!(is_trigger(&c, 6));
+    c.component_event(6, EventKind::Press, &EventPayload::None);
+    assert_eq!(HEARD.with(Cell::get), 1);
+}
+
+/// The view takes the slot out of the other component and puts it back.
+#[test]
+fn a_slot_comes_and_goes_among_the_children_of_another_component() {
+    let mut c = mount_host::<InFrameWhen>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let placed = PLACED.with(Cell::get).expect("placed");
+    let show = |c: &mut Core<FakeEngine>, on| {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+    };
+    for _ in 0..2 {
+        show(&mut c, false);
+        assert!(!in_tree(&c, 6));
+        show(&mut c, true);
+        assert!(in_tree(&c, 6));
+        assert_eq!(slot_top(&c), 1.0);
+    }
+}
+
+/// A slot that goes from one place to another: among the children of a
+/// component, before or after a view there, or in a view beside it. The
+/// regions run in the order they were made, so each way around is tried.
+macro_rules! moving_slot {
+    ($name:ident, $frame:ident) => {
+        #[component]
+        fn $name(props: DisclosureProps) -> impl IntoElement {
+            let at = signal(0);
+            AT.with(|a| a.set(Some(at)));
+            let place = move |n| when(move || at.get() == n, move || props.trigger.place(|t| t));
+            view()
+                .child(view().test_id("before").child(place(0)))
+                .child(
+                    $frame()
+                        .child(place(1))
+                        .child(view().h(px(1.0)))
+                        .child(place(2)),
+                )
+                .child(view().test_id("after").child(place(3)))
+        }
+    };
+}
+
+thread_local! {
+    /// Where the slot of a [`moving_slot`] is.
+    static AT: Cell<Option<Signal<u32>>> = const { Cell::new(None) };
+}
+
+moving_slot!(MovesInFrame, frame);
+moving_slot!(MovesInDeepFrame, deep_frame);
+moving_slot!(MovesInEachFrame, each_frame);
+
+/// Wherever the slot goes, it is shown there, once, and still is after the
+/// app empties and fills it.
+#[test]
+fn a_slot_moves_in_and_out_of_the_children_of_another_component() {
+    fn check<C: Component>() {
+        let name = std::any::type_name::<C>();
+        let mut c = mount_host::<C>();
+        apply(&mut c, fill_trigger());
+        c.commit().unwrap();
+        let at = AT.with(Cell::get).expect("rendered");
+        let mut from = 0;
+        for to in [1, 2, 1, 3, 2, 0, 2, 3, 1, 0, 3, 0] {
+            {
+                let _entered = c.components.runtime.enter();
+                at.set(to);
+            }
+            c.commit();
+            let what = format!("{name}: {from} to {to}");
+            assert!(in_tree(&c, 6), "{what}");
+            let top = if to < 2 { 0.0 } else { 1.0 };
+            assert_eq!(slot_top(&c), top, "{what}");
+            let (parent, child, before) = (4, 6, None);
+            apply(&mut c, vec![Op::Remove { parent, child }]);
+            c.commit();
+            assert!(!in_tree(&c, 4), "{what}, emptied");
+            let insert = Op::Insert {
+                parent,
+                child,
+                before,
+            };
+            apply(&mut c, vec![insert]);
+            c.commit();
+            assert!(in_tree(&c, 6), "{what}, filled again");
+            assert_eq!(slot_top(&c), top, "{what}, filled again");
+            from = to;
+        }
+    }
+    check::<MovesInFrame>();
+    check::<MovesInDeepFrame>();
+    check::<MovesInEachFrame>();
+}
+
 /// What a slot's element or its holders show of the parts they take.
 type Shown = Vec<(crate::ViewProps, EventMask, bool)>;
 

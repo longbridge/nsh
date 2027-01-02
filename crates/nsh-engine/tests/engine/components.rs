@@ -1209,6 +1209,59 @@ fn slots_children_and_events() {
     );
 }
 
+const SLOT_IN_ANOTHER: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { TitledCard } from "test/ui";
+
+const shown = signal(true);
+setTimeout(() => shown.set(false), 50);
+setTimeout(() => shown.set(true), 100);
+
+mount(() => (
+  <View>
+    <TitledCard title={<Text>Plain</Text>} />
+    <TitledCard title={<If when={shown()}><Text>Dynamic</Text></If>} />
+  </View>
+));
+"#;
+
+/// What a TSX app fills a slot with is shown where the component puts the
+/// slot straight among another component's children, and comes back there
+/// after the app empties the slot.
+#[test]
+fn a_slot_is_shown_among_the_children_of_another_component() {
+    let (_engine, rx) = start(SLOT_IN_ANOTHER);
+    let mut parents = std::collections::HashMap::new();
+    let mut ids = std::collections::HashMap::new();
+    let mut dynamic = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(1000)) {
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    parents.insert(*child, *parent);
+                }
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    parents.remove(id);
+                }
+                MountItem::Text { id, text, .. } => {
+                    ids.insert(text.text.to_string(), *id);
+                }
+                _ => {}
+            }
+        }
+        let shown = |wanted: &str| {
+            let mut at = ids.get(wanted).copied();
+            while let Some(id) = at.filter(|&id| id != ROOT_ID) {
+                at = parents.get(&id).copied();
+            }
+            at == Some(ROOT_ID)
+        };
+        assert!(shown("Line") && shown("Plain"), "{ids:?} {parents:?}");
+        dynamic.push(shown("Dynamic"));
+    }
+    dynamic.dedup();
+    assert_eq!(dynamic, [true, false, true]);
+}
+
 const SLOT_LAYOUT: &str = r#"import { mount, Text, View } from "nsh";
 import { Field } from "test/ui";
 

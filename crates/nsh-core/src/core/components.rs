@@ -200,6 +200,15 @@ pub(super) enum Placement {
     Nested(NodeId, Anchor),
 }
 
+/// Where a slot node was placed last ([`Components::slot_placements`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SlotPlacement {
+    /// The `filled_placement` of the element that placed it.
+    version: u32,
+    /// What that element is a child of: a node, or a nested component's host.
+    parent: NodeId,
+}
+
 /// A JS child that left a host placing its children one by one
 /// ([`Components::left_each`]).
 #[derive(Debug, Clone, Copy)]
@@ -1663,7 +1672,7 @@ pub(super) struct Components {
     /// Version of the latest placement of each slot node, and its source:
     /// a `Part::Slot` leaving after a newer one placed the node elsewhere
     /// must not take it away (as `Fill::placement_version` for fills).
-    pub(super) slot_placements: FxHashMap<NodeId, u32>,
+    pub(super) slot_placements: FxHashMap<NodeId, SlotPlacement>,
     pub(super) slot_placement_generation: u32,
     /// The slot nodes whose props wait for the next commit
     /// ([`Core::settle_slots`]), and whether one runs: nothing waits then.
@@ -3107,7 +3116,7 @@ impl<M: TextEngine> Core<M> {
             }
             // A slot's node joins its host: the view places it.
             Op::Insert { parent, child, .. }
-                if self.is_host(parent) && self.components.slot_names.contains_key(&child) =>
+                if self.is_host(parent) && self.is_slot_for(parent, child) =>
             {
                 let name = self.components.slot_names[&child].clone();
                 let inst = self.components.instances.get_mut(&parent).expect("host");
@@ -3123,12 +3132,10 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Remove { parent, child }
-                if self.is_host(parent) && self.components.slot_names.contains_key(&child) =>
+                if self.is_host(parent) && self.is_slot_for(parent, child) =>
             {
                 let outer = self.outer_holder(child);
-                if !self.is_passed_to(parent, child) {
-                    self.unslot(child);
-                }
+                self.unslot(child);
                 self.detach_id(child);
                 self.left_holder(outer);
                 Ok(None)
@@ -3300,33 +3307,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Remove { parent, child } if self.is_host(parent) => {
-                let inst = self.components.instances.get_mut(&parent).expect("host");
-                let removed = inst.forget_js_child(child);
-                let place = inst.children_at;
-                inst.child_left |= removed && matches!(place, Placement::Each { .. });
-                let empty = inst.js_children.is_empty();
-                if removed {
-                    if matches!(place, Placement::Each { .. }) {
-                        let was_in = self
-                            .key(child)
-                            .map_or(NO_KEY, |key| self.nodes[key as usize].parent);
-                        // (The first it left in this commit: only that one
-                        // has an element for it.)
-                        let first = LeftEach {
-                            host: parent,
-                            away: true,
-                            was_in,
-                            bare: false,
-                        };
-                        let left = self.components.left_each.entry(child);
-                        left.and_modify(|left| left.away = true).or_insert(first);
-                        self.components.child_away = true;
-                    }
-                    self.mark_js_children_changed(parent);
-                    if empty || matches!(place, Placement::Each { .. }) {
-                        self.components.mark(parent);
-                    }
-                }
+                let place = self.leave_children(parent, child);
                 self.unplace(place, child);
                 Ok(None)
             }
@@ -6358,7 +6339,11 @@ impl<M: TextEngine> Core<M> {
                 }
             } else if nested {
                 for node in self.placed(&o) {
-                    self.forget_nested(parent, node);
+                    if self.is_slot_among(parent, node) {
+                        self.slot_leaves(parent, node, &o);
+                    } else {
+                        self.forget_nested(parent, node);
+                    }
                 }
             }
             self.unplace_children(&o, inst);
@@ -6448,7 +6433,7 @@ impl<M: TextEngine> Core<M> {
                 });
                 let prev = at.and_then(|j| old[j].take());
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
-                self.stamp_slot_placement(node, &mut e);
+                self.stamp_slot_placement(node, parent, &mut e);
                 out.push(e);
             }
             ElKind::Children => {
@@ -6521,7 +6506,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.components.props = props;
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
-                self.stamp_slot_placement(node, &mut e);
+                self.stamp_slot_placement(node, parent, &mut e);
                 e.list = Some(Box::new(config));
                 let rows = self.rows_of_list(node);
                 self.components.lists.insert(node, (list.row.clone(), rows));
@@ -6815,10 +6800,8 @@ impl<M: TextEngine> Core<M> {
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
     pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
-        if self.is_passed_to(nested, child) {
-            return;
-        }
-        if self.components.slot_names.remove(&child).is_some() {
+        if self.is_slot_for(nested, child) {
+            self.components.slot_names.remove(&child);
             self.unslot(child);
             return;
         }
@@ -6925,12 +6908,107 @@ impl<M: TextEngine> Core<M> {
             .then_some(child)
     }
 
-    /// Whether slot node `child` is another component's than `nested`'s, whose
-    /// view passes it on to it. Emptied, it leaves that one's view and stays
-    /// a slot of its own component, which hears when the app fills it again.
-    fn is_passed_to(&self, nested: NodeId, child: NodeId) -> bool {
-        let host = self.components.slot_hosts.get(&child);
-        host.is_some_and(|host| *host != nested)
+    /// Whether `child` fills a slot of the component hosted by `host`. Not
+    /// if it is a slot node of another component, whose view puts it among
+    /// this one's children: it is a child here, and stays a slot of its own
+    /// component, which hears when the app fills it again.
+    fn is_slot_for(&self, host: NodeId, child: NodeId) -> bool {
+        self.components.slot_names.contains_key(&child)
+            && match self.components.slot_hosts.get(&child) {
+                Some(of) => *of == host,
+                // (One its component no longer has, until that renders.)
+                None => !self.is_child_of(host, child),
+            }
+    }
+
+    /// Whether slot node `node` is a child of the component hosted by
+    /// `nested` ([`Self::is_slot_for`]).
+    fn is_slot_among(&self, nested: NodeId, node: NodeId) -> bool {
+        self.components.slot_names.contains_key(&node) && self.is_child_of(nested, node)
+    }
+
+    fn is_child_of(&self, host: NodeId, child: NodeId) -> bool {
+        let inst = self.components.instances.get(&host);
+        inst.is_some_and(|inst| inst.js_children.contains(&child))
+    }
+
+    /// Element `e`, or a region in it, no longer puts slot node `node` among
+    /// the children of the component hosted by `nested`. The node is not this
+    /// view's to release, and another element may have placed it since.
+    fn slot_leaves(&mut self, nested: NodeId, node: NodeId, e: &Expanded) {
+        let now = self.components.slot_placements.get(&node).copied();
+        match now.filter(|_| self.placed_again_from(e, node)) {
+            // Elsewhere among the same children.
+            Some(now) if now.parent == nested => {}
+            // In another view, which has the node.
+            Some(_) => {
+                let mut host = nested;
+                while let Placement::Nested(deeper, _) = self.leave_children(host, node)
+                    && self.is_host(deeper)
+                {
+                    host = deeper;
+                }
+            }
+            None => {
+                let _ = self.intercept(Op::Remove {
+                    parent: nested,
+                    child: node,
+                });
+            }
+        }
+    }
+
+    /// Whether slot element `e` is not the last one that placed its node.
+    fn is_placed_again(&self, e: &Expanded) -> bool {
+        let now = self.components.slot_placements.get(&e.id);
+        e.filled_placement != 0 && now.map(|now| now.version) != Some(e.filled_placement)
+    }
+
+    /// [`Self::is_placed_again`] for the element of slot node `node` that is
+    /// `e` or in the region `e`.
+    fn placed_again_from(&self, e: &Expanded, node: NodeId) -> bool {
+        match e.part {
+            Part::Slot => e.id == node && self.is_placed_again(e),
+            Part::Region(region) => {
+                let state = self.components.regions.get(&region);
+                state.is_some_and(|s| s.children.iter().any(|c| self.placed_again_from(c, node)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `child` is no longer among the JS children of the component hosted by
+    /// `parent`, which hears of it. Returns where that one's view places its
+    /// children: the node is still there.
+    fn leave_children(&mut self, parent: NodeId, child: NodeId) -> Placement {
+        let inst = self.components.instances.get_mut(&parent).expect("host");
+        let removed = inst.forget_js_child(child);
+        let place = inst.children_at;
+        inst.child_left |= removed && matches!(place, Placement::Each { .. });
+        let empty = inst.js_children.is_empty();
+        if removed {
+            if matches!(place, Placement::Each { .. }) {
+                let was_in = self
+                    .key(child)
+                    .map_or(NO_KEY, |key| self.nodes[key as usize].parent);
+                // (The first it left in this commit: only that one
+                // has an element for it.)
+                let first = LeftEach {
+                    host: parent,
+                    away: true,
+                    was_in,
+                    bare: false,
+                };
+                let left = self.components.left_each.entry(child);
+                left.and_modify(|left| left.away = true).or_insert(first);
+                self.components.child_away = true;
+            }
+            self.mark_js_children_changed(parent);
+            if empty || matches!(place, Placement::Each { .. }) {
+                self.components.mark(parent);
+            }
+        }
+        place
     }
 
     /// The content `out` of the nested component hosted by `nested`, in
@@ -6950,7 +7028,7 @@ impl<M: TextEngine> Core<M> {
                 Part::Fill(_) | Part::Tooltip => Vec::new(),
                 _ => self.placed(e),
             })
-            .partition(|id| self.components.slot_names.contains_key(id));
+            .partition(|&id| self.is_slot_for(nested, id));
         for slot in slots {
             if self.components.slot_hosts.get(&slot) != Some(&nested) {
                 self.join_nested_at(nested, slot, None);
@@ -7591,15 +7669,16 @@ impl<M: TextEngine> Core<M> {
     /// Stamps the placement version of a `Part::Slot` node: a placeholder
     /// leaving after a newer one placed the node must not take it away.
     /// Wrappers `reconcile_wrapper` makes are not slots and stay out.
-    fn stamp_slot_placement(&mut self, node: NodeId, e: &mut Expanded) {
+    fn stamp_slot_placement(&mut self, node: NodeId, parent: NodeId, e: &mut Expanded) {
         self.components.slot_placement_generation = self
             .components
             .slot_placement_generation
             .wrapping_add(1)
             .max(1);
-        let generation = self.components.slot_placement_generation;
-        self.components.slot_placements.insert(node, generation);
-        e.filled_placement = generation;
+        let version = self.components.slot_placement_generation;
+        let placement = SlotPlacement { version, parent };
+        self.components.slot_placements.insert(node, placement);
+        e.filled_placement = version;
     }
 
     /// The node of `host`'s view element `el` wraps a slot's fill in (its
@@ -8676,9 +8755,7 @@ impl<M: TextEngine> Core<M> {
                 // it is where that put it, not this one's to take away
                 // (the order two sibling regions of one commit run in is
                 // not the order of the rows they render).
-                let stale = e.filled_placement != 0
-                    && self.components.slot_placements.get(&e.id).copied()
-                        != Some(e.filled_placement);
+                let stale = self.is_placed_again(&e);
                 if !stale {
                     let outer = self.outer_holder(e.id);
                     self.components.slot_placements.remove(&e.id);
