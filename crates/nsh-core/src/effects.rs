@@ -2007,7 +2007,7 @@ mod tests {
     #[test]
     fn a_clip_polygon_keeps_what_its_fill_rule_fills() {
         let box_ = size(px(100.0), px(50.0));
-        let polygon = |args: &str| crate::css::clip_path(&format!("polygon({args})")).unwrap();
+        let polygon = |args: &str| crate::css::clip_path(&format!("polygon({args})")).unwrap().0;
         // A box with its top right corner cut off by 20.
         let bevel = polygon("0 0, calc(100% - 20px) 0, 100% 20px, 100% 100%, 0 100%");
         assert_eq!(

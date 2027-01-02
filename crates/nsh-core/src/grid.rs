@@ -5,8 +5,8 @@
 //! and `grid-auto-flow`.
 
 use taffy::{
-    GridAutoFlow, GridPlacement, GridTemplateComponent, GridTemplateRepetition, Line,
-    MaxTrackSizingFunction, MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
+    CompactLength, GridAutoFlow, GridPlacement, GridTemplateComponent, GridTemplateRepetition,
+    Line, MaxTrackSizingFunction, MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
     style_helpers::{TaffyGridLine, TaffyGridSpan},
 };
 
@@ -15,7 +15,7 @@ type Min = MinTrackSizingFunction;
 
 use crate::{
     css::{self, split_top, words},
-    geometry::{DefiniteLength, REM_SIZE},
+    geometry::{DefiniteLength, REM_SIZE, percentage, px},
 };
 
 /// A template track list (`grid-template-columns`) and the names of its
@@ -24,16 +24,62 @@ use crate::{
 /// or none at all when no line is named.
 pub(crate) type Template = (Vec<GridTemplateComponent<String>>, Vec<Vec<String>>);
 
+/// The units of a track list's lengths.
+#[derive(Default)]
+struct Units {
+    /// Whether one is in `rem`.
+    rem: bool,
+    /// Whether one that is not zero is in another unit.
+    other: bool,
+}
+
 /// A template track list: `1fr 2fr`, `[a] 40px [b c] 1fr [d]`,
 /// `repeat(2, [col] 1fr)`; `none` is empty.
 pub(crate) fn template(s: &str) -> Option<Template> {
+    template_in(s, &mut Units::default())
+}
+
+/// [`template`], and whether its lengths are in `rem`, all of them: then
+/// [`scaled`] makes the one at another base font size.
+pub(crate) fn template_rems(s: &str) -> Option<(Template, bool)> {
+    let mut units = Units::default();
+    let template = template_in(s, &mut units)?;
+    Some((template, units.rem && !units.other))
+}
+
+/// `template` with lengths `scale` times as long.
+pub(crate) fn scaled(template: &Template, scale: f32) -> Template {
+    let resize = |track: &mut TrackSizingFunction| {
+        let (min, max) = (track.min.into_raw(), track.max.into_raw());
+        if min.tag() == CompactLength::LENGTH_TAG {
+            track.min = Min::length(min.value() * scale);
+        }
+        match max.tag() {
+            CompactLength::LENGTH_TAG => track.max = Max::length(max.value() * scale),
+            CompactLength::FIT_CONTENT_PX_TAG => {
+                track.max = Max::fit_content_px(max.value() * scale)
+            }
+            _ => {}
+        }
+    };
+    let mut template = template.clone();
+    for component in &mut template.0 {
+        match component {
+            GridTemplateComponent::Single(track) => resize(track),
+            GridTemplateComponent::Repeat(repeat) => repeat.tracks.iter_mut().for_each(resize),
+        }
+    }
+    template
+}
+
+fn template_in(s: &str, units: &mut Units) -> Option<Template> {
     let s = s.trim();
     if s == "none" || s.is_empty() {
         return Some((Vec::new(), Vec::new()));
     }
     let mut out = Vec::new();
     let mut names: Vec<Vec<String>> = vec![Vec::new()];
-    for word in words(s) {
+    for &word in words(s).iter() {
         if let Some(group) = word.strip_prefix('[') {
             // Adjacent groups name the same line (`[a] [b]` is `[a b]`).
             names
@@ -47,7 +93,7 @@ pub(crate) fn template(s: &str) -> Option<Template> {
                 "auto-fit" => RepetitionCount::AutoFit,
                 n => RepetitionCount::Count(n.parse().ok().filter(|&n: &u16| n > 0)?),
             };
-            let (tracks, line_names) = named_track_list(tracks)?;
+            let (tracks, line_names) = named_track_list(tracks, units)?;
             out.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
                 count,
                 tracks,
@@ -55,7 +101,7 @@ pub(crate) fn template(s: &str) -> Option<Template> {
             }));
             names.push(Vec::new());
         } else {
-            out.push(GridTemplateComponent::Single(track(word)?));
+            out.push(GridTemplateComponent::Single(track(word, units)?));
             names.push(Vec::new());
         }
     }
@@ -68,16 +114,19 @@ pub(crate) fn template(s: &str) -> Option<Template> {
 /// The tracks of a `repeat()` and the names of their lines: one set per
 /// line, both edges included, or none when no line is named (what taffy
 /// requires).
-fn named_track_list(s: &str) -> Option<(Vec<TrackSizingFunction>, Vec<Vec<String>>)> {
+fn named_track_list(
+    s: &str,
+    units: &mut Units,
+) -> Option<(Vec<TrackSizingFunction>, Vec<Vec<String>>)> {
     let mut tracks = Vec::new();
     let mut names: Vec<Vec<String>> = vec![Vec::new()];
-    for word in words(s) {
+    for &word in words(s).iter() {
         if let Some(group) = word.strip_prefix('[') {
             names
                 .last_mut()?
                 .extend(line_names(group.strip_suffix(']')?)?);
         } else {
-            tracks.push(track(word)?);
+            tracks.push(track(word, units)?);
             names.push(Vec::new());
         }
     }
@@ -117,25 +166,26 @@ pub(crate) fn auto_tracks(s: &str) -> Option<Vec<TrackSizingFunction>> {
 }
 
 fn track_list(s: &str) -> Option<Vec<TrackSizingFunction>> {
-    words(s).into_iter().map(track).collect()
+    let units = &mut Units::default();
+    words(s).iter().map(|t| track(t, units)).collect()
 }
 
 /// One track size: `1fr`, `100px`, `25%`, `auto`, `min-content`,
 /// `max-content`, `minmax(a, b)`, `fit-content(100px)`.
-fn track(s: &str) -> Option<TrackSizingFunction> {
+fn track(s: &str, units: &mut Units) -> Option<TrackSizingFunction> {
     let s = s.trim();
     if let Some(args) = s.strip_prefix("minmax(") {
         let parts = split_top(args.strip_suffix(')')?, ',');
-        let [min, max] = parts.as_slice() else {
+        let [min, max] = &*parts else {
             return None;
         };
         return Some(TrackSizingFunction {
-            min: min_track(min)?,
-            max: max_track(max)?,
+            min: min_track(min, units)?,
+            max: max_track(max, units)?,
         });
     }
     if let Some(arg) = s.strip_prefix("fit-content(") {
-        let max = match track_length(arg.strip_suffix(')')?)? {
+        let max = match track_length(arg.strip_suffix(')')?, units)? {
             DefiniteLength::Absolute(a) => Max::fit_content_px(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Max::fit_content_percent(f.0),
         };
@@ -144,30 +194,30 @@ fn track(s: &str) -> Option<TrackSizingFunction> {
             max,
         });
     }
-    let max = max_track(s)?;
+    let max = max_track(s, units)?;
     // A flexible track's minimum is `auto` (CSS); fixed tracks are their
     // own minimum.
     let min = if s.ends_with("fr") {
         Min::auto()
     } else {
-        min_track(s)?
+        min_track(s, units)?
     };
     Some(TrackSizingFunction { min, max })
 }
 
-fn min_track(s: &str) -> Option<Min> {
+fn min_track(s: &str, units: &mut Units) -> Option<Min> {
     Some(match s.trim() {
         "auto" => Min::auto(),
         "min-content" => Min::min_content(),
         "max-content" => Min::max_content(),
-        s => match track_length(s)? {
+        s => match track_length(s, units)? {
             DefiniteLength::Absolute(a) => Min::length(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Min::percent(f.0),
         },
     })
 }
 
-fn max_track(s: &str) -> Option<Max> {
+fn max_track(s: &str, units: &mut Units) -> Option<Max> {
     let s = s.trim();
     if let Some(fr) = s.strip_suffix("fr") {
         return Some(Max::fr(css::number(fr).filter(|&n| n >= 0.0)?));
@@ -176,7 +226,7 @@ fn max_track(s: &str) -> Option<Max> {
         "auto" => Max::auto(),
         "min-content" => Max::min_content(),
         "max-content" => Max::max_content(),
-        s => match track_length(s)? {
+        s => match track_length(s, units)? {
             DefiniteLength::Absolute(a) => Max::length(a.to_points(REM_SIZE).0),
             DefiniteLength::Fraction(f) => Max::percent(f.0),
         },
@@ -185,11 +235,15 @@ fn max_track(s: &str) -> Option<Max> {
 
 /// A track's length or percentage. CSS takes none below zero: taffy would
 /// lay the following tracks over the ones before.
-fn track_length(s: &str) -> Option<DefiniteLength> {
-    css::length_or_percent(s).filter(|length| match length {
-        DefiniteLength::Absolute(a) => a.to_points(REM_SIZE).0 >= 0.0,
-        DefiniteLength::Fraction(f) => f.0 >= 0.0,
-    })
+fn track_length(s: &str, units: &mut Units) -> Option<DefiniteLength> {
+    if let Some(p) = s.trim().strip_suffix('%') {
+        let p = css::number(p).filter(|&p| p >= 0.0)?;
+        return Some(percentage(p / 100.0).into());
+    }
+    let (length, rem) = css::length_unit(s).filter(|(length, _)| *length >= 0.0)?;
+    units.rem |= rem;
+    units.other |= !rem && length != 0.0;
+    Some(px(length).into())
 }
 
 /// One end of a placement: `auto`, `3`, `-1`, `span 2`, a line name

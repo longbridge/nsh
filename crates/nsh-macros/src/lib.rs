@@ -1961,10 +1961,7 @@ pub fn style_helpers(input: TokenStream) -> TokenStream {
             out.extend(quote! {
                 #[doc = #step_doc]
                 fn #method(mut self) -> Self {
-                    self.style().lengths(
-                        &[#(crate::style::StyleKey::#keys),*],
-                        crate::geometry::px(#points),
-                    );
+                    self.style().steps(&[#(crate::style::StyleKey::#keys),*], #points);
                     self
                 }
             });

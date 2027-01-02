@@ -1522,7 +1522,7 @@ impl<M: TextEngine> Core<M> {
         }
         let apply = |s: &mut Style| {
             if let Some(i) = inline {
-                i.apply(s);
+                i.apply_at(s, self.rem_scale());
                 s.apply_current_color(current);
             }
         };
@@ -1760,12 +1760,52 @@ impl<M: TextEngine> Core<M> {
         self.part_classes_again(|_| true);
     }
 
+    /// The base font size over its default: what a length in `rem` is
+    /// multiplied by.
+    pub(super) fn rem_scale(&self) -> f32 {
+        self.tailwind.theme().rem_scale
+    }
+
+    /// The base font size changed: the default text size and the lengths
+    /// in `rem` of Rust's styles and of inline styles follow. (Class
+    /// strings are parsed again by [`Core::class_tokens_changed`].)
+    fn rem_changed(&mut self) {
+        self.base_text_changed();
+        let mut parts = Vec::new();
+        let keys: Vec<Key> = self
+            .nodes
+            .iter()
+            .filter_map(|(k, n)| {
+                let reads = |c: &ClassList| c.deps() & deps::REM != 0;
+                if let Some(p) = n.parts.as_deref() {
+                    let lists = p.classes.iter().filter(|(_, c)| reads(c)).map(|c| c.0);
+                    let styles = p.styles.iter().filter(|(_, s)| s.reads_rem()).map(|s| s.0);
+                    parts.extend(lists.chain(styles).map(|part| (k as Key, part)));
+                }
+                (n.classes.as_deref().is_some_and(reads) || n.rare().inline_style.reads_rem())
+                    .then_some(k as Key)
+            })
+            .collect();
+        for key in keys {
+            self.restyle_painted(key);
+        }
+        for (key, part) in parts {
+            self.part_changed(key, part);
+        }
+    }
+
     /// The design tokens changed: classes naming them
     /// (`bg-primary`) are resolved again, on nodes, on their parts (a
     /// page's header, a list's content) and on Rust components.
     pub(super) fn class_tokens_changed(&mut self) {
         let tokens = self.components.tokens.clone();
-        let Some(changed) = self.tailwind.set_tokens(&tokens) else {
+        let before = self.rem_scale();
+        // A terminal's lengths are whole character cells, which it leaves.
+        let rem = match self.layout.grid() {
+            Some(_) => crate::geometry::REM_SIZE,
+            None => tokens.base_font_size(),
+        };
+        let Some(changed) = self.tailwind.set_tokens(&tokens, rem) else {
             return;
         };
         self.share_classes();
@@ -1778,6 +1818,9 @@ impl<M: TextEngine> Core<M> {
             self.components
                 .merges
                 .retain(|_, [a, b, merged]| (a.deps() | b.deps() | merged.deps()) & changed == 0);
+        }
+        if self.rem_scale() != before {
+            self.rem_changed();
         }
         let reads = |c: &Option<std::rc::Rc<ClassList>>| {
             c.as_ref().is_some_and(|c| c.deps() & changed != 0)
@@ -3358,7 +3401,7 @@ impl<M: TextEngine> Core<M> {
                     style,
                     props,
                     |s| {
-                        inline.apply(s);
+                        inline.apply_at(s, self.rem_scale());
                         s.apply_current_color(text_color);
                         if let Some(space) = self.space_of(key) {
                             space.apply(s, true, rtl);
@@ -3395,7 +3438,7 @@ impl<M: TextEngine> Core<M> {
                 .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
             node.rare().inline_style.apply_defaults(style, current);
-            node.rare().inline_style.apply(style);
+            node.rare().inline_style.apply_at(style, self.rem_scale());
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));

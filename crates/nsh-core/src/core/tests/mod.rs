@@ -4131,6 +4131,8 @@ mod drawn_items;
 
 mod ui_scale;
 
+mod base_font_size;
+
 mod window_scheme;
 
 // Structural variants share positions without changing immediate restyling.

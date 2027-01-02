@@ -398,7 +398,8 @@ export interface Tokens {}
  * A theme, as `nsh.json`'s `"theme"` writes it: shadcn/ui's `cssVars`, the
  * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths and
  * numbers in `px` or `rem` with `var()` and `calc()`, font family lists for
- * `font-*`). `theme`'s apply in both
+ * `font-*`). `font-size` is the base font size, the size of one `rem` (16
+ * points by default); a theme without it keeps the size in force. `theme`'s apply in both
  * appearances, `light`'s in the light one and in the dark one where `dark`
  * leaves them out, `dark`'s in the dark one.
  */

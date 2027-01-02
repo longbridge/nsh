@@ -38,9 +38,11 @@ impl<M: TextEngine> Core<M> {
     /// The style text inherits at the root: React Native's defaults with
     /// the app's font.
     pub(super) fn base_text_style(&self) -> ResolvedTextStyle {
+        let default = ResolvedTextStyle::default();
         ResolvedTextStyle {
             font_family: self.default_font,
-            ..ResolvedTextStyle::default()
+            font_size: default.font_size * self.rem_scale(),
+            ..default
         }
     }
 

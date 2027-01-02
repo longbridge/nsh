@@ -234,7 +234,7 @@ text("Today")
 
 Read `font_scale()` to adapt layout that does not follow text automatically, such as switching a row to a column when the text gets large: `.style_when(|| font_scale() > 1.3, |s| s.flex_col())` in Rust, `flexDirection: fontScale() > 1.3 ? "column" : "row"` in TSX.
 
-The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
+The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text. To grow text and spacing together, change the theme's [base font size](#base-font-size); to grow the whole interface, an embedding app sets its [interface zoom](#interface-zoom).
 
 On Android 14 and later large text grows less than small text, as in the system's own apps: at a setting of 2, text of 14 points is drawn at 26 and a title of 24 at 36, not 48. `font_scale()` still reads 2, so size a box by its text, not by a length times `font_scale()`. A text size the app or an embedding app sets grows all text as much.
 
@@ -271,6 +271,47 @@ view()
             .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
     )
 ```
+
+### Base font size
+
+The theme's `font-size` token is the size of one `rem`, as the font size of a page's root element is on the web. The default is 16 points. At 20, what is written in `rem` is 1.25 times as large. Change the token to let users pick a larger or smaller interface font while the app runs:
+
+```tsx tabs
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // the file `"theme"` in nsh.json names
+
+function setBaseFontSize(points: number) {
+  const { cssVars } = theme;
+  setTheme({ cssVars: { ...cssVars, theme: { ...cssVars.theme, "font-size": `${points}px` } } });
+}
+
+setBaseFontSize(18);
+```
+
+```rust tabs
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+fn set_base_font_size(points: f32) {
+    let mut theme = (*theme()).clone();
+    theme.set_number("font-size", points);
+    set_tokens(theme);
+}
+
+set_base_font_size(18.0);
+```
+
+| Follows the base font size | Keeps its size |
+| --- | --- |
+| Text without a font size of its own | Font sizes in points: `fontSize: 15`, `text-[15px]`, `.text_size(px(15.0))` |
+| `text-sm`, `text-lg` and the other text steps | Lengths in points: `width: 200`, `w-[200px]`, `px(200.0)` |
+| Tailwind's spacing, size and radius steps: `p-4`, `gap-2`, `h-9`, `rounded-lg` | Borders, and corner radii in points |
+| Lengths in `rem`: `w-[2rem]`, `flex: "0 0 2rem"`, `rems(2.0)` | The monospaced text of code blocks and terminals |
+| The text and spacing of `nsh/base`'s `TextView`, and the list markers, check marks and table cells of `RichEditor` | `windowSize()`, breakpoints and `pixelRatio()` |
+
+Mounted views change where they are and keep their state. A theme without `font-size` keeps the size the app is shown at, so switching themes does not reset the user's choice; set 16 to go back to the default. NSH does not store the size: save the user's choice and set it again at launch. In Rust, set the token with `set_number`; `theme().font_size` only reads it. In a [terminal](./tui.md), where every frame is whole character cells, the base font size has no effect.
+
+The base font size and the text size multiply: with a text size of 1.2 and a base font size of 20, text in `rem` is drawn 1.5 times its size.
 
 ## Language and region
 

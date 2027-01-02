@@ -5,7 +5,8 @@
 //! colors (`chart-1` to `chart-5`), the sidebar's (`sidebar`, ...), each
 //! with a light and a dark value, and the corner radius (`radius`): the
 //! fields of [`Theme`], with its fonts, Tailwind's `font-sans` and
-//! `font-mono`, which the default leaves to the system.
+//! `font-mono`, which the default leaves to the system, and its base font
+//! size (`font-size`), 16 points unless a theme sets it.
 //!
 //! A theme file is shadcn's `cssVars`, as a registry item has them (what
 //! tweakcn and shadcn's themes export): `{ "cssVars": { "theme": { … },
@@ -36,9 +37,12 @@ use nsh_core::{
         AdaptiveColor, FONT_MONO, FONT_SANS, MAX_EXPR_DEPTH, NumberKind, SharedString, TokenNumber,
         Tokens, find_var_open, parse_var_call, resolve_number_vars,
     },
-    geometry::{Points, px},
+    geometry::{Points, REM_SIZE, px},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// The base font size's token ([`Theme::font_size`]).
+const FONT_SIZE: &str = "font-size";
 
 /// The default theme file: shadcn/ui's `neutral` theme.
 pub const DEFAULT_THEME: &str = include_str!("default-theme.json");
@@ -113,6 +117,16 @@ macro_rules! theme {
             ///
             /// Token `radius`.
             pub radius: Points,
+            /// The base font size, the size of one `rem` (16 points by
+            /// default): text without a size of its own, the text presets,
+            /// `rems()` and Tailwind's spacing and size steps follow it.
+            /// Lengths and font sizes in points keep theirs. To change it,
+            /// set the token (`set_number("font-size", 18.0)`): this field is
+            /// only read. A theme without the token keeps the size the app is
+            /// shown at.
+            ///
+            /// Token `font-size`.
+            pub font_size: Points,
             /// The app's font family or CSS fallback list, which text is drawn
             /// with unless it sets its own (`None`: the system's): Tailwind's
             /// `--font-sans`, which a theme may set.
@@ -144,6 +158,10 @@ macro_rules! theme {
                         .number("radius")
                         .or_else(|| DEFAULT_TOKENS.number("radius"))
                         .unwrap_or(0.0)),
+                    font_size: tokens
+                        .number(FONT_SIZE)
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                        .map_or(REM_SIZE, px),
                     font_sans: tokens.font(FONT_SANS).cloned().map(SharedString::from),
                     font_mono: tokens.font(FONT_MONO).cloned().map(SharedString::from),
                     tokens,
@@ -281,7 +299,8 @@ impl Theme {
         self.edit(|t| t.set_color(name, color));
     }
 
-    /// Sets the number named `name` (`radius` sets its field).
+    /// Sets the number named `name` (`radius` and `font-size` set their
+    /// fields).
     pub fn set_number(&mut self, name: &str, value: f32) {
         self.edit(|t| t.set_number(name, value));
     }
@@ -510,9 +529,10 @@ fn resolve_number_inner(
 
 /// Whether a theme file's `name` is a font family: a `font-*` name, as
 /// Tailwind 4's `--font-*` variables, but for `font-weight-*`, which are
-/// numbers there (`--font-weight-medium: 500`) and here.
+/// numbers there (`--font-weight-medium: 500`) and here, and the base font
+/// size ([`Theme::font_size`]).
 fn is_font_family_name(name: &str) -> bool {
-    name.starts_with("font-") && !name.starts_with("font-weight-")
+    name.starts_with("font-") && !name.starts_with("font-weight-") && name != FONT_SIZE
 }
 
 /// The CSS `font-family` stack that the platform draws with (`None` when the
@@ -1516,13 +1536,13 @@ mod tests {
         let (theme, mut ignored) = Theme::from_json_lenient(
             r##"{ "cssVars": { "theme": {
                 "font-sans": "Inter, sans-serif",
-                "font-size": "12px",
+                "font-display": "Pacifico",
                 "font-color": "#ff0000",
                 "letter-spacing": "0em",
                 "shadow-sm": "0 1px 2px #0000",
                 "bad": "calc(100% - 4px)",
                 "from-font": "var(--font-sans, #ff0000)",
-                "from-font-num": "var(--font-size)",
+                "from-font-num": "var(--font-display)",
                 "from-font-color": "var(--font-color)",
                 "from-tracking": "var(--letter-spacing, #ff0000)",
                 "from-shadow": "var(--shadow-sm, #ff0000)",
@@ -1548,12 +1568,34 @@ mod tests {
                 "`bad`: calc(100% - 4px) is no number",
                 "`from-bad`: var(--bad, #ff0000) is no color or number",
                 "`from-font-color`: var(--font-color) is no color or number",
-                "`from-font-num`: var(--font-size) is no color or number",
+                "`from-font-num`: var(--font-display) is no color or number",
                 "`from-font`: var(--font-sans, #ff0000) is no color or number",
                 "`from-shadow`: var(--shadow-sm, #ff0000) is no color or number",
                 "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number",
             ]
         );
+    }
+
+    /// `font-size` is the base font size, a length, not a font family.
+    #[test]
+    fn the_base_font_size_is_a_length() {
+        assert_eq!(Theme::default().font_size, px(16.0));
+        for (value, size) in [
+            (r#""18px""#, 18.0),
+            (r#""1.25rem""#, 20.0),
+            ("14", 14.0),
+            (r#""calc(16px * 1.5)""#, 24.0),
+        ] {
+            let json = format!(r#"{{ "cssVars": {{ "theme": {{ "font-size": {value} }} }} }}"#);
+            let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+            assert!(ignored.is_empty(), "{ignored:?}");
+            assert_eq!(theme.font_size, px(size), "{value}");
+            assert_eq!(theme.number("font-size"), Some(size));
+            assert_eq!(theme.tokens().fonts().count(), 0);
+        }
+        let mut theme = Theme::default();
+        theme.set_number("font-size", 18.0);
+        assert_eq!(theme.font_size, px(18.0));
     }
 
     /// `font-weight-*` are numbers, as Tailwind 4's `--font-weight-*` are,

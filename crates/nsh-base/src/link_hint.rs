@@ -43,7 +43,7 @@ const URL_CHARS: usize = 64;
 
 /// The widest a title grows before it is cut: about the line of a URL of
 /// [`URL_CHARS`].
-const TITLE_WIDTH: f32 = 480.0;
+const TITLE_WIDTH: f32 = 30.0;
 
 /// What a link's hint is placed against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +97,8 @@ pub(crate) fn link_hint(
         .child(
             view()
                 .select_none()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(rems(0.5))
+                .py(rems(0.375))
                 .gap_1()
                 .bg(move || theme().popover)
                 .border_1()
@@ -107,7 +107,7 @@ pub(crate) fn link_hint(
                 .shadow_md()
                 .child(
                     text(move || title().unwrap_or_default())
-                        .max_w(px(TITLE_WIDTH))
+                        .max_w(rems(TITLE_WIDTH))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().popover_foreground)

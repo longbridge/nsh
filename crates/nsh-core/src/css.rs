@@ -5,6 +5,8 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::{
     canvas::FillRule,
     effects::{ClipInset, ClipPath},
@@ -16,9 +18,54 @@ use crate::{
 /// Points per `rem` in style strings.
 pub(crate) const REM: f32 = 16.0;
 
+/// The parts of a value ([`words`], [`split_top`]): most have a few, which
+/// take no allocation.
+pub(crate) struct Parts<'a> {
+    few: [&'a str; Parts::FEW],
+    len: usize,
+    /// All of them, once they are more.
+    many: Vec<&'a str>,
+}
+
+impl<'a> Parts<'a> {
+    const FEW: usize = 6;
+
+    pub(crate) const fn new() -> Self {
+        Parts {
+            few: [""; Parts::FEW],
+            len: 0,
+            many: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, part: &'a str) {
+        if self.len < Parts::FEW {
+            self.few[self.len] = part;
+        } else {
+            if self.len == Parts::FEW {
+                self.many.extend_from_slice(&self.few);
+            }
+            self.many.push(part);
+        }
+        self.len += 1;
+    }
+}
+
+impl<'a> std::ops::Deref for Parts<'a> {
+    type Target = [&'a str];
+
+    fn deref(&self) -> &[&'a str] {
+        if self.len <= Parts::FEW {
+            &self.few[..self.len]
+        } else {
+            &self.many
+        }
+    }
+}
+
 /// Splits `s` at `sep` outside parentheses and brackets.
-pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
+pub(crate) fn split_top(s: &str, sep: char) -> Parts<'_> {
+    let mut parts = Parts::new();
     let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in s.char_indices() {
@@ -38,8 +85,8 @@ pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
 
 /// The whitespace-separated words of `s`, keeping functions (`rgb(0 0 0)`)
 /// whole.
-pub(crate) fn words(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+pub(crate) fn words(s: &str) -> Parts<'_> {
+    let mut out = Parts::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
     for (i, c) in s.char_indices() {
@@ -81,17 +128,60 @@ pub(crate) fn strip_unit<'a>(s: &'a str, unit: &str) -> Option<&'a str> {
 /// A length in points: `4`, `4px`, `0.5rem`, `1pt` (CSS's point, 4/3 of
 /// a pixel).
 pub(crate) fn length(s: &str) -> Option<f32> {
+    length_unit(s).map(|(points, _)| points)
+}
+
+/// [`length`], and whether it is in `rem`.
+#[inline]
+pub(crate) fn length_unit(s: &str) -> Option<(f32, bool)> {
     let s = s.trim();
     if let Some(n) = strip_unit(s, "px") {
-        return number(n);
+        return number(n).map(|n| (n, false));
     }
     if let Some(n) = strip_unit(s, "pt") {
-        return number(n).map(|n| n * 4.0 / 3.0).filter(|n| n.is_finite());
+        let n = number(n).map(|n| n * 4.0 / 3.0)?;
+        return n.is_finite().then_some((n, false));
     }
     if let Some(n) = strip_unit(s, "rem") {
-        return number(n).map(|n| n * REM).filter(|n| n.is_finite());
+        REMS_READ.fetch_add(1, Ordering::Relaxed);
+        let n = number(n).map(|n| n * REM)?;
+        return n.is_finite().then_some((n, true));
     }
-    number(s)
+    number(s).map(|n| (n, false))
+}
+
+/// How many lengths in `rem` [`length`] has read.
+static REMS_READ: AtomicU32 = AtomicU32::new(0);
+
+/// A number that is another one once [`length`] has read a length in `rem`:
+/// the same before and after a value was parsed, the value has none. (Another
+/// thread may have read one: then the value's text tells, [`mentions_rem`].)
+#[inline]
+pub(crate) fn rems_read() -> u32 {
+    REMS_READ.load(Ordering::Relaxed)
+}
+
+/// Whether `s` has a unit `rem` (in any ASCII case).
+pub(crate) fn mentions_rem(s: &str) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
+}
+
+/// The lengths of an `inset()`: its edges from the top, then its radii from
+/// the top left.
+pub(crate) fn inset_lengths(inset: &mut ClipInset) -> [&mut Points; 8] {
+    let (o, r) = (&mut inset.offsets, &mut inset.radii);
+    [
+        &mut o.top,
+        &mut o.right,
+        &mut o.bottom,
+        &mut o.left,
+        &mut r.top_left,
+        &mut r.top_right,
+        &mut r.bottom_right,
+        &mut r.bottom_left,
+    ]
 }
 
 /// A length (in points) or a percentage (a fraction).
@@ -137,7 +227,7 @@ pub(crate) fn amount(s: &str) -> Option<f32> {
 pub(crate) fn flex(s: &str) -> Option<(f32, f32, Option<&str>)> {
     let factor = |w: &str| number(w).filter(|n| *n >= 0.0);
     let w = words(s);
-    Some(match w.as_slice() {
+    Some(match &*w {
         ["none"] => (0.0, 0.0, Some("auto")),
         ["auto"] => (1.0, 1.0, Some("auto")),
         ["initial"] => (0.0, 1.0, Some("auto")),
@@ -522,7 +612,7 @@ fn mix_args(args: &str, depth: usize) -> Option<[&str; 3]> {
 fn mix_method(s: &str) -> Option<(MixSpace, Option<HueMethod>)> {
     let lower = s.to_ascii_lowercase();
     let w: Vec<&str> = lower.split_whitespace().collect();
-    let (space, rest) = match w.as_slice() {
+    let (space, rest) = match &*w {
         ["in", space, rest @ ..] => (*space, rest),
         _ => return None,
     };
@@ -557,7 +647,7 @@ fn mix_color(s: &str, depth: usize) -> Option<(Color, Option<f32>)> {
         let p = number(w.strip_suffix('%')?)?;
         (0.0..=100.0).contains(&p).then_some(p / 100.0)
     };
-    match words(s).as_slice() {
+    match &*words(s) {
         [c] => Some((color_in(c, depth)?, None)),
         [a, b] if a.ends_with('%') => Some((color_in(b, depth)?, Some(percent(a)?))),
         [a, b] => Some((color_in(a, depth)?, Some(percent(b)?))),
@@ -662,59 +752,67 @@ pub(crate) fn box_shadows(s: &str) -> Option<Vec<BoxShadow>> {
 /// A shadow list's layers, each with whether it names its color (else it
 /// is black here, CSS's `currentColor` for a style to fill in).
 pub(crate) fn shadow_layers(s: &str) -> Option<Vec<(BoxShadow, bool)>> {
-    shadow_layers_inner(s, true)
-}
-
-fn shadow_layers_inner(s: &str, allow_inset_spread: bool) -> Option<Vec<(BoxShadow, bool)>> {
     let s = s.trim();
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
     split_top(s, ',')
-        .into_iter()
-        .map(|layer| shadow_layer(layer, allow_inset_spread))
+        .iter()
+        .map(|layer| shadow_layer(layer, true).map(|(l, colored, _)| (l, colored)))
         .collect()
 }
 
-/// A `text-shadow` list (`none` is empty): offsets, blur and color.
-pub(crate) fn text_shadows(s: &str) -> Option<Vec<(crate::style::TextShadow, bool)>> {
-    Some(
-        shadow_layers_inner(s, false)?
-            .into_iter()
-            .map(|(l, colored)| {
-                (
-                    crate::style::TextShadow {
-                        color: l.color,
-                        offset_x: l.offset_x,
-                        offset_y: l.offset_y,
-                        radius: l.blur,
-                    },
-                    colored,
-                )
-            })
-            .collect(),
-    )
+/// A `text-shadow` (`none` is no layer): offsets, blur and color, and
+/// whether it names its color. One text shadow natively: the widest layer
+/// stands for all, as the classes' does. With which of a single layer's
+/// offsets and blur are in `rem`, from bit 0 (none for more layers, where
+/// the widest depends on them).
+pub(crate) fn text_shadow(s: &str) -> Option<(Option<(crate::style::TextShadow, bool)>, u8)> {
+    let s = s.trim();
+    if s.is_empty() || s == "none" {
+        return Some((None, 0));
+    }
+    let layers = split_top(s, ',');
+    let mut widest: Option<(crate::style::TextShadow, bool)> = None;
+    let mut all = 0;
+    for layer in layers.iter() {
+        let (l, colored, rems) = shadow_layer(layer, false)?;
+        all = rems;
+        if widest.is_none_or(|(w, _)| w.radius.0.total_cmp(&l.blur.0).is_le()) {
+            let shadow = crate::style::TextShadow {
+                color: l.color,
+                offset_x: l.offset_x,
+                offset_y: l.offset_y,
+                radius: l.blur,
+            };
+            widest = Some((shadow, colored));
+        }
+    }
+    Some((widest, if layers.len() == 1 { all } else { 0 }))
 }
 
 /// One shadow, `[inset] <x> <y> [<blur> [<spread>]] [<color>]` (words in
-/// any order around the lengths), and whether it names its color. When
+/// any order around the lengths), whether it names its color and which of
+/// its lengths are in `rem`, the first at bit 0. When
 /// `allow_inset_spread` is false (`text-shadow` and `drop-shadow()`),
 /// `inset` and a fourth `<spread>` length are rejected.
-fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> {
+fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool, u8)> {
     let mut shadow = BoxShadow {
         color: Color(0x0000_00ff),
         ..BoxShadow::default()
     };
-    let mut lengths = Vec::with_capacity(4);
-    let mut color_seen = false;
-    for word in words(s) {
+    let (mut lengths, mut count) = ([0.0; 4], 0);
+    let (mut color_seen, mut rems) = (false, 0);
+    for &word in words(s).iter() {
         if word == "inset" {
             if !allow_inset_spread || shadow.inset {
                 return None;
             }
             shadow.inset = true;
-        } else if let Some(l) = length(word) {
-            lengths.push(l);
+        } else if let Some((l, rem)) = length_unit(word) {
+            *lengths.get_mut(count)? = l;
+            rems |= u8::from(rem) << count;
+            count += 1;
         } else if !color_seen && let Some(c) = color(word) {
             shadow.color = c;
             color_seen = true;
@@ -722,7 +820,7 @@ fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> 
             return None;
         }
     }
-    match lengths.as_slice() {
+    match &lengths[..count] {
         [x, y] => (shadow.offset_x, shadow.offset_y) = (px(*x), px(*y)),
         [x, y, blur] if *blur >= 0.0 => {
             (shadow.offset_x, shadow.offset_y, shadow.blur) = (px(*x), px(*y), px(*blur))
@@ -733,7 +831,7 @@ fn shadow_layer(s: &str, allow_inset_spread: bool) -> Option<(BoxShadow, bool)> 
         }
         _ => return None,
     }
-    Some((shadow, color_seen))
+    Some((shadow, color_seen, rems))
 }
 
 /// A `background-image` list of gradients (`none` is empty).
@@ -742,7 +840,7 @@ pub(crate) fn gradients(s: &str) -> Option<Vec<Gradient>> {
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
     }
-    split_top(s, ',').into_iter().map(gradient).collect()
+    split_top(s, ',').iter().map(|g| gradient(g)).collect()
 }
 
 /// `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`
@@ -757,7 +855,7 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
         None => (false, name),
     };
     let parts = split_top(args, ',');
-    let mut parts = parts.as_slice();
+    let mut parts = &*parts;
     let mut kind = match base {
         "linear-gradient" => GradientKind::Linear { angle: deg(180.0) },
         "radial-gradient" => GradientKind::Radial {
@@ -1265,7 +1363,7 @@ fn configure(kind: &mut GradientKind, arg: &str) -> bool {
             true
         }
         GradientKind::Conic { from, x, y } => {
-            let mut rest = w.as_slice();
+            let mut rest = &*w;
             let next_from = if let ["from", a, tail @ ..] = rest {
                 let Some(a) = angle(a) else {
                     return false;
@@ -1322,43 +1420,67 @@ pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
     }
 }
 
-/// A `clip-path` shape (CSS Shapes'): `inset()` or `polygon()`.
-pub(crate) fn clip_path(s: &str) -> Option<ClipPath> {
+/// A `clip-path` shape (CSS Shapes'): `inset()` or `polygon()`, and which
+/// lengths of an `inset()` are in `rem`.
+pub(crate) fn clip_path(s: &str) -> Option<(ClipPath, InsetRems)> {
     let s = s.trim();
     let args = |name: &str| s.strip_prefix(name)?.strip_suffix(')');
     if let Some(args) = args("inset(") {
-        return clip_inset(args).map(ClipPath::Inset);
+        return clip_inset(args).map(|(inset, rems)| (ClipPath::Inset(inset), rems));
     }
-    clip_polygon(args("polygon(")?)
+    clip_polygon(args("polygon(")?).map(|polygon| (polygon, InsetRems::Marked(0)))
+}
+
+/// Which lengths of an `inset()` are in `rem`.
+pub(crate) enum InsetRems {
+    /// Those with a bit, the first bit 0, as [`inset_lengths`]. None for a
+    /// `calc()` with one beside radii, or with more than a number holds: the
+    /// value's text tells.
+    Marked(u8),
+    /// For a `calc()` that adds one to others: how much of each edge's
+    /// length is, in points.
+    Parts(crate::geometry::Edges<Points>),
 }
 
 /// `inset()`'s arguments: one to four lengths or percentages for the edges,
 /// as `margin` takes them, then optionally `round` and one to four radii, as
 /// `border-radius` takes them (in points: no percentages, no `/` for
-/// elliptical corners).
-fn clip_inset(args: &str) -> Option<ClipInset> {
+/// elliptical corners). With which lengths are in `rem` ([`clip_path`]).
+fn clip_inset(args: &str) -> Option<(ClipInset, InsetRems)> {
     let words = words(args);
     let round = words.iter().position(|w| *w == "round");
     let (edges, radii) = match round {
         Some(i) => (&words[..i], Some(&words[i + 1..])),
         None => (&words[..], None),
     };
-    let edges = edges
-        .iter()
-        .map(|w| linear_length(w))
-        .collect::<Option<Vec<_>>>()?;
-    let edges = crate::geometry::Edges::from(sides(&edges)?);
+    // A `calc()` adds a length in `rem` to others.
+    let mut mixed = false;
+    let edges = sides_of(edges, |w| {
+        if w.starts_with("calc(") {
+            mixed |= mentions_rem(w);
+        }
+        linear_length(w)
+    })?;
+    let bits = |rems: [bool; 4]| (0..4).fold(0, |bits, i| bits | u8::from(rems[i]) << i);
+    let edges = crate::geometry::Edges::from(edges);
+    let parts = edges.map(|e| px(e.2.unwrap_or(0.0)));
+    let finite = [parts.top, parts.right, parts.bottom, parts.left].map(|part| part.0.is_finite());
+    if mixed && radii.is_none() && finite == [true; 4] {
+        let mut clip = ClipInset::new();
+        clip.offsets = edges.map(|e| e.0);
+        clip.fractions = edges.map(|e| e.1);
+        return Some((clip, InsetRems::Parts(parts)));
+    }
+    let mut rems = bits([edges.top, edges.right, edges.bottom, edges.left].map(|e| e.2.is_some()));
     let mut clip = ClipInset::new();
     clip.offsets = edges.map(|e| e.0);
     clip.fractions = edges.map(|e| e.1);
     if let Some(radii) = radii {
-        let radii = radii
-            .iter()
-            .map(|w| length(w).filter(|r| *r >= 0.0).map(px))
-            .collect::<Option<Vec<_>>>()?;
         // `border-radius` spreads its values over the corners from the top
         // left as the box shorthands do over the edges from the top.
-        let [top_left, top_right, bottom_right, bottom_left] = sides(&radii)?;
+        let radii = sides_of(radii, |w| length_unit(w).filter(|(r, _)| *r >= 0.0))?;
+        rems |= bits(radii.map(|(_, rem)| rem)) << 4;
+        let [top_left, top_right, bottom_right, bottom_left] = radii.map(|(r, _)| px(r));
         clip = clip.corner_radii(crate::geometry::Corners {
             top_left,
             top_right,
@@ -1366,26 +1488,27 @@ fn clip_inset(args: &str) -> Option<ClipInset> {
             bottom_left,
         });
     }
-    Some(clip)
+    Some((clip, InsetRems::Marked(if mixed { 0 } else { rems })))
 }
 
 /// `polygon()`'s arguments: optionally a fill rule, then the points, each
 /// two lengths or percentages.
 fn clip_polygon(args: &str) -> Option<ClipPath> {
-    let mut parts = split_top(args, ',');
+    let parts = split_top(args, ',');
+    let mut parts = &*parts;
     let fill_rule = match parts[0] {
         "nonzero" => Some(FillRule::NonZero),
         "evenodd" => Some(FillRule::EvenOdd),
         _ => None,
     };
     if fill_rule.is_some() {
-        parts.remove(0);
+        parts = &parts[1..];
     }
     if parts.is_empty() {
         return None;
     }
     let points = parts
-        .into_iter()
+        .iter()
         .map(|part| match *words(part) {
             [x, y] => {
                 let (x, y) = (linear_length(x)?, linear_length(y)?);
@@ -1401,22 +1524,27 @@ fn clip_polygon(args: &str) -> Option<ClipPath> {
 }
 
 /// A length or a percentage, or a `calc()` that adds the two up: the length
-/// and the fraction it comes to.
-fn linear_length(s: &str) -> Option<(Points, Percentage)> {
+/// and the fraction it comes to, and how much of the length is in `rem` (in
+/// points; `None` for none of it).
+fn linear_length(s: &str) -> Option<(Points, Percentage, Option<f32>)> {
     if s.starts_with("calc(") {
         let mut calc = Calc { rest: s, depth: 0 };
         return match calc.value()? {
-            CalcValue::Length(length, fraction)
+            CalcValue::Length(length, fraction, rem)
                 if calc.rest.is_empty() && length.is_finite() && fraction.is_finite() =>
             {
-                Some((px(length), percentage(fraction)))
+                Some((
+                    px(length),
+                    percentage(fraction),
+                    (rem != 0.0).then_some(rem),
+                ))
             }
             _ => None,
         };
     }
-    match length_or_percent(s)? {
-        DefiniteLength::Absolute(l) => Some((l.to_points(REM_SIZE), percentage(0.0))),
-        DefiniteLength::Fraction(f) => Some((Points::ZERO, f)),
+    match s.trim().strip_suffix('%') {
+        Some(p) => number(p).map(|p| (Points::ZERO, percentage(p / 100.0), None)),
+        None => length_unit(s).map(|(l, rem)| (px(l), percentage(0.0), rem.then_some(l))),
     }
 }
 
@@ -1424,8 +1552,9 @@ fn linear_length(s: &str) -> Option<(Points, Percentage)> {
 #[derive(Clone, Copy)]
 enum CalcValue {
     Number(f32),
-    /// Points, and a fraction of what percentages are of.
-    Length(f32, f32),
+    /// Points, a fraction of what percentages are of, and the points that
+    /// are in `rem`.
+    Length(f32, f32, f32),
 }
 
 /// Reads a `calc()` of lengths and percentages, as CSS does: `+` and `-` have
@@ -1456,7 +1585,9 @@ impl Calc<'_> {
             self.rest = after;
             sum = match (sum, self.product()?) {
                 (Number(a), Number(b)) => Number(a + sign * b),
-                (Length(a, b), Length(c, d)) => Length(a + sign * c, b + sign * d),
+                (Length(a, b, r), Length(c, d, s)) => {
+                    Length(a + sign * c, b + sign * d, r + sign * s)
+                }
                 _ => return None,
             };
         }
@@ -1476,10 +1607,12 @@ impl Calc<'_> {
             product = match (product, self.value()?) {
                 (_, Number(0.0)) if divides => return None,
                 (Number(a), Number(b)) if divides => Number(a / b),
-                (Length(a, b), Number(n)) if divides => Length(a / n, b / n),
+                (Length(a, b, r), Number(n)) if divides => Length(a / n, b / n, r / n),
                 _ if divides => return None,
                 (Number(a), Number(b)) => Number(a * b),
-                (Length(a, b), Number(n)) | (Number(n), Length(a, b)) => Length(a * n, b * n),
+                (Length(a, b, r), Number(n)) | (Number(n), Length(a, b, r)) => {
+                    Length(a * n, b * n, r * n)
+                }
                 (Length(..), Length(..)) => return None,
             };
         }
@@ -1506,8 +1639,8 @@ impl Calc<'_> {
         if let Some(n) = number(word) {
             return Some(CalcValue::Number(n));
         }
-        let (length, fraction) = linear_length(word)?;
-        Some(CalcValue::Length(length.0, fraction.0))
+        let (length, fraction, rem) = linear_length(word)?;
+        Some(CalcValue::Length(length.0, fraction.0, rem.unwrap_or(0.0)))
     }
 }
 
@@ -1521,6 +1654,15 @@ fn sides<T: Copy>(v: &[T]) -> Option<[T; 4]> {
         [a, b, c, d] => [a, b, c, d],
         _ => return None,
     })
+}
+
+/// [`sides`] of what `read` makes of `words`.
+fn sides_of<T: Copy>(words: &[&str], mut read: impl FnMut(&str) -> Option<T>) -> Option<[T; 4]> {
+    let mut values = [read(words.first()?)?; 4];
+    for (i, word) in words.iter().enumerate().skip(1) {
+        *values.get_mut(i)? = read(word)?;
+    }
+    sides(&values[..words.len()])
 }
 
 /// An `object-position` (CSS's `<position>`): one value (`top`, `25%`,
@@ -1606,23 +1748,47 @@ pub(crate) fn object_position(s: &str) -> Option<ObjectPosition> {
     Some(ObjectPosition::new(x, y))
 }
 
-/// A `filter` list (`none` is empty).
-pub(crate) fn filters(s: &str) -> Option<Vec<Filter>> {
-    Some(filter_list(s)?.into_iter().map(|(f, _)| f).collect())
+/// The lengths of a filter: the radius of a `blur()`, the offsets and the
+/// blur of a `drop-shadow()`.
+pub(crate) fn filter_lengths(filter: &mut Filter) -> [Option<&mut Points>; 3] {
+    match filter {
+        Filter::Blur(radius) => [Some(radius), None, None],
+        Filter::DropShadow {
+            offset_x,
+            offset_y,
+            blur,
+            ..
+        } => [Some(offset_x), Some(offset_y), Some(blur)],
+        _ => [None, None, None],
+    }
 }
 
 /// A `filter` list, each function with whether it names its color: a
 /// `drop-shadow()` without one is black here, CSS's `currentColor` for a
-/// style to fill in.
-pub(crate) fn filter_list(s: &str) -> Option<Vec<(Filter, bool)>> {
+/// style to fill in. With which of their [`filter_lengths`] are in `rem`,
+/// three bits for each from bit 0 (none where its text has to tell: past
+/// the tenth).
+pub(crate) fn filter_list(s: &str) -> Option<(Vec<(Filter, bool)>, u32)> {
     let s = s.trim();
     if s.is_empty() || s == "none" {
-        return Some(Vec::new());
+        return Some((Vec::new(), 0));
     }
-    words(s).into_iter().map(filter).collect()
+    let words = words(s);
+    let mut list = Vec::with_capacity(words.len());
+    let (mut all, mut past) = (0, false);
+    for (i, word) in words.iter().enumerate() {
+        let (filter, named, rems) = filter(word)?;
+        list.push((filter, named));
+        match i {
+            0..10 => all |= u32::from(rems) << (3 * i),
+            _ => past |= rems != 0,
+        }
+    }
+    Some((list, if past { 0 } else { all }))
 }
 
-fn filter(s: &str) -> Option<(Filter, bool)> {
+/// One function of [`filter_list`].
+fn filter(s: &str) -> Option<(Filter, bool, u8)> {
     let open = s.find('(')?;
     let name = &s[..open];
     let arg = s[open + 1..].strip_suffix(')')?.trim();
@@ -1634,12 +1800,14 @@ fn filter(s: &str) -> Option<(Filter, bool)> {
             amount(arg).filter(|n| n.is_finite() && *n >= 0.0)
         }
     };
-    let mut named = true;
+    let (mut named, mut rems) = (true, 0);
     let filter = match name {
         "blur" => Filter::Blur(px(if arg.is_empty() {
             0.0
         } else {
-            length(arg).filter(|n| n.is_finite() && *n >= 0.0)?
+            let (radius, rem) = length_unit(arg).filter(|(n, _)| n.is_finite() && *n >= 0.0)?;
+            rems = u8::from(rem);
+            radius
         })),
         "brightness" => Filter::Brightness(factor(1.0)?),
         "contrast" => Filter::Contrast(factor(1.0)?),
@@ -1650,8 +1818,8 @@ fn filter(s: &str) -> Option<(Filter, bool)> {
         "saturate" => Filter::Saturate(factor(1.0)?),
         "sepia" => Filter::Sepia(factor(1.0)?.min(1.0)),
         "drop-shadow" => {
-            let (s, colored) = shadow_layer(arg, false)?;
-            named = colored;
+            let s;
+            (s, named, rems) = shadow_layer(arg, false)?;
             Filter::DropShadow {
                 offset_x: s.offset_x,
                 offset_y: s.offset_y,
@@ -1661,12 +1829,17 @@ fn filter(s: &str) -> Option<(Filter, bool)> {
         }
         _ => return None,
     };
-    Some((filter, named))
+    Some((filter, named, rems))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `filter` list without what its functions are written with.
+    fn filters(s: &str) -> Option<Vec<Filter>> {
+        Some(filter_list(s)?.0.into_iter().map(|(f, _)| f).collect())
+    }
 
     #[test]
     fn current_color_in_values() {
@@ -2683,8 +2856,8 @@ mod tests {
                 Filter::Sepia(1.0),
             ])
         );
-        assert_eq!(filter_list(""), Some(Vec::new()));
-        assert_eq!(filter_list("none"), Some(Vec::new()));
+        assert_eq!(filter_list(""), Some((Vec::new(), 0)));
+        assert_eq!(filter_list("none"), Some((Vec::new(), 0)));
     }
 
     #[test]
@@ -2703,7 +2876,7 @@ mod tests {
             assert_eq!(filters(bad), None, "{bad}");
         }
         assert_eq!(
-            filter_list("drop-shadow(-2px -3px 4px red)"),
+            filter_list("drop-shadow(-2px -3px 4px red)").map(|(list, _)| list),
             Some(vec![(
                 Filter::DropShadow {
                     offset_x: px(-2.0),
@@ -2715,7 +2888,7 @@ mod tests {
             )])
         );
         assert_eq!(
-            filter_list("drop-shadow(2px 2px 0px)"),
+            filter_list("drop-shadow(2px 2px 0px)").map(|(list, _)| list),
             Some(vec![(
                 Filter::DropShadow {
                     offset_x: px(2.0),
@@ -2737,9 +2910,12 @@ mod tests {
             "0 1px 2px red, 0 2px 4px 0px black",
             "0 1px -2px red",
         ] {
-            assert_eq!(text_shadows(bad), None, "{bad}");
+            assert_eq!(text_shadow(bad), None, "{bad}");
         }
-        assert_eq!(text_shadows("-2px -3px 0px red").unwrap().len(), 1);
+        assert_eq!(
+            text_shadow("-2px -3px 0px red").unwrap().0.iter().count(),
+            1
+        );
 
         // `box-shadow` still allows `inset`, 4 lengths, and negative spread,
         // while rejecting negative blur radii and duplicate `inset`.
@@ -2781,7 +2957,12 @@ mod tests {
         assert_eq!(color("hsl(120DEG 100% 50%)"), color("hsl(120deg 100% 50%)"));
         assert_eq!(length("4pxx"), None);
         assert_eq!(length("é"), None);
-        assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
-        assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
+        assert_eq!(*words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
+        // More than are kept in place.
+        for n in 0..15 {
+            let all: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+            assert_eq!(*words(&all.join(" ")), *all, "{n}");
+        }
+        assert_eq!(*split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
     }
 }

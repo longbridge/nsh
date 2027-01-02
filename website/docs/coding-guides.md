@@ -726,6 +726,10 @@ the useful part of Tailwind's model: named type, spacing and size steps instead 
 Let text containers grow with their text: give them minimum heights and padding rather than fixed heights. A custom
 component that combines scaled text with fixed geometry around it must document why that part should not grow.
 
+The theme's [base font size](./device-and-environment.md#base-font-size) (`font-size`, 16 points by default) is the size of one
+`rem`: text presets, Tailwind's spacing and size steps and `rem` lengths follow it, lengths in points do not. Write what
+belongs with text in those steps or in `rem`, and let users change the size with `setTheme`.
+
 An embedding app's interface zoom (`set_ui_scale`) grows the whole interface, lengths and text together, and needs no
 code in the app: lengths stay the app's points and `windowSize()` is the window it lays out in, a smaller one when
 zoomed in. Layouts that follow `windowSize()` and the size classes adapt to it as they adapt to a smaller window.

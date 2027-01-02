@@ -815,13 +815,14 @@ it changes, and they are resolved again when the tokens change (`Components::app
 The core has no theme, as GPUI has none: it keeps **design tokens** (`element::Tokens`: colors with a light and a dark
 value, numbers and font families, named as CSS custom properties without `--`: `muted-foreground`, `radius`,
 `font-sans`), gives no name a meaning but `font-sans` (the app's default font, as Tailwind's `--font-sans` is a
-page's; `font-mono` is the monospaced one) and has none of its own. The theme is `nsh/base`'s: `nsh_base::Theme`
+page's; `font-mono` is the monospaced one) and `font-size` (the base font size, the size of one `rem`: `Tailwind::set_tokens`
+resolves the classes and `rems()` again when it changes, and tokens without it keep the size in force), and has none of its own. The theme is `nsh/base`'s: `nsh_base::Theme`
 (`crates/nsh-base/src/theme.rs`) has shadcn/ui's tokens, exactly: `background` / `foreground`, `card`, `popover`,
 `primary`, `secondary`, `muted`, `accent` (each with its `-foreground`), `destructive`, `border`, `input`, `ring`,
 `chart-1` to `chart-5`, `sidebar`, `sidebar-foreground`, `sidebar-primary` / `-foreground`, `sidebar-accent` /
 `-foreground`, `sidebar-border`, `sidebar-ring` and `radius`, one field each (`theme().primary`, `theme().chart_1`,
 `theme().sidebar_ring`, `theme().radius`), plus Tailwind's fonts `font-sans` / `font-mono` (`theme().font_sans`,
-`theme().font_mono`; `None`, the system's fonts). `theme()` returns the theme of the tokens drawn with now, made once
+`theme().font_mono`; `None`, the system's fonts) and the base font size `font-size` (`theme().font_size`, 16 pt). `theme()` returns the theme of the tokens drawn with now, made once
 per change of them; an app's own tokens are read by name (`theme().color("up")`). The defaults are shadcn's `neutral` theme (`default-theme.json`, `radius` 0.625rem = 10 pt); no component of
 `nsh/base` draws with them but `TextView`'s reading typography and the default looks of `Editor` and `DiffView`.
 
@@ -832,7 +833,7 @@ where `dark` leaves them out). Values are CSS: colors (hex, `rgb()`, `hsl()`, `o
 lengths (`rem` is 16 pt, `px`, `var(--x[, fallback])`, and `calc()` with `+`, `-`, `*`, `/`, `min()`, `max()` and
 `clamp()` over `px`, `rem`, unitless numbers and `var()`, which `min()`, `max()` and `clamp()` also are standalone)
 and font family lists for `font-*` names (preserved as CSS fallback stacks; lists that are empty or name only generic
-sans/serif families such as `system-ui` / `sans-serif` / `serif` leave the font to the system), but for `font-weight-*`, numbers as in Tailwind 4; values of no kind a token has (shadows, letter spacing) are left out. A
+sans/serif families such as `system-ui` / `sans-serif` / `serif` leave the font to the system), but for `font-weight-*`, numbers as in Tailwind 4, and `font-size`, a length; values of no kind a token has (shadows, letter spacing) are left out. A
 value written as a color, `var()`, or `calc()` that cannot be read (`#zz`, `lab()`, a `var()` that names no color or
 number, an unsupported or malformed `calc()`) is left out and reported, and so
 is one that is no color in one appearance where the other's is a color (that color is both's): `nsh build` warns of

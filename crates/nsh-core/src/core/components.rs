@@ -2511,7 +2511,9 @@ impl<M: TextEngine> Core<M> {
     /// The app's design tokens; it is drawn with them unless the
     /// embedding app set its own ([`Core::set_host_tokens`]).
     pub fn set_tokens(&mut self, tokens: Tokens) {
-        self.components.app_tokens = Arc::new(tokens);
+        // As a theme without a base font size does in GPUI Kit.
+        self.components.app_tokens =
+            Arc::new(tokens).keeping_base_font_size(&self.components.app_tokens);
         self.tokens_changed();
     }
 
@@ -2746,8 +2748,8 @@ impl<M: TextEngine> Core<M> {
             .tokens
             .font(crate::element::FONT_SANS)
             .map(|f| crate::style::FontFamily::new(f));
-        self.set_default_font(font);
         self.class_tokens_changed();
+        self.set_default_font(font);
     }
 
     /// Mounts a Rust app's root component as the content of the root view;
@@ -5716,7 +5718,10 @@ impl<M: TextEngine> Core<M> {
             && !style.is_bound()
             && user.is_none()
             && old.1.is_none()
-            && old.0.as_ref().is_some_and(|c| c.deps() == 0)
+            && old
+                .0
+                .as_ref()
+                .is_some_and(|c| c.deps() & !crate::tailwind::deps::REM == 0)
             && self.layout.grid().is_none()
             && let Ok(key) = self.key(id)
             && let Some(patch) = self.can_paint_patch(key, style, old_style)
@@ -5785,6 +5790,25 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         Some(patch)
+    }
+
+    /// [`Core::restyle`] for a node whose classes may be older than what a
+    /// binding painted on it ([`Self::apply_paint_patch`]), which stays.
+    pub(super) fn restyle_painted(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        let id = node.id;
+        let painted = self.components.paint_patched.contains(&id).then(|| {
+            let view = &node.view_style;
+            crate::element::PaintPatch {
+                background_color: Some(view.background_color),
+                opacity: Some(view.opacity),
+                transform: Some(view.transform),
+            }
+        });
+        self.restyle(key);
+        if let Some(patch) = painted {
+            self.apply_paint_patch(key, id, patch);
+        }
     }
 
     /// Applies `patch` directly to `key`'s `ViewStyle` and marks the minimal

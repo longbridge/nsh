@@ -90,7 +90,10 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
         node.set_rare(patch, |r| &mut r.inline_style);
-        if node.classes.is_some() || node.spaced() || node.rare().inline_style.reads_current_color()
+        if node.classes.is_some()
+            || node.spaced()
+            || node.rare().inline_style.reads_current_color()
+            || (self.tailwind.theme().rem_scale != 1.0 && node.rare().inline_style.reads_rem())
         {
             self.restyle(key);
             return Ok(());

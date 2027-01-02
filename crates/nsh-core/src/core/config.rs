@@ -456,6 +456,12 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.default_font = family;
+        self.base_text_changed();
+    }
+
+    /// The text style the root view inherits changed: the default font or
+    /// the base font size.
+    pub(super) fn base_text_changed(&mut self) {
         self.base_inherited = Rc::new(Inherited {
             style: self.base_text_style(),
             ..Inherited::default()

@@ -533,6 +533,55 @@ function App() {
 mount(() => <App />);
 "##;
 
+/// `font-size` is the size of one `rem`: mounted classes and inline styles
+/// in rem follow it, lengths in points do not, `token()` reads it in the
+/// same turn, and a theme without one, `null` too, keeps it.
+#[test]
+fn set_theme_changes_the_base_font_size_and_keeps_it() {
+    let source = r##"import { mount, setTheme, signal, Text, token, View } from "nsh";
+const status = signal("start");
+const steps = [
+  () => setTheme({ cssVars: { theme: { "font-size": "24px" } } }),
+  () => setTheme({ cssVars: { light: { brand: "#00ff00" } } }),
+  () => setTheme(null),
+  () => setTheme({ cssVars: { theme: { "font-size": "16px" } } }),
+];
+steps.forEach((step, i) => setTimeout(() => {
+  step();
+  status.set(`${i} ${token("font-size")}`);
+}, 100 * (i + 1)));
+mount(() => (
+  <View>
+    <View class="h-4 w-[31px]" />
+    <View style={{ flex: "0 0 1rem", width: 33 }} />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let (_engine, rx) = crate::components::start_with(source, Environment::default(), None, None);
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "3 16"));
+    let items = || batches.iter().flat_map(|b| &b.items);
+    let texts: Vec<&str> = items()
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(&*text.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["start", "0 24", "1 24", "2 24", "3 16"]);
+    for width in [31.0, 33.0] {
+        let mut heights: Vec<f32> = items()
+            .filter_map(|item| match item {
+                MountItem::Frame { frame, .. } if frame.size.width == px(width) => {
+                    Some(frame.size.height.0)
+                }
+                _ => None,
+            })
+            .collect();
+        heights.dedup();
+        assert_eq!(heights, [16.0, 24.0, 16.0], "{width}");
+    }
+}
+
 /// `setTheme` replaces the app's theme while it runs: `token()` reads it in
 /// the same turn and the classes naming its tokens follow, in each
 /// appearance; a theme with a value NSH cannot read throws a `TypeError`

@@ -6,7 +6,8 @@
 // its tokens follow, in each appearance, a page's `headerClass` among them;
 // a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
-// in force stays; `null` gives nsh.json's back. Its script checks each.
+// in force stays; classes in rem follow the base font size (`font-size`),
+// which a theme without one keeps; `null` gives nsh.json's back. Its script checks each.
 import { Text, View, cleanup, setColorScheme, setTheme, signal, token } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -26,6 +27,7 @@ const derived = {
     dark: { up: "#93c5fd" },
   },
 };
+const fontSize = (size: string) => ({ cssVars: { theme: { "font-size": size } } });
 const malformed = [
   ["bad-structure", '{"cssVars":null}'],
   ["bad-function", '{"cssVars":{"light":{"up":"rgb(255 0 0"}}}'],
@@ -35,9 +37,11 @@ const malformed = [
 ] as const;
 
 function BaseSetTheme() {
+  const height = signal(0);
   const result = signal("none");
   // The next cases see nsh.json's theme in the system's appearance.
   cleanup(() => {
+    setTheme(fontSize("16px"));
     setTheme(null);
     setColorScheme("system");
   });
@@ -47,8 +51,9 @@ function BaseSetTheme() {
       <Text>{`theme primary ${token("primary")}`}</Text>
       <Text>{`theme radius-card ${token("radius-card")}`}</Text>
       <Text>{`theme font-weight-medium ${token("font-weight-medium")}`}</Text>
+      <Text>{`theme h-4 ${height()}`}</Text>
       <Text>{`theme result ${result()}`}</Text>
-      <View testID="themed" class="h-4 bg-up rounded-(--radius)" />
+      <View testID="themed" class="h-4 bg-up rounded-(--radius)" onLayout={({ bounds }) => height.set(bounds.size.height)} />
       <View testID="themed-calc" class="h-4 rounded-[calc(var(--radius)*0.5)]" />
       <NavStack state={pages} style={{ height: 40 }}>
         {() => (
@@ -108,6 +113,12 @@ function BaseSetTheme() {
         }}
       >
         <Text>Set a derived theme</Text>
+      </View>
+      <View testID="set-font-size" onPress={() => setTheme(fontSize("1.5rem"))}>
+        <Text>Set a base font size</Text>
+      </View>
+      <View testID="reset-font-size" onPress={() => setTheme(fontSize("16px"))}>
+        <Text>Set the default base font size</Text>
       </View>
       <View
         testID="built"

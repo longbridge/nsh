@@ -234,7 +234,7 @@ text("Today")
 
 对于不会自动跟随文字的布局，读取 `font_scale()` 来调整，例如文字变大时把横排改为竖排：Rust 中 `.style_when(|| font_scale() > 1.3, |s| s.flex_col())`，TSX 中 `flexDirection: fontScale() > 1.3 ? "column" : "row"`。
 
-文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
+文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要让文字和间距一起变大，修改主题的[基准字号](#基准字号)；要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
 
 在 Android 14 及以上，大字比小字放大得少，和系统自带的应用一致：设置为 2 时，14 点的文字按 26 点绘制，24 点的标题按 36 点而不是 48 点绘制。`font_scale()` 读到的仍是 2，所以让容器由文字撑开，不要用某个长度乘以 `font_scale()` 来算尺寸。应用或宿主应用自己设置的文字大小，会把所有文字放大同样的倍数。
 
@@ -271,6 +271,47 @@ view()
             .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
     )
 ```
+
+### 基准字号
+
+主题的 `font-size` token 是一个 `rem` 的大小，相当于网页根元素的字号，默认 16 点。设为 20 时，按 `rem` 写的尺寸都是原来的 1.25 倍。要让用户在运行时调大或调小界面字号，修改这个 token：
+
+```tsx tabs
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // nsh.json 的 `"theme"` 指向的文件
+
+function setBaseFontSize(points: number) {
+  const { cssVars } = theme;
+  setTheme({ cssVars: { ...cssVars, theme: { ...cssVars.theme, "font-size": `${points}px` } } });
+}
+
+setBaseFontSize(18);
+```
+
+```rust tabs
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+fn set_base_font_size(points: f32) {
+    let mut theme = (*theme()).clone();
+    theme.set_number("font-size", points);
+    set_tokens(theme);
+}
+
+set_base_font_size(18.0);
+```
+
+| 跟随基准字号 | 大小不变 |
+| --- | --- |
+| 没有设置字号的文字 | 按点写的字号：`fontSize: 15`、`text-[15px]`、`.text_size(px(15.0))` |
+| `text-sm`、`text-lg` 等字号档位 | 按点写的长度：`width: 200`、`w-[200px]`、`px(200.0)` |
+| Tailwind 的间距、尺寸和圆角档位：`p-4`、`gap-2`、`h-9`、`rounded-lg` | 边框，以及按点写的圆角 |
+| 按 `rem` 写的长度：`w-[2rem]`、`flex: "0 0 2rem"`、`rems(2.0)` | 代码块和终端里的等宽文字 |
+| `nsh/base` 的 `TextView` 的文字和间距，以及 `RichEditor` 的列表标记、勾选符号和表格单元格 | `windowSize()`、断点和 `pixelRatio()` |
+
+已挂载的视图就地变化，状态保留。没有 `font-size` 的主题沿用当前的字号，所以换主题不会丢掉用户的选择；要回到默认大小，设为 16。NSH 不保存这个值：自己保存用户的选择，下次启动时再设置。在 Rust 中用 `set_number` 设置这个 token，`theme().font_size` 只用来读取。在[终端](./tui.md)里，每个框都是整数个字符格，基准字号不起作用。
+
+基准字号和文字大小相乘：文字大小 1.2、基准字号 20 时，按 `rem` 写的文字按 1.5 倍绘制。
 
 ## 语言和地区
 

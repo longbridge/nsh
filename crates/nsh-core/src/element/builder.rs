@@ -1494,15 +1494,25 @@ impl Style {
     #[doc(hidden)]
     pub fn max_height_at_most(&self, cap: Points, basis: Points) -> Self {
         use taffy::CompactLength;
+        let height = |v: &crate::PropertyValue| {
+            let crate::PropertyValue::Lpa(v) = v else {
+                return None;
+            };
+            let raw = v.into_raw();
+            Some(match raw.tag() {
+                CompactLength::LENGTH_TAG => Some(raw.value()),
+                CompactLength::PERCENT_TAG => Some(basis.0 * raw.value()),
+                _ => None,
+            })
+        };
         let declared = self.decls().iter().rev().find_map(|decl| match decl {
-            crate::StyleDecl::Set(crate::StyleKey::MaxHeight, crate::PropertyValue::Lpa(v)) => {
-                let raw = v.into_raw();
-                Some(match raw.tag() {
-                    CompactLength::LENGTH_TAG => Some(raw.value()),
-                    CompactLength::PERCENT_TAG => Some(basis.0 * raw.value()),
-                    _ => None,
-                })
-            }
+            crate::StyleDecl::Set(key @ crate::StyleKey::MaxHeight, value) => match value {
+                crate::PropertyValue::Rem(..) | crate::PropertyValue::Rems(_) => {
+                    let rem = super::tokens().base_font_size();
+                    height(&value.at_rem(*key, rem)?.ok()?)
+                }
+                value => height(value),
+            },
             _ => None,
         });
         if declared.flatten().is_some_and(|height| height <= cap.0) {

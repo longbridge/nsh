@@ -1,7 +1,8 @@
 //! Design tokens: colors with a light and a dark value, numbers and font
 //! families, by name (`muted-foreground`, `radius`, `font-sans`). The core
 //! gives no name a meaning but `font-sans`, the app's default font (as
-//! Tailwind's `--font-sans` is a page's), and has none of its own: a UI set
+//! Tailwind's `--font-sans` is a page's), and `font-size`, the base font
+//! size (the size of one `rem`), and has none of its own: a UI set
 //! brings them (`nsh-base`'s theme, through
 //! [`super::Registry::tokens_from`]), an app sets its own, an embedding app
 //! its own over those ([`crate::Core::set_host_tokens`]).
@@ -22,13 +23,20 @@ pub use self::number::{
     MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_number_vars,
 };
 use super::style::AdaptiveColor;
-use crate::{color::Hsla, style::Color};
+use crate::{
+    color::Hsla,
+    geometry::{Points, REM_SIZE},
+    style::Color,
+};
 
 /// The app's default font family's token: Tailwind's `--font-sans`.
 pub const FONT_SANS: &str = "font-sans";
 
 /// The monospaced font family's token: Tailwind's `--font-mono`.
 pub const FONT_MONO: &str = "font-mono";
+
+/// The base font size's token ([`Tokens::base_font_size`]).
+const FONT_SIZE: &str = "font-size";
 
 /// Design tokens by name: colors with a value per appearance, numbers and
 /// font families. The default has none.
@@ -321,6 +329,29 @@ impl Tokens {
     /// The number named `name`.
     pub fn number(&self, name: &str) -> Option<f32> {
         self.numbers.get(name).copied()
+    }
+
+    /// The base font size, the size of one `rem`: the default
+    /// ([`REM_SIZE`]) without one, and for one that is not a finite number
+    /// above 0.
+    pub(crate) fn base_font_size(&self) -> Points {
+        self.number(FONT_SIZE)
+            .filter(|size| size.is_finite() && *size > 0.0)
+            .map_or(REM_SIZE, Points)
+    }
+
+    /// `self` with the base font size of `before` when it sets none:
+    /// another theme keeps the size the app is shown at.
+    #[doc(hidden)]
+    pub fn keeping_base_font_size(self: Arc<Self>, before: &Tokens) -> Arc<Self> {
+        match before.number(FONT_SIZE) {
+            Some(size) if self.number(FONT_SIZE).is_none() => {
+                let mut tokens = Arc::unwrap_or_clone(self);
+                tokens.set_number(FONT_SIZE, size);
+                Arc::new(tokens)
+            }
+            _ => self,
+        }
     }
 
     /// Sets the number named `name`.

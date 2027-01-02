@@ -206,6 +206,8 @@ go elsewhere under these rules rather than into them.
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
   Rust's counterpart to `setFontScale` is `element::set_font_scale(Option<f32>)` in the prelude.
   Both JS runtimes call that same function. `None` follows the system or embedding app again.
+  The base font size (the size of one `rem`) has no setter of its own: it is the theme's `font-size` token
+  (`setTheme`, `nsh_base::Theme::font_size`), as GPUI Kit's `Theme::font_size` is.
   The user's accent is `accentColor()`, CSS's `AccentColor` system color as a value (React Native has it only as
   `PlatformColor` names, one per platform); Rust's `accent_color()` gives both shades as an `AdaptiveColor`, as
   theme colors are.

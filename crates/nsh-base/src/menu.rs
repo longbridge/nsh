@@ -79,7 +79,7 @@ const HOLD: Duration = Duration::from_millis(400);
 /// trigger's width as this floor, a menu has none. What menus commonly take
 /// as their least width (shadcn/ui's `min-w-[8rem]`); the app's `min-w-*`
 /// on `popupClass` asks for more.
-const HEADER_FLOOR: Points = px(128.0);
+const HEADER_FLOOR: Rems = rems(8.0);
 /// How long the pointer rests on a submenu's trigger before the submenu
 /// opens: sweeping down a column of triggers opens none of them on the
 /// way, as the desktops' menus wait (GTK's popover menus, Windows' menu

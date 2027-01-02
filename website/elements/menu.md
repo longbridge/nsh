@@ -183,7 +183,7 @@ The sheet stays below the status bar the same way. Draw the surface (background,
 
 `header` is the app's element above the items: a title that says what they are about, on the sheet above all, which
 covers the trigger. It stays in place while the items scroll, and while a submenu's items take their place in a
-sheet; a submenu's popup has none. A popup is as wide as its items make it, and with a header at least 128 points: a
+sheet; a submenu's popup has none. A popup is as wide as its items make it, and with a header at least 8 rem: a
 longer header wraps in that width (a `min-w-*` on `popupClass` gives it more). Keep it to content that is read: the
 keys stay with the items.
 

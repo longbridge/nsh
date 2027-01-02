@@ -409,7 +409,9 @@ unsafe extern "C" fn set_theme(
         return err;
     }
     if let Some(tokens) = tokens {
-        set_tokens(cx, Arc::new(tokens));
+        // As the core will: a theme without a base font size keeps it.
+        let tokens = Arc::new(tokens).keeping_base_font_size(&e.tokens.borrow());
+        set_tokens(cx, tokens);
     }
     reactive::finish_value(cx, UNDEFINED)
 }

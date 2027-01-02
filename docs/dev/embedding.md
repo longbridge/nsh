@@ -554,8 +554,8 @@ NSH draws (`src/layers.rs`).
   the window again); an app that sets its own appearance still wins, as over the system's. The example's
   `src/theme.rs` maps GPUI Kit's active `Theme` onto shadcn's tokens: the current mode's colors as GPUI Kit resolved
   them, each set on the token of the same role (`Theme::set_color`: `background`, `primary`, `muted-foreground`,
-  `border`, `ring`, ...) for both appearances, its radius on `radius` and its font families on `font-sans` /
-  `font-mono` (`set_number`, `set_font`), so NSH's components match GPUI Kit's widgets. It runs again on every
+  `border`, `ring`, ...) for both appearances, its radius on `radius`, its base font size on `font-size` and its font families on
+  `font-sans` / `font-mono` (`set_number`, `set_font`), so NSH's components match GPUI Kit's widgets. It runs again on every
   change, a mode switch included (`cx.observe_global::<Theme>`), so one appearance's values are always the shown
   mode's. The example's `themes/violet.json` is the host's own GPUI Kit theme, loaded into GPUI Kit's
   `ThemeRegistry`; the embedded app takes it on through this mapping.

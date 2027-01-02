@@ -428,6 +428,8 @@ pub(crate) enum Declaration {
     /// width's solid style).
     Default(StyleKey, PropertyValue),
     Color(StyleKey, AdaptiveColor),
+    /// A length in `rem`.
+    Rem(StyleKey, Bits),
     /// Tailwind's `text-*` size and line height.
     TextPreset(&'static str),
     /// Tailwind's `shadow-*` (`"none"` removes it).
@@ -448,6 +450,8 @@ pub(crate) enum Declaration {
     /// One step of the transform the styles compose (CSS's order:
     /// translate, rotate, scale, then the 3D rotations and skews).
     Transform(TransformKind, Bits),
+    /// A picture's move down in its line ([`Styled::__line_shift`]).
+    LineShift([Bits; 3]),
     /// `transform: none` (the 3D rotations and the skews).
     TransformNone,
     /// `translate: none`, `scale: none`, `rotate: none`.
@@ -545,6 +549,13 @@ impl Declaration {
     fn lower(&self, out: &mut Vec<Decl>) {
         let part = |out: &mut Vec<Decl>, p: Part| out.push(Decl::Part(p));
         match self {
+            Declaration::Value(
+                StyleKey::LineHeight,
+                PropertyValue::LineHeight(LineHeight::Rems(n)),
+            ) => Declaration::Rem(StyleKey::LineHeight, Bits(*n)).lower(out),
+            Declaration::Value(key, value) if value.reads_rem() => {
+                out.push(Decl::Style(crate::StyleDecl::Set(*key, value.clone())));
+            }
             Declaration::Value(key, value) => {
                 out.push(Decl::Set(*key, value.clone()));
                 // As the classes': a width's color is `currentColor` unless
@@ -577,10 +588,16 @@ impl Declaration {
                     [color_value(*key, c.light), color_value(*key, c.dark)],
                 )
             }),
+            Declaration::Rem(key, n) => {
+                if let Ok(value) = key.length_value(Rems(n.0).into()) {
+                    out.push(Decl::Rem(*key, n.0, value));
+                }
+            }
             Declaration::TextPreset(name) => {
                 if let Some(&(size, line)) = PRESETS.text.get(*name) {
-                    out.push(Decl::Set(
+                    out.push(Decl::Rem(
                         StyleKey::FontSize,
+                        size / REM_SIZE.0,
                         PropertyValue::FontSize(Some(px(size)), None),
                     ));
                     // As `text-lg`'s: a line height set anywhere wins.
@@ -642,6 +659,11 @@ impl Declaration {
                 };
                 out.extend(parts.iter().cloned().map(Decl::Part));
             }
+            Declaration::LineShift([half, down, cap]) => out.push(Decl::LineShift {
+                half: half.0,
+                down: down.0,
+                cap: cap.0,
+            }),
             Declaration::TransformNone => part(out, Part::TransformNone),
             Declaration::TranslateNone => part(out, Part::TranslateNone),
             Declaration::ScaleNone => part(out, Part::ScaleNone),
@@ -1091,8 +1113,28 @@ impl StyleRefinement {
 
     pub(crate) fn lengths(&mut self, keys: &[StyleKey], length: impl Into<Length>) {
         let length = length.into();
+        if let Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Rems(n))) = length {
+            // In points when it is applied: it follows the base font size.
+            for key in keys {
+                debug_assert!(
+                    key.length_value(length).is_ok(),
+                    "an invalid typed value of `{}`",
+                    key.name()
+                );
+                self.push(Declaration::Rem(*key, Bits(n.0)));
+            }
+            return;
+        }
         for key in keys {
             self.checked(*key, key.length_value(length));
+        }
+    }
+
+    /// `points` at the default base font size, a step of Tailwind's scales
+    /// (`gap_2`, `rounded_lg`), which are in `rem`.
+    pub(crate) fn steps(&mut self, keys: &[StyleKey], points: f32) {
+        for key in keys {
+            self.push(Declaration::Rem(*key, Bits(points / REM_SIZE.0)));
         }
     }
 
@@ -1135,8 +1177,12 @@ impl StyleRefinement {
     /// A value written in CSS's syntax (a grid's tracks, a clip path), parsed when the
     /// style is made: an invalid one is logged and sets nothing.
     fn css(&mut self, key: StyleKey, value: &str) {
+        let rems = crate::css::rems_read();
         match key.parse_value(crate::StyleValue::Str(value)) {
-            Ok(value) => self.value(key, value),
+            Ok(mut parsed) => {
+                parsed.keep_rem(key, value, rems);
+                self.value(key, parsed);
+            }
             Err(_) => log::warn!("invalid value for style `{}`: {value}", key.name()),
         }
     }
@@ -1296,7 +1342,10 @@ impl StyleRefinement {
             if *v != default_variant {
                 return None;
             }
-            if matches!(d, Declaration::Transform(TransformKind::Perspective, _)) {
+            if matches!(
+                d,
+                Declaration::Transform(TransformKind::Perspective, _) | Declaration::LineShift(_)
+            ) {
                 return None;
             }
             if new_bg.is_some() && matches!(d, Declaration::Gradient(_) | Declaration::GradientNone)
@@ -2468,38 +2517,45 @@ pub trait Styled: Sized {
     }
 
     /// 2pt corners.
-    fn rounded_xs(self) -> Self {
-        self.rounded(px(2.0))
+    fn rounded_xs(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 2.0);
+        self
     }
 
     /// 4pt corners.
-    fn rounded_sm(self) -> Self {
-        self.rounded(px(4.0))
+    fn rounded_sm(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 4.0);
+        self
     }
 
     /// 6pt corners.
-    fn rounded_md(self) -> Self {
-        self.rounded(px(6.0))
+    fn rounded_md(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 6.0);
+        self
     }
 
     /// 8pt corners.
-    fn rounded_lg(self) -> Self {
-        self.rounded(px(8.0))
+    fn rounded_lg(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 8.0);
+        self
     }
 
     /// 12pt corners.
-    fn rounded_xl(self) -> Self {
-        self.rounded(px(12.0))
+    fn rounded_xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 12.0);
+        self
     }
 
     /// 16pt corners.
-    fn rounded_2xl(self) -> Self {
-        self.rounded(px(16.0))
+    fn rounded_2xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 16.0);
+        self
     }
 
     /// 24pt corners.
-    fn rounded_3xl(self) -> Self {
-        self.rounded(px(24.0))
+    fn rounded_3xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 24.0);
+        self
     }
 
     /// Fully round ends (pills, circles).
@@ -3772,6 +3828,16 @@ pub trait Styled: Sized {
                 TransformKind::TranslateYFraction,
             )
         })
+    }
+
+    /// Moves vertically by the smaller of `half` and `cap`, less `down`:
+    /// `half` is in points, the others are at the default base font size,
+    /// which they follow. (A picture in a line of text, by half its height.)
+    #[doc(hidden)]
+    fn __line_shift(mut self, half: Points, down: Points, cap: Points) -> Self {
+        let shift = Declaration::LineShift([half, down, cap].map(|n| Bits(n.0)));
+        self.style().push(shift);
+        self
     }
 
     /// Rotates by `angle`, clockwise.
@@ -5111,7 +5177,9 @@ mod tests {
         let typed = typed.lower();
         let parsed = tailwind::parse(&PRESETS, classes);
         assert!(parsed.unknown().is_empty(), "{:?}", parsed.unknown());
-        assert_eq!(typed.deps(), parsed.deps(), "{classes}: deps");
+        // A class string's `rem`s are resolved when it is parsed.
+        let deps = typed.deps() & !tailwind::deps::REM;
+        assert_eq!(deps, parsed.deps(), "{classes}: deps");
         assert_eq!(typed.groups(), parsed.groups(), "{classes}: groups");
         for dark in [false, true] {
             for states in [0, state::PRESSED, state::DISABLED] {
@@ -5177,7 +5245,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let css = |text: &str| crate::css::clip_path(text);
+        let css = |text: &str| crate::css::clip_path(text).map(|(clip, _)| clip);
         let bevel = "polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)";
         let inset = ClipInset::new().top(px(8.0)).rounded(px(12.0));
         assert_eq!(clip(bevel), css(bevel));

@@ -79,6 +79,7 @@ pub fn nsh_theme(theme: &Theme) -> nsh_platform_gpui::Theme {
         nsh.set_color(name, AdaptiveColor::from(color(c)));
     }
     nsh.set_number("radius", f32::from(theme.radius));
+    nsh.set_number("font-size", f32::from(theme.font_size));
     nsh.set_font(nsh_core::element::FONT_SANS, theme.font_family.to_string());
     nsh.set_font(nsh_core::element::FONT_MONO, theme.mono_font_family.to_string());
     nsh
@@ -107,11 +108,13 @@ mod tests {
         let mut theme = Theme::default();
         theme.mode = ThemeMode::Dark;
         theme.radius = gpui_kit::px(6.0);
+        theme.font_size = gpui_kit::px(18.0);
         theme.colors.primary = gpui_kit::rgb(0x7c3aed).into();
         let nsh = nsh_theme(&theme);
         assert_eq!(Color::from(nsh.primary.dark), Color(0x7c3aedff));
         // Both appearances: the host's current mode.
         assert_eq!(Color::from(nsh.primary.light), Color(0x7c3aedff));
         assert_eq!(nsh.radius, nsh_core::Points(6.0));
+        assert_eq!(nsh.font_size, nsh_core::Points(18.0));
     }
 }

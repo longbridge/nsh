@@ -4626,6 +4626,15 @@ expect theme radius-card 12
 style id:themed borderRadius 12
 expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
+# Classes in rem follow the base font size (24 over the default 16), which
+# a theme without one keeps.
+expect theme h-4 16
+tap id:set-font-size
+expect theme h-4 24
+tap id:set
+expect theme h-4 24
+tap id:reset-font-size
+expect theme h-4 16
 tap id:built
 expect theme result built
 expect theme up #138a5aff
