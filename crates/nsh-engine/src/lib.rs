@@ -8118,7 +8118,7 @@ fn handle_in_app_points<M: TextEngine>(
             state.core.queue_main_thread_task(ready);
             return running;
         }
-        Message::Event(id, event, mut payload, _lifetime) => {
+        Message::Event(mut id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -8175,29 +8175,46 @@ fn handle_in_app_points<M: TextEngine>(
             {
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
-            state.may_send |= match (event, &payload) {
-                (
-                    EventKind::SubmitEditing
-                    | EventKind::Press
-                    | EventKind::KeyCommand
-                    | EventKind::Menu,
-                    _,
-                ) => true,
-                (EventKind::KeyDown, EventPayload::Key(key)) => key.key == "Enter",
-                (EventKind::KeyPress, EventPayload::Map(map)) => map.iter().any(|(name, value)| {
-                    *name == "key" && matches!(value, PayloadValue::Str(key) if key == "Enter")
-                }),
-                _ => false,
-            };
-            // The core tracks input text for layout and to recognize stale
-            // values (from JS and from Rust components alike).
-            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
-                state.core.input_changed(id, text, *count);
-            }
-            // The platform knows the caret in the input, the core where
-            // the input is.
-            if event == EventKind::CaretMove {
-                state.core.locate_caret(id, &mut payload);
+            match event {
+                EventKind::Press | EventKind::KeyCommand | EventKind::Menu => {
+                    state.may_send = true;
+                }
+                EventKind::SubmitEditing => {
+                    state.may_send = true;
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::CompositionChange => {
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::KeyDown => {
+                    if let EventPayload::Key(key) = &payload {
+                        state.may_send |= key.key == "Enter";
+                    }
+                }
+                EventKind::KeyPress => {
+                    if let EventPayload::Map(map) = &payload {
+                        state.may_send |= map.iter().any(|(name, value)| {
+                            *name == "key"
+                                && matches!(value, PayloadValue::Str(key) if key == "Enter")
+                        });
+                    }
+                }
+                // The core tracks input text for layout and to recognize stale
+                // values (from JS and from Rust components alike).
+                EventKind::ChangeText => {
+                    if let EventPayload::Text { text, count } = &payload {
+                        state.core.input_changed(id, text, *count);
+                    }
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                // The platform knows the caret in the input, the core where
+                // the input is.
+                EventKind::CaretMove => state.core.locate_caret(id, &mut payload),
+                EventKind::Paste => {
+                    payload = payload.into_paste();
+                    state.core.limit_paste(id, &mut payload);
+                }
+                _ => {}
             }
             // The core knows the list rows the selection's ends are in,
             // the runtime the keys of its lists' items; rows of other
@@ -8226,10 +8243,6 @@ fn handle_in_app_points<M: TextEngine>(
                     return true;
                 }
             }
-            if event == EventKind::Paste {
-                payload = payload.into_paste();
-                state.core.limit_paste(id, &mut payload);
-            }
             // A secondary click goes down as a press does: the overlays it
             // is outside of hear `onPressOutside`. When one of them closes
             // on it, it is done: a click that closes an open menu opens no
@@ -8243,13 +8256,13 @@ fn handle_in_app_points<M: TextEngine>(
                 if dismiss {
                     return true;
                 }
+                // A built-in menu yields to the app's around it, to a JS
+                // listener as to a Rust one.
+                id = state.core.event_target(id, event, &mut payload);
             }
             if state.core.blur_told(id, event) {
                 return true;
             }
-            // A built-in menu yields to the app's around it, to a JS
-            // listener as to a Rust one.
-            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.

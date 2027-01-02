@@ -556,11 +556,12 @@ fn told_text(
     (text, count): (&str, u32),
 ) -> Option<String> {
     let reported = text.to_owned();
-    let payload = EventPayload::Text {
+    let mut payload = EventPayload::Text {
         text: reported,
         count,
     };
-    match c.event_target(id, kind, payload).1 {
+    c.event_target(id, kind, &mut payload);
+    match payload {
         EventPayload::Text { text: heard, .. } => (heard != text).then_some(heard),
         _ => unreachable!(),
     }
@@ -579,7 +580,7 @@ fn returned(c: &mut Core<FakeEngine>, text: &str, count: u32) -> Option<String> 
 /// The app hears that an input method composes, or stopped.
 fn told(c: &mut Core<FakeEngine>, composing: bool) {
     let map = vec![("composing", PayloadValue::Bool(composing))];
-    c.event_target(2, EventKind::CompositionChange, EventPayload::Map(map));
+    c.event_target(2, EventKind::CompositionChange, &mut EventPayload::Map(map));
 }
 
 impl Apart {
