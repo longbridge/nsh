@@ -109,7 +109,8 @@ pub(crate) struct Classes {
     /// Made by the first field a prebuilt library reads or sets.
     library_names: std::cell::OnceCell<LibraryNames>,
     /// How many `async` functions of prebuilt libraries are reading their
-    /// arguments, which [`Classes::depth`] does not count.
+    /// arguments or making their results, which [`Classes::depth`] does not
+    /// count.
     reading: Cell<u32>,
 }
 
@@ -289,6 +290,24 @@ impl Drop for LibraryNames {
             // SAFETY: as in `keep`.
             unsafe { qjs::JS_FreeAtom(self.cx, name.get().atom) };
         }
+    }
+}
+
+/// Counts in [`Classes::reading`] until it drops.
+struct Reading(Ctx);
+
+impl Reading {
+    fn of(cx: Ctx) -> Reading {
+        let reading = &classes(cx).reading;
+        reading.set(reading.get() + 1);
+        Reading(cx)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let reading = &classes(self.0).reading;
+        reading.set(reading.get() - 1);
     }
 }
 
@@ -636,11 +655,8 @@ pub(crate) fn library(cx: Ctx, this: Raw, args: js::Args<'_>, f: &LibraryFunctio
     let host = CallHost::new(cx, this, UNDEFINED, args);
     if f.is_async() {
         host.send(true, |_| {
-            let reading = &classes(cx).reading;
-            reading.set(reading.get() + 1);
-            let task = f.task(&host);
-            reading.set(reading.get() - 1);
-            task.map(RustCall::Task)
+            let _reading = Reading::of(cx);
+            f.task(&host).map(RustCall::Task)
         })
     } else {
         // As `run_sync`, with the host as it is, not as a `dyn JsHost`, as the
@@ -1137,6 +1153,11 @@ impl Lend for CallHost<'_> {
         // SAFETY: it has the methods of a `CallHost`, so it is one, and the
         // caller does not read its arguments.
         same.then(|| unsafe { &*it })
+    }
+
+    fn giving<R>(&self, give: impl FnOnce() -> R) -> R {
+        let _reading = Reading::of(self.cx);
+        give()
     }
 
     fn args(&self) -> &[JsRaw] {
@@ -3269,6 +3290,11 @@ pub(crate) mod tests {
             pub(crate) async fn refuse(why: String) -> Result<(), String> {
                 Err(why)
             }
+
+            /// The field `name` of an array.
+            pub(crate) async fn read(name: String) -> OfArray {
+                OfArray(name)
+            }
         }
 
         /// A text that is no value when it is empty, or a panic when it is
@@ -3289,6 +3315,28 @@ pub(crate) mod tests {
                     "boom" => panic!("boom"),
                     text => text.to_owned().to_js(host),
                 }
+            }
+
+            fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+                "string".to_owned()
+            }
+        }
+
+        /// The name of a field, which it reads of an array as JS gets it.
+        pub(crate) struct OfArray(String);
+
+        impl nsh_core::element::JsValue for OfArray {
+            fn from_js(value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
+                String::from_js(value).map(OfArray)
+            }
+
+            fn to_js<'a>(
+                &self,
+                host: &'a dyn JsHost,
+            ) -> Result<nsh_core::element::JsOwned<'a>, PropError> {
+                let array = Vec::<f64>::new().to_js(host)?;
+                let field = array.get().field(&self.0)?;
+                String::from_js(field.get())?.to_js(host)
             }
 
             fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
@@ -3411,24 +3459,12 @@ pub(crate) mod tests {
         }
 
         /// What JS gets of the tasks: made by the engine whose call it was.
-        fn shown_later(set: Registry) -> Vec<String> {
+        fn shown_later(set: Registry, code: &str) -> Vec<String> {
             let host = Host::with_options(HostOptions {
                 ui_sets: vec![set],
                 ..HostOptions::default()
             });
             let host = host.unwrap();
-            let code = r#"
-                import { text as show } from "nsh:rt";
-                import { Orders } from "test/orders";
-                const told = (p) => p.then((v) => show(JSON.stringify(v)), (e) => show(String(e)));
-                told(Orders.later([{ name: "a", total: 1.5 }, {}, { name: "caf\u00e9", total: -0 }]));
-                told(Orders.later([]));
-                told(Orders.odd(["a", "b"]));
-                told(Orders.odd(["a", ""]));
-                told(Orders.odd(["a", "boom"]));
-                told(Orders.refuse("not today"));
-                told(Orders.later([{ name: 5 }]));
-            "#;
             host.eval_source(code).unwrap();
             let mut texts = Vec::new();
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -3460,9 +3496,46 @@ pub(crate) mod tests {
         fn a_librarys_tasks_give_what_the_sources_do() {
             // SAFETY: an entry of this process.
             let prebuilt = unsafe { registry(entry) }.unwrap();
-            let source = shown_later(set());
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                const told = (p) => p.then((v) => show(JSON.stringify(v)), (e) => show(String(e)));
+                told(Orders.later([{ name: "a", total: 1.5 }, {}, { name: "caf\u00e9", total: -0 }]));
+                told(Orders.later([]));
+                told(Orders.odd(["a", "b"]));
+                told(Orders.odd(["a", ""]));
+                told(Orders.odd(["a", "boom"]));
+                told(Orders.refuse("not today"));
+                told(Orders.later([{ name: 5 }]));
+            "#;
+            let source = shown_later(set(), code);
             assert_eq!(source.len(), 7, "{source:#?}");
-            assert_eq!(shown_later(prebuilt), source);
+            assert_eq!(shown_later(prebuilt, code), source);
+        }
+
+        /// The field is read outside a call, and the getter it finds calls the
+        /// library with more names than are kept: the one it is at stays.
+        #[test]
+        fn a_librarys_task_keeps_the_name_it_reads() {
+            // SAFETY: an entry of this process.
+            let prebuilt = unsafe { registry(entry) }.unwrap();
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                let n = 0;
+                const name = (_, i) => [(n++).toString(36).padStart(6, "abcdef"[i % 6]), i];
+                const many = () => Object.fromEntries(Array.from({ length: 700 }, name));
+                const fields = new Proxy({}, {
+                    get: (_, key) => String(key).startsWith("fresh") ? `its ${String(key)}` : Object.prototype[key],
+                });
+                const calls = { get get() { for (let i = 0; i < 250; i++) Orders.sum(many()); } };
+                for (let i = 0; i < 3; i++) Orders.read("fresh" + i).then(show, (e) => show(String(e)));
+                Object.setPrototypeOf(Array.prototype, new Proxy(fields, calls));
+            "#;
+            let source = shown_later(set(), code);
+            assert_eq!(source.len(), 3, "{source:#?}");
+            assert!(source[0].contains("its fresh0"), "{source:#?}");
+            assert_eq!(shown_later(prebuilt, code), source);
         }
 
         /// The engine's own steps are for its own host alone.

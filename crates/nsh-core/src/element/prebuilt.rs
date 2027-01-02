@@ -1022,6 +1022,15 @@ pub trait Lend: JsHost {
         None
     }
 
+    /// Runs `give`, in which a library makes a value outside a call of it: what
+    /// it reads and sets there may run JS that calls the library.
+    fn giving<R>(&self, give: impl FnOnce() -> R) -> R
+    where
+        Self: Sized,
+    {
+        give()
+    }
+
     /// The arguments of the call, of one that is [`Lend::TAGGED`].
     fn args(&self) -> &[JsRaw] {
         &[]
@@ -3028,8 +3037,8 @@ fn give_to_js<H: Lend>(
     }
     // SAFETY: a library gets no arguments with `give`.
     match (unsafe { H::of(host) }, H::TAGGED) {
-        (Some(host), true) => give::<H, true>(library, task, host),
-        (Some(host), false) => give::<H, false>(library, task, host),
+        (Some(host), true) => host.giving(|| give::<H, true>(library, task, host)),
+        (Some(host), false) => host.giving(|| give::<H, false>(library, task, host)),
         (None, true) => give::<dyn JsHost, true>(library, task, host),
         (None, false) => give::<dyn JsHost, false>(library, task, host),
     }
