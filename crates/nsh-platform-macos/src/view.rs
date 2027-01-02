@@ -4923,6 +4923,12 @@ impl NshView {
         Some((layer, true))
     }
 
+    /// The size and density of its content layer ([`Self::content_layer`]).
+    pub(crate) fn content_size(&self) -> Option<(CGSize, CGFloat)> {
+        let (layer, _) = self.content_layer()?;
+        Some((layer.bounds().size, layer.contentsScale()))
+    }
+
     /// A new content layer at `bounds` (in no layer), kept as its content.
     fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
         let mtm = content_delegate_mtm(&self.0);
@@ -5316,7 +5322,7 @@ impl NshView {
 
     /// Device pixels per root point, including the host's bounds scale.
     /// NSH's own scroll zooms are counted by `inherited_scale` instead.
-    fn backing_scale(&self) -> CGFloat {
+    pub(crate) fn backing_scale(&self) -> CGFloat {
         let mut root = self.clone();
         while let Some(parent) = root.parent_view() {
             root = parent;

@@ -3182,6 +3182,66 @@ pub(crate) fn selectable(state: &crate::view::ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
 }
 
+/// Whether a picture of its text alone shows all a view draws of `drawn`:
+/// nothing of a selection or of an animated or transitioning color.
+fn plain(state: &crate::view::ViewState, drawn: &DrawnText) -> bool {
+    !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && !state.clips_background_to_text()
+        && state.anim().color.is_none()
+        && state.live.as_ref().and_then(|l| l.text_color()).is_none()
+}
+
+/// Paints the texts of `views`, which come in sight together, into pictures
+/// they share ([`raster::paint_shown`]), for their next drawing to show. A
+/// scrolled table shows a row or two of texts a frame: Core Animation
+/// drawing each took most of what they cost, and a layer it draws a second
+/// time, as those of a row used again are, keeps a backing store that
+/// costs more to take out of the window.
+pub(crate) fn paint_shown(views: &[crate::view::NshView]) {
+    let [first, _, ..] = views else {
+        return;
+    };
+    // As the engine thread's: a zoomed text is drawn at its own density.
+    let scale = first.backing_scale();
+    let mut texts = Vec::new();
+    for view in views {
+        if view.kind() != nsh_core::ViewKind::Text || has_raster(view) {
+            continue;
+        }
+        let (text, layout, content) = {
+            let state = view.state();
+            match &state.text {
+                Some(drawn) if plain(&state, drawn) => {
+                    (drawn.text.clone(), drawn.layout.clone(), drawn.content)
+                }
+                _ => continue,
+            }
+        };
+        if let Some((size, density)) = view.content_size()
+            && density == scale
+        {
+            texts.push(raster::Shown {
+                id: view.id(),
+                text,
+                layout,
+                content,
+                size,
+            });
+        }
+    }
+    let mut rasters = raster::paint_shown(texts, scale);
+    if rasters.is_empty() {
+        return;
+    }
+    for view in views {
+        if let Some(raster) = rasters.remove(&view.id())
+            && let Some(drawn) = &view.state().text
+        {
+            drawn.raster.set(Some(raster));
+        }
+    }
+}
+
 /// Shows the picture of `view`'s text painted off the main thread in its
 /// content `layer`, instead of drawing it there; whether it did. Only the
 /// text's first drawing may: the raster goes either way, and it holds
@@ -3194,11 +3254,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     let Some(raster) = drawn.raster.take() else {
         return false;
     };
-    let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
-        && !state.clips_background_to_text()
-        && state.anim().color.is_none()
-        && state.live.as_ref().and_then(|l| l.text_color()).is_none();
-    if !plain || !raster::show(layer, &raster) {
+    if !plain(&state, drawn) || !raster::show(layer, &raster) {
         return false;
     }
     drawn.cut.set(cut(drawn.content, layer.bounds().size));
@@ -3228,6 +3284,17 @@ pub(crate) fn show_moved(
         drawn.raster.set(Some(moved));
     }
     show_raster(view, layer)
+}
+
+/// Whether a picture of `view`'s text painted off the main thread waits to
+/// be shown.
+pub(crate) fn has_raster(view: &crate::view::NshView) -> bool {
+    view.state().text.as_ref().is_some_and(|drawn| {
+        let raster = drawn.raster.take();
+        let has = raster.is_some();
+        drawn.raster.set(raster);
+        has
+    })
 }
 
 /// Drops the picture of `view`'s text painted off the main thread: it is
