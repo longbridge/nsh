@@ -9,6 +9,7 @@
 //! these; what `tsconfig.json` says of them (`.nsh/types`) is for editors.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -176,10 +177,36 @@ impl nshs::Resolve for OnDisk {
     }
 }
 
+/// `path` as nshs names it: without the prefix of a Windows verbatim path
+/// (`\\?\C:\app`, `\\?\UNC\server\share\app`), which canonical paths keep
+/// that are long or on a network share. nshs finds the imports of a module
+/// without it.
+pub(crate) fn unprefixed(path: &str) -> Cow<'_, str> {
+    let prefix = path
+        .strip_prefix("//?/")
+        .or_else(|| path.strip_prefix(r"\\?\"));
+    let Some(rest) = prefix else {
+        return path.into();
+    };
+    let share = rest
+        .strip_prefix("UNC/")
+        .or_else(|| rest.strip_prefix(r"UNC\"));
+    match share {
+        Some(share) => format!("//{share}").into(),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        None => path.into(),
+    }
+}
+
 /// `path` as nshs names it.
 fn name(path: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     let text = path.to_string_lossy().replace('\\', "/");
+    // (Only canonical paths of Windows have the prefix.)
+    let text = match cfg!(windows) {
+        true => unprefixed(&text),
+        false => text.into(),
+    };
     for part in text.split('/') {
         match part {
             "." => {}
@@ -361,6 +388,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_paths_are_named_as_their_imports() {
+        for (path, named) in [
+            ("//?/C:/app/App.tsx", "C:/app/App.tsx"),
+            ("//?/UNC/host/share/App.tsx", "//host/share/App.tsx"),
+            (r"\\?\C:\app\App.tsx", r"C:\app\App.tsx"),
+            (r"\\?\UNC\host\share\App.tsx", r"//host\share\App.tsx"),
+            ("//?/Volume{1}/App.tsx", "//?/Volume{1}/App.tsx"),
+            ("C:/app/App.tsx", "C:/app/App.tsx"),
+            ("//host/share/App.tsx", "//host/share/App.tsx"),
+            ("/app/App.tsx", "/app/App.tsx"),
+        ] {
+            assert_eq!(unprefixed(path), named);
+            #[cfg(windows)]
+            assert_eq!(name(Path::new(path)), named.replace('\\', "/"));
+        }
+    }
 
     #[test]
     fn paths_and_packages() {
