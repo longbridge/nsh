@@ -717,6 +717,12 @@ mod tests {
     /// What `long` says, however often it was asked.
     fn ask<T>(long: &LongLine<()>, of: impl FnOnce(&LongLine<()>) -> T) -> T {
         *long.state.lock().expect("the state") = State::default();
+        long.typesetter
+            .0
+            .lock()
+            .expect("the typesetter")
+            // SAFETY: a valid string.
+            .get_or_insert_with(|| unsafe { CTTypesetter::with_attributed_string(&long.string) });
         of(long)
     }
 
