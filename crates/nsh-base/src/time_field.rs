@@ -395,21 +395,23 @@ impl SegmentEditor {
     /// other half of the day, so the hour of the day is stepped: 11 AM
     /// steps to 12 PM, and 11 PM to 12 AM.
     pub(crate) fn step(&mut self, delta: i32) -> bool {
-        self.pending_digit = None;
+        let before = self.time;
+        // From the half of the day a typed hour takes, as it was reported.
+        if self.pending_digit.take().is_some() {
+            self.take_nearer_half();
+        }
         // At a bound, a step out of the range does nothing: the segment
         // would otherwise wrap (09:00's minute down to 09:59) inside it.
         if (delta > 0 && self.max.is_some_and(|max| self.time >= max))
             || (delta < 0 && self.min.is_some_and(|min| self.time <= min))
         {
-            return false;
+            return self.time != before;
         }
         if let Some(bound) = self.bound_crossed(delta) {
-            let before = self.time;
             self.time = bound;
             self.hold();
             return self.time != before;
         }
-        let before = self.time;
         if self.segment == TimeSegment::Hour && self.hour_cycle == HourCycle::H12 {
             let hour = (self.time.hour() as i32 + delta).rem_euclid(24) as u32;
             self.time = self.time.with_hour(hour).unwrap_or(self.time);
@@ -621,7 +623,7 @@ pub(crate) fn field(
     let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
     // The time the app last set or was told: a half-typed time out of range
-    // is reported as the bound it will be held to, which may be it already.
+    // is reported as the time it will be held to, which may be it already.
     let told = stored(untracked(&time));
     // The edits so far, for `settle` to tell a later one.
     let edits = stored(0_u32);
@@ -1312,6 +1314,14 @@ mod tests {
         assert_eq!(e.time, t(1, 0, 0));
         assert!(e.hold());
         assert_eq!(e.time, t(13, 0, 0));
+
+        // A step from there goes on in that half.
+        for (delta, hour) in [(-1, 12), (1, 14)] {
+            let mut e = bounded(10);
+            e.input_digit(1);
+            assert!(e.step(delta));
+            assert_eq!(e.time, t(hour, 0, 0));
+        }
 
         // Neither half is in the range at 7: the nearer bound, and the half
         // shown where both are as near (7 AM to 9 AM, 5 PM to 7 PM).
