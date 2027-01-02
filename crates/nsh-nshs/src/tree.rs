@@ -4,13 +4,15 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{
-    EventKind, NodeId, Op, Prop, Tag, TemplateProp,
+    EventKind, KeyCapture, NodeId, Op, Prop, Tag, TemplateProp,
     js::host::{HostCx, HostInput, HostProps},
 };
 use nshs::{AnyValue, HostModule};
 
 use crate::{
-    Shared, style,
+    Shared,
+    shared::Element,
+    style,
     value::{self, Js, PropValue},
 };
 
@@ -21,7 +23,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         let id = id as NodeId;
         let tag = Tag::from_name(&tag).unwrap_or(Tag::View);
         let mut s = s.borrow_mut();
-        s.tags.insert(id, tag);
+        s.tags.insert(id, tag.into());
         s.ops.push(Op::Create { id, tag });
     });
     // The nodes of a template (`Template` of `runtime/rt.ts`), the root first
@@ -38,7 +40,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
             let queued = s.ops.len();
             let read = value::reading(|| {
                 for (name, value) in Js(props.read(cx)).entries() {
-                    decode_prop(&mut s, 0, Some(tag), &name, value);
+                    decode_prop(&mut s, 0, Some(tag.into()), &name, value);
                 }
             });
             let made = s.ops.drain(queued..).filter_map(|op| match op {
@@ -75,7 +77,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         let id = id as NodeId;
         for (n, (_, tag)) in (0..).zip(template.nodes()) {
             if let Some(tag) = tag {
-                s.tags.insert(id + 2 * n, tag);
+                s.tags.insert(id + 2 * n, tag.into());
             }
         }
         s.ops.push(Op::CreateTemplate { id, template });
@@ -86,7 +88,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
     let module = module.func("createPlaceholder", move |id: f64| {
         let id = id as NodeId;
         let mut s = s.borrow_mut();
-        s.tags.insert(id, Tag::View);
+        s.tags.insert(id, Tag::View.into());
         s.ops.push(Op::Create { id, tag: Tag::View });
         s.ops.push(Op::Placeholder { id });
     });
@@ -182,13 +184,17 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
               -> Result<bool, nshs::HostError> {
             let id = id as NodeId;
             let mut s = s.borrow_mut();
-            let tag = s.tags.get(&id).copied();
+            let of = s.tags.get(&id).copied();
             let queued = s.ops.len();
             let (read, animated) = value::with_animated(|| {
-                value::reading(|| decode_prop(&mut s, id, tag, &name, Js(value.read(cx))))
+                value::reading(|| decode_prop(&mut s, id, of, &name, Js(value.read(cx))))
             });
             if read.is_err() {
                 s.ops.truncate(queued);
+                // (Nor did the core get what the element was noted to have.)
+                if let (Some(of), Some(element)) = (of, s.tags.get_mut(&id)) {
+                    *element = of;
+                }
             }
             read.map(|()| animated)
         },
@@ -203,8 +209,8 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
             let function = value::Function(bridge.view_callback(cx, &view, &f));
             let id = id as NodeId;
             let mut s = s.borrow_mut();
-            let tag = s.tags.get(&id).copied();
-            decode_host_prop(&mut s, id, tag, &name, &function);
+            let of = s.tags.get(&id).copied();
+            decode_host_prop(&mut s, id, of, &name, &function);
         },
     )
 }
@@ -219,7 +225,7 @@ pub(crate) fn runtime_event(name: &str) -> Option<EventKind> {
 pub(crate) fn decode_prop<V: PropValue + HostInput>(
     s: &mut Shared,
     id: NodeId,
-    tag: Option<Tag>,
+    of: Option<Element>,
     name: &str,
     value: V,
 ) {
@@ -274,7 +280,7 @@ pub(crate) fn decode_prop<V: PropValue + HostInput>(
         return;
     }
     // A class list of a part (`headerClass`, a list's `contentClass`).
-    if let Some(make) = nsh_core::js::host::part_class_prop(name, tag) {
+    if let Some(make) = nsh_core::js::host::part_class_prop(name, of.map(|e| e.tag)) {
         let classes = value.as_string().unwrap_or_default();
         s.ops.push(Op::SetProp {
             id,
@@ -282,29 +288,24 @@ pub(crate) fn decode_prop<V: PropValue + HostInput>(
         });
         return;
     }
-    decode_host_prop(s, id, tag, name, &value);
+    decode_host_prop(s, id, of, name, &value);
 }
 
 /// Sets one of the core's own props.
 pub(crate) fn decode_host_prop<V: HostInput>(
     s: &mut Shared,
     id: NodeId,
-    tag: Option<Tag>,
+    of: Option<Element>,
     name: &str,
     value: &V,
 ) {
+    if name == "captureKeys" {
+        set_capture_keys(s, id, of, value);
+        return;
+    }
+    let tag = of.map(|e| e.tag);
     let mut cx = tag.map_or_else(HostCx::default, HostCx::for_element);
-    // (Keystrokes: `mod` is Command where the platform follows Apple's
-    // conventions.)
-    let decoded = if name == "captureKeys" {
-        let apple = nsh_core::keymap::apple_keys(s.env.os, s.env.apple_keyboard);
-        let keys = nsh_core::js::host::decode_capture_keys(value, &mut cx, apple);
-        // (A value that names no keys gives back those named before.)
-        let keys = keys.unwrap_or(nsh_core::KeyCapture::None);
-        Some(Some(Prop::KeyCapture(keys)))
-    } else {
-        <Prop as HostProps>::decode(name, value, &mut cx)
-    };
+    let decoded = <Prop as HostProps>::decode(name, value, &mut cx);
     for message in cx.warnings {
         s.warn(message);
     }
@@ -319,5 +320,32 @@ pub(crate) fn decode_host_prop<V: HostInput>(
         }
         Some(None) => {}
         None => s.warn(format!("unsupported prop `{name}`")),
+    }
+}
+
+/// Sets `captureKeys` of element `id`. A value that names no keys gives back
+/// those named before; an element starts with none, so one that never named any
+/// is sent nothing.
+fn set_capture_keys<V: HostInput>(s: &mut Shared, id: NodeId, of: Option<Element>, value: &V) {
+    let mut cx = HostCx::default();
+    // (Keystrokes: `mod` is Command where the platform follows Apple's
+    // conventions.)
+    let apple = nsh_core::keymap::apple_keys(s.env.os, s.env.apple_keyboard);
+    let mut keys = nsh_core::js::host::decode_capture_keys(value, &mut cx, apple);
+    for message in cx.warnings {
+        s.warn(message);
+    }
+    let has = keys.as_ref().is_some_and(|k| !k.is_none());
+    if has != of.is_some_and(|e| e.captures) {
+        if let Some(element) = s.tags.get_mut(&id) {
+            element.captures = has;
+        }
+        if !has {
+            keys.get_or_insert(KeyCapture::None);
+        }
+    }
+    if let Some(keys) = keys {
+        let prop = Prop::KeyCapture(keys);
+        s.ops.push(Op::SetProp { id, prop });
     }
 }
