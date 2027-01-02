@@ -1540,3 +1540,52 @@ fn switching_from_range_to_single_drops_start_thumb_focus_and_drag() {
         "unmounting the start thumb must clear its drag state"
     );
 }
+
+#[test]
+fn pressing_or_micro_dragging_without_changing_value_emits_no_change_end() {
+    let mut app = start(controlled(50.0));
+    app.wait_for("text:Value 50").unwrap();
+
+    // The thumb moves less than a step and lifts: no change, so no end.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(6.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.settle();
+    assert!(app.shows("Value 50"));
+    assert!(app.shows("Changes"));
+    assert!(app.shows("Ends"));
+
+    // A drag to another step and back did change it: one end, at the value
+    // it started from.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(45.0), px(5.0)),
+            },
+            TouchAction::Move {
+                position: point(px(5.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.wait_for("text:Ends 50").unwrap();
+    assert!(app.shows("Value 50"));
+    assert!(!app.shows("Changes"));
+}
