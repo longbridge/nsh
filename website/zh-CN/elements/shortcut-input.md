@@ -66,7 +66,7 @@ fn new_tab_shortcut() -> impl IntoElement {
 | 单独的 Escape | 结束录制（输入框失去焦点），保留原值。 |
 | 单独的 Tab 或 Shift+Tab | 像其他控件一样移动焦点。 |
 
-字母取当前键盘布局在该键上输入的字母，与 keymap 匹配方式一致（AZERTY 上的 Ctrl+A 是 `ctrl+a`）；平台提供物理按键位置时，数字和标点按位置读取，所以 Shift+1 是 `shift+1` 而不是 `!`。按住不放不会重复录制。
+字母取当前键盘布局在该键上输入的字母，与 keymap 匹配方式一致（AZERTY 上的 Ctrl+A 是 `ctrl+a`）；平台提供物理按键位置时，数字和标点按位置读取，所以 Shift+1 是 `shift+1` 而不是 `!`。按住不放不会重复录制。输入法组合过程中的按键、死键，以及未同时按下 Control、Alt 或 Command 的 AltGr 按键都不会改变当前快捷键。
 
 ## 属性
 

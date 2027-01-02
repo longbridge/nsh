@@ -8,7 +8,8 @@
 //! on the keys the user presses to record). The next key pressed with its modifiers is the new value, as
 //! `nsh/keymap` writes a keystroke (`ctrl+shift+t`, `cmd+k`, `f11`):
 //!
-//! - modifier keys alone change nothing: the recording waits for a key;
+//! - modifier keys alone, input-method composition keys, dead keys, and bare
+//!   AltGr change nothing: the recording waits for a key;
 //! - Escape without modifiers ends the recording and keeps the value;
 //! - Backspace or Delete without modifiers clears it (`onChange("")`);
 //! - Tab and Shift+Tab without other modifiers move the focus as usual.
@@ -167,11 +168,26 @@ pub(crate) enum Recorded {
     Clear,
     /// Escape alone: stop recording.
     Cancel,
-    /// A modifier alone, Tab, or a key with no keystroke.
+    /// A modifier alone, Tab, an input-method/dead/bare-AltGr key, or a key
+    /// with no keystroke.
     Nothing,
 }
 
 pub(crate) fn recorded(e: &KeyEvent) -> Recorded {
+    // Keys handled by an input method or dead-key composition do not name a
+    // shortcut, even when the physical `code` is a regular key.
+    if e.is_composing || matches!(e.key.as_str(), "Process" | "Dead") {
+        return Recorded::Nothing;
+    }
+    let m = e.modifiers;
+    // Linux XKB Level3 Shift (AltGr) sets `alt_graph` without `ctrl`/`alt`;
+    // `Keystroke` cannot represent AltGr alone, and falling back to `code`
+    // would record an unmodified single key. When `ctrl`/`alt`/`cmd` are also
+    // set (such as Windows' Ctrl+Alt AltGr), keep recording those modifiers
+    // with `alt_graph: false` to match `Keystroke::parse_with`.
+    if m.alt_graph && !(m.ctrl || m.alt || m.cmd) {
+        return Recorded::Nothing;
+    }
     // A letter is the one the layout puts on the key, as the keymap
     // matches it (Ctrl+A on AZERTY is `ctrl+a`); digits and punctuation
     // by position, so Shift+1 is `shift+1`, not `!`.
@@ -188,7 +204,6 @@ pub(crate) fn recorded(e: &KeyEvent) -> Recorded {
     else {
         return Recorded::Nothing;
     };
-    let m = e.modifiers;
     let modifiers = Modifiers {
         ctrl: m.ctrl,
         alt: m.alt,
@@ -314,4 +329,212 @@ fn unshifted(c: char) -> char {
     BASE.iter()
         .find(|(s, _)| *s == c)
         .map_or(c, |&(_, base)| base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_event(
+        key: &'static str,
+        code: &'static str,
+        modifiers: Modifiers,
+        is_composing: bool,
+    ) -> KeyEvent {
+        let mut event = KeyEvent::default();
+        event.key = key.into();
+        event.code = code.into();
+        event.modifiers = modifiers;
+        event.is_composing = is_composing;
+        event
+    }
+
+    fn stroke(text: &str) -> Recorded {
+        Recorded::Stroke(Keystroke::parse_with(text, false).expect(text))
+    }
+
+    #[test]
+    fn ignores_composing_keys() {
+        let none = Modifiers::default();
+        assert_eq!(
+            recorded(&key_event("a", "KeyA", none, true)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Escape", "Escape", none, true)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Backspace", "Backspace", none, true)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Delete", "Delete", none, true)),
+            Recorded::Nothing
+        );
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recorded(&key_event("a", "KeyA", ctrl, true)),
+            Recorded::Nothing
+        );
+    }
+
+    #[test]
+    fn ignores_process_and_dead_keys_even_when_not_composing() {
+        let none = Modifiers::default();
+        assert_eq!(
+            recorded(&key_event("Process", "KeyA", none, false)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Dead", "BracketLeft", none, false)),
+            Recorded::Nothing
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recorded(&key_event("Dead", "Quote", shift, false)),
+            Recorded::Nothing
+        );
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recorded(&key_event("Process", "KeyK", ctrl, false)),
+            Recorded::Nothing
+        );
+    }
+
+    #[test]
+    fn ignores_bare_alt_graph_but_records_ctrl_alt_with_alt_graph() {
+        // Linux XKB Level3 Shift (AltGr+Q -> '@') sets alt_graph without ctrl/alt/cmd.
+        let bare_alt_graph = Modifiers {
+            alt_graph: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recorded(&key_event("@", "KeyQ", bare_alt_graph, false)),
+            Recorded::Nothing
+        );
+        // Shift+AltGr without ctrl/alt/cmd is also an AltGr typing level.
+        let shift_alt_graph = Modifiers {
+            shift: true,
+            alt_graph: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recorded(&key_event("Ω", "KeyQ", shift_alt_graph, false)),
+            Recorded::Nothing
+        );
+
+        // Windows reports Ctrl+Alt (AltGr) with ctrl, alt and alt_graph all set.
+        let win_alt_graph = Modifiers {
+            ctrl: true,
+            alt: true,
+            alt_graph: true,
+            ..Default::default()
+        };
+        let result = recorded(&key_event("@", "KeyQ", win_alt_graph, false));
+        assert_eq!(result, stroke("ctrl+alt+q"));
+        if let Recorded::Stroke(ks) = result {
+            assert!(!ks.modifiers.alt_graph);
+        }
+        assert_eq!(
+            recorded(&key_event("a", "KeyA", win_alt_graph, false)),
+            stroke("ctrl+alt+a")
+        );
+    }
+
+    #[test]
+    fn records_normal_keys_modifiers_cancel_and_clear() {
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // Layout letter (including AZERTY Ctrl+A on physical KeyQ).
+        assert_eq!(recorded(&key_event("a", "KeyA", none, false)), stroke("a"));
+        assert_eq!(
+            recorded(&key_event("a", "KeyQ", ctrl, false)),
+            stroke("ctrl+a")
+        );
+        assert_eq!(
+            recorded(&key_event("T", "KeyT", ctrl_shift, false)),
+            stroke("ctrl+shift+t")
+        );
+
+        // Digits and punctuation use physical position so Shift+1 is `shift+1`.
+        assert_eq!(
+            recorded(&key_event("!", "Digit1", shift, false)),
+            stroke("shift+1")
+        );
+        assert_eq!(
+            recorded(&key_event("?", "Slash", shift, false)),
+            stroke("shift+/")
+        );
+        assert_eq!(
+            recorded(&key_event("F11", "F11", none, false)),
+            stroke("f11")
+        );
+
+        // Modifiers alone and plain Tab / Shift+Tab are ignored.
+        assert_eq!(
+            recorded(&key_event("Shift", "ShiftLeft", shift, false)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Control", "ControlLeft", ctrl, false)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Tab", "Tab", none, false)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Tab", "Tab", shift, false)),
+            Recorded::Nothing
+        );
+        assert_eq!(
+            recorded(&key_event("Tab", "Tab", ctrl, false)),
+            stroke("ctrl+tab")
+        );
+
+        // Bare Escape cancels; bare Backspace / Delete clears; with modifiers they record.
+        assert_eq!(
+            recorded(&key_event("Escape", "Escape", none, false)),
+            Recorded::Cancel
+        );
+        assert_eq!(
+            recorded(&key_event("Escape", "Escape", shift, false)),
+            stroke("shift+escape")
+        );
+        assert_eq!(
+            recorded(&key_event("Backspace", "Backspace", none, false)),
+            Recorded::Clear
+        );
+        assert_eq!(
+            recorded(&key_event("Delete", "Delete", none, false)),
+            Recorded::Clear
+        );
+        assert_eq!(
+            recorded(&key_event("Backspace", "Backspace", ctrl, false)),
+            stroke("ctrl+backspace")
+        );
+    }
 }
