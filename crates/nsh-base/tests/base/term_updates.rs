@@ -108,12 +108,27 @@ fn a_rewritten_screen_takes_few_nodes_per_line_and_remakes_only_its_text() {
     );
 }
 
-/// A terminal that keeps four lines besides its screen, and a button that
-/// writes the next one.
+/// A terminal that keeps four lines besides its screen, and buttons that
+/// write the next one and the next 20.
 #[component]
 fn Log() -> impl IntoElement {
     let term_ref = component_ref::<Terminal>();
     let written = signal(0usize);
+    let button = move |id: &'static str, lines: usize| {
+        view()
+            .test_id(id)
+            .w(px(40.0))
+            .h(px(20.0))
+            .on_press(move || {
+                let Some(api) = term_ref.api::<TerminalApi>() else {
+                    return;
+                };
+                let n = written.get_untracked();
+                let next = n + 1..=n + lines;
+                api.write(next.map(|n| format!("line {n}\r\n")).collect::<String>());
+                written.set(n + lines);
+            })
+    };
     view()
         .child(
             view().w(px(640.0)).h(px(18.0 * 16.5)).child(
@@ -124,20 +139,8 @@ fn Log() -> impl IntoElement {
                     .flex_1(),
             ),
         )
-        .child(
-            view()
-                .test_id("write")
-                .w(px(40.0))
-                .h(px(20.0))
-                .on_press(move || {
-                    let Some(api) = term_ref.api::<TerminalApi>() else {
-                        return;
-                    };
-                    let n = written.get_untracked() + 1;
-                    api.write(format!("line {n}\r\n"));
-                    written.set(n);
-                }),
-        )
+        .child(button("write", 1))
+        .child(button("burst", 20))
         .child(text(move || format!("Written {}", written.get())))
 }
 
@@ -172,4 +175,29 @@ fn a_line_past_a_full_scrollback_draws_no_other_again() {
     app.wait_for("text:line 35").unwrap();
     let written: Vec<String> = (31..=35).map(|n| format!("line {n}")).collect();
     assert_eq!(*drawn.lock().unwrap(), written);
+}
+
+/// Output that replaces the whole screen changes the rows' text in place.
+#[test]
+fn a_screen_past_a_full_scrollback_makes_no_row_again() {
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Log>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    let made = Arc::new(Mutex::new(0));
+    let into = made.clone();
+    app.observe(move |_, batch| {
+        let new = |item: &&MountItem| matches!(item, MountItem::Create { .. });
+        *into.lock().unwrap() += batch.items.iter().filter(new).count();
+    });
+    app.wait_for("id:burst").unwrap();
+    for n in 1..=5 {
+        if n == 4 {
+            *made.lock().unwrap() = 0;
+        }
+        app.press("id:burst").unwrap();
+        app.wait_for(&format!("text:line {}", n * 20)).unwrap();
+    }
+    assert_eq!(*made.lock().unwrap(), 0);
 }

@@ -1182,7 +1182,8 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
 }
 
 /// A read-only terminal five rows high that keeps 20 lines, and buttons
-/// that write 30 lines, the next one, and what clears all but the screen.
+/// that write 30 lines, the next one, the next four, and what clears all
+/// but the screen.
 #[component]
 fn Build() -> impl IntoElement {
     let field = component_ref::<Terminal>();
@@ -1208,6 +1209,11 @@ fn Build() -> impl IntoElement {
             let n = next.get_untracked();
             next.set(n + 1);
             write(format!("next{n}\r\n"));
+        }))
+        .child(button("burst").on_press(move || {
+            let n = next.get_untracked();
+            next.set(n + 4);
+            write((n..n + 4).map(|n| format!("next{n}\r\n")).collect());
         }))
         .child(button("clear").on_press(move || write("\x1b[3J".into())))
         .child(text(move || if sized.get() { "Sized" } else { "Waiting" }))
@@ -1242,9 +1248,10 @@ fn output_past_a_full_scrollback_leaves_the_lines_read_in_view_and_selected() {
     app.drag("text:line18", point(px(60.0), px(0.0)), Default::default())
         .unwrap();
     assert_eq!(copy(&mut app).as_deref(), Some("e18"));
-    for _ in 0..7 {
+    for _ in 0..3 {
         app.press("id:append").unwrap();
     }
+    app.press("id:burst").unwrap();
     assert!(in_view(&app, "line16") && in_view(&app, "line20"));
     assert!(!in_view(&app, "line21"));
     assert_eq!(copy(&mut app).as_deref(), Some("e18"));
@@ -1253,9 +1260,18 @@ fn output_past_a_full_scrollback_leaves_the_lines_read_in_view_and_selected() {
     app.wheel("id:box", point(px(0.0), px(600.0))).unwrap();
     app.press("id:append").unwrap();
     assert!(in_view(&app, "next7") && !in_view(&app, "next3"));
+    // There too a line stays selected, until output replaces the screen: no
+    // other line is selected in its place.
+    app.drag("text:next6", point(px(60.0), px(0.0)), Default::default())
+        .unwrap();
+    app.press("id:append").unwrap();
+    assert_eq!(copy(&mut app).as_deref(), Some("xt6"));
+    app.press("id:burst").unwrap();
+    assert!(in_view(&app, "next12") && !in_view(&app, "next8"));
+    assert_eq!(copy(&mut app), None);
     // What clears the scrollback keeps the screen.
     app.press("id:clear").unwrap();
-    assert!(in_view(&app, "next4") && in_view(&app, "next7"));
+    assert!(in_view(&app, "next9") && in_view(&app, "next12"));
 }
 
 /// A terminal whose cursor blinks as `blink` says, with a button for each

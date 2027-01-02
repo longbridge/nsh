@@ -8154,6 +8154,36 @@ impl<M: TextEngine> Core<M> {
                         });
                     })
                 }
+                Some(virtual_list::ListKeys::From(first_number)) => {
+                    let count_src = list.count;
+                    let last: std::cell::Cell<Option<(usize, u32)>> = std::cell::Cell::new(None);
+                    crate::element::computed(move || {
+                        let (count, number) = (count_src.get(), first_number());
+                        let Some(old) = last.replace(Some((number, count))) else {
+                            count_signal.set(count as usize);
+                            *slot.borrow_mut() = Some((count, None));
+                            return;
+                        };
+                        // Rows that come or go at the end alone: the count
+                        // tells.
+                        let diff = (old.0 != number)
+                            .then(|| ListDiff::renumbered(old, (number, count)))
+                            .flatten()
+                            .map(Rc::new);
+                        move_rows(&cells, diff.as_deref(), count, None);
+                        count_signal.set(count as usize);
+                        patches.borrow_mut().push(super::views::Patch::Rows {
+                            list: id,
+                            binding: crate::element::Owner::current(),
+                            count,
+                            diff: diff.map(|diff| super::views::RowsDiff {
+                                from: None,
+                                diff: Some(diff),
+                            }),
+                            keys: None,
+                        });
+                    })
+                }
                 keys_kind => {
                     let count_src = list.count;
                     let keys_fn = match keys_kind {

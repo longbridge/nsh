@@ -29,7 +29,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{Os, Style, measure_text},
+    element::{Os, Style, measure_text, watch_scroll},
     platform::FontScaling,
     prelude::*,
     time::{Instant, now},
@@ -813,10 +813,26 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         });
     }
 
-    // The lines gone from the top and how many there are: output that
-    // changes neither leaves the list as it is.
+    let at_end = Rc::new(Cell::new(true));
+    {
+        let (list, at_end) = (term.list, at_end.clone());
+        watch_scroll(
+            move || list.node(),
+            move |e| {
+                let left = e.content_size.height.0 - e.size.height.0 - e.offset.y.0;
+                at_end.set(left < lh.get_untracked().0 / 2.0);
+            },
+        );
+    }
+    // The number of the top line, which grows by one for each line dropped
+    // but for those the rows stayed in place for, and how many lines there
+    // are: output that changes neither leaves the list as it is.
     let lines = {
-        let (term, dropped) = (term.clone(), dropped.clone());
+        let (term, top) = (term.clone(), Cell::new(0));
+        // As of the last output: the lines dropped, and how many there were.
+        let last = Cell::new((0, 0));
+        // The top line's number when the rows last stayed in place.
+        let stayed_at = Cell::new(0);
         computed(move || {
             term.rev.get();
             let emu = term.emu.borrow();
@@ -827,7 +843,19 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             if term.mouse_tracking.get_untracked() != tracking {
                 term.mouse_tracking.set(tracking);
             }
-            (dropped.get(), emu.line_count())
+            let (gone, count) = (dropped.get(), emu.line_count());
+            let (last_gone, last_count) = last.replace((gone, count));
+            // Output that replaces most of a screen at the end: to change
+            // the rows' text in place takes less than to make new rows. A
+            // selection kept until now would be of other lines then.
+            let written = (gone + count).saturating_sub(last_gone + last_count);
+            let rows = term.screen_size(emu.as_ref()).rows as usize;
+            if gone == last_gone || !at_end.get() || written * 2 <= rows {
+                top.set(top.get() + gone - last_gone);
+            } else if stayed_at.replace(top.get()) != top.get() {
+                term.list.clear_selection();
+            }
+            (top.get(), count)
         })
     };
     let (focused, program_blink) = (term.focused, term.program_blink);
@@ -858,7 +886,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     )
     // A line stays the same row when a full scrollback drops the oldest:
     // the view keeps the lines it shows, and those selected.
-    .key_at(move |i| dropped.get() + i)
+    .first_number(move || lines.get().0)
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());
