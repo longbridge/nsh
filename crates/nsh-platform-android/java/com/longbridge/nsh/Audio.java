@@ -132,7 +132,7 @@ final class Audio {
             }
             case 8: {
                 Player p = players.get(b.getInt());
-                if (p != null) p.pauseCommand();
+                if (p != null) p.pause();
                 return;
             }
             case 9: {
@@ -478,21 +478,6 @@ final class Audio {
 
     // --- Players ---------------------------------------------------------------
 
-    /** Tracks whether a {@code Pause} command owes a {@code "paused"} event. */
-    static final class PauseState {
-        private boolean unpaused;
-
-        void onResume() {
-            unpaused = true;
-        }
-
-        boolean onPause(boolean command, boolean active) {
-            boolean report = command ? (unpaused || active) : active;
-            unpaused = false;
-            return report;
-        }
-    }
-
     private final class Player {
         final int id;
         final String src;
@@ -506,7 +491,6 @@ final class Audio {
         boolean playing;
         /** Resume was asked and the player has not started yet. */
         boolean wantsPlay;
-        final PauseState pauseState = new PauseState();
         boolean failed;
         boolean atEnd;
         boolean closed;
@@ -699,7 +683,7 @@ final class Audio {
             if (mp == null || !prepared || closed) return;
             if (!requestFocus() && !playsWithoutFocus()) {
                 wantsPlay = false;
-                if (pauseState.onPause(false, true)) report(id, "paused");
+                report(id, "paused");
                 return;
             }
             pausedByFocus = false;
@@ -711,7 +695,6 @@ final class Audio {
                 }
                 wantsPlay = false;
                 mp.start();
-                pauseState.onResume();
                 setPlaying(true);
             } catch (IllegalStateException e) {
                 fail(String.valueOf(e.getMessage()));
@@ -729,7 +712,6 @@ final class Audio {
 
         void resume() {
             if (closed) return;
-            pauseState.onResume();
             if (failed) {
                 // Again from scratch.
                 failed = false;
@@ -741,22 +723,13 @@ final class Audio {
             if (prepared) start();
         }
 
-        void pauseCommand() {
-            pause(false, true);
-        }
-
         void pause() {
-            pause(false, false);
+            pause(false);
         }
 
         /** Pauses; {@code keepFocus}: another app took the focus for a while, and it comes back. */
         void pause(boolean keepFocus) {
-            pause(keepFocus, false);
-        }
-
-        private void pause(boolean keepFocus, boolean command) {
             boolean was = playing || wantsPlay;
-            boolean shouldReport = pauseState.onPause(command, was);
             wantsPlay = false;
             if (playing && mp != null) {
                 try {
@@ -768,7 +741,7 @@ final class Audio {
             setPlaying(false);
             handler.removeCallbacks(ticker);
             if (!keepFocus) abandonFocus();
-            if (shouldReport) report(id, "paused");
+            if (was) report(id, "paused");
         }
 
         void seek(int ms) {
@@ -801,7 +774,6 @@ final class Audio {
         void close() {
             if (closed) return;
             closed = true;
-            pauseState.onPause(false, false);
             wantsPlay = false;
             setPlaying(false);
             handler.removeCallbacks(ticker);

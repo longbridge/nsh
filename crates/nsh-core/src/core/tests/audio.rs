@@ -1051,3 +1051,32 @@ fn resuming_again_after_pause_while_writing_plays_once_written() {
         ]
     );
 }
+
+#[test]
+fn pausing_after_a_data_write_failed_does_not_report_paused() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, mut events) = open(&mut c, "data:audio/wav;base64,@secret@", None);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    send(&mut c, AudioCommand::Resume { id });
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let event = loop {
+        assert_eq!(asked(&mut c), []);
+        if let std::task::Poll::Ready(event) = events.poll_next(&mut cx) {
+            break event;
+        }
+        assert!(std::time::Instant::now() < end, "no failure");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(
+        event,
+        Some(AudioEvent::Failed {
+            error: AudioError::NotSupported,
+            ..
+        })
+    ));
+    send(&mut c, AudioCommand::Pause { id });
+    assert_eq!(events.poll_next(&mut cx), std::task::Poll::Pending);
+    assert_eq!(asked(&mut c), []);
+}

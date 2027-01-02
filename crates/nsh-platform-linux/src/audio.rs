@@ -235,8 +235,6 @@ struct Player {
     /// A seek waits for the load: GTK seeks only a prepared stream.
     seek_to: Cell<Option<Duration>>,
     playing: Cell<bool>,
-    /// A `Resume` arrived and has not been answered by a `Paused` yet.
-    unpaused: Cell<bool>,
 }
 
 impl Player {
@@ -265,7 +263,6 @@ impl Player {
             wants_play: Cell::new(false),
             seek_to: Cell::new(None),
             playing: Cell::new(false),
-            unpaused: Cell::new(false),
         });
         if player.file.is_none() {
             player.fail(
@@ -447,7 +444,6 @@ impl Player {
                 let _ = self.stream();
             }
             AudioCommand::Resume { .. } => {
-                self.unpaused.set(true);
                 if self.failed.get() && self.file.is_some() {
                     // Tried again from the start.
                     self.close();
@@ -467,7 +463,6 @@ impl Player {
             }
             AudioCommand::Pause { .. } => {
                 apply_pause(
-                    &self.unpaused,
                     &self.playing,
                     &self.wants_play,
                     &self.buffering,
@@ -476,9 +471,7 @@ impl Player {
                             stream.set_playing(false);
                         }
                     },
-                    |event| {
-                        self.report(event);
-                    },
+                    |event| self.report(event),
                 );
             }
             AudioCommand::Seek { position, .. } => {
@@ -556,20 +549,18 @@ fn media_error(message: &str) -> String {
 }
 
 /// Applies the state transition and event emission for `AudioCommand::Pause`:
-/// clears `unpaused`, `playing`, `wants_play`, and `buffering` before calling
+/// clears `playing`, `wants_play`, and `buffering` before calling
 /// `pause_native` (so any synchronous GTK/GStreamer callback sees paused
 /// flags), then emits `Buffer { buffering: false }` (if buffering) followed by
-/// `Paused` whenever an unacknowledged play was active, waiting to load, ended,
-/// or failed.
+/// `Paused` whenever a play was active or waiting to load.
 fn apply_pause(
-    unpaused: &Cell<bool>,
     playing: &Cell<bool>,
     wants_play: &Cell<bool>,
     buffering: &Cell<bool>,
     pause_native: impl FnOnce(),
     mut emit: impl FnMut(AudioEvent),
 ) {
-    let should_ack = unpaused.replace(false) | playing.replace(false) | wants_play.replace(false);
+    let should_ack = playing.replace(false) | wants_play.replace(false);
     let was_buffering = buffering.replace(false);
     pause_native();
     if was_buffering {
@@ -601,22 +592,19 @@ mod tests {
     }
 
     #[test]
-    fn apply_pause_transitions_state_emits_in_order_and_is_idempotent() {
-        let run = |u, p, w, b| {
-            let unpaused = Cell::new(u);
+    fn apply_pause_stops_loading_or_playing_and_is_idempotent() {
+        let run = |p, w, b| {
             let playing = Cell::new(p);
             let wants_play = Cell::new(w);
             let buffering = Cell::new(b);
             let events = std::cell::RefCell::new(Vec::new());
             let native_called = Cell::new(false);
             apply_pause(
-                &unpaused,
                 &playing,
                 &wants_play,
                 &buffering,
                 || {
                     native_called.set(true);
-                    assert!(!unpaused.get());
                     assert!(!playing.get());
                     assert!(!wants_play.get());
                     assert!(!buffering.get());
@@ -628,13 +616,11 @@ mod tests {
                 },
             );
             assert!(native_called.get());
-            assert!(!unpaused.get());
             assert!(!playing.get());
             assert!(!wants_play.get());
             assert!(!buffering.get());
             let mut second = Vec::new();
             apply_pause(
-                &unpaused,
                 &playing,
                 &wants_play,
                 &buffering,
@@ -647,16 +633,15 @@ mod tests {
             events.into_inner()
         };
         assert_eq!(
-            run(true, false, true, true),
-            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused,]
+            run(false, true, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused]
         );
-        assert_eq!(run(true, false, true, false), vec![AudioEvent::Paused]);
+        assert_eq!(run(false, true, false), vec![AudioEvent::Paused]);
         assert_eq!(
-            run(true, true, false, true),
-            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused,]
+            run(true, false, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused]
         );
-        assert_eq!(run(true, true, true, false), vec![AudioEvent::Paused]);
-        assert_eq!(run(true, false, false, false), vec![AudioEvent::Paused]);
-        assert_eq!(run(false, false, false, false), Vec::<AudioEvent>::new());
+        assert_eq!(run(true, false, false), vec![AudioEvent::Paused]);
+        assert_eq!(run(false, false, false), Vec::<AudioEvent>::new());
     }
 }
