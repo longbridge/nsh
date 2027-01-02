@@ -3223,6 +3223,11 @@ pub(crate) fn most_overflow(state: &ViewState) -> f32 {
 /// (points): a pixel, at most a point.
 const HINTED_INK: f32 = 1.0;
 
+/// The room in the image of a shadow or of a mask (points). Half a point keeps
+/// every row there, and a larger image takes longer to fill; a color matrix
+/// loses rows with less than [`HINTED_INK`].
+const IMAGE_ROOM: f32 = 0.5;
+
 /// How far `layout` reaches above and below a frame `height` tall whose top
 /// is `top` above it, for [`overflow`] to round up.
 fn layout_vertical_overflow(
@@ -3462,16 +3467,16 @@ fn draw_shadowed(
     };
     let glyphs = glyphs.get_or_init(|| {
         let [x0, y0, x1, y1] = edges(&shadowed.child().bounds());
-        // [`roomy_edges`] are so above and below.
+        // [`IMAGE_ROOM`] is there above and below, at whole points.
         [(x0 - 1.0).floor(), y0, (x1 + 1.0).ceil(), y1]
     });
     // Only the edges that hide about a point of the glyphs or more: a view its
     // text's size cuts nothing, and may grow without a new node.
     let hides = [
         cut[0] > glyphs[0] + 2.0,
-        cut[1] > glyphs[1] + 2.0,
+        cut[1] > glyphs[1] + 1.0 + IMAGE_ROOM,
         cut[2] < glyphs[2] - 2.0,
-        cut[3] < glyphs[3] - 2.0,
+        cut[3] < glyphs[3] - 1.0 - IMAGE_ROOM,
     ];
     // Out of the clip around the view's content, and back in for what the
     // view draws next.
@@ -3494,21 +3499,21 @@ fn draw_shadowed(
 }
 
 /// A text's `node` for GSK to draw into an image of its bounds (a color matrix,
-/// a mask, a shadow). A text node's bounds may miss a row of a hinted glyph on
+/// a path's mask). A text node's bounds may miss a row of a hinted glyph on
 /// a fractional baseline: a clear node beside it makes room.
 fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
-    gsk::ContainerNode::new(&[room_around(&node.bounds()), node.clone()]).upcast()
+    gsk::ContainerNode::new(&[room_around(&node.bounds(), HINTED_INK), node.clone()]).upcast()
 }
 
 /// The clear node for a text of these bounds. Texts of a height at the same place
 /// in their views, as the labels of a list, share one.
-fn room_around(bounds: &graphene::Rect) -> gsk::RenderNode {
+fn room_around(bounds: &graphene::Rect, room: f32) -> gsk::RenderNode {
     const ROOMS: usize = 16;
     thread_local! {
         static LAST: RefCell<VecDeque<(Edges, gsk::RenderNode)>> =
             const { RefCell::new(VecDeque::new()) };
     }
-    let place = roomy_edges(bounds);
+    let place = roomy_edges(bounds, room);
     LAST.with_borrow_mut(|last| {
         if let Some((_, room)) = last.iter().find(|(at, _)| *at == place) {
             return room.clone();
@@ -3520,13 +3525,13 @@ fn room_around(bounds: &graphene::Rect) -> gsk::RenderNode {
     })
 }
 
-/// The left edge of `bounds`, a point longer above and below, at whole points: a
+/// The left edge of `bounds`, `room` longer above and below, at whole points: a
 /// fractional baseline may take a row a part of one further. Without a width it
 /// counts in the bounds of a container, and GSK draws nothing for it.
-fn roomy_edges(bounds: &graphene::Rect) -> Edges {
+fn roomy_edges(bounds: &graphene::Rect, room: f32) -> Edges {
     let [x, y0, _, y1] = edges(bounds);
     let x = x.floor();
-    [x, (y0 - HINTED_INK).floor(), x, (y1 + HINTED_INK).ceil()]
+    [x, (y0 - room).floor(), x, (y1 + room).ceil()]
 }
 
 /// Appends the text's node in the color it has now. `roomy` keeps the node
@@ -3580,8 +3585,8 @@ fn append(
 }
 
 /// The render node of a laid out text: glyph runs split where the color
-/// or decoration changes, decorations, the shadow. With `room` it is as
-/// [`with_room`] makes one.
+/// or decoration changes, decorations, the shadow. With `room` a clear node
+/// gives it [`IMAGE_ROOM`], as [`with_room`] does.
 fn build(
     text: &AttributedText,
     layout: &LinuxLayout,
@@ -3762,7 +3767,7 @@ fn build(
         nodes.extend(snapshot.to_node());
     }
     if let Some(ink) = ink {
-        nodes.push(room_around(&ink));
+        nodes.push(room_around(&ink, IMAGE_ROOM));
     }
     let node = match nodes.len() {
         0 => return None,
@@ -5980,7 +5985,8 @@ mod tests {
     #[test]
     fn texts_at_one_place_share_their_room() {
         crate::gtk_test::run(|| {
-            let at = |x: f32, y: f32| room_around(&graphene::Rect::new(x, y, 40.0, 13.5));
+            let at =
+                |x: f32, y: f32| room_around(&graphene::Rect::new(x, y, 40.0, 13.5), HINTED_INK);
             let room = at(0.4, 3.2);
             assert_eq!(room.bounds(), graphene::Rect::new(0.0, 2.0, 0.0, 16.0));
             assert_eq!(at(0.7, 3.4).as_ptr(), room.as_ptr());
