@@ -337,11 +337,12 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   clamped to its content. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
   `refreshing`, `refreshIndicator`, `pullValue`, paging and snapping, `contentInset`, `scrollbar`, `scrollable`,
   `keyboardDismissMode`) and what needs a scroll view of the list's own (`inverted`,
-  `maintainVisibleContentPosition`) are ignored there, each warned of once; a zoomable scroll view around it is not
-  supported. Sticky rows stick to the view's viewport, as CSS `position: sticky` in its container. Its props carry
-  `ViewProps::screen_order` (its axis): the platforms read its cells in the order they are on screen, as they read a
-  scroll view's content, since recycled cells are not in their rows' order in the tree. Lists of their
-  own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
+  `maintainVisibleContentPosition`) are ignored there, each warned of once. Sticky rows stick to the view's viewport,
+  as CSS `position: sticky` in its container, unless the view is zoomable. A zoomed view's offset, viewport and range
+  count in the points of its content, as the list is laid out (`OuterInput`), and what the list asks of it in the
+  points it scrolls by. The list's props carry `ViewProps::screen_order` (its axis): the platforms read its cells in
+  the order they are on screen, as they read a scroll view's content, since recycled cells are not in their rows' order
+  in the tree. Lists of their own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
   (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on
