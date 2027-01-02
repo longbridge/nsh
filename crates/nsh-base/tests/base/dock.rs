@@ -1421,6 +1421,66 @@ fn dragging_a_split_s_handle_resizes_it() {
     app.wait_for("Layout h([*a b]:500 [*c]:299)").unwrap();
 }
 
+/// The workspace of `layout` on a desktop's headless surface 1000 wide
+/// that lays out right to left: the area is at its right, 200 to 1000.
+fn start_rtl(layout: DockAreaLayout) -> Headless {
+    let mut app = start(layout, 1000.0);
+    app.set_environment("rtl", |env| env.rtl = true).unwrap();
+    app.settle();
+    app
+}
+
+#[test]
+fn a_split_s_handle_resizes_the_groups_beside_it_from_right_to_left() {
+    // a and b on the right, c on the left.
+    let mut app = start_rtl(two_groups());
+    app.drag(
+        "role:splitter",
+        point(px(-100.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a b]:500 [*c]:299)").unwrap();
+}
+
+#[test]
+fn a_tab_is_dropped_at_the_slot_it_is_over_from_right_to_left() {
+    // Tabs 80 wide from the right: a's center at 960, b's at 880, c's at
+    // 800.
+    let layout = DockAreaLayout::new(DockLayout::tabs().panel("a").panel("b").panel("c"));
+    let mut app = start_rtl(layout);
+    // c to the right of a's center: first.
+    app.drag(
+        "id:tab-c",
+        point(px(180.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*c a b])").unwrap();
+    // a, now in the middle, to the left of b's: last.
+    app.drag(
+        "id:tab-a",
+        point(px(-100.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([c b *a])").unwrap();
+}
+
+#[test]
+fn a_tab_dropped_on_an_edge_goes_to_that_side_from_right_to_left() {
+    let mut app = start_rtl(two_groups());
+    // c's content is 200 to 599. b (its tab's center at 880) to its left
+    // edge: on the left of c, after it in the layout.
+    app.drag(
+        "id:tab-b",
+        point(px(-640.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a]:400 [*c] [*b])").unwrap();
+}
+
 #[test]
 fn a_dock_opens_and_closes_and_keeps_its_panels() {
     let mut app = start(with_files(), 1000.0);
