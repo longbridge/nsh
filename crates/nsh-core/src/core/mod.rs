@@ -95,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::{InlineMargin, LayoutTree},
+    layout_tree::{Fitted, InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -1787,6 +1787,10 @@ impl Node {
 enum Cut {
     /// Nothing, or what is around it: it is not looked at again.
     Around,
+    /// Unknown: some came to the text as wide as its width lets them be. Once
+    /// it is laid out they are laid out again if there is more
+    /// ([`Core::find_room`]).
+    Back,
     /// Its own width or maximum: as wide as they came out in that, it does not
     /// get wider by itself once there is more.
     Own,

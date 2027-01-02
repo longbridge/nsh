@@ -789,6 +789,89 @@ fn svg_safety_thin_layers_at_an_offset_are_budgeted() {
 }
 
 #[test]
+fn svg_safety_shapes_too_large_to_fill_are_refused() {
+    let draw = |body: &str, px| {
+        let doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{body}</svg>"#
+        );
+        rasterize(doc.as_bytes(), px)
+    };
+    // 6.4e9 pixels high or more at 32 pixels, from above the canvas to below.
+    let tall = r#"<path fill="white" d="M1 -1e9h8v2e9h-8z"/>"#;
+    let square = r#"<path d="M0 0h9v9h-9z" "#;
+    let refused = [
+        tall.into(),
+        r#"<path d="M0 -1e9L9 9H0z"/>"#.into(),
+        r#"<rect x="-1e30" y="-1e30" width="2e30" height="2e30"/>"#.into(),
+        r#"<circle r="1e9"/>"#.into(),
+        r#"<path d="M0 -1e9Q9 0 0 1e9z"/>"#.into(),
+        r#"<path d="M0 -1e9C9 0 9 0 0 1e9z"/>"#.into(),
+        // Strokes, which are filled outlines.
+        r#"<path fill="none" stroke="red" stroke-width="2" d="M5 -1e9V9"/>"#.into(),
+        r#"<path fill="none" stroke="red" stroke-width="2e9" d="M1 5H9"/>"#.into(),
+        r#"<path fill="none" stroke="red" stroke-width="2" stroke-dasharray="1e8" d="M5 -1e9V9"/>"#
+            .into(),
+        // At the scale it is drawn.
+        r#"<g transform="scale(1e9)"><path d="M0 -1h1v2h-1z"/></g>"#.into(),
+        r#"<g transform="rotate(90)"><path d="M-1e9 -9h2e9v8h-2e9z"/></g>"#.into(),
+        r#"<g transform="translate(0 1e30)"><g transform="translate(0 -1e30)"><path d="M1 -1e8h8v2e8h-8z"/></g></g>"#.into(),
+        // In a layer, and as what a layer is cut or filled with.
+        r#"<g opacity=".5"><path d="M1 -3e8h8V9h-8z"/></g>"#.into(),
+        r#"<filter id="f"><feOffset/></filter><g filter="url(#f)" transform="rotate(9)"><path d="M1 -3e8h8V9h-8z"/></g>"#.into(),
+        format!(r#"<clipPath id="c">{tall}</clipPath>{square} clip-path="url(#c)"/>"#),
+        format!(r#"<mask id="m">{tall}</mask>{square} mask="url(#m)"/>"#),
+        format!(
+            r##"<mask id="m" maskUnits="userSpaceOnUse" x="0" y="-1e9" width="9" height="2e9"><path fill="white" d="M0 0h9v9z"/></mask>{square} mask="url(#m)"/>"##
+        ),
+        format!(
+            r#"<pattern id="p" patternUnits="userSpaceOnUse" width="9" height="9">{tall}</pattern>{square} fill="url(#p)"/>"#
+        ),
+        format!(
+            r##"<defs><g id="g">{tall}</g></defs><filter id="f"><feImage href="#g"/></filter>{square} filter="url(#f)"/>"##
+        ),
+        format!(
+            r#"<image width="9" height="9" transform="translate(0 -1e9) scale(1 1e9)" href="{}"/>"#,
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        ),
+    ];
+    for body in &refused {
+        for px in [32, 300] {
+            assert_eq!(draw(body, px), Err(Error::TooManyNodes), "{px}: {body}");
+        }
+    }
+    // As wide, in a canvas that it does not cover.
+    let wide = r#"<path d="M-1e9 2h2e9v5h-2e9z"/>"#;
+    assert_eq!(draw(wide, 300), Err(Error::TooManyNodes));
+    for (body, px) in [
+        (wide, 32),
+        // Large, but in the range.
+        (r#"<path d="M1 -1e8h8v2e8h-8z"/>"#, 32),
+        (r#"<circle r="1e8"/>"#, 32),
+        // Drawn as lines, and without antialiasing.
+        (
+            r#"<path stroke="red" stroke-width=".1" d="M5 -1e9V9"/>"#,
+            32,
+        ),
+        (
+            r#"<path shape-rendering="crispEdges" d="M1 -3e8h8v6e8h-8z"/>"#,
+            32,
+        ),
+    ] {
+        assert!(!transparent(&draw(body, px).unwrap()), "{body}");
+    }
+    // Beside the canvas, and not drawn at all.
+    for body in [
+        r#"<path d="M1e9 -1e9h9v2e9h-9z"/>"#,
+        r#"<path d="M0 -5e9h9v2e9h-9z"/>"#,
+        r#"<path visibility="hidden" d="M1 -1e9h8v2e9h-8z"/>"#,
+        r#"<path fill="none" d="M1 -1e9h8v2e9h-8z"/>"#,
+        r#"<path d="M5 -1e9V1e9"/>"#,
+    ] {
+        assert!(transparent(&draw(body, 300).unwrap()), "{body}");
+    }
+}
+
+#[test]
 fn svg_safety_drawings_visiting_too_many_nodes_are_refused() {
     // Each pattern fills two squares with the next: drawing one square
     // draws 2^24 of the last.

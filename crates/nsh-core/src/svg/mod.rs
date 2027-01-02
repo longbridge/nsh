@@ -202,8 +202,9 @@ pub enum Error {
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
     /// and clip paths count each time they are drawn. Also an element of more
     /// than 1024 attributes, more or longer namespaces than a drawing needs,
-    /// styles that take the CSS parser seconds, and an arc of a radius that
-    /// makes it a very large number of curves. Its [`drawing`] may also exceed
+    /// styles that take the CSS parser seconds, an arc of a radius that makes it
+    /// a very large number of curves, and a shape that is hundreds of millions
+    /// of pixels large where it is drawn. Its [`drawing`] may also exceed
     /// the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
@@ -239,7 +240,7 @@ impl fmt::Display for Error {
                 f,
                 "walking or drawing the SVG would visit more than {} nodes or too many path \
                  segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
-                 namespaces or styles take too long to read, or an arc is too large",
+                 namespaces or styles take too long to read, or a shape is too large",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),

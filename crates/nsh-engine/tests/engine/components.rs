@@ -8875,10 +8875,17 @@ mount(() => (
         // Without a value the calendar would open on the month of the day the
         // test runs on.
         let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
-        let source = source
-            .replace("DISABLED", disabled)
-            .replace("PROPS", props)
-            .replace("START", start);
+        // (A prop is given once: nshs takes no second one.)
+        let source = [
+            "disabledMatcher={matcher}",
+            "onChange={(e: any) => change(e.value)}",
+        ]
+        .into_iter()
+        .filter(|given| props.contains(given.split_inclusive('=').next().unwrap()))
+        .fold(source.to_owned(), |source, given| source.replace(given, ""))
+        .replace("DISABLED", disabled)
+        .replace("PROPS", props)
+        .replace("START", start);
         let (engine, rx) = start_in(
             &source,
             Environment {

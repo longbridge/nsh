@@ -1742,6 +1742,78 @@ fn wait_for_text(
     text.expect("shown")
 }
 
+const TOUCH_SCHEME_APP: &str = r#"import { colorScheme, computed, mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+const read = signal("");
+const reads = (how: string) => read.set(`${read()} ${how}:${colorScheme()}`);
+function App() {
+  // The app root's: of the window declared as "main",
+  // also where it is read before that one opens.
+  const root = computed(() => `root ${colorScheme()}`);
+  return (
+    <>
+      <Window id="viewer" title="Viewer" colorScheme="light">
+        <Text>{`first ${root()}`}</Text>
+        <View
+          onTouchStart={() => reads("start")}
+          onStartShouldSetResponder={() => {
+            reads("asked");
+            return true;
+          }}
+          onResponderGrant={() => reads("grant")}
+        >
+          <Text>{`read${read()}`}</Text>
+        </View>
+      </Window>
+      <Window id="main" colorScheme="dark">
+        <Text>{root()}</Text>
+      </Window>
+    </>
+  );
+}
+mount(App);
+"#;
+
+/// The touch and responder handlers of a view read its window's scheme (a
+/// light window beside a dark main one), and the app's root the scheme of
+/// the window it declares as `"main"`.
+#[test]
+fn touches_and_the_root_read_the_scheme_of_their_window() {
+    use nsh_core::{ROOT_ID, TouchPhase};
+    let (engine, rx) = crate::components::start_with(
+        TOUCH_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown: Vec<MountBatch> = Vec::new();
+    wait_for_text(&rx, &mut shown, &|t| t == "root dark");
+    wait_for_text(&rx, &mut shown, &|t| t == "first root dark");
+    wait_for_text(&rx, &mut shown, &|t| t == "read");
+    let text = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Text { id, text, .. } if text.text == "read" => Some(*id),
+        _ => None,
+    });
+    let view = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Insert { parent, child, .. } if *child == text => Some(*parent),
+        _ => None,
+    });
+    engine.control().dispatch_event(
+        ROOT_ID,
+        EventKind::Touch,
+        crate::js_touch::touch(TouchPhase::Start, view, 5.0, 5.0, 0.0, None),
+    );
+    let said = wait_for_text(&rx, &mut shown, &|t| t.contains("grant:"));
+    for how in ["start", "asked", "grant"] {
+        assert!(said.contains(&format!("{how}:light")), "{said}");
+    }
+}
+
 const KEYS_SCHEME_APP: &str = r#"import { colorScheme, keymap, mount, signal, Text, token, View } from "nsh";
 import { Menu, Window } from "nsh/desktop";
 
