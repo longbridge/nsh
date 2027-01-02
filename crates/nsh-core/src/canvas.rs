@@ -1295,7 +1295,8 @@ impl Drawing {
     }
 }
 
-/// A length: one that is not finite drops the operation (as an `f32`).
+/// A length: values of another type are zero, one that is not finite drops
+/// the operation (as an `f32`'s).
 impl<Cx> OpArg<Cx> for Points {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,

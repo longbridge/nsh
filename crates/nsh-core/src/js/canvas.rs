@@ -135,9 +135,10 @@ pub fn decode<L: HostList<Item: HostInput>>(
 }
 
 /// A constant, or an animated value the canvas reads while it draws (a slot
-/// of the drawing; one past the most a drawing reads is 0). Anything else
-/// (NaN, a value left undefined) drops the operation, as in HTML Canvas: a
-/// line goes on to the point after a gap in a chart's data.
+/// of the drawing). A constant that is not finite drops the operation, as
+/// in HTML Canvas: a line goes on to the point after a gap in a chart's
+/// data. Anything else (`null`, an animated value past the most a drawing
+/// reads) is 0.
 impl OpArg<Recording> for Num {
     #[inline]
     fn read<L: HostList<Item: HostInput>>(
@@ -149,8 +150,12 @@ impl OpArg<Recording> for Num {
             let n = n as f32;
             return Ok(n.is_finite().then_some(Num::Const(n)));
         }
-        Ok(v.animated_node()
-            .map(|node| rec.slot(node).map_or(Num::Const(0.0), Num::Slot)))
+        Ok(Some(
+            match v.animated_node().and_then(|node| rec.slot(node)) {
+                Some(slot) => Num::Slot(slot),
+                None => Num::Const(0.0),
+            },
+        ))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -307,7 +312,7 @@ impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
         };
         let mut out = [0f32; 4];
         for (i, o) in out.iter_mut().enumerate().take(v.len()) {
-            *o = v.item(i).and_then(|n| n.as_number()).unwrap_or(f64::NAN) as f32;
+            *o = v.item(i).and_then(|n| n.as_number()).unwrap_or(0.0) as f32;
         }
         if out.iter().any(|n| !n.is_finite()) {
             return Ok(None);

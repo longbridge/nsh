@@ -195,7 +195,7 @@ canvas(draw.clone())
 
 在 TSX 中，`cx.canvas.width` 和 `cx.canvas.height` 给出画布以点为单位的尺寸。
 
-**支持的范围**：绘制操作。像素由平台写入，因此 `getImageData` / `putImageData` 等像素访问不在其中，`filter` 也不在其中。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。在 TSX 中，不是有限值的数字也是如此：图表数据有缺口（`NaN` 或 `undefined`）时，折线直接连到下一个点。
+**支持的范围**：绘制操作。像素由平台写入，因此 `getImageData` / `putImageData` 等像素访问不在其中，`filter` 也不在其中。与 HTML Canvas 一样，无效的颜色或字体只会让那一个操作被丢弃。在 TSX 中，不是有限值的数字也是如此：图表数据有缺口（`NaN`）时，折线直接连到下一个点。
 
 ## 路径与 SVG 路径数据
 

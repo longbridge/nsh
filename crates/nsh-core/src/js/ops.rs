@@ -105,8 +105,8 @@ pub trait OpArg<Cx>: Sized {
     /// How many items it takes (an `[f32; 4]` four, one parameter each).
     const ARITY: usize = 1;
     /// The argument; `None` drops the operation (an invalid color, a number
-    /// that is not finite, as in HTML Canvas). Other types take a value of
-    /// another type as their default.
+    /// that is not finite, as in HTML Canvas). Values of another type are the
+    /// type's default.
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         cx: &mut Cx,
@@ -174,14 +174,15 @@ pub trait JsOps: Sized {
     fn properties(types: &mut TsTypes, out: &mut Vec<OpProperty>);
 }
 
-/// Anything but a finite number drops the operation.
+/// Values of another type are 0; a number that is not finite drops the
+/// operation.
 impl<Cx> OpArg<Cx> for f32 {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         _: &mut Cx,
     ) -> Result<Option<Self>, OpsError> {
-        let n = r.arg()?.as_number().map(|n| n as f32);
-        Ok(n.filter(|n| n.is_finite()))
+        let n = r.arg()?.as_number().map_or(0.0, |n| n as f32);
+        Ok(n.is_finite().then_some(n))
     }
 
     fn ts(_: &mut TsTypes) -> String {
