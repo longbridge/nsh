@@ -7113,11 +7113,37 @@ fn word_edge(
     dir: i32,
     spaceless: impl Fn(&str, usize) -> Option<Range<usize>>,
 ) -> Option<usize> {
+    let (caret, units) = utf16_position(text, off);
+    // Beside an ideograph or Hiragana, as at most presses in such text, its
+    // word is the answer.
+    if dir < 0 {
+        if units == off
+            && let Some((at, _)) = text[..caret].char_indices().next_back()
+            && text[at..].starts_with(stands_alone)
+        {
+            let start = spaceless(text, at).map_or(at, |found| found.start);
+            return Some(units - utf16_len(&text[start..caret]));
+        }
+    } else if let Some(c) = text[caret..].chars().next()
+        && stands_alone(c)
+    {
+        let end = spaceless(text, caret).map_or(caret + c.len_utf8(), |found| found.end);
+        let rest = &text[end..];
+        if rest.is_empty()
+            || rest.starts_with(|c| stands_alone(c) || matches!(c, '，' | '、' | '。'))
+        {
+            return Some(units + utf16_len(&text[caret..end]));
+        }
+    }
     let of_spaceless = |c: char| nsh_core::words::is_spaceless(c) && c.is_alphanumeric();
-    let mut at = 0;
+    let (from, mut at) = match words_begin(&text[..caret], dir) {
+        0 => (0, 0),
+        from => (from, units - utf16_len(&text[from..caret])),
+    };
     let mut next = None;
     let mut previous = None;
-    for (byte, word) in text.split_word_bound_indices() {
+    for (byte, word) in text[from..].split_word_bound_indices() {
+        let byte = from + byte;
         let start = at;
         at += utf16_len(word);
         if dir > 0 {
@@ -7159,6 +7185,29 @@ fn word_edge(
         }
         _ => start,
     })
+}
+
+/// An ideograph or Hiragana: a Unicode word of its own, with a boundary
+/// before it whatever the text before it is.
+fn stands_alone(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3041}'..='\u{3096}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// Where the words of a text that begins with `before` can be counted from
+/// (a byte offset), to find the one beside its end: near the end, at a space
+/// or a character that [`stands_alone`], which the text before them cannot
+/// join. Going back, the last word start is never before it.
+fn words_begin(before: &str, dir: i32) -> usize {
+    let mut word = dir > 0;
+    for (at, &b) in before.as_bytes().iter().enumerate().rev().take(128) {
+        match b {
+            b' ' if word => return at,
+            // The first byte of no other script's characters.
+            0xE3..=0xE9 if before[at..].starts_with(stands_alone) => return at,
+            _ => word |= b.is_ascii_alphanumeric(),
+        }
+    }
+    0
 }
 
 /// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
@@ -7957,6 +8006,10 @@ mod tests {
             "中日 é 👩‍💻 hello",
             "אבג\u{fffc}𐐀x",
             "one\r\ntwo",
+            // Where a step begins to count: a space, an ideograph, neither.
+            "a  b. \u{301} c’s _ d",
+            "é x中\u{301}の，a々カタカナ_ 1日🇯🇵🇯🇵中",
+            &"カナ".repeat(70),
         ] {
             let mut at = 0;
             let mut words = Vec::new();

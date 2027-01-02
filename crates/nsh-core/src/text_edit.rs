@@ -1191,7 +1191,17 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
 
 /// Length of `s` in UTF-16 units.
 pub fn utf16_len(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
+    if s.len() < 24 {
+        return s.chars().map(char::len_utf16).sum();
+    }
+    // The units of 64 bytes fit in one, which the compiler counts sixteen at a
+    // time. A continuation byte has none, the first of four has two.
+    let units = |bytes: &[u8]| {
+        usize::from(bytes.iter().fold(0u8, |units, &b| {
+            units + u8::from(b as i8 >= -0x40) + u8::from(b >= 0xF0)
+        }))
+    };
+    s.as_bytes().chunks(64).map(units).sum()
 }
 
 /// The UTF-16 offset of byte offset `at` of `s`.
@@ -1263,6 +1273,18 @@ mod tests {
         let mut m = Model::default();
         m.set_text(text);
         m
+    }
+
+    #[test]
+    fn utf16_length_of_any_text() {
+        let text = "aé选😀".repeat(30);
+        for (at, _) in text.char_indices() {
+            for s in [&text[at..], &text[..at]] {
+                assert_eq!(utf16_len(s), s.encode_utf16().count(), "{s}");
+            }
+        }
+        // The most units 64 bytes have.
+        assert_eq!(utf16_len(&"a".repeat(200)), 200);
     }
 
     #[test]

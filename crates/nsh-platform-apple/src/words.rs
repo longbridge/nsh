@@ -3,6 +3,7 @@
 
 use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull};
 
+use nsh_core::text_edit::utf16_len;
 use objc2_core_foundation::{CFRange, CFString};
 
 /// `kCFStringTokenizerUnitWord`.
@@ -30,70 +31,98 @@ pub fn install() {
     nsh_core::words::install(word_at);
 }
 
-/// A tokenizer kept for the next word: making one takes about 2 ms, giving
-/// one its next text a few microseconds, and a held word key asks at every
-/// repeat.
-struct Tokenizer(NonNull<c_void>);
+/// The tokenizer and the text it holds, kept for the next word. Making one
+/// takes about 2 ms, and giving it a text finds all of that text's words; the
+/// word keys, which ask at every repeat, mostly ask about the same text.
+struct Kept {
+    tokenizer: NonNull<c_void>,
+    text: String,
+}
 
-impl Drop for Tokenizer {
+impl Drop for Kept {
     fn drop(&mut self) {
         // SAFETY: made by `CFStringTokenizerCreate`, which this owns.
-        unsafe { CFRelease(self.0.as_ptr()) };
+        unsafe { CFRelease(self.tokenizer.as_ptr()) };
+    }
+}
+
+impl Kept {
+    fn new(text: &str) -> Option<Self> {
+        let all = CFRange::new(0, utf16_len(text) as isize);
+        // SAFETY: the tokenizer retains the string, and `all` is its range.
+        let tokenizer = NonNull::new(unsafe {
+            CFStringTokenizerCreate(
+                std::ptr::null(),
+                &*CFString::from_str(text),
+                all,
+                UNIT_WORD,
+                // The current locale's rules; Chinese and Japanese words are
+                // found in any.
+                std::ptr::null(),
+            )
+        })?;
+        Some(Self {
+            tokenizer,
+            text: text.to_owned(),
+        })
+    }
+
+    fn set(&mut self, text: &str) {
+        if self.text == text {
+            return;
+        }
+        self.text.clear();
+        self.text.push_str(text);
+        let all = CFRange::new(0, utf16_len(text) as isize);
+        // SAFETY: as in `new`.
+        unsafe {
+            CFStringTokenizerSetString(self.tokenizer.as_ptr(), &*CFString::from_str(text), all);
+        }
     }
 }
 
 thread_local! {
-    static TOKENIZER: RefCell<Option<Tokenizer>> = const { RefCell::new(None) };
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
 /// The byte range of the word that holds the character at byte `at` of
 /// `text`.
 fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
-    let string = CFString::from_str(text);
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let index = text[..at].encode_utf16().count();
-    let all = CFRange::new(0, units.len() as isize);
-    let range = TOKENIZER.with_borrow_mut(|kept| {
-        // SAFETY: the tokenizer retains the string, and `all` is its range.
-        unsafe {
-            let tokenizer = match kept {
-                Some(tokenizer) => {
-                    CFStringTokenizerSetString(tokenizer.0.as_ptr(), &*string, all);
-                    tokenizer
-                }
-                None => kept.insert(Tokenizer(NonNull::new(CFStringTokenizerCreate(
-                    std::ptr::null(),
-                    &*string,
-                    all,
-                    UNIT_WORD,
-                    // The current locale's rules; Chinese and Japanese words are
-                    // found in any.
-                    std::ptr::null(),
-                ))?)),
-            };
-            let tokenizer = tokenizer.0.as_ptr();
-            let token = CFStringTokenizerGoToTokenAtIndex(tokenizer, index as isize);
-            let range = CFStringTokenizerGetCurrentTokenRange(tokenizer);
-            (token != TOKEN_NONE).then_some(range)
+    KEPT.with_borrow_mut(|kept| {
+        match kept {
+            Some(kept) => kept.set(text),
+            None => *kept = Some(Kept::new(text)?),
         }
-    })?;
-    let start = usize::try_from(range.location).ok()?;
-    let end = start + usize::try_from(range.length).ok()?;
-    Some(byte_of(&units, start)?..byte_of(&units, end)?)
+        let tokenizer = kept.as_ref()?.tokenizer.as_ptr();
+        let index = utf16_len(&text[..at]);
+        // SAFETY: the tokenizer is alive, and `index` is in its text.
+        let word = unsafe {
+            if CFStringTokenizerGoToTokenAtIndex(tokenizer, index as isize) == TOKEN_NONE {
+                return None;
+            }
+            CFStringTokenizerGetCurrentTokenRange(tokenizer)
+        };
+        let start = usize::try_from(word.location).ok()?;
+        let end = start + usize::try_from(word.length).ok()?;
+        let before = text[..at].chars().rev();
+        let after = text[at..].chars();
+        Some(
+            at - bytes_of(before, index.checked_sub(start)?)?
+                ..at + bytes_of(after, end.checked_sub(index)?)?,
+        )
+    })
 }
 
-/// The byte offset of UTF-16 offset `unit` of the text `units` are of
-/// (`None` inside a surrogate pair or past the end).
-fn byte_of(units: &[u16], unit: usize) -> Option<usize> {
-    let head = units.get(..unit)?;
-    if unit < units.len() && (0xDC00..0xE000).contains(&units[unit]) {
-        return None;
+/// The bytes of the next `units` UTF-16 units of `chars` (`None` when they end
+/// inside a surrogate pair or past the last one).
+fn bytes_of(mut chars: impl Iterator<Item = char>, mut units: usize) -> Option<usize> {
+    let mut bytes = 0;
+    while units > 0 {
+        let c = chars.next()?;
+        units = units.checked_sub(c.len_utf16())?;
+        bytes += c.len_utf8();
     }
-    Some(
-        char::decode_utf16(head.iter().copied())
-            .map(|c| c.map_or(3, char::len_utf8))
-            .sum(),
-    )
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -109,8 +138,12 @@ mod tests {
         assert_eq!(word("选择这一句话", "择"), Some("选择"));
         assert_eq!(word("我喜欢北京天安门", "安"), Some("天安门"));
         assert_eq!(word("今日は良い天気ですね", "良"), Some("良い"));
-        // The kept tokenizer answers for the text it is given, not an earlier one.
-        assert_eq!(word("选择这一句话", "择"), Some("选择"));
+        // The kept tokenizer answers for the text it is given, not an earlier
+        // one, and for any place in a text it has.
+        let text = "选择这一句话";
+        for (at, found) in [(3, 0..6), (6, 6..9), (0, 0..6), (15, 15..18)] {
+            assert_eq!(word_at(text, at), Some(found));
+        }
     }
 
     #[test]

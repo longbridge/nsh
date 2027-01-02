@@ -15,10 +15,18 @@ pub type Segmenter = fn(text: &str, at: usize) -> Option<Range<usize>>;
 
 static SEGMENTER: OnceLock<Segmenter> = OnceLock::new();
 
-/// The most characters on each side of the pressed one handed to the
-/// segmenter: a word is far shorter, and a long paragraph of Chinese stays
-/// cheap to press in.
-const REACH: usize = 64;
+/// A run is handed to the segmenter in pieces: this many bytes of the text
+/// (32 ideographs), from a multiple of it, and [`REACH`] characters more on
+/// each side. A long paragraph of Chinese stays cheap to press in, and as the
+/// word keys go from word to word the piece stays the same, which a segmenter
+/// that keeps its last text answers at once.
+const PIECE: usize = 96;
+
+/// The most characters of the run past each end of the piece: the words at
+/// its ends need what is around them, and a word is far shorter. A name in
+/// Katakana may not be: as many of it as [`KATAKANA`] come along.
+const REACH: usize = 16;
+const KATAKANA: usize = 64;
 
 /// Installs the platform's segmenter (once; later calls are ignored).
 pub fn install(segmenter: Segmenter) {
@@ -40,26 +48,7 @@ fn word_with(segmenter: Segmenter, text: &str, at: usize) -> Option<Range<usize>
     if !is_spaceless(c) {
         return None;
     }
-    let start = text[..at]
-        .char_indices()
-        .rev()
-        .take(REACH)
-        .take_while(|&(_, c)| in_run(c))
-        .last()
-        .map_or(at, |(i, _)| i);
-    let end = text[at..]
-        .char_indices()
-        .take(REACH + 1)
-        .find(|&(_, c)| !in_run(c))
-        .map_or_else(
-            || {
-                text[at..]
-                    .char_indices()
-                    .nth(REACH + 1)
-                    .map_or(text.len(), |(i, _)| at + i)
-            },
-            |(i, _)| at + i,
-        );
+    let Range { start, end } = piece(text, at);
     let run = &text[start..end];
     let word = segmenter(run, at - start)?;
     let ok = word.start <= at - start
@@ -79,10 +68,65 @@ fn word_with(segmenter: Segmenter, text: &str, at: usize) -> Option<Range<usize>
     Some(start + word.start..start + word.end + tail)
 }
 
+/// The part of the run around `at` that goes to the segmenter ([`PIECE`]).
+fn piece(text: &str, at: usize) -> Range<usize> {
+    let from = at / PIECE * PIECE;
+    let to = text.ceil_char_boundary(from + PIECE);
+    let from = text.floor_char_boundary(from);
+    let mut start = at - run_back(&text[from..at], usize::MAX);
+    if start == from {
+        start -= run_back(&text[..from], REACH);
+    }
+    let mut end = at + run_ahead(&text[at..to], usize::MAX);
+    if end == to {
+        end += run_ahead(&text[to..], REACH);
+    }
+    start..end
+}
+
+/// The bytes of the run that `text` begins with, of at most `most` characters
+/// (and the Katakana after them).
+fn run_ahead(text: &str, most: usize) -> usize {
+    let mut run = text.chars();
+    let mut n = 0;
+    loop {
+        let rest = run.as_str();
+        if !run.next().is_some_and(|c| goes_on(c, n, most)) {
+            return text.len() - rest.len();
+        }
+        n += 1;
+    }
+}
+
+/// The bytes of the run that `text` ends with, as [`run_ahead`].
+fn run_back(text: &str, most: usize) -> usize {
+    let mut run = text.chars();
+    let mut n = 0;
+    loop {
+        let rest = run.as_str();
+        if !run.next_back().is_some_and(|c| goes_on(c, n, most)) {
+            return text.len() - rest.len();
+        }
+        n += 1;
+    }
+}
+
+/// Whether `c` is in the run after `n` characters of it.
+#[inline]
+fn goes_on(c: char, n: usize, most: usize) -> bool {
+    in_run(c)
+        && (n < most
+            || n < KATAKANA && matches!(c, '\u{30A0}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}'))
+}
+
 /// A character of the run handed to the segmenter: a spaceless one, or a
 /// variation selector on one.
+#[inline]
 fn in_run(c: char) -> bool {
-    is_spaceless(c) || is_selector(c)
+    // The common ones first: a piece has up to a hundred.
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3040}'..='\u{30FF}')
+        || is_spaceless(c)
+        || is_selector(c)
 }
 
 /// Variation selectors (standardized and ideographic).
@@ -175,11 +219,26 @@ pub(crate) mod tests {
     #[test]
     fn a_long_run_is_cut_around_the_pressed_character() {
         let text = "字".repeat(1000);
-        let at = 500 * 3;
         fn whole(text: &str, _: usize) -> Option<Range<usize>> {
             Some(0..text.len())
         }
-        let word = word_with(whole, &text, at).unwrap();
-        assert_eq!(word, at - REACH * 3..at + (REACH + 1) * 3);
+        // 1500 is in the piece from 1440 to 1536, both a character's start.
+        let cut = Some(1440 - REACH * 3..1536 + REACH * 3);
+        assert_eq!(word_with(whole, &text, 1500), cut);
+        // The next word's character gets the same text.
+        assert_eq!(word_with(whole, &text, 1533), cut);
+        assert_ne!(word_with(whole, &text, 1536), cut);
+        // The run ends the piece, and the text does.
+        assert_eq!(word_with(whole, &text, 0), Some(0..PIECE + REACH * 3));
+        // A long name in Katakana is not cut where the piece ends in it.
+        let text = format!("{}{}", "字".repeat(28), "ン".repeat(25));
+        assert_eq!(word_with(whole, &text, 90), Some(0..text.len()));
+        let text = format!("{}{}", "ン".repeat(25), "字".repeat(28));
+        assert_eq!(word_with(whole, &text, 120), Some(0..text.len()));
+        let text = format!("a{}", "字".repeat(1000));
+        for at in (1..text.len()).step_by(3) {
+            let word = word_with(whole, &text, at).unwrap();
+            assert!(word.contains(&at) && word.len() <= PIECE + 4 + REACH * 6);
+        }
     }
 }
