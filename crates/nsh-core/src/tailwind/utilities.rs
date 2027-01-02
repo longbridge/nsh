@@ -9,14 +9,14 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{ClassProps, Theme, deps};
+use super::{ClassProps, Context, Theme, deps};
 use crate::{
     css,
     effects::{
         BoxShadow, ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation,
         Keyframes, Transition, TransitionProps,
     },
-    geometry::{DefiniteLength, Length, Points, REM_SIZE, Size, deg, percentage, point, px},
+    geometry::{DefiniteLength, Length, REM_SIZE, deg, percentage, point, px},
     props::PointerEvents,
     style::{
         Color, EllipsizeMode, FontVariant, LineHeight, PropertyValue, Style, StyleDecl, StyleKey,
@@ -188,6 +188,15 @@ pub(crate) enum Decl {
     Ch(StyleKey, f32),
 }
 
+/// What a declaration's value may depend on, the same for a whole class list.
+pub(crate) struct Given<'a> {
+    pub(crate) cx: &'a Context<'a>,
+    /// The node's `currentColor`.
+    pub(crate) current: Color,
+    /// The advance of the node font's `0`.
+    pub(crate) ch: f32,
+}
+
 impl Decl {
     #[inline]
     pub(crate) fn is_default(&self) -> bool {
@@ -217,11 +226,8 @@ impl Decl {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,
-        dark: bool,
+        given: &Given<'_>,
         important: bool,
-        current: Color,
-        ch: f32,
-        window: Size<Points>,
         style: &mut Style,
         props: &mut ClassProps,
         parts: Option<&mut Parts>,
@@ -233,10 +239,10 @@ impl Decl {
             // Applied by `ClassList::apply` before the rules.
             Decl::Default(..) | Decl::CurrentColor(_) => {}
             Decl::SetCurrentColor(key, alpha) => {
-                style.set_color(*key, mixed(current, *alpha));
+                style.set_color(*key, mixed(given.current, *alpha));
             }
             Decl::CurrentPart(slot, alpha) => {
-                let c = mixed(current, *alpha);
+                let c = mixed(given.current, *alpha);
                 match slot {
                     ColorSlot::Caret => props.caret_color = Some(c),
                     slot => parts
@@ -291,18 +297,18 @@ impl Decl {
                 }
             },
             Decl::Screen(key, fw, fh) => {
-                let length = fw * window.width.0 + fh * window.height.0;
+                let length = fw * given.cx.window.width.0 + fh * given.cx.window.height.0;
                 let _ = style.set_key(*key, StyleValue::Number(length));
             }
             Decl::Ch(key, n) => {
-                let _ = style.set_key(*key, StyleValue::Number(n * ch));
+                let _ = style.set_key(*key, StyleValue::Number(n * given.ch));
             }
             Decl::Adaptive(key, values) => {
-                let _ = style.apply_value(*key, &values[usize::from(dark)]);
+                let _ = style.apply_value(*key, &values[usize::from(given.cx.env.dark)]);
             }
             Decl::AdaptivePart(pair) => parts
                 .expect("parts allocated for part decl")
-                .push(pair[usize::from(dark)].clone()),
+                .push(pair[usize::from(given.cx.env.dark)].clone()),
         }
     }
 

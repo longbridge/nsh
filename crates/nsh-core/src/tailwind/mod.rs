@@ -32,7 +32,10 @@ use rustc_hash::FxHashMap;
 
 pub use self::theme::{Theme, ThemeError};
 pub(crate) use self::utilities::{Decl, Len, Part, PropDecl};
-use self::{theme::ClassTokens, utilities::Parts};
+use self::{
+    theme::ClassTokens,
+    utilities::{Given, Parts},
+};
 use crate::{
     geometry::{Points, Size},
     props::PointerEvents,
@@ -893,6 +896,7 @@ impl ClassList {
                 }
             }
         }
+        let given = Given { cx, current, ch };
         // A background color of an interaction state (`active:bg-*`) hides
         // the gradients unless that state sets one too: drawn over the
         // color, they would hide the feedback (CSS would keep them).
@@ -905,16 +909,7 @@ impl ClassList {
             }
             important |= rule.important;
             for decl in rule.decls.iter() {
-                decl.apply(
-                    cx.env.dark,
-                    rule.important,
-                    current,
-                    ch,
-                    cx.window,
-                    style,
-                    props,
-                    parts.as_mut(),
-                );
+                decl.apply(&given, rule.important, style, props, parts.as_mut());
             }
             if track_interactive_bg {
                 let background = rule.decls.iter().any(Decl::sets_background_color);
@@ -976,16 +971,7 @@ impl ClassList {
             {
                 if rule.cond.matches(cx, data) {
                     for decl in rule.decls.iter() {
-                        decl.apply(
-                            cx.env.dark,
-                            rule.important,
-                            current,
-                            ch,
-                            cx.window,
-                            style,
-                            props,
-                            parts.as_mut(),
-                        );
+                        decl.apply(&given, rule.important, style, props, parts.as_mut());
                     }
                 }
             }
