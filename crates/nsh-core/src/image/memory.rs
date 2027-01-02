@@ -21,7 +21,7 @@
 //! the render thread) does it from its `on_evict` hook.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map},
     hash::Hash,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
@@ -387,14 +387,17 @@ where
             return None;
         }
         let value = entry.value.clone();
-        let unused = entry.leases == 0;
-        entry.leases += 1;
         let stamp = entry.stamp;
-        if unused {
-            state.unused.remove(&stamp);
-        }
-        drop(state);
-        Some((value, self.lease(key.clone(), stamp)))
+        entry.leases += 1;
+        let key = if entry.leases > 1 {
+            drop(state);
+            key.clone()
+        } else {
+            let listed = state.unused.remove(&stamp);
+            drop(state);
+            listed.unwrap_or_else(|| key.clone())
+        };
+        Some((value, self.lease(key, stamp)))
     }
 
     /// Whether `key` has an entry (not counted as a use).
@@ -421,29 +424,37 @@ where
         let budget = &self.inner.budget;
         let (old, stamp) = {
             let mut state = self.inner.state();
-            let mut old = state.entries.remove(&key);
-            let (leases, stamp) = match &old {
-                Some(old) if old.leases == 0 => {
-                    state.unused.remove(&old.stamp);
-                    (0, budget.tick())
-                }
-                Some(old) => (old.leases, old.stamp),
-                None => (0, budget.tick()),
+            let State { entries, unused } = &mut *state;
+            let mut new = Entry {
+                value,
+                cost,
+                leases: 1,
+                transient,
+                stamp: 0,
+                contents: Contents::Kept,
+                shown: Vec::new(),
             };
-            let shown = old.as_mut().map(|old| std::mem::take(&mut old.shown));
-            state.entries.insert(
-                key.clone(),
-                Entry {
-                    value,
-                    cost,
-                    leases: leases + 1,
-                    transient,
-                    stamp,
-                    contents: Contents::Kept,
-                    shown: shown.unwrap_or_default(),
-                },
-            );
-            (old, stamp)
+            match entries.entry(key.clone()) {
+                hash_map::Entry::Occupied(mut slot) => {
+                    let old = slot.get_mut();
+                    if old.leases == 0 {
+                        unused.remove(&old.stamp);
+                        new.stamp = budget.tick();
+                    } else {
+                        new.leases += old.leases;
+                        new.stamp = old.stamp;
+                    }
+                    new.shown = std::mem::take(&mut old.shown);
+                    let stamp = new.stamp;
+                    (Some(std::mem::replace(old, new)), stamp)
+                }
+                hash_map::Entry::Vacant(slot) => {
+                    new.stamp = budget.tick();
+                    let stamp = new.stamp;
+                    slot.insert(new);
+                    (None, stamp)
+                }
+            }
         };
         budget.used.fetch_add(cost, Ordering::Relaxed);
         if let Some(old) = old {
@@ -553,11 +564,14 @@ where
     }
 
     fn lease(&self, key: K, stamp: u64) -> Lease {
-        Lease(Some(Box::new(Held {
-            inner: self.inner.clone(),
-            key,
-            stamp,
-        })))
+        Lease(Some(Box::write(
+            Box::new_uninit(),
+            Held {
+                inner: self.inner.clone(),
+                key,
+                stamp,
+            },
+        )))
     }
 }
 
@@ -587,10 +601,10 @@ impl<K, V> Inner<K, V> {
 
 impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
     /// A lease of `key`'s entry ended.
-    fn release(&self, key: &K, stamp: u64) {
+    fn release(&self, key: K, stamp: u64) {
         let dropped = {
             let mut state = self.state();
-            let Some(entry) = state.entries.get_mut(key) else {
+            let Some(entry) = state.entries.get_mut(&key) else {
                 return;
             };
             if entry.stamp != stamp {
@@ -602,18 +616,18 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
             }
             if entry.transient || entry.cost > self.budget.limit() {
                 // Transient (unique) or larger than the whole budget: goes with its view.
-                state.entries.remove(key)
+                state.entries.remove(&key).map(|entry| (key, entry))
             } else {
                 entry.stamp = self.budget.tick();
                 let stamp = entry.stamp;
-                state.unused.insert(stamp, key.clone());
+                state.unused.insert(stamp, key);
                 None
             }
         };
-        if let Some(entry) = dropped {
+        if let Some((key, entry)) = dropped {
             let cost = entry.cost;
             self.budget.used.fetch_sub(cost, Ordering::Relaxed);
-            self.evicted(key, &entry.value);
+            self.evicted(&key, &entry.value);
             drop(entry);
             self.budget.reclaim(cost);
         }
@@ -746,7 +760,8 @@ where
     V: Send + 'static,
 {
     fn release(self: Box<Self>) {
-        self.inner.release(&self.key, self.stamp);
+        let Held { inner, key, stamp } = *self;
+        inner.release(key, stamp);
     }
 
     fn shown_in(&self, window: isize) {
@@ -757,8 +772,10 @@ where
         if entry.stamp != self.stamp {
             return;
         }
-        if entry.shown.contains(&window) {
-            return;
+        for &w in &entry.shown {
+            if w == window {
+                return;
+            }
         }
         if !entry.shown.is_empty() {
             let closed = self.inner.budget.closed();
@@ -768,18 +785,23 @@ where
     }
 
     fn again(&self) -> Box<dyn Release> {
-        let mut state = self.inner.state();
-        if let Some(entry) = state.entries.get_mut(&self.key)
-            && entry.stamp == self.stamp
+        let (inner, key, stamp) = (&self.inner, &self.key, self.stamp);
         {
-            entry.leases += 1;
+            let mut state = inner.state();
+            match state.entries.get_mut(key) {
+                Some(entry) if entry.stamp == stamp => entry.leases += 1,
+                _ => {}
+            }
         }
-        drop(state);
-        Box::new(Held {
-            inner: self.inner.clone(),
-            key: self.key.clone(),
-            stamp: self.stamp,
-        })
+        let key = key.clone();
+        Box::write(
+            Box::new_uninit(),
+            Held {
+                inner: inner.clone(),
+                key,
+                stamp,
+            },
+        )
     }
 }
 
