@@ -23,6 +23,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
     time::Duration,
 };
@@ -1474,10 +1475,13 @@ fn body_row(
         list,
         move || class_dt.row_class(row.get()?),
     );
-    match which {
-        Region::Lead => el
+    if which == Region::Lead {
+        return el
             .w(move || Length::from(px(width_dt.geo().lead)))
-            .child(row_number(dt, row)),
+            .child(row_number(dt, row));
+    }
+    let selected = selected_columns(dt.clone(), row);
+    match which {
         Region::Fixed | Region::End => region_width(el, width_dt, which)
             // Above the row background, below the cells: a selected cell's
             // border must cover the fixed-column separator.
@@ -1498,10 +1502,11 @@ fn body_row(
                         which,
                         w,
                         row_hash,
+                        selected,
                     )
                 },
             )),
-        Region::Scroll => el.w(move || Length::from(px(w.span.get()))).child(each(
+        _ => el.w(move || Length::from(px(w.span.get()))).child(each(
             w.col_slots.list(),
             |slot: &usize| *slot,
             move |slot, _| {
@@ -1515,7 +1520,7 @@ fn body_row(
                         (display < st.columns.len()).then(|| st.columns.def(display))
                     })
                 };
-                cell(dt.clone(), row, def, which, w, row_hash)
+                cell(dt.clone(), row, def, which, w, row_hash, selected)
             },
         )),
     }
@@ -1552,6 +1557,23 @@ fn row_number(dt: Dt, row: Memo<Option<usize>>) -> impl IntoElement {
     )
 }
 
+// A signal stops a vertical drag at rows whose selected columns did not
+// change. A memo would first mark every cell downstream of it.
+fn selected_columns(dt: Dt, row: Memo<Option<usize>>) -> ReadSignal<Option<Range<usize>>> {
+    let selected = signal(None);
+    effect(move || {
+        let columns = dt.cell_range.get().and_then(|range| {
+            let row = row.get()?;
+            if !range.rows().contains(&(row as u32)) {
+                return None;
+            }
+            dt.range_columns(range)
+        });
+        untracked(|| selected.set(columns));
+    });
+    selected.read_only()
+}
+
 /// What marks a cell besides its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct CellFlags {
@@ -1583,9 +1605,10 @@ fn cell(
     which: Region,
     w: Windows,
     row_hash: Option<Memo<u64>>,
+    selected: ReadSignal<Option<Range<usize>>>,
 ) -> impl IntoElement {
     let Some(row_hash) = row_hash else {
-        return cell_content(dt, row, def, which, w, None).into_element();
+        return cell_content(dt, row, def, which, w, None, selected).into_element();
     };
     let custom = {
         let dt = dt.clone();
@@ -1607,9 +1630,9 @@ fn cell(
     let native_dt = dt.clone();
     when(
         move || custom.get(),
-        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
+        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash), selected),
     )
-    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
+    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None, selected))
     .into_element()
 }
 
@@ -1623,6 +1646,7 @@ fn cell_content(
     which: Region,
     w: Windows,
     row_hash: Option<Memo<u64>>,
+    selected: ReadSignal<Option<Range<usize>>>,
 ) -> impl IntoElement {
     let custom = row_hash.is_some();
     let props = dt.props;
@@ -1680,6 +1704,17 @@ fn cell_content(
         cleanup(move || cells.borrow_mut().remove(key));
         view_ref
     });
+    let in_range = {
+        let dt = dt.clone();
+        move || {
+            selected.get().is_some_and(|columns| {
+                dt.layout_rev.get();
+                def.get()
+                    .and_then(|def| dt.st.borrow().columns.display_of(def))
+                    .is_some_and(|display| columns.contains(&display))
+            })
+        }
+    };
     let el = column_parts(
         view()
             .map(move |v| match &view_ref {
@@ -1687,9 +1722,12 @@ fn cell_content(
                 None => v,
             })
             .role(AccessibilityRole::Cell)
-            .accessibility_state(move || AccessibilityState {
-                selected: flags.get().selected || flags.get().column_selected,
-                ..AccessibilityState::default()
+            .accessibility_state(move || {
+                let f = flags.get();
+                AccessibilityState {
+                    selected: f.selected || f.column_selected || in_range(),
+                    ..AccessibilityState::default()
+                }
             })
             // Out of flow at a size of fixed points, as the row is: a text
             // that changes as the table scrolls lays out its cell alone.
