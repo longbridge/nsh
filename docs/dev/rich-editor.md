@@ -31,7 +31,15 @@ paragraph before another block, the writer puts that block on the indented line 
 A blank line there would end the item.
 
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
-and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
+and `-` and `+` between adjacent bullet or task lists of the same type, also with empty paragraphs between them.
+Each container starts its own sequence.
+
+Blocks are one blank line apart, so an empty paragraph is two more blank lines. The reader makes empty paragraphs of
+them by the lines the syntax tree's nodes are on: between the blocks of any container, and at the ends of the
+document, a quote and a `<details>` block. At the end of a list item they belong to what follows the item, so an empty
+paragraph there moves after the list, or is lost between two items. A schema without room for an empty paragraph
+somewhere (a document that is one heading and one paragraph) reads the text without any. A leaf block without
+Markdown syntax is left out with its blank lines.
 
 The Markdown reader takes its syntax tree from `TextView`'s (`text_view::markdown::read_tree`): emphasis beside
 Chinese, Japanese and Korean text follows the CJK-friendly rule, a bare URL ends where such text starts, and
