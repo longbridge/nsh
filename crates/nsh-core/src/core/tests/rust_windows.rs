@@ -2220,6 +2220,134 @@ fn updater_prompt_relaunch_respects_buffered_ops_applied_before_commit() {
     assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_prompt_relaunch_cancelled_by_start_quit() {
+    if run_isolated_at_exit_test(
+        "NSH_TEST_UPDATER_PROMPT_START_QUIT",
+        "core::tests::rust_windows::updater_prompt_relaunch_cancelled_by_start_quit",
+    ) {
+        return;
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::{
+        Command, Op, ROOT_ID,
+        element::desktop::{
+            UpdaterRelaunchKey, on_app_quit, on_quit_request, reask_updater_prompt_relaunch,
+            relaunch_for_updater_prompt, updater_relaunch_epoch,
+        },
+    };
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let work = || {
+        let ran = ran.clone();
+        Box::new(move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    let key = || UpdaterRelaunchKey {
+        version: "2.0.0".into(),
+        archive_path: std::path::PathBuf::from("v2.zip"),
+        archive_sha256: Some("abc".into()),
+    };
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    let heard = Rc::new(Cell::new(0usize));
+    let (_quit_owner, request_owner) = {
+        let _entered = c.components.runtime.enter();
+        let (quit_owner, ()) = crate::element::create_root(|| {
+            on_app_quit(|| async {});
+        });
+        let heard = heard.clone();
+        let (request_owner, ()) = crate::element::create_root(move || {
+            on_quit_request(move || heard.set(heard.get() + 1));
+        });
+        (quit_owner, request_owner)
+    };
+    let _ = c.commit();
+
+    // 1. OS logout/shutdown (`start_quit`) while waiting for `quitRequest`
+    // clears `updater_relaunch_pending` so shutdown neither re-asks nor arms
+    // `AT_EXIT`.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
+    }
+    let _ = c.commit();
+    assert_eq!(heard.get(), 1);
+    assert!(c.updater_relaunch_pending.is_some());
+
+    assert!(c.start_quit());
+    assert!(c.updater_relaunch_pending.is_none());
+    {
+        let _entered = c.components.runtime.enter();
+        assert!(!reask_updater_prompt_relaunch(&key()));
+    }
+    c.apply_op(Op::Command {
+        id: ROOT_ID,
+        command: Command::Desktop(Box::new(DesktopCommand::Quit)),
+    })
+    .unwrap();
+    c.run_component_tasks();
+    let cmds = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(cmds, [DesktopCommand::Quit]);
+    assert_eq!(heard.get(), 1);
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // 2. An in-flight `stage_for_quit` that captured `epoch` before
+    // `start_quit()` and completes during the shutdown window — even after
+    // `quitRequest` listeners are disposed — must neither fire `quitRequest`
+    // nor arm `AT_EXIT` or emit `Restart`.
+    let epoch_before_shutdown = {
+        let _entered = c.components.runtime.enter();
+        updater_relaunch_epoch()
+    };
+    assert!(c.start_quit());
+    {
+        let _entered = c.components.runtime.enter();
+        request_owner.dispose();
+        relaunch_for_updater_prompt(epoch_before_shutdown, key(), work());
+    }
+    c.run_component_tasks();
+    let cmds = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert!(
+        !cmds.contains(&DesktopCommand::Restart),
+        "in-flight staging completing during start_quit must not restart: {cmds:?}"
+    );
+    assert_eq!(heard.get(), 1);
+    assert!(c.updater_relaunch_pending.is_none());
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // 3. An already-armed `AT_EXIT` hook (e.g., approved relaunch or
+    // `installOnQuit`) is untouched by `start_quit()`.
+    crate::restart::set_at_exit(Some(work()));
+    assert!(c.start_quit());
+    c.run_component_tasks();
+    let _ = c.commit();
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
 /// Rust sets the mode as TSX does (`set_quit_mode`), and the last
 /// window's close follows it.
 #[test]

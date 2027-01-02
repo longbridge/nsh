@@ -4281,19 +4281,11 @@ mod native {
                     assert!(archive_v2.exists());
                 }
                 "listener_same_turn_dispose_and_quit_during_staging_does_not_restart" => {
-                    // Pause inside `stage_for_quit` BEFORE staging ends.
-                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-                    let (release_tx, release_rx) = std::sync::mpsc::channel();
-                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
-
-                    call(&mut core, |s| s.trigger.borrow().clone());
-                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
-                    assert!(cmds.is_empty(), "{cmds:?}");
-                    assert_eq!(heard.get(), 0);
-
-                    // Spawn a task that will execute `dispose(); quit();` on
-                    // the exact same `run_component_tasks()` turn as
-                    // `install_for_prompt` resuming from `stage_for_quit`.
+                    // Spawn the `dispose(); quit();` task FIRST so it gets a
+                    // smaller task ID than `install_for_prompt`: `poll_ready()`
+                    // sorts woken task IDs ascending and therefore runs
+                    // `dispose(); quit();` before resuming `install_for_prompt`
+                    // in the same batch, BEFORE `apply_action()` runs `Quit`.
                     let (dispose_tx, dispose_rx) = tokio::sync::oneshot::channel();
                     STATE.with(|slot| {
                         let slot = slot.borrow();
@@ -4308,9 +4300,21 @@ mod native {
                     core.reopened();
                     core.run_component_tasks();
 
-                    // Wake the `dispose(); quit();` task FIRST, then release
-                    // `stage_for_quit` SECOND so `poll_ready()` polls both in
-                    // one batch BEFORE `apply_actions()` runs `Quit`.
+                    // Pause inside `stage_for_quit` BEFORE staging ends.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(heard.get(), 0);
+
+                    // Wake both tasks before the next `poll_ready()` so they
+                    // run in one batch: `dispose(); quit();` clears the
+                    // `quitRequest` listener first, then `install_for_prompt`
+                    // resumes seeing `!asks_quit_on_request()` before `Quit`
+                    // has been applied.
                     let (woken_tx, woken_rx) = std::sync::mpsc::channel();
                     core.set_task_notify(Arc::new(move || {
                         let _ = woken_tx.send(());
@@ -4343,17 +4347,10 @@ mod native {
                     assert_eq!(heard.get(), 1);
                     assert!(cmds.is_empty(), "{cmds:?}");
 
-                    // Start re-staging v3.0.0 and pause inside `stage_for_quit`.
-                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-                    let (release_tx, release_rx) = std::sync::mpsc::channel();
-                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
-                    call(&mut core, |s| s.trigger_v3.borrow().clone());
-                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
-                    assert!(cmds.is_empty(), "{cmds:?}");
-
-                    // Spawn a task that unsubscribes and approves v2.0.0 via
-                    // `dispose(); quit();` in the SAME `run_component_tasks()`
-                    // turn that v3.0.0 staging finishes.
+                    // Spawn the `dispose(); quit();` task BEFORE `trigger_v3`
+                    // so its smaller task ID makes `poll_ready()` (ascending
+                    // ID order) run `dispose(); quit();` before resuming
+                    // v3.0.0's `install_for_prompt` in the same batch.
                     let (dispose_tx, dispose_rx) = tokio::sync::oneshot::channel();
                     STATE.with(|slot| {
                         let slot = slot.borrow();
@@ -4367,6 +4364,14 @@ mod native {
                     });
                     core.reopened();
                     core.run_component_tasks();
+
+                    // Start re-staging v3.0.0 and pause inside `stage_for_quit`.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+                    call(&mut core, |s| s.trigger_v3.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
 
                     let (woken_tx, woken_rx) = std::sync::mpsc::channel();
                     core.set_task_notify(Arc::new(move || {

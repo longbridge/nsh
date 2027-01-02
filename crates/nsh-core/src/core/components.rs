@@ -2917,6 +2917,7 @@ impl<M: TextEngine> Core<M> {
     /// [`QUIT_TIMEOUT`](crate::element::desktop::QUIT_TIMEOUT) has passed.
     /// Whether any started.
     pub fn start_quit(&mut self) -> bool {
+        self.clear_updater_relaunch();
         let _entered = self.components.runtime.enter();
         let executor = self.components.executor.clone();
         let listeners = executor.quit.borrow().all();
