@@ -1539,11 +1539,8 @@ fn share_backdrops(
         if s != scale {
             continue;
         }
-        let area = {
-            let _upright = Upright::new(&root);
-            let at = layer.convertRect_toLayer(layer.bounds(), Some(&root));
-            grow(at, overflow as CGFloat)
-        };
+        let at = layer.convertRect_toLayer(layer.bounds(), Some(&root));
+        let area = grow(at, overflow as CGFloat);
         if !finite(area) {
             continue;
         }
