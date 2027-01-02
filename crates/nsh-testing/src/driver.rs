@@ -72,14 +72,14 @@ pub(crate) trait Driver: Send {
         let _ = (selector, by, options);
         Err(crate::failure::unsupported_here(
             "dragAndHold",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, on Linux, macOS, Windows, iOS, Android and the web for now",
         ))
     }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err(crate::failure::unsupported_here(
             "drop",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, on Linux, macOS, Windows, iOS, Android and the web for now",
         ))
     }
     /// Several fingers at once, an action of each per tick (`app.touch`).

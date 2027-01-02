@@ -244,20 +244,50 @@ impl WebNative {
         }
     }
 
+    fn try_mouse(&self, kind: &str, at: Point<Points>, buttons: u32) -> Result<(), String> {
+        self.page
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": kind,
+                    "x": at.x.0,
+                    "y": at.y.0,
+                    // A move with the button down is a drag of it, as
+                    // Playwright sends it.
+                    "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" },
+                    "buttons": buttons,
+                    "clickCount": 1,
+                }),
+            )
+            .map(drop)
+    }
+
     fn mouse(&self, kind: &str, at: Point<Points>, buttons: u32) {
-        self.call(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": kind,
-                "x": at.x.0,
-                "y": at.y.0,
-                // A move with the button down is a drag of it, as
-                // Playwright sends it.
-                "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" },
-                "buttons": buttons,
-                "clickCount": 1,
-            }),
-        );
+        if let Err(err) = self.try_mouse(kind, at, buttons) {
+            log::warn!("{err}");
+        }
+    }
+
+    fn drag_to(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+        held: bool,
+    ) -> Result<(), String> {
+        let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
+        run_drag(
+            from,
+            to,
+            hold,
+            held,
+            |kind, at, buttons| self.try_mouse(kind, at, buttons),
+            || {
+                self.page
+                    .call("Runtime.evaluate", json!({ "expression": "true" }))
+                    .map(drop)
+            },
+        )
     }
 
     fn click(&self, at: Point<Points>, hold: Duration) {
@@ -394,18 +424,20 @@ impl Native for WebNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.mouse("mouseMoved", from, 0);
-        self.mouse("mousePressed", from, 1);
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(FRAME);
-            self.mouse("mouseMoved", at, 1);
-            last = at;
-        }
-        self.mouse("mouseReleased", last, 0);
-        Ok(())
+        self.drag_to(from, to, options, false)
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        self.drag_to(from, to, options, true)
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        self.try_mouse("mouseReleased", at, 0)
     }
 
     fn mouse(&self) -> bool {
@@ -655,5 +687,272 @@ impl Native for WebNative {
 
     fn quit(&self) {
         self.page.close();
+    }
+}
+
+/// Runs the pointer down, optional hold, drag steps, and release or held-drag
+/// liveness check. Separated from CDP dispatch so stationary-hold and
+/// page-disconnect edge cases can be unit-tested without starting a browser.
+fn run_drag(
+    from: Point<Points>,
+    to: Point<Points>,
+    hold: Duration,
+    held: bool,
+    mut mouse: impl FnMut(&str, Point<Points>, u32) -> Result<(), String>,
+    still_alive: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    mouse("mouseMoved", from, 0)?;
+    mouse("mousePressed", from, 1)?;
+    let outcome = (|| {
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        let mut last = from;
+        // A stationary press-and-hold stays on `mousePressed` without a
+        // spurious zero-displacement `mouseMoved` event or an extra frame wait.
+        if from != to {
+            for at in nsh_testing::agent::drag_path(from, to) {
+                std::thread::sleep(FRAME);
+                mouse("mouseMoved", at, 1)?;
+                last = at;
+            }
+        }
+        if held {
+            // Confirm the page did not close or crash while resting on a
+            // stationary hold before reporting the pointer as held.
+            if from == to {
+                still_alive()?;
+            }
+        } else {
+            mouse("mouseReleased", last, 0)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() && !held {
+        // A non-held drag can close its own page. It ended there; only a
+        // held drag needs a page that `drop_at` can still reach.
+        return Ok(());
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_drag_and_hold_skips_move_and_checks_liveness() {
+        let at = point(Points(10.0), Points(20.0));
+        let mut events = Vec::new();
+        let mut liveness_checks = 0usize;
+
+        run_drag(
+            at,
+            at,
+            Duration::ZERO,
+            true,
+            |kind, pos, buttons| {
+                events.push((kind.to_owned(), pos, buttons));
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            events,
+            [
+                ("mouseMoved".to_owned(), at, 0),
+                ("mousePressed".to_owned(), at, 1),
+            ]
+        );
+        assert_eq!(liveness_checks, 1);
+
+        // Non-held stationary drag releases at `from` without synthetic moves or liveness probe.
+        events.clear();
+        liveness_checks = 0;
+        run_drag(
+            at,
+            at,
+            Duration::ZERO,
+            false,
+            |kind, pos, buttons| {
+                events.push((kind.to_owned(), pos, buttons));
+                Ok(())
+            },
+            || {
+                liveness_checks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            events,
+            [
+                ("mouseMoved".to_owned(), at, 0),
+                ("mousePressed".to_owned(), at, 1),
+                ("mouseReleased".to_owned(), at, 0),
+            ]
+        );
+        assert_eq!(liveness_checks, 0);
+    }
+
+    #[test]
+    fn moving_drag_honors_custom_hold_and_release_vs_held() {
+        let from = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+        let path: Vec<_> = nsh_testing::agent::drag_path(from, to).collect();
+        let hold = Duration::from_millis(40);
+
+        // Non-held drag sleeps `hold`, sends each `mouseMoved(1)` step, and releases at `to`.
+        let mut events = Vec::new();
+        let started = Instant::now();
+        run_drag(
+            from,
+            to,
+            hold,
+            false,
+            |kind, pos, buttons| {
+                events.push((kind.to_owned(), pos, buttons));
+                Ok(())
+            },
+            || unreachable!("moving non-held drag should not probe liveness"),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(25));
+
+        let mut expected = vec![
+            ("mouseMoved".to_owned(), from, 0),
+            ("mousePressed".to_owned(), from, 1),
+        ];
+        for &step in &path {
+            expected.push(("mouseMoved".to_owned(), step, 1));
+        }
+        expected.push(("mouseReleased".to_owned(), to, 0));
+        assert_eq!(events, expected);
+
+        // Held drag sends the same move steps and leaves the button down without `mouseReleased`.
+        events.clear();
+        run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            true,
+            |kind, pos, buttons| {
+                events.push((kind.to_owned(), pos, buttons));
+                Ok(())
+            },
+            || unreachable!("moving held drag already verified CDP through mouseMoved"),
+        )
+        .unwrap();
+        expected.pop();
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn disconnect_after_down_succeeds_for_drag_and_fails_for_hold() {
+        let from = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+
+        // Mid-drag disconnect ends a non-held drag cleanly.
+        let ended = run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            false,
+            |kind, _, buttons| {
+                if kind == "mouseMoved" && buttons == 1 {
+                    return Err("page closed".into());
+                }
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert_eq!(ended, Ok(()));
+
+        // Release disconnect also ends a non-held drag cleanly.
+        let ended_on_up = run_drag(
+            from,
+            from,
+            Duration::ZERO,
+            false,
+            |kind, _, _| {
+                if kind == "mouseReleased" {
+                    return Err("page closed".into());
+                }
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert_eq!(ended_on_up, Ok(()));
+
+        // Mid-drag disconnect fails a held drag.
+        let held_move_err = run_drag(
+            from,
+            to,
+            Duration::ZERO,
+            true,
+            |kind, _, buttons| {
+                if kind == "mouseMoved" && buttons == 1 {
+                    return Err("page closed".into());
+                }
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert_eq!(held_move_err, Err("page closed".into()));
+
+        // Stationary liveness failure fails a held drag.
+        let held_liveness_err = run_drag(
+            from,
+            from,
+            Duration::ZERO,
+            true,
+            |_, _, _| Ok(()),
+            || Err("page crashed".into()),
+        );
+        assert_eq!(held_liveness_err, Err("page crashed".into()));
+    }
+
+    #[test]
+    fn initial_down_failure_always_returns_error() {
+        let from = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+
+        for held in [false, true] {
+            let move_err = run_drag(
+                from,
+                to,
+                Duration::ZERO,
+                held,
+                |kind, _, buttons| {
+                    if kind == "mouseMoved" && buttons == 0 {
+                        return Err("page unreachable".into());
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            assert_eq!(move_err, Err("page unreachable".into()));
+
+            let press_err = run_drag(
+                from,
+                to,
+                Duration::ZERO,
+                held,
+                |kind, _, _| {
+                    if kind == "mousePressed" {
+                        return Err("press failed".into());
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            assert_eq!(press_err, Err("press failed".into()));
+        }
     }
 }

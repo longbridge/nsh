@@ -2908,7 +2908,7 @@ impl App {
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line, or `:active`
     /// pressed styling); `drop()` lifts it. Headless, Linux, macOS, Windows,
-    /// iOS and Android; other native agents reject with
+    /// iOS, Android and the web; other native agents reject with
     /// `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn drag_and_hold(
         this: Instance<Self>,

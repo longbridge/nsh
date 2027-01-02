@@ -1,0 +1,5 @@
+{
+  "name": "Web Drag Hold",
+  "id": "com.example.web-drag-hold",
+  "entry": "DragHold.tsx"
+}
