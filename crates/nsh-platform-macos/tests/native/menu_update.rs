@@ -165,6 +165,15 @@ pub(super) fn run() {
         });
     }
 
+    // Another bar has replaced the app's: the app's comes back whole.
+    ASKED.store(0, Ordering::SeqCst);
+    until("the first menu again", || item(mtm, "Top 6").is_none());
+    app.setMainMenu(Some(&NSMenu::new(mtm)));
+    ASKED.store(1, Ordering::SeqCst);
+    until("the app's bar over another", || {
+        item(mtm, "Checked").is_some_and(|item| item.state() == 1)
+    });
+
     println!("menu update: a changed check mark or handler keeps the menu bar that is up");
     surface.stop();
     app.setMainMenu(saved_menu.as_deref());

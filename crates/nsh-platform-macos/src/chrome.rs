@@ -2257,6 +2257,9 @@ impl MenuShown {
                         ns.setTarget(None);
                     }
                 }
+                // AppKit validates a menu as it opens, not while it is open:
+                // an item of an open one would stay as it was.
+                ns.setEnabled(action == Some(chosen));
             }
             if old.label != new.label {
                 let title = title(new, &surface.chrome.labels.borrow());
@@ -2281,15 +2284,30 @@ fn same_menu(a: &[MenuItem], b: &[MenuItem]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| match (a, b) {
             (MenuItem::Action(a), MenuItem::Action(b)) => {
-                (a.role.is_none() || a.enabled == b.enabled)
-                    && *a
-                        == MenuAction {
-                            id: a.id,
-                            label: a.label.clone(),
-                            enabled: a.enabled,
-                            checked: a.checked,
-                            ..b.clone()
-                        }
+                let MenuAction {
+                    id: _,
+                    label: _,
+                    shortcut,
+                    enabled,
+                    checked: _,
+                    role,
+                    when,
+                    icon,
+                    symbol,
+                    destructive,
+                    subtitle,
+                } = a;
+                (role.is_none() || *enabled == b.enabled)
+                    && (shortcut, role, when, icon, symbol, destructive, subtitle)
+                        == (
+                            &b.shortcut,
+                            &b.role,
+                            &b.when,
+                            &b.icon,
+                            &b.symbol,
+                            &b.destructive,
+                            &b.subtitle,
+                        )
             }
             (
                 MenuItem::Submenu {
@@ -2355,7 +2373,10 @@ pub(crate) fn menu(
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
 ) -> Retained<NSMenu> {
-    menu_shown(surface, title, items, loads).0
+    let mut made = Made::default();
+    let menu = build_menu(surface, title, items, &mut made, MenuDispatch::Surface);
+    loads.append(&mut made.loads);
+    menu
 }
 
 /// [`menu`], and what it shows, for its next update.
