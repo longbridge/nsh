@@ -23,7 +23,7 @@ use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
-    body_stream::{self, body_stream},
+    body_stream::body_stream,
     head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
@@ -35,7 +35,7 @@ use objc2::{
 };
 use objc2_foundation::{
     NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSInputStream, NSMutableURLRequest,
-    NSObjectProtocol, NSOutputStream, NSStream, NSString, NSURL, NSURLRequest,
+    NSObjectProtocol, NSOutputStream, NSStream, NSStreamStatus, NSString, NSURL, NSURLRequest,
     NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionDataDelegate,
     NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate,
@@ -94,6 +94,44 @@ type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
 fn tasks() -> &'static Tasks {
     static TASKS: OnceLock<Tasks> = OnceLock::new();
     TASKS.get_or_init(Tasks::default)
+}
+
+/// The end of a bound pair that a task sends its body from.
+struct Input(Retained<NSInputStream>);
+
+// SAFETY: the stream is used by one thread at a time: the task's until the
+// task completes, then the delegate's.
+unsafe impl Send for Input {}
+
+type Inputs = Mutex<FxHashMap<TaskKey, Input>>;
+
+/// The stream of each task that sends one, until the task completes. Those
+/// of canceled tasks too, which [`tasks`] no longer has.
+fn inputs() -> &'static Inputs {
+    static INPUTS: OnceLock<Inputs> = OnceLock::new();
+    INPUTS.get_or_init(Inputs::default)
+}
+
+/// Keeps the stream that task `key` sends its body from, in place of the one
+/// before, for [`end_input`].
+fn keep_input(key: TaskKey, stream: &NSInputStream) {
+    end_input(key);
+    (inputs().lock().expect("inputs")).insert(key, Input(stream.retain()));
+}
+
+/// Ends the stream of task `key`, which is done with it, unless the task
+/// opened it. A task that fails or is canceled before it is connected leaves
+/// its stream as it was, and the thread that writes the other end would wait
+/// for room forever.
+fn end_input(key: TaskKey) {
+    let input = inputs().lock().expect("inputs").remove(&key);
+    if let Some(Input(stream)) = input
+        && stream.streamStatus() == NSStreamStatus::NotOpen
+    {
+        // Closing one that is not open does nothing.
+        stream.open();
+        stream.close();
+    }
 }
 
 /// The `NSURLRequest` policy for a Fetch cache mode. `no-cache` reloads:
@@ -375,7 +413,7 @@ impl UrlSessionNetwork {
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
         let writer = writer.map(|(input, output)| {
-            body_stream::attach(&task, &input);
+            keep_input(key, &input);
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
             let reported = shared.clone();
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
@@ -559,6 +597,9 @@ define_class!(
                 let failed = move |why| report_of(key, FetchEvent::Failed(why));
                 body_stream(task.retain(), pieces, failed)
             });
+            if let Some(stream) = &stream {
+                keep_input(key, stream);
+            }
             // Another streamed body cannot be sent again (after an
             // authentication challenge or a 307 / 308): the task fails.
             completion.call((stream
@@ -577,8 +618,9 @@ define_class!(
                 Some(e) => FetchEvent::Failed(e.localizedDescription().to_string()),
                 None => FetchEvent::End,
             };
-            body_stream::finish(task);
-            report(self.ivars().session, task, event);
+            let key = (self.ivars().session, task.taskIdentifier());
+            end_input(key);
+            report_of(key, event);
         }
     }
 
