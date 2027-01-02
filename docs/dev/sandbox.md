@@ -88,7 +88,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   `nsh/desktop`'s, and the app's page in the system's settings, `nsh/mobile`'s `AppSettings` (the embedding app's page
   for an embedded view); refused commands are dropped in the core with a warning, `setLaunchAtLogin` and
   `AppSettings.open` reject with `ERR_ACCESS_DENIED`; context menus show in the app's own view and windows the app opens are `windows`', so they need
-  none), `homeDir` (`os.homedir()`, which fails with
+  none, and the quit that follows the last window is the core's own, which the quit mode decides), `homeDir` (`os.homedir()`, which fails with
   `ERR_ACCESS_DENIED` without it). `nsh`'s `Storage`
   is no capability: an app's storage holds only its own data, and the host decides where it is kept. Everything not listed is denied. `nsh.json`, bundles' `capabilities.json`, packages and embedders' grants are all
   read with `from_json_lenient` (the bundler warns of what it dropped, `nsh_engine::parse_capabilities` logs it), as a newer NSH may have written them: an unknown capability is not granted, an unknown key inside one drops that
