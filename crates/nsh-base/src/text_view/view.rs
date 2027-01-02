@@ -2820,7 +2820,7 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> AnyElement {
-        let shown = self.disclosures.shown(key, open);
+        let shown = self.disclosures.shown(key, open, summary);
         let marker = self
             .chrome(text(move || {
                 SharedString::from(if shown.get() { "▾ " } else { "▸ " })
@@ -4107,8 +4107,9 @@ struct Disclosures {
 }
 
 /// A disclosure of [`Disclosures`].
-#[derive(Clone, Copy)]
 struct Disclosure {
+    /// Its summary: another one is another disclosure in its place.
+    summary: Vec<Inline>,
     /// Whether the document has it open.
     open: bool,
     /// Whether it is open.
@@ -4126,16 +4127,26 @@ impl Default for Disclosures {
 
 impl Disclosures {
     /// Whether the disclosure `key` is open: as the document has it (`open`)
-    /// at first and when that changes, else as the reader left it.
-    fn shown(&self, key: &str, open: bool) -> Signal<bool> {
+    /// at first and when that or its `summary` changes, else as the reader
+    /// left it.
+    fn shown(&self, key: &str, open: bool, summary: &[Inline]) -> Signal<bool> {
         let mut made = self.made.borrow_mut();
         if let Some(disclosure) = made.get(key)
             && disclosure.open == open
+            && disclosure.summary == summary
         {
             return disclosure.shown;
         }
         let shown = self.owner.run(|| signal(open));
-        made.insert(key.to_owned(), Disclosure { open, shown });
+        let summary = summary.to_vec();
+        made.insert(
+            key.to_owned(),
+            Disclosure {
+                summary,
+                open,
+                shown,
+            },
+        );
         shown
     }
 }

@@ -2512,6 +2512,38 @@ fn a_disclosure_stays_as_the_reader_left_it_when_its_block_is_made_again() {
     app.wait_for("hidden").unwrap();
 }
 
+/// One document, then another with a disclosure in the same place.
+#[component]
+fn DisclosureOfAnotherDocument() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .flex_col()
+        .child(text("Next").on_press(move || second.set(true)))
+        .child(text_view().markdown(move || {
+            let (summary, body) = match second.get() {
+                false => ("Question 1", "answer 1"),
+                true => ("Question 2", "answer 2"),
+            };
+            Some(SharedString::from(format!(
+                "<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>"
+            )))
+        }))
+}
+
+#[test]
+fn a_disclosure_of_another_document_starts_as_that_has_it() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisclosureOfAnotherDocument,
+    >()))
+    .unwrap();
+    app.wait_for("Question 1").unwrap();
+    app.press("Question 1").unwrap();
+    app.wait_for("answer 1").unwrap();
+    app.press("Next").unwrap();
+    app.wait_for("Question 2").unwrap();
+    assert!(!app.shows("answer 2"), "opened by the one before it");
+}
+
 /// A numbered list with a bulleted one nested in its second item.
 #[component]
 fn NestedLists() -> impl IntoElement {
