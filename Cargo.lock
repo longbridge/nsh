@@ -4608,6 +4608,7 @@ dependencies = [
  "nsh-extra",
  "nsh-i18n",
  "nsh-intl",
+ "nsh-js",
  "nshs",
  "post-editor-native",
  "rust-exports-native",

@@ -907,9 +907,12 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
-  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash.
+  `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
+- In `replace`, `$&` copies the whole match and `$1`..`$9` copy a regular expression's groups.
+  Both keep the original formatting. For example, replacing Read **more** with `[$&]` keeps **more** bold.
+  Use `$$` for a dollar sign.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
 - `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /

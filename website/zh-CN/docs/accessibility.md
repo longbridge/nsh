@@ -287,6 +287,8 @@ function Quantity() {
 
 在 Windows 上，屏幕阅读器通过 UI Automation 的 `RangeValue.SetValue` 请求 `increment` 或 `decrement`。目标值与当前值相差不超过 `SmallChange`（取值范围的二十分之一）时，NSH 请求向对应方向增减一步，实际步长由你的处理函数决定。差值更大时，NSH 会拒绝请求。
 
+当分隔条没有设置 `max` 时，Windows 报告的取值范围会在当前尺寸之上至少预留一步。分隔条实际能移动的距离仍受面板可用空间限制。
+
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 
 ```tsx

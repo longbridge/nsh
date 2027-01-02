@@ -125,6 +125,11 @@ held pointer's moves and release do nothing. With no drag the binding is gone an
 An open overlay's plain Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
 
+In an area that lays out right to left (`AreaCx::is_rtl`, its own view's direction) the layout's order runs from the
+right, while touches, measured bounds and a resizable group's sizes stay left to right: a bar's slots count from its
+right end, a drop on a group's left half comes after it in the split, and a resized row's sizes go to its children from
+the last. `DockDropIndicator::side` is the side that shows.
+
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
 scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
 coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside
@@ -246,7 +251,9 @@ panel where it was, and the app persists one layout.
   visible panel's size (`onResize({ sizes })`), each changed panel its own.
 - A panel's `size` is what it wants, within its range: unsized panels share what is left (in proportion to the sizes
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
-  their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
+  their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`,
+  and pins the others at the sizes they show at (`Entry::pinned`), until a reset, a size of the app's own or a panel shown
+  or hidden;
   only drag ends, keyboard steps, screen readers' steps and double-click resets that change sizes report (`onResize`), never a resize of the group or a panel shown or
   hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
   sizes).

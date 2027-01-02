@@ -208,6 +208,60 @@ console.log("kept", dump(kept));
     );
 }
 
+/// `ref={props.ref}` with no `ref` given leaves the props alone; a field or an
+/// item that can hold the node is assigned it, its key evaluated once.
+#[test]
+fn refs_no_one_passed_are_left_out() {
+    check(
+        r#"
+import { Input } from "nsh/base";
+interface Props {
+  ref?: (n: Node) => void;
+  either?: ((n: Node) => void) | null;
+  rows: ((n: Node) => void)[];
+}
+const Plain = (props: Props): Node => <View ref={props.ref} />;
+const Nested = (props: Props): Node => <Input ref={props.ref} />;
+const Keyed = (props: Props): Node => <View ref={props.rows[2]} />;
+const Nullable = (props: Props): Node => <View ref={props.either} />;
+for (const C of [Plain, Nested, Keyed, Nullable]) {
+  const props: Props = { rows: [] };
+  C(props);
+  console.log(props.ref === undefined, props.either === undefined, props.rows.length);
+}
+Plain({ rows: [], ref: (n) => console.log("got", dump(n)) });
+const fields: { view?: Node; [key: string]: Node | undefined } = {};
+const nodes: Node[] = [];
+const mixed: { ref?: Node | ((n: Node) => void) } = {};
+let keys = 0;
+const key = (): string => "key" + ++keys;
+<View ref={fields.view} />;
+<View ref={fields[key()]} />;
+<View ref={nodes[0]} />;
+<View ref={mixed.ref} />;
+let late: { view?: Node } | undefined;
+const Late = (): Node | null => (late ? <Input ref={late.view} /> : null);
+late = {};
+Late();
+console.log(late.view !== undefined);
+console.log(Object.keys(fields).join(), keys, nodes.length, mixed.ref !== undefined);
+"#,
+        "true true 0\ntrue true 0\ntrue true 0\ntrue true 0\n\
+         got <view></view>\ntrue\nview,key1 1 1 true",
+    );
+}
+
+/// Only a field of functions is left out: one of another type says so.
+#[test]
+fn a_ref_of_another_type_is_an_error() {
+    for (ty, name) in [("string", "string"), ("null", "null")] {
+        let e = error(&format!(
+            "const props: {{ name?: {ty} }} = {{}};\n<View ref={{props.name}} />;"
+        ));
+        assert!(e.contains("TypeError") && e.contains(name), "{e}");
+    }
+}
+
 #[test]
 fn props_see_the_refs_written_before_them() {
     check(

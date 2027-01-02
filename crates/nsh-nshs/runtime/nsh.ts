@@ -17,8 +17,9 @@ import {
   write,
 } from "nsh-reactive";
 import { bindProp, element, insert, prop, setRootHandler, spread } from "nsh:rt";
-import { mountRoot } from "nsh:windows";
+import { firstScheme, mountRoot, ownScheme, schemesUsed } from "nsh:windows";
 import {
+  accentIn,
   appInfoJson,
   colorScheme as colorSchemeName,
   environmentJson,
@@ -563,11 +564,32 @@ setEnvironmentListener((what: string): void => {
   else bump(environment);
 });
 
-const colorScheme$ = computed<"light" | "dark">((): "light" | "dark" => {
-  environment();
-  return colorSchemeName() === "dark" ? "dark" : "light";
-});
-export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => colorScheme$();
+/** Equality of what a window may have of its own: `===`, but that the first
+ * window got a color scheme of its own is a change, once, so that what read
+ * the app's runs again and reads its window's. */
+function sameInWindows<T>(): (a: T, b: T) => boolean {
+  let known = false;
+  return (a: T, b: T): boolean => {
+    const same = a === b && known === firstScheme.value;
+    known = firstScheme.value;
+    return same;
+  };
+}
+
+/** The app's color scheme. (A `memo`, and `schemesUsed` asked before anything
+ * else: `token()` and components read it over and over.) */
+const colorScheme$: () => "light" | "dark" = memo<"light" | "dark">(
+  (): "light" | "dark" => {
+    environment();
+    track(firstScheme);
+    return colorSchemeName() === "dark" ? "dark" : "light";
+  },
+  sameInWindows<"light" | "dark">(),
+  false,
+);
+/** The window's own, else the app's. */
+export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" =>
+  schemesUsed ? (ownScheme() ?? colorScheme$()) : colorScheme$();
 
 /** The environment's facts the accessors below read, as `environmentJson()` gives them. */
 interface EnvironmentFacts {
@@ -639,8 +661,22 @@ export const lifecycle: Accessor<"active" | "inactive" | "background"> = (): "ac
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
-const accentColor$ = computed<string | null>((): string | null => facts$().accentColor);
-export const accentColor: Accessor<string | null> = (): string | null => accentColor$();
+const accentColor$: () => string | null = memo<string | null>(
+  (): string | null => {
+    track(firstScheme);
+    return facts$().accentColor;
+  },
+  sameInWindows<string | null>(),
+  false,
+);
+/** In the shade of the color scheme the window shows. */
+export const accentColor: Accessor<string | null> = (): string | null => {
+  const shown = accentColor$();
+  if (!schemesUsed || shown === null) return shown;
+  const own = ownScheme();
+  if (own === null) return shown;
+  return accentIn(own === "dark");
+};
 const reservedRegions$ = computed<readonly ReservedRegion[]>((): readonly ReservedRegion[] => facts$().reservedRegions, {
   equals: sameJson,
 });
@@ -729,7 +765,7 @@ export function token<K extends keyof Tokens>(name: K): Tokens[K];
 export function token(name: string): any {
   // (Any name: `token as any` reads what `setTheme` added.)
   tokens();
-  const dark = colorScheme$() === "dark";
+  const dark = colorScheme() === "dark";
   const key = dark ? `dark ${name}` : name;
   let value: any = tokenValues.get(key);
   if (value === undefined) {
