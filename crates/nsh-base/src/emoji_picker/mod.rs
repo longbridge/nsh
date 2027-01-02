@@ -37,7 +37,7 @@
 mod data;
 mod grid;
 
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use nsh_core::{
     element::{InputPartStyle, Style, TextPartStyle, input, layout_rtl},
@@ -848,8 +848,6 @@ impl Picker {
 /// The parts the rows take from the props.
 #[derive(Clone, Copy)]
 struct Parts {
-    focused: Memo<bool>,
-    row_rtl: Signal<Option<ReadSignal<Option<bool>>>>,
     columns: Prop<u32>,
     row_class: Prop<Option<SharedString>>,
     row_style: Prop<Style>,
@@ -1075,7 +1073,8 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
             root_focused.get()
         }
     });
-    let row_rtl = signal(None::<ReadSignal<Option<bool>>>);
+    let owner = Owner::current();
+    let list_rtl = OnceCell::new();
     effect(move || {
         if !focused.get() {
             return;
@@ -1090,9 +1089,9 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
         // in.
         let along = !searchable || !searching.get();
         let rtl = along
-            && row_rtl
+            && list_rtl
+                .get_or_init(|| owner.run(|| picker.list.layout_rtl()))
                 .get()
-                .and_then(|rtl| rtl.try_get().flatten())
                 .unwrap_or_else(layout_rtl);
         let bind = |keys: &str, when: When, repeat: bool, f: Rc<dyn Fn()>| {
             on_key_with(
@@ -1260,8 +1259,6 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
     });
 
     let parts = Parts {
-        focused,
-        row_rtl,
         columns: props.columns,
         row_class: props.row_class,
         row_style: props.row_style,
@@ -1383,23 +1380,7 @@ fn cells_row(p: Picker, entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         Some(Row::Cells { start, len, .. }) => (start as usize, len as usize),
         _ => (0, 0),
     });
-    // The rows share their style. Follow one actual row so a row override
-    // takes precedence over the list, and hand off when it leaves the list.
-    let row = element_ref();
-    let owner = Owner::current();
-    effect(move || {
-        if parts.row_rtl.get().is_some() || !parts.focused.get() {
-            return;
-        }
-        owner.run(|| {
-            parts.row_rtl.set(Some(row.layout_rtl()));
-            cleanup(move || {
-                parts.row_rtl.try_set(None);
-            });
-        });
-    });
     view()
-        .element_ref(&row)
         .flex_row()
         .app_class(parts.row_class)
         .inline_style(parts.row_style)

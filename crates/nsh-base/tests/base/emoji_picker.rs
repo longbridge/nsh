@@ -270,7 +270,7 @@ fn horizontal_keys_follow_the_local_direction_while_browsing() {
             .direction(move || direction.get())
             .child(
                 emoji_picker()
-                    .row_style(|s| s.dark(|s| s.direction(LayoutDirection::Ltr)))
+                    .list_style(|s| s.dark(|s| s.direction(LayoutDirection::Ltr)))
                     .placeholder("Search emoji")
                     .item_class("size-9")
                     .w(px(320.0))
