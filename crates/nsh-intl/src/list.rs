@@ -295,6 +295,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn regions_join_as_they_say() {
+        use Style::{Long, Narrow, Short};
+        use Type::{Conjunction, Disjunction, Unit};
+        let abc = |tag, kind, style| joint(&["a", "b", "c"], kind, style, tag);
+        for tag in [
+            "en-001", "en-150", "en-GB", "en-AU", "en-BE", "en-CA", "en-HK", "en-IE", "en-IN",
+            "en-NZ", "en-SG", "en-ZA", "en-ZW",
+        ] {
+            assert_eq!(abc(tag, Conjunction, Long), "a, b and c", "{tag}");
+            assert_eq!(abc(tag, Conjunction, Short), "a, b and c", "{tag}");
+            assert_eq!(abc(tag, Conjunction, Narrow), "a, b, c", "{tag}");
+            assert_eq!(abc(tag, Disjunction, Long), "a, b or c", "{tag}");
+            assert_eq!(abc(tag, Disjunction, Narrow), "a, b or c", "{tag}");
+            assert_eq!(abc(tag, Unit, Long), "a, b, c", "{tag}");
+        }
+        for tag in ["en", "en-US", "en-PH", "en-AE", "en-JP"] {
+            assert_eq!(abc(tag, Conjunction, Long), "a, b, and c", "{tag}");
+            assert_eq!(abc(tag, Conjunction, Short), "a, b, & c", "{tag}");
+            assert_eq!(abc(tag, Disjunction, Long), "a, b, or c", "{tag}");
+        }
+        for (tag, long, narrow, unit) in [
+            ("zh-TW", "a、b和c", "a、b和c", "a b c"),
+            ("zh-Hant", "a、b和c", "a、b和c", "a b c"),
+            ("zh-HK", "a、b及c", "a、b及c", "a b c"),
+            ("zh-MO", "a、b及c", "a、b及c", "a b c"),
+            ("zh-CN", "a、b和c", "a、b、c", "abc"),
+            ("zh-Hans-HK", "a、b和c", "a、b、c", "abc"),
+        ] {
+            assert_eq!(abc(tag, Conjunction, Long), long, "{tag}");
+            assert_eq!(abc(tag, Conjunction, Narrow), narrow, "{tag}");
+            assert_eq!(abc(tag, Disjunction, Long), "a、b或c", "{tag}");
+            assert_eq!(abc(tag, Unit, Long), unit, "{tag}");
+            assert_eq!(abc(tag, Unit, Narrow), "abc", "{tag}");
+        }
+        assert_eq!(joint(&["a", "b"], Conjunction, Narrow, "zh-TW"), "a、b");
+        assert_eq!(joint(&["a", "b"], Conjunction, Narrow, "zh-HK"), "a及b");
+    }
+
     /// The expected texts are ICU 79.1's.
     #[test]
     fn spanish_changes_y_and_o_before_the_same_sound() {
