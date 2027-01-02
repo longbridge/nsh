@@ -33,73 +33,31 @@ jobs:
           $exe = ($json | Where-Object { $_ -match '"executable":"' } | Select-Object -Last 1 | ConvertFrom-Json).executable
           New-Item -ItemType Directory -Force probe | Out-Null
           Copy-Item $exe probe/t.exe
-      - name: Conditions
+      - name: Before and after
         shell: pwsh
         working-directory: probe
         run: |
-          "msftedit $((Get-Item C:\Windows\System32\msftedit.dll).VersionInfo.FileVersionRaw)"
-          "languages: $((Get-WinUserLanguageList).LanguageTag -join ',')"
-          $s = 'E','L','A','Z'
-          $plans = foreach ($a in $s) { foreach ($b in $s) { foreach ($c in $s) { foreach ($d in $s) { "$a$b$c$d" } } } }
-          function Show($lines) { $lines | ForEach-Object { $_ -replace '^.*PROBE ', '' } | Group-Object { $_ -replace '^\S+ ', '' } | Sort-Object Count -Descending | ForEach-Object { "$($_.Count) x $($_.Name)   e.g. $(($_.Group | Select-Object -First 12 | ForEach-Object { ($_ -split ' ')[0] }) -join ' ')" } }
-          foreach ($mode in '', '-c', 'D', 'V', 'T') {
-            $env:NSH_PROBE = ($plans | ForEach-Object { "$_$mode" }) -join ' '
-            .\t.exe text_input::tests::zz_probe --nocapture --test-threads 1 *> p.txt
-            "== one process, mode '$mode', exit $LASTEXITCODE"
-            Show (Get-Content p.txt | Where-Object { $_ -match 'PROBE' })
-          }
-          "== a process for each"
-          Show ($plans | ForEach-Object { $env:NSH_PROBE = $_; .\t.exe text_input::tests::zz_probe --nocapture --test-threads 1 2>&1 | Where-Object { $_ -match 'PROBE' } })
-      - name: Two threads at once
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        working-directory: probe
-        run: |
+          # Whole runs as the Test step of windows.yml does them, in turns: the test as it is, and in its own process.
           $PSNativeCommandUseErrorActionPreference = $false
-          $env:NSH_PROBE = $null
-          $env:NSH_RACE_SECONDS = '10'
-          foreach ($plan in 'EZt', 'EEt', 'ZEt', 'ZZt', 'EZi', 'EZc', 'EEc', 'ZEc') {
-            $env:NSH_RACE = $plan
-            .\t.exe text_input::tests::zz_race --nocapture --test-threads 1 *> c.txt
-            "$plan exit $LASTEXITCODE"
-            (Select-String -Path c.txt -Pattern 'RACE|panicked').Line
-          }
-          $env:NSH_RACE = $null
-          exit 0
-      - name: Rates
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        working-directory: probe
-        run: |
-          $env:NSH_PROBE = $null
-          $PSNativeCommandUseErrorActionPreference = $false
-          $cjk = 'typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale'
-          $keys = 'typed_latin_keeps_the_face_under_a_chinese_keyboard'
-          function Batch($label, $seconds, [string[]]$arguments) {
-            $sw = [Diagnostics.Stopwatch]::StartNew(); $n = 0; $ours = 0; $other = @{}; $seen = @()
-            while ($sw.Elapsed.TotalSeconds -lt $seconds) {
-              $n++
-              & .\t.exe @arguments *> r.txt
-              if ($LASTEXITCODE -eq 0) { continue }
-              foreach ($m in (Select-String -Path r.txt -Pattern '^test (\S+) \.\.\. FAILED').Matches) { $t = $m.Groups[1].Value; if ($t -like "*$cjk") { $ours++ } else { $other[$t] = 1 + $other[$t] } }
-              $seen += (Select-String -Path r.txt -Pattern 'SEEN').Line
+          "msftedit $((Get-Item C:\Windows\System32\msftedit.dll).VersionInfo.FileVersionRaw), cores $env:NUMBER_OF_PROCESSORS"
+          $test = 'typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale'
+          $ran = @{ shared = 0; alone = 0 }; $bad = @{ shared = 0; alone = 0 }; $none = @{ shared = 0; alone = 0 }; $other = @{}
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          while ($sw.Elapsed.TotalMinutes -lt 58 -and -not ($bad.shared -ge 5 -and $ran.alone -ge 60)) {
+            foreach ($kind in 'shared', 'alone') {
+              $env:NSH_ISOLATE = if ($kind -eq 'alone') { '1' } else { $null }
+              .\t.exe *> r.txt
+              $ran[$kind]++
+              $line = (Select-String -Path r.txt -Pattern "^test \S+$test \.\.\. (\w+)").Matches
+              if (-not $line) { $none[$kind]++ }
+              elseif ($line[0].Groups[1].Value -eq 'FAILED') {
+                $bad[$kind]++
+                "-- $kind run $($ran[$kind]) failed"
+                (Select-String -Path r.txt -Pattern 'SEEN|switched face|^  left:|^ right:').Line
+              }
+              foreach ($m in (Select-String -Path r.txt -Pattern '^test (\S+) \.\.\. FAILED').Matches) { $t = "$kind $($m.Groups[1].Value)"; if ($t -notlike "*$test") { $other[$t] = 1 + $other[$t] } }
             }
-            "== ${label}: $ours failed of $n"
-            $other.GetEnumerator() | ForEach-Object { "   other: $($_.Value) x $($_.Key)" }
-            $seen | Group-Object | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { "   $($_.Count) x $($_.Name)" }
           }
-          foreach ($threads in 1, 2, 4, 8) {
-            $env:NSH_FRESH = $threads
-            Batch "first inputs of a process, $threads threads" 45 @('text_input::tests::zz_fresh')
-          }
-          $env:NSH_FRESH = $null
-          Batch 'alone' 40 @($cjk)
-          Batch 'with the Chinese keyboard test' 60 @('typed_latin_keeps', '--test-threads', '4')
-          Batch 'text_input' 240 @('text_input::', '--test-threads', '4')
-          Batch 'text_input without the Chinese keyboard test' 180 @('text_input::', '--test-threads', '4', '--skip', $keys)
-          Batch 'text_input, one thread' 60 @('text_input::', '--test-threads', '1')
-          Batch 'all tests' 420 @('--test-threads', '4')
-          $env:NSH_ISOLATE = '1'
-          Batch 'text_input, the test in its own process' 240 @('text_input::', '--test-threads', '4')
-          Batch 'all tests, the test in its own process' 420 @('--test-threads', '4')
+          foreach ($kind in 'shared', 'alone') { "== ${kind}: $($bad[$kind]) failed of $($ran[$kind]), no result in $($none[$kind])" }
+          $other.GetEnumerator() | ForEach-Object { "   other: $($_.Value) x $($_.Key)" }
           exit 0

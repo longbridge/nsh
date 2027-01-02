@@ -11676,19 +11676,15 @@ mod tests {
             use windows::Win32::UI::Controls::RichEdit::EM_GETLANGOPTIONS;
             input.send(EM_GETLANGOPTIONS, 0, 0).0.0
         };
-        let k0 = keyboard();
         value(&view, "Deep Dive", input.count.get());
-        let (k1, o1, caret) = (
-            keyboard(),
-            options(&input),
-            format_of(&input, SCF_SELECTION),
-        );
         char_input(&surface, "!");
-        let k2 = keyboard();
+        // Nothing reads the field before the key: that would change the timing.
         let seen = char_formats(&input);
         if seen.iter().any(|(face, ..)| face != "Microsoft YaHei UI") {
             eprintln!(
-                "SEEN before value {k0}; before key {k1} options {o1:x} caret {caret:?}; after {k2}; generation {}; {seen:?}; then{}",
+                "SEEN keyboard {} options {:x} generation {}; {seen:?}; then{}",
+                keyboard(),
+                options(&input),
                 crate::text::font_generation(),
                 zz_again()
             );
