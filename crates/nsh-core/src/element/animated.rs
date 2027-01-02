@@ -1412,9 +1412,11 @@ impl Animation {
         let (end, slot) = Answer::new();
         let run = &self.0.run;
         let Some(executor) = run.executor.upgrade() else {
-            if self.0.values.is_empty() {
-                slot.borrow_mut().deliver(true);
-            }
+            let mut nodes = Vec::new();
+            self.0.spec.nodes(&mut nodes);
+            // Delay-only/empty animations finish at once; ones targeting
+            // values whose owner or executor is gone end unfinished.
+            slot.borrow_mut().deliver(nodes.is_empty());
             return AnimationEnd(end);
         };
         self.stop();
@@ -2275,6 +2277,92 @@ mod tests {
             .unwrap();
         let end = Animation::sequence([Animation::delay(100.0)]).start();
         assert!(runtime.block_on(end.into_future()));
+    }
+
+    fn poll_now(end: AnimationEnd) -> std::task::Poll<bool> {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let mut fut = pin!(end.into_future());
+        fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn start_after_executor_drops_resolves_false_immediately() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = Rc::new(Executor::default());
+        let (owner, v) = create_root(|| AnimatedValue::new(&executor, 0.0));
+        let anim = Animation::timing(&v, 1.0, Timing::default());
+        let seq = Animation::sequence([Animation::delay(50.0), anim.clone()]);
+        drop(executor);
+        assert_eq!(poll_now(anim.start()), std::task::Poll::Ready(false));
+        assert_eq!(poll_now(seq.start()), std::task::Poll::Ready(false));
+        owner.dispose();
+        assert_eq!(poll_now(anim.start()), std::task::Poll::Ready(false));
+    }
+
+    #[test]
+    fn start_with_disposed_owner_resolves_false_while_empty_resolves_true() {
+        use crate::animation::MotionPreset;
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = Rc::new(Executor::default());
+        let (owner, (v, motion)) =
+            create_root(|| (AnimatedValue::new(&executor, 0.0), Motion::new(&executor)));
+        owner.dispose();
+        let _ = ops(&executor);
+
+        assert_eq!(
+            poll_now(Animation::timing(&v, 1.0, Timing::default()).start()),
+            std::task::Poll::Ready(false),
+        );
+        assert_eq!(
+            poll_now(
+                Animation::sequence([
+                    Animation::delay(50.0),
+                    Animation::spring(&v, 1.0, Spring::default()),
+                ])
+                .start()
+            ),
+            std::task::Poll::Ready(false),
+        );
+        assert_eq!(
+            poll_now(v.keyframes(
+                [Keyframe::new(0.0), Keyframe::new(1.0)],
+                KeyframeTiming::new(100.0),
+            )),
+            std::task::Poll::Ready(false),
+        );
+        assert_eq!(
+            poll_now(motion.play_ignoring_reduce_motion(MotionPreset::FadeIn)),
+            std::task::Poll::Ready(false),
+        );
+        assert_eq!(
+            poll_now(motion.run(MotionPreset::FadeIn.into(), true)),
+            std::task::Poll::Ready(false),
+        );
+        assert_eq!(ops(&executor), [], "nothing reaches the graph");
+
+        // Genuinely empty / delay-only composites still resolve to `true`.
+        assert_eq!(
+            poll_now(Animation::delay(50.0).start()),
+            std::task::Poll::Ready(true),
+        );
+        assert_eq!(
+            poll_now(Animation::sequence([]).start()),
+            std::task::Poll::Ready(true),
+        );
+        assert_eq!(
+            poll_now(Animation::parallel([]).start()),
+            std::task::Poll::Ready(true),
+        );
+        assert_eq!(
+            poll_now(Animation::delay(50.0).looped(Some(2)).start()),
+            std::task::Poll::Ready(true),
+        );
     }
 
     #[test]
