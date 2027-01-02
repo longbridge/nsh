@@ -150,6 +150,23 @@ impl InputState {
         typed.keep(self.serial, old, answered);
     }
 
+    /// Puts the app's text in place of the one an edit or a Return reports:
+    /// after an edit always ([`Core::input_changed`] made it on the app's
+    /// text), for a Return when the platform had not taken that text yet.
+    #[inline(never)]
+    fn app_text(&self, typed: &Typed, kind: EventKind, text: &mut String, count: u32) {
+        let held = || {
+            let at = typed.held(crate::input_count::serial(count));
+            at.is_some_and(|at| typed.replaced[at].text == *text)
+                && crate::input_count::same_edits(self.count, count)
+        };
+        if self.value != *text
+            && (kind == EventKind::ChangeText || kind == EventKind::SubmitEditing && held())
+        {
+            text.clone_from(&self.value);
+        }
+    }
+
     /// The app selects `start..end` of its value. A key would have gone over
     /// that selection, which the platform drops with a stale value: an edit
     /// made before is left as typed. A caret at the end is where the edit
@@ -295,44 +312,31 @@ impl<M: TextEngine> Core<M> {
     /// What the app hears of an input's event `kind`, in place of what its
     /// platform reports: an edit or a Return of a text the app had replaced is
     /// one of the app's text.
+    #[inline]
     pub(super) fn input_event(&mut self, id: NodeId, kind: EventKind, payload: &mut EventPayload) {
-        match (kind, payload) {
-            (EventKind::ChangeText, EventPayload::Text { text, .. }) => {
-                let input =
-                    (self.key(id).ok()).and_then(|key| self.nodes[key as usize].input.as_ref());
-                if let Some(input) = input
-                    && input.value != *text
-                {
-                    text.clone_from(&input.value);
-                }
-            }
-            (EventKind::SubmitEditing, EventPayload::Text { text, count }) => {
-                if let Some(value) = self.submitted(id, text, *count) {
-                    *text = value;
-                }
-            }
-            (EventKind::CompositionChange, EventPayload::Map(map)) => {
-                let composing = (map.iter()).any(|(name, value)| {
-                    *name == "composing" && *value == PayloadValue::Bool(true)
-                });
-                self.composition_told(id, composing);
-            }
-            _ => {}
+        if kind == EventKind::CompositionChange {
+            return self.composition_event(id, payload);
+        }
+        let EventPayload::Text { text, count } = payload else {
+            return;
+        };
+        let input = (self.key(id).ok()).and_then(|key| self.nodes[key as usize].input.as_ref());
+        // Most often the app has replaced nothing.
+        if let Some(input) = input
+            && let Some(typed) = &input.typed
+            && !typed.replaced.is_empty()
+        {
+            input.app_text(typed, kind, text, *count);
         }
     }
 
-    /// Return in input `id`, which shows `text`: the text the app gave it
-    /// instead, when the platform had not taken that yet.
-    fn submitted(&self, id: NodeId, text: &str, count: u32) -> Option<String> {
-        let key = self.key(id).ok()?;
-        let input = self.nodes[key as usize].input.as_ref()?;
-        let serial = crate::input_count::serial(count);
-        let typed = input.typed.as_ref()?;
-        let held = typed.held(serial).map(|at| &typed.replaced[at].text);
-        (held.is_some_and(|t| t == text)
-            && crate::input_count::same_edits(input.count, count)
-            && input.value != text)
-            .then(|| input.value.clone())
+    #[inline(never)]
+    fn composition_event(&mut self, id: NodeId, payload: &EventPayload) {
+        if let EventPayload::Map(map) = payload {
+            let composing = (map.iter())
+                .any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true));
+            self.composition_told(id, composing);
+        }
     }
 
     /// An input method composes in input `id`: `shown` is what the input

@@ -8996,31 +8996,36 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
-    /// The node an event on `id` goes to, and its payload: a context menu
-    /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
-    /// goes to the app's listener around it, a JS handler as a Rust one
-    /// (the engine hands JS the events no component took, on the node it
-    /// names). Any other event stays. An edit or a Return in an input whose
-    /// text the app had replaced is one of the app's text.
+    /// The node an event on `id` goes to, its payload changed for it: a
+    /// context menu on a fallback listener
+    /// ([`crate::ops::Prop::ContextMenuFallback`]) goes to the app's listener
+    /// around it, a JS handler as a Rust one (the engine hands JS the events
+    /// no component took, on the node it names). An edit or a Return in an
+    /// input whose text the app had replaced is one of the app's text, and a
+    /// composition is noted for the values set during it. Any other event
+    /// stays, and need not come here.
     pub fn event_target(
         &mut self,
         id: NodeId,
         kind: EventKind,
-        mut payload: EventPayload,
-    ) -> (NodeId, EventPayload) {
-        if kind == EventKind::ContextMenu
-            && let EventPayload::ContextMenu(event) = &payload
-            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        payload: &mut EventPayload,
+    ) -> NodeId {
+        if kind != EventKind::ContextMenu {
+            self.input_event(id, kind, payload);
+            return id;
+        }
+        self.context_menu_target(id, payload)
+    }
+
+    #[inline(never)]
+    fn context_menu_target(&self, id: NodeId, payload: &mut EventPayload) -> NodeId {
+        if let EventPayload::ContextMenu(event) = payload
+            && let Some((outer, moved)) = self.context_menu_outer(id, event)
         {
-            return (outer, EventPayload::ContextMenu(event));
+            *event = moved;
+            return outer;
         }
-        if matches!(
-            kind,
-            EventKind::ChangeText | EventKind::SubmitEditing | EventKind::CompositionChange
-        ) {
-            self.input_event(id, kind, &mut payload);
-        }
-        (id, payload)
+        id
     }
 
     /// Whether node `id` has a listener for `event` (a JS handler or a Rust
