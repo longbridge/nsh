@@ -1193,6 +1193,17 @@ fn blocks_align_as_their_align_attribute_says() {
     );
 }
 
+#[test]
+fn colons_are_found_from_the_last_to_the_first() {
+    // `;` and `\u{ba}` differ from a colon by one bit, and are beside one.
+    let text = ":a:;:\u{ba}:bcdefgh::é:;:ijklmnopqrstu:vwxyz";
+    for start in (0..text.len()).filter(|&i| text.is_char_boundary(i)) {
+        let text = &text[start..];
+        let expected: Vec<_> = text.rmatch_indices(':').map(|(at, _)| at).collect();
+        assert_eq!(colons(text).collect::<Vec<_>>(), expected, "{text}");
+    }
+}
+
 /// A browser takes the `align` attribute as a hint any style overrides.
 #[test]
 fn a_style_aligns_over_the_align_attribute() {

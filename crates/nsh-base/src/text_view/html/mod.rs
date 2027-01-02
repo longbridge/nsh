@@ -1228,14 +1228,41 @@ fn display_none(value: &str) -> Option<bool> {
     }
 }
 
+/// Where the colons of `text` are, the last one first. A style has one every
+/// few words, too close together for `str::rmatch_indices` to pay off: this
+/// takes eight bytes at a time.
+fn colons(text: &str) -> impl Iterator<Item = usize> {
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    let mut end = text.len();
+    let mut chunks = text.as_bytes().rchunks(8);
+    // The high bit of each byte of the chunk at `end` that is a colon.
+    let mut found = 0_u64;
+    std::iter::from_fn(move || {
+        while found == 0 {
+            let chunk = chunks.next()?;
+            end -= chunk.len();
+            let bytes = chunk.try_into().unwrap_or_else(|_| {
+                let mut bytes = [0; 8];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                bytes
+            });
+            let other = u64::from_le_bytes(bytes) ^ (EACH * u64::from(b':'));
+            found = !(((other & (EACH * 0x7f)) + EACH * 0x7f) | other) & (EACH * 0x80);
+        }
+        let bit = 63 - found.leading_zeros();
+        found ^= 1 << bit;
+        Some(end + bit as usize / 8)
+    })
+}
+
 /// The last declaration the reader understands at the highest priority.
 /// Pages often put a fallback first, e.g. an RGB color before a Display P3 one.
 fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
     with_attr(node, &local_name!("style"), |style| {
         let mut last = None;
-        // Only the colons are searched for: most follow another property,
+        // Only the colons are looked for: most follow another property,
         // and a declaration's ends matter only for the one asked for.
-        for (colon, _) in style.rmatch_indices(':') {
+        for colon in colons(style) {
             let key = style[..colon].trim_end().as_bytes();
             let Some(start) = key.len().checked_sub(property.len()) else {
                 break;
