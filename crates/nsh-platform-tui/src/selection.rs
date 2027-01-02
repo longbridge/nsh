@@ -63,7 +63,7 @@ pub(crate) type Ends = [(u64, u32); 2];
 
 /// An `onSelectionChange` due: the selectable view, the selected text,
 /// where it starts, its ends, and whether a drag is active.
-pub(crate) type Change = (NodeId, String, u32, Option<Ends>, bool);
+pub(crate) type Change = (NodeId, String, (u32, u32), Option<Ends>, bool);
 
 /// How often a drag held past a scroll view's edge scrolls it, by as many
 /// Cells as the pointer is past the edge.
@@ -289,20 +289,20 @@ impl Selection {
             && Some(*id) != current
         {
             if !text.is_empty() && tree.get(*id).is_some() {
-                out.push((*id, String::new(), 0, None, false));
+                out.push((*id, String::new(), (0, 0), None, false));
             }
             self.reported = None;
         }
         if let Some(root) = current {
             let (text, start, ends, dragging) = if self.model.is_empty() {
-                (String::new(), 0, None, false)
+                (String::new(), (0, 0), None, false)
             } else {
                 let texts = Texts::new(tree, geometry, root);
                 let text = self.model.text(&texts);
                 let dragging = !text.is_empty() && self.dragging && self.taking;
                 (
                     text,
-                    self.model.start_offset(&texts),
+                    self.model.start_offsets(&texts),
                     self.model.ends(&texts),
                     dragging,
                 )

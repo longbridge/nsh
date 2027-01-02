@@ -2565,6 +2565,62 @@ fn a_lists_markers_come_before_their_items_in_tree_order() {
     );
 }
 
+#[test]
+fn selecting_a_repeated_list_item_keeps_its_own_formatting() {
+    use nsh_base::{TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ListProps {
+        rtl: bool,
+        hidden: bool,
+    }
+
+    #[component]
+    fn RepeatedItems(props: ListProps) -> impl IntoElement {
+        let doc = component_ref::<TextView>();
+        let selected = signal(String::new());
+        view()
+            .direction(if props.rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            })
+            .child(
+                text_view()
+                    .component_ref(&doc)
+                    .classes(TextViewClasses {
+                        list_marker: props.hidden.then(|| "hidden".into()),
+                        ..Default::default()
+                    })
+                    .selectable(true)
+                    .markdown("1. x\n2. **x**\n3. [x](https://example.com)")
+                    .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                        if let Some(api) = doc.api::<TextViewApi>() {
+                            let md = api.selected_text(Some(TextSelectionOptions::format(
+                                TextSelectionFormat::Markdown,
+                            )));
+                            selected.set(format!("{}|{md}", e.start.unwrap()));
+                        }
+                    }),
+            )
+            .child(text(move || selected.get()))
+    }
+
+    for (rtl, hidden, start) in [(false, false, 5), (true, false, 2), (false, true, 2)] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<RepeatedItems>(
+            move || ListProps { rtl, hidden },
+        ));
+        config.environment.os = Os::Windows;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        let second = "text:x >> nth=1";
+        app.wait_for(second).unwrap();
+        app.drag(second, point(px(-400.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        app.wait_for(&format!("text:{start}|2. **x**")).unwrap();
+    }
+}
+
 const REPRO_LIST_QUOTE: &str = "\
 - **不想辩论、礼貌结束话题版：**
 

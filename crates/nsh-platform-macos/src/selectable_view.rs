@@ -340,7 +340,7 @@ impl Active {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Selected {
     text: String,
-    start: u32,
+    start: (u32, u32),
     bounds: Option<Bounds<Points>>,
     /// The anchor's and the focus's text nodes and offsets
     /// (`SelectionModel::ends`), which the core places in list items.
@@ -382,7 +382,7 @@ fn report(surface: &Surface) {
             let dragging = !text.is_empty() && active.dragging.get();
             Selected {
                 text,
-                start: active.model.start_offset(texts),
+                start: active.model.start_offsets(texts),
                 bounds: active.model.selected_bounds(texts),
                 ends: active.model.ends(texts),
                 dragging,
@@ -401,7 +401,11 @@ fn report(surface: &Surface) {
 fn send(surface: &Surface, (id, selected): (NodeId, Selected)) {
     let mut fields = vec![
         ("text", PayloadValue::Str(selected.text)),
-        ("start", PayloadValue::Number(f64::from(selected.start))),
+        ("start", PayloadValue::Number(f64::from(selected.start.0))),
+        (
+            "_contentStart",
+            PayloadValue::Number(f64::from(selected.start.1)),
+        ),
         ("dragging", PayloadValue::Bool(selected.dragging)),
     ];
     if let Some(bounds) = selected.bounds {

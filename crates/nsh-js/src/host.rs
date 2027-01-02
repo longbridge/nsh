@@ -1865,7 +1865,7 @@ fn text_selection<'js>(
     let obj = rquickjs::Object::new(cx.clone())?;
     let mut has_dragging = false;
     for (key, value) in fields {
-        if !ends.iter().any(|(k, o)| key == k || key == o) {
+        if *key != "_contentStart" && !ends.iter().any(|(k, o)| key == k || key == o) {
             if *key == "dragging" {
                 has_dragging = true;
             }
@@ -6529,6 +6529,22 @@ source.set(2);"#,
                 ))),
                 "undefined"
             );
+        });
+    }
+
+    #[test]
+    fn text_selection_only_exposes_the_start_in_the_copy() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let fields = [
+                ("text", PayloadValue::Str("x".into())),
+                ("start", PayloadValue::Number(5.0)),
+                ("_contentStart", PayloadValue::Number(1.0)),
+            ];
+            let event = text_selection(&cx, &fields).unwrap();
+            let object = event.as_object().unwrap();
+            assert_eq!(object.get::<_, u32>("start").unwrap(), 5);
+            assert!(!object.contains_key("_contentStart").unwrap());
         });
     }
 

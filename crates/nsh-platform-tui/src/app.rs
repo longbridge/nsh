@@ -2046,7 +2046,11 @@ impl AppView {
                 for (id, text, start, ends, dragging) in changes {
                     let mut fields = vec![
                         ("text", nsh_core::PayloadValue::Str(text)),
-                        ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("start", nsh_core::PayloadValue::Number(f64::from(start.0))),
+                        (
+                            "_contentStart",
+                            nsh_core::PayloadValue::Number(f64::from(start.1)),
+                        ),
                         ("dragging", nsh_core::PayloadValue::Bool(dragging)),
                     ];
                     // The core places them in list items.

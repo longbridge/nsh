@@ -65,7 +65,14 @@ colored with the theme's tokens; the app restyles each part over it.
   item), task boxes (`taskMarker`), alert icons (`alertIcon`), disclosure triangles (`summaryMarker`), footnote numbers
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
-  selections, copies and `selectedText` aligned with `Document::plain_text()`.
+  that chrome out of the selectable text. A copy can still include a marker beside an item. The selection's
+  public `start` counts UTF-16 units in that copy. To find the right occurrence for Markdown and HTML,
+  the copy code also reports the offset without generated markers and layout separators. For an ASCII prefix
+  in a document without images, the plain-text walk can adjust that offset by the separators alone.
+  Otherwise the matcher waits for a candidate before mapping UTF-16 to document bytes, skipping omitted images.
+  A single scan checks both literal text and text without list markers. Each search retains only enough
+  positions to recover the start of a match. Unexpanded list rows include markers in the text itself, so
+  the renderer records those prefix lengths until the rows expand.
 - **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
   view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
   the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent

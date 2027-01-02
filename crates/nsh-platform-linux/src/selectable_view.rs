@@ -1143,13 +1143,13 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
         let mut areas = surface.selection.areas.borrow_mut();
         let Some(a) = areas.get_mut(&id) else { return };
         let (text, start, ends, dragging) = if a.model.is_empty() {
-            (String::new(), 0, None, false)
+            (String::new(), (0, 0), None, false)
         } else {
             let text = a.model.text(texts);
             let dragging = !text.is_empty() && active_drag;
             (
                 text,
-                a.model.start_offset(texts),
+                a.model.start_offsets(texts),
                 a.model.ends(texts),
                 dragging,
             )
@@ -1164,7 +1164,8 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     };
     let mut fields = vec![
         ("text", PayloadValue::Str(text)),
-        ("start", PayloadValue::Number(f64::from(start))),
+        ("start", PayloadValue::Number(f64::from(start.0))),
+        ("_contentStart", PayloadValue::Number(f64::from(start.1))),
         ("dragging", PayloadValue::Bool(dragging)),
     ];
     // The core places them in list items.

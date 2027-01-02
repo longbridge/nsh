@@ -122,6 +122,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::Map(fields) => object(
             fields
                 .iter()
+                .filter(|(k, _)| *k != "_contentStart")
                 .map(|(k, v)| scalar(v).map(|v| (*k, v)))
                 .collect::<Result<Vec<_>, _>>()?,
         )?,

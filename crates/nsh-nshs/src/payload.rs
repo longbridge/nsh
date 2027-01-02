@@ -452,7 +452,7 @@ fn text_selection(fields: &[(&'static str, PayloadValue)]) -> Value {
     let mut obj = Map::new();
     let mut has_dragging = false;
     for (key, value) in fields {
-        if !ends.iter().any(|(k, o)| key == k || key == o) {
+        if *key != "_contentStart" && !ends.iter().any(|(k, o)| key == k || key == o) {
             if *key == "dragging" {
                 has_dragging = true;
             }
@@ -611,6 +611,19 @@ mod tests {
         assert!(json["timestamp"].is_number());
         assert_eq!(json["cancelled"], json!(false));
         assert_eq!(json["isComposing"], json!(false));
+    }
+
+    #[test]
+    fn text_selection_only_exposes_the_start_in_the_copy() {
+        let payload = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("x".into())),
+            ("start", PayloadValue::Number(5.0)),
+            ("_contentStart", PayloadValue::Number(1.0)),
+        ]);
+        assert_eq!(
+            event_json(EventKind::SelectionChange, &payload),
+            Some(json!({ "text": "x", "start": 5.0, "dragging": false }))
+        );
     }
 
     #[test]

@@ -486,7 +486,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let mut model = SelectionModel::new();
-        let (text, start) = if to == ALL {
+        let (text, (start, content)) = if to == ALL {
             let Some(whole) = self.whole_selection(area, whole) else {
                 return;
             };
@@ -499,7 +499,7 @@ impl<M: TextEngine> Core<M> {
             }
             let text = whole.text.clone();
             self.whole_selection = Some(whole);
-            (text, 0)
+            (text, (0, 0))
         } else {
             let reach = Reach::Between([u64::from(anchor), u64::from(focus)]);
             let Some(texts) = self.area_texts(area, reach) else {
@@ -514,13 +514,14 @@ impl<M: TextEngine> Core<M> {
                 TextPosition::new(anchor, from),
                 TextPosition::new(focus, to),
             );
-            (model.text(&texts), model.start_offset(&texts))
+            (model.text(&texts), model.start_offsets(&texts))
         };
         let mut text = Some(text);
         for (key, value) in fields {
             match *key {
                 "text" => *value = PayloadValue::Str(text.take().unwrap_or_default()),
                 "start" => *value = PayloadValue::Number(f64::from(start)),
+                "_contentStart" => *value = PayloadValue::Number(f64::from(content)),
                 _ => {}
             }
         }
