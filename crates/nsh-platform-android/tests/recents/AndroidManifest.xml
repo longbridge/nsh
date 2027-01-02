@@ -1,7 +1,26 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.recentschecks">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
-  <application android:name="com.longbridge.nsh.RecentsProbe" android:debuggable="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
-    <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true" android:launchMode="singleTask" />
-    <activity android:name="com.longbridge.nsh.DevActivity" android:exported="true" android:launchMode="singleTask" android:taskAffinity="com.longbridge.nsh.recentschecks.dev" />
+  <!-- `testOnly` lets run.py enable the one activity it checks, as an app of `nsh package` or `nsh run` has one. -->
+  <application android:name="com.longbridge.nsh.RecentsProbe" android:debuggable="true" android:testOnly="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="text/plain image/png" />
+    <activity android:name="com.longbridge.nsh.AppActivity" android:enabled="false" android:exported="true" android:launchMode="singleTop" android:taskAffinity="@string/nsh_task_affinity">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <activity android:name="com.longbridge.nsh.DevActivity" android:enabled="false" android:exported="true" android:launchMode="singleTop" android:taskAffinity="@string/nsh_task_affinity">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <activity android:name="com.longbridge.nsh.OpenActivity" android:exported="true" android:launchMode="singleTask" android:taskAffinity="@string/nsh_task_affinity" android:parentActivityName="com.longbridge.nsh.AppActivity" android:relinquishTaskIdentity="true" android:resumeWhilePausing="true" android:theme="@android:style/Theme.NoDisplay" />
+    <!-- The same for an app of `nsh run`. -->
+    <activity-alias android:name="com.longbridge.nsh.OpenDevActivity" android:targetActivity="com.longbridge.nsh.OpenActivity" android:exported="true" android:parentActivityName="com.longbridge.nsh.DevActivity" />
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Page" android:exported="true" />
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Above" android:exported="true" android:taskAffinity="" />
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Again" android:exported="true" android:taskAffinity="" />
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Anew" android:exported="true" />
   </application>
 </manifest>
