@@ -1126,11 +1126,26 @@ impl AttributedText {
         // `range.start - 1`.
         let min_at = range.start.saturating_sub(1);
 
-        // Keep the first href for each link, as `link_href` does. Only
-        // links intersecting the selection need a place in the sweep.
+        // Only links intersecting the selection need a place in the sweep.
+        // A few are compared one by one.
+        let mut few_links = [0usize; 8];
+        let mut count = 0;
+        if !self.link_hrefs.is_empty() {
+            for (idx, link) in self.links.iter().enumerate() {
+                if link.start < range.end && link.end > min_at && link.start < link.end {
+                    if let Some(slot) = few_links.get_mut(count) {
+                        *slot = idx;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        let few_links = few_links.get(..count);
+        // For more, keep the first href of each, as `link_href` finds it,
+        // and order them by where they start.
         let mut hrefs = Vec::new();
         let mut range_links = Vec::new();
-        if !self.link_hrefs.is_empty() {
+        if few_links.is_none() {
             hrefs.resize(self.links.len(), None);
             for entry in &self.link_hrefs {
                 let idx = entry.link as usize;
@@ -1174,39 +1189,56 @@ impl AttributedText {
                 while span_idx < span_limit && self.spans[span_idx].end <= at {
                     span_idx += 1;
                 }
-                while let Some(&Reverse((_, idx))) = active.peek()
-                    && self.links[idx].end <= at
-                {
-                    active.pop();
-                }
-                while let Some((start, idx)) = upcoming.next_if(|&(start, _)| start <= at) {
-                    let end = self.links[idx].end;
-                    if end > at {
-                        active.push(Reverse((end - start, idx)));
+                // Next UTF-16 offset where span or active/upcoming link state may change.
+                let mut next_change = u32::MAX;
+                let mut href = None;
+                if let Some(links) = few_links {
+                    let (mut len, mut until) = (u32::MAX, u32::MAX);
+                    for &idx in links {
+                        let (start, end) = (self.links[idx].start, self.links[idx].end);
+                        if start > at {
+                            next_change = next_change.min(start);
+                        } else if end > at
+                            && end - start < len
+                            && let Some(to) = self.link_href(idx)
+                        {
+                            (len, until, href) = (end - start, end, Some(to));
+                        }
+                    }
+                    next_change = next_change.min(until);
+                } else {
+                    while let Some(&Reverse((_, idx))) = active.peek()
+                        && self.links[idx].end <= at
+                    {
+                        active.pop();
+                    }
+                    while let Some((start, idx)) = upcoming.next_if(|&(start, _)| start <= at) {
+                        let end = self.links[idx].end;
+                        if end > at {
+                            active.push(Reverse((end - start, idx)));
+                        }
+                    }
+                    if let Some(&(start, _)) = upcoming.peek() {
+                        next_change = start;
+                    }
+                    if let Some(&Reverse((_, idx))) = active.peek() {
+                        next_change = next_change.min(self.links[idx].end);
+                        href = hrefs[idx];
                     }
                 }
-                let winner = active.peek().map(|&Reverse((_, idx))| idx);
                 let span = self.spans.get(span_idx);
                 let format = match span {
                     Some(span) => Format {
-                        href: winner.and_then(|idx| hrefs[idx]),
+                        href,
                         bold: span.style.font_weight >= 600,
                         italic: span.style.italic,
                     },
                     None => plain,
                 };
-                // Next UTF-16 offset where span or active/upcoming link state may change.
-                let mut next_change = u32::MAX;
                 if let Some(span) = span
                     && span.end > at
                 {
                     next_change = next_change.min(span.end);
-                }
-                if let Some(&(start, _)) = upcoming.peek() {
-                    next_change = next_change.min(start);
-                }
-                if let Some(idx) = winner {
-                    next_change = next_change.min(self.links[idx].end);
                 }
                 let first = rest.chars().next().expect("non-empty");
                 let chunk = if first == ATTACHMENT_CHAR {
@@ -5446,7 +5478,8 @@ mod geometry_tests {
                 }
             }
             let len = t.len_utf16();
-            let link_count = next() % 8;
+            // More than are compared one by one, and fewer.
+            let link_count = next() % if case % 2 == 0 { 8 } else { 24 };
             for idx in 0..link_count {
                 let a = next() % (len + 2);
                 let b = next() % (len + 2);

@@ -3505,10 +3505,11 @@ impl ListState {
     }
 
     /// Position in [`Self::sticky`] of the currently pinned sticky item.
-    /// Searches exponentially from the start (1, 2, 4, ...) so scrolling near
-    /// the top stops after one or two checks. With nonnegative gaps, deep
-    /// offsets take O(log k) probes.
+    /// Checks the first few headers in order, as a check further on costs
+    /// more than it saves there, then at doubling distances: O(log k) checks
+    /// for a deep offset, with nonnegative gaps.
     fn active_sticky_index(&self) -> Option<usize> {
+        const NEAR: usize = 8;
         if !self.sticky_enabled() {
             return None;
         }
@@ -3530,17 +3531,20 @@ impl ListState {
                 .count()
                 .checked_sub(1);
         }
-        if !reached(self.sticky[0]) {
-            return None;
+        let near = self.sticky.iter().take(NEAR);
+        let passed = near.take_while(|&&s| reached(s)).count();
+        if passed < NEAR {
+            return passed.checked_sub(1);
         }
-        let mut lo = 0usize;
-        let mut hi = 1usize;
-        while let Some(&s) = self.sticky.get(hi)
+        let mut lo = NEAR - 1;
+        let mut step = 1usize;
+        while let Some(&s) = self.sticky.get(lo + step)
             && reached(s)
         {
-            lo = hi;
-            hi <<= 1;
+            lo += step;
+            step *= 2;
         }
+        let hi = lo + step;
         let end = hi.min(self.sticky.len());
         let offset = self.sticky[lo + 1..end].partition_point(|&s| reached(s));
         Some(lo + offset)

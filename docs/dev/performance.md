@@ -5,13 +5,14 @@ after `nsh test --trace` timings and item counts (`nsh trace` before it, in the 
 (Apple Silicon except where noted):
 
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
-release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` pre-indexes
-overlapping link hrefs and sweeps `each_shown` monotonically with a min-heap of active links;
-`ListState::active_sticky_index` hoists `blocks().body`, searches exponentially from the start (`1, 2, 4, ...`)
-when gaps are nonnegative so near-top scrolling stays fast while deep offsets take O(log k) probes, and gives
+release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
+8 links in the range one by one, and pre-indexes the hrefs of more and sweeps `each_shown` monotonically with a
+min-heap of active links; `ListState::active_sticky_index` hoists `blocks().body`, checks the first 8 headers in
+order and then at doubling distances when gaps are nonnegative, so near-top scrolling stays fast while deep
+offsets take O(log k) probes, and gives
 `update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks
 groups in lockstep, and reuses `self.sticky_scrollers` and `scroll.view_sticky` without per-scroller
-allocations when unchanged. Medians of five alternating pairs:
+allocations when unchanged. Medians of five alternating pairs, taken before the two one-by-one steps were added:
 
 | Case | Before | After | Speedup |
 |---|---:|---:|---:|
