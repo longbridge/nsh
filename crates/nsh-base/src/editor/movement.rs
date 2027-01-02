@@ -246,8 +246,8 @@ pub(crate) fn word_range(buffer: &Buffer, offset: usize, word_chars: &str) -> Ra
 pub(crate) struct WholeRun<'a> {
     class: Class,
     word_chars: &'a str,
-    /// Whether U+FF00 to U+FF0F are all punctuation: the language may have
-    /// one among its `word_chars`.
+    /// Whether the punctuation that is not ASCII is all punctuation: the
+    /// language may have one among its `word_chars`.
     wide_punct: bool,
     /// What a byte beside a match says.
     beside: [u8; 256],
@@ -344,10 +344,12 @@ impl<'a> WholeRun<'a> {
             Some(&lead @ 0xe5..=0xec) if self.beside[usize::from(lead)] != Self::PART => {
                 self.beside[usize::from(lead)] == Self::APART
             }
-            Some(0xef) if self.is_wide_punct(&bytes[at - 3..]) => self.class != Class::Punct,
-            _ => match text[..at].chars().next_back().and_then(usual_class) {
-                Some(class) => class != self.class,
-                None => self.is_grapheme_apart(text, at, true),
+            Some(0xe2 | 0xe3 | 0xef) if let Some(class) = self.wide_class(&bytes[at - 3..]) => {
+                class != self.class
+            }
+            _ => match text[..at].chars().next_back() {
+                Some(c) if let Some(class) = self.usual_class(c) => class != self.class,
+                _ => self.is_grapheme_apart(text, at, true),
             },
         }
     }
@@ -355,20 +357,55 @@ impl<'a> WholeRun<'a> {
     /// As [`Self::is_apart_before`], of the character that starts at `at`.
     #[inline(always)]
     fn is_apart_after(&self, text: &str, at: usize) -> bool {
-        if self.is_wide_punct(&text.as_bytes()[at..]) {
-            return self.class != Class::Punct;
+        if let Some(class) = self.wide_class(&text.as_bytes()[at..]) {
+            return class != self.class;
         }
-        match text[at..].chars().next().and_then(usual_class) {
-            Some(class) => class != self.class,
-            None => self.is_grapheme_apart(text, at, false),
+        match text[at..].chars().next() {
+            Some(c) if let Some(class) = self.usual_class(c) => class != self.class,
+            _ => self.is_grapheme_apart(text, at, false),
         }
     }
 
-    /// Whether `bytes` start with one of U+FF00 to U+FF0F, the full-width
-    /// comma and parentheses among them.
+    /// As [`Self::usual_class`], of what `bytes` start with: the punctuation
+    /// and the kana of Chinese and Japanese text, told without decoding it.
     #[inline(always)]
-    fn is_wide_punct(&self, bytes: &[u8]) -> bool {
-        self.wide_punct && matches!(bytes, [0xef, 0xbc, 0x80..=0x8f, ..])
+    fn wide_class(&self, bytes: &[u8]) -> Option<Class> {
+        match *bytes {
+            // U+FF00 to U+FF0F, the full-width comma and parentheses among
+            // them.
+            [0xef, 0xbc, ..=0x8f, ..]
+            // The full stop and the brackets: U+3001 to U+3003, U+3008 to
+            // U+3011.
+            | [0xe3, 0x80, 0x81..=0x83 | 0x88..=0x91, ..]
+            // Dashes, quotes and the ellipsis: U+2010 to U+2027.
+            | [0xe2, 0x80, 0x90..=0xa7, ..]
+                if self.wide_punct =>
+            {
+                Some(Class::Punct)
+            }
+            // Without U+3099 and U+309A, marks that combine.
+            [0xe3, 0x82, 0x99 | 0x9a, ..] => None,
+            [0xe3, 0x81..=0x83, ..] => Some(Class::Ideograph),
+            _ => None,
+        }
+    }
+
+    /// [`class_of`] of the characters most often beside a word that are not
+    /// ASCII: each is a grapheme alone, or the first of one. None for any
+    /// other.
+    #[inline(always)]
+    fn usual_class(&self, c: char) -> Option<Class> {
+        match c {
+            '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' => Some(Class::Ideograph),
+            // Latin and Cyrillic letters.
+            '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{24f}' => Some(Class::Word),
+            '\u{400}'..='\u{481}' => Some(Class::Word),
+            // Emoji, without the skin tones, which combine.
+            '\u{1f300}'..='\u{1f3fa}' | '\u{1f400}'..='\u{1faff}' if self.wide_punct => {
+                Some(Class::Punct)
+            }
+            _ => None,
+        }
     }
 
     /// Whether the grapheme that ends at `at` (`before`), or starts there,
@@ -384,20 +421,6 @@ impl<'a> WholeRun<'a> {
         };
         let first = text[from..].chars().next();
         first.is_none_or(|c| c == '\n' || class_of(c, self.word_chars) != self.class)
-    }
-}
-
-/// [`class_of`] of the characters most often beside a word that are not ASCII,
-/// whatever a language's `word_chars`: each is a grapheme alone, or the first
-/// of one. None for any other.
-#[inline(always)]
-fn usual_class(c: char) -> Option<Class> {
-    match c {
-        '\u{4e00}'..='\u{9fff}' => Some(Class::Ideograph),
-        // Latin and Cyrillic letters.
-        '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{24f}' => Some(Class::Word),
-        '\u{400}'..='\u{481}' => Some(Class::Word),
-        _ => None,
     }
 }
 
@@ -762,9 +785,14 @@ mod tests {
                 }
             }
         }
+        let word = WholeRun::new("ab", W);
         for c in ('\0'..=char::MAX).filter(|&c| !c.is_ascii()) {
+            let bytes = c.to_string().into_bytes();
             assert!(
-                usual_class(c).is_none_or(|class| class == class_of(c, W)),
+                [word.usual_class(c), word.wide_class(&bytes)]
+                    .into_iter()
+                    .flatten()
+                    .all(|class| class == class_of(c, W)),
                 "{c:?}"
             );
         }
@@ -772,7 +800,7 @@ mod tests {
         // grapheme does.
         for run in ["ab", "\u{540d}", "("] {
             let word = WholeRun::new(run, "");
-            for c in '\u{80}'..='\u{ffff}' {
+            for c in ('\u{80}'..='\u{ffff}').chain('\u{1f000}'..='\u{1faff}') {
                 let text = format!("{c}{run}{c}");
                 let (start, end) = (c.len_utf8(), c.len_utf8() + run.len());
                 let apart = word.is_grapheme_apart(&text, start, true)
