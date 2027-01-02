@@ -19,8 +19,8 @@ import java.util.function.Predicate;
 
 /**
  * Under gesture navigation a slider's thumb at the edge of the screen is dragged, as a {@code SeekBar}'s is, where the
- * system would go back. The system keeps the rest: the edge beside the thumb, the place the thumb left, a thumb that is
- * disabled and one that moves up and down.
+ * system would go back, and so is a slider the app draws itself that says it is horizontal. The system keeps the rest:
+ * the edge beside the thumb, the place the thumb left, a thumb that is disabled and one that moves up and down.
  */
 public final class SliderBackGestureRegression extends Instrumentation {
     private HostActivity host;
@@ -81,7 +81,11 @@ public final class SliderBackGestureRegression extends Instrumentation {
             settle();
             swipe(left[0], left[1], middle);
             require(host.backs == 4 && value(0) > 20, "an enabled thumb was not dragged: " + values());
-            result.putString("stream", "SliderBackGestureRegression: PASS (left, right, beside, vertical, disabled)\n");
+
+            swipe(2, center("Own")[1], middle);
+            require(host.backs == 4, "dragging the app's own slider at the left edge went back: " + values());
+            require(value(3) > 20, "the app's own slider was not dragged: " + values());
+            result.putString("stream", "SliderBackGestureRegression: PASS (left, right, beside, vertical, disabled, own)\n");
         } catch (Throwable error) {
             result.putString("stream", "SliderBackGestureRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;

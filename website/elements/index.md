@@ -727,6 +727,7 @@ activates its pan, so drags inside scroll views leave the other axis to them
 | `accessibilityControls` | `.accessibility_controls(..)` | `ViewRef \| readonly ViewRef[] \| null` | The elements this control operates, such as the direct rows a disclosure expands. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | The element whose text describes this one: a field's error line ([Accessibility](../docs/accessibility.md#an-element-that-describes-another)). |
 | `accessibilityValue` | `.accessibility_value(..)` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
+| `accessibilityOrientation` | `.accessibility_orientation(..)` | `"horizontal" \| "vertical"` | The axis a slider, a splitter, a tab list or a toolbar runs along. |
 | `accessibilityElementsHidden` | | `boolean` | Hides the view and its subtree from assistive technologies. |
 | `accessibilityLiveRegion` | `.accessibility_live_region(..)` | `"none" \| "polite" \| "assertive"` | How changes of the view are announced by themselves: TalkBack on Android, VoiceOver on macOS, the web's `aria-live`, a live region on Windows. |
 | `importantForAccessibility` | | `"auto" \| "yes" \| "no" \| "no-hide-descendants"` | Whether the view is exposed. |

@@ -826,6 +826,79 @@ fn the_cursor_is_a_bar_while_a_field_is_edited() {
 }
 
 #[test]
+fn a_field_keeps_the_focus_while_the_terminals_window_is_in_the_background() {
+    // The app hears of no blur and nothing is selected again on the way
+    // back, as on the desktops.
+    let (mut view, mut terminal, rx) =
+        field("selectTextOnFocus onBlur={() => submitted.set(\"blurred\")}");
+    view.handle(key("a"));
+    draw_until(&mut view, &mut terminal, &rx, "\"a\"");
+    view.handle(Input::Focus(false));
+    super::app::draw_until_still(&mut view, &mut terminal, &rx);
+    assert!(!terminal.backend().cursor_visible());
+    assert_eq!(view.handle(key("x")), Handled::Ignored);
+    assert_eq!(view.handle(Input::Paste("x".into())), Handled::Ignored);
+    view.handle(Input::Focus(true));
+    let due = view.next_frame_deadline();
+    assert_eq!(view.handle(key("b")), Handled::Yes);
+    assert_eq!(view.handle(Input::Paste("c".into())), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "\"abc\"");
+    assert!(super::dock::dump(&terminal).contains("submit:no"));
+    assert!(terminal.backend().cursor_visible());
+    assert!(due.is_some(), "the cursor shows again before any key");
+}
+
+#[test]
+fn the_window_comes_back_to_the_field_the_app_focused_meanwhile_and_to_none_it_removed() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const first = signal(""), second = signal(""), at = signal("none"), shown = signal(true);
+        let other: { focus(): void } | undefined;
+        mount(() => <View>
+            <Input style={{ width: 160, height: 16 }} onFocus={() => at.set("first")}
+                onChange={({ value }) => first.set(value)} />
+            <If when={shown()}><Input ref={(node) => { other = node; }}
+                style={{ width: 160, height: 16 }} onFocus={() => at.set("second")}
+                onChange={({ value }) => second.set(value)} /></If>
+            <View style={{ width: 80, height: 16 }} onMouseEnter={() => other?.focus()}>
+                <Text>Focus</Text>
+            </View>
+            <View style={{ width: 80, height: 16 }} onMouseEnter={() => shown.set(false)}>
+                <Text>Remove</Text>
+            </View>
+            <Text>{`at:${at()} shown:${shown()} first:${first()} second:${second()}.`}</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "at:none");
+    view.handle(key("Tab"));
+    view.handle(key("a"));
+    draw_until(&mut view, &mut terminal, &rx, "at:first shown:true first:a");
+    let hover = |y| super::app::mouse(nsh_platform_tui::MouseKind::Move, 1, y);
+
+    view.handle(Input::Focus(false));
+    view.handle(hover(2));
+    draw_until(&mut view, &mut terminal, &rx, "at:second");
+    view.handle(Input::Focus(true));
+    assert_eq!(view.handle(key("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "first:a second:b.");
+
+    view.handle(Input::Focus(false));
+    view.handle(hover(3));
+    draw_until(&mut view, &mut terminal, &rx, "shown:false");
+    view.handle(Input::Focus(true));
+    assert_eq!(view.handle(key("c")), Handled::Ignored);
+}
+
+#[test]
 fn system_dialogs_and_popup_menus_hide_the_field_cursor_until_they_close() {
     use nsh_platform_tui::{AppView, CursorStyle};
 

@@ -246,18 +246,16 @@ impl Windows {
             return;
         };
         self.own.remove(at);
+        let mut lost_focus = false;
         if self.focused == Some(id) {
             self.focused = None;
-            self.focus_next();
+            lost_focus = true;
         }
-        let children: Vec<NodeId> = self
-            .own
-            .iter()
-            .filter(|w| w.parent == Some(id) && !w.closed)
-            .map(|w| w.root)
-            .collect();
-        for child in children {
-            self.close_by_policy(child, WindowCloseCause::ParentClose);
+        if self.close_owned_children(id) {
+            lost_focus = true;
+        }
+        if lost_focus {
+            self.focus_next();
         }
     }
 
@@ -323,18 +321,40 @@ impl Windows {
         })
     }
 
+    /// Whether window `root` is visible and can hold the keyboard focus.
+    fn is_focusable(&self, root: NodeId) -> bool {
+        if root == ROOT_ID {
+            self.main.visible && self.main_attributes.focusable != Some(false)
+        } else {
+            self.own.iter().any(|w| {
+                w.root == root
+                    && !w.closed
+                    && w.state.visible
+                    && w.attributes.focusable != Some(false)
+            })
+        }
+    }
+
     fn set_attributes(&mut self, root: NodeId, attributes: &WindowAttributes) {
         if root == ROOT_ID {
             self.main_attributes.merge(attributes);
-            return;
+        } else {
+            let Some(w) = self.own.iter_mut().find(|w| w.root == root) else {
+                return;
+            };
+            w.attributes.merge(attributes);
         }
-        let Some(w) = self.own.iter_mut().find(|w| w.root == root) else {
-            return;
-        };
-        w.attributes.merge(attributes);
-        // A window that can no longer have the focus loses it.
+        // A window that can no longer have the focus loses it, and closes
+        // with that when it closes on blur.
         if attributes.focusable == Some(false) && self.focused == Some(root) {
-            self.focus(Some(ROOT_ID));
+            self.blur_to_next(root);
+            if self
+                .own
+                .iter()
+                .any(|w| w.root == root && w.attributes.close_on_blur == Some(true))
+            {
+                self.close_by_policy(root, WindowCloseCause::Blur);
+            }
         }
     }
 
@@ -360,14 +380,13 @@ impl Windows {
                     s.minimized = false;
                     s.visible = true;
                 });
-                self.focus(Some(root));
+                if self.is_focusable(root) {
+                    self.focus(Some(root));
+                }
             }
             WindowRequest::Close => {
                 if root == ROOT_ID {
-                    self.change(root, |s| s.visible = false);
-                    if self.focused == Some(root) {
-                        self.blur_to_next(root);
-                    }
+                    self.close_main();
                 } else {
                     self.close_by_policy(root, WindowCloseCause::ClosePress);
                 }
@@ -386,7 +405,9 @@ impl Windows {
                     s.minimized = false;
                     s.visible = true;
                 });
-                self.focus(Some(root));
+                if self.is_focusable(root) {
+                    self.focus(Some(root));
+                }
             }
             WindowRequest::SetMode(mode) => {
                 let mode = *mode;
@@ -470,12 +491,7 @@ impl Windows {
         if self.focused == Some(root) {
             return;
         }
-        let focusable = root == ROOT_ID
-            || self
-                .own
-                .iter()
-                .any(|w| w.root == root && !w.closed && w.attributes.focusable != Some(false));
-        if focusable {
+        if self.is_focusable(root) {
             self.focus(Some(root));
         }
     }
@@ -519,10 +535,7 @@ impl Windows {
             .push(Report::Window(root, WindowEvent::ClosePress { reason }));
         if closes {
             if root == ROOT_ID {
-                self.change(root, |s| s.visible = false);
-                if self.focused == Some(root) {
-                    self.blur_to_next(root);
-                }
+                self.close_main();
             } else {
                 self.close_by_policy(root, WindowCloseCause::ClosePress);
             }
@@ -530,37 +543,89 @@ impl Windows {
         Ok(())
     }
 
-    /// The platform closes window `root` by itself (a policy): it hides,
-    /// reports why, and stays until the app removes its root.
+    /// Closes the main window and every open window it owns, rebalancing
+    /// focus once the whole subtree has closed.
+    fn close_main(&mut self) {
+        let mut lost_focus = self.focused == Some(ROOT_ID);
+        if lost_focus {
+            self.focused = None;
+        }
+        self.change(ROOT_ID, |s| {
+            s.visible = false;
+            s.focused = false;
+        });
+        if self.close_owned_children(ROOT_ID) {
+            lost_focus = true;
+        }
+        if lost_focus {
+            self.focus_next();
+        }
+    }
+
+    /// The platform closes window `root` by itself (a policy): it and the
+    /// windows it owns hide, report why, and stay until the app removes
+    /// their roots.
     fn close_by_policy(&mut self, root: NodeId, cause: WindowCloseCause) {
+        if self.close_subtree(root, cause) {
+            self.focus_next();
+        }
+    }
+
+    /// Marks window `root` and its open descendants closed without
+    /// rebalancing focus yet; returns whether any of them held the focus.
+    fn close_subtree(&mut self, root: NodeId, cause: WindowCloseCause) -> bool {
         let Some(w) = self.own.iter_mut().find(|w| w.root == root && !w.closed) else {
-            return;
+            return false;
         };
         w.closed = true;
         self.change(root, |s| {
             s.visible = false;
             s.focused = false;
         });
+        let mut lost_focus = false;
         if self.focused == Some(root) {
             self.focused = None;
-            self.focus_next();
+            lost_focus = true;
         }
         self.reports
             .push(Report::Window(root, WindowEvent::Closed { cause }));
+        if self.close_owned_children(root) {
+            lost_focus = true;
+        }
+        lost_focus
     }
 
-    /// Window `root` lost the focus by being hidden: the next window takes
-    /// it.
+    /// Closes open windows owned by `parent` with
+    /// [`WindowCloseCause::ParentClose`]; returns whether any closed
+    /// descendant held the focus.
+    fn close_owned_children(&mut self, parent: NodeId) -> bool {
+        let children: Vec<NodeId> = self
+            .own
+            .iter()
+            .filter(|w| w.parent == Some(parent) && !w.closed)
+            .map(|w| w.root)
+            .collect();
+        let mut lost_focus = false;
+        for child in children {
+            if self.close_subtree(child, WindowCloseCause::ParentClose) {
+                lost_focus = true;
+            }
+        }
+        lost_focus
+    }
+
+    /// Window `root` lost the focus (hidden, minimized, or no longer
+    /// focusable): the next focusable window takes it.
     fn blur_to_next(&mut self, root: NodeId) {
         self.change(root, |s| s.focused = false);
         self.focused = None;
         self.focus_next();
     }
 
-    /// The focus goes to the main window when it is on screen, else to the
-    /// newest window of the app's own on screen.
+    /// The focus goes to the main window when it is on screen and focusable,
+    /// else to the newest focusable window of the app's own on screen.
     fn focus_next(&mut self) {
-        let next = if self.main.visible {
+        let next = if self.is_focusable(ROOT_ID) {
             Some(ROOT_ID)
         } else {
             self.own
@@ -932,5 +997,386 @@ mod tests {
             closed(&w.take_reports()),
             [(POPUP, WindowCloseCause::ParentClose)]
         );
+    }
+
+    fn open_with_parent(
+        windows: &mut Windows,
+        root: NodeId,
+        id: &str,
+        kind: WindowKind,
+        parent: Option<NodeId>,
+    ) {
+        let mut options = WindowOptions::new(id);
+        options.kind = kind;
+        options.default_size = Some(size(px(220.0), px(140.0)));
+        options.default_position = Some(WindowPosition::At(point(px(24.0), px(500.0))));
+        options.attributes = WindowAttributes::resolve(kind, &WindowAttributes::default());
+        let mut open = OpenWindow::default();
+        open.options = options;
+        open.parent = parent;
+        windows.command(root, &DesktopCommand::OpenWindow(Box::new(open)));
+    }
+
+    fn set_focusable(windows: &mut Windows, root: NodeId, focusable: bool) {
+        let mut attrs = WindowAttributes::default();
+        attrs.focusable = Some(focusable);
+        windows.command(root, &DesktopCommand::SetAttributes(Box::new(attrs)));
+    }
+
+    #[test]
+    fn policy_close_and_grandparent_removal_cascade_parent_close_to_descendants() {
+        const OTHER: NodeId = 14;
+        const CHILD: NodeId = 16;
+        const GRANDCHILD: NodeId = 18;
+        const SIBLING: NodeId = 20;
+
+        // `press_close` cascades through 3 levels even when a focused
+        // descendant has `closeOnBlur` and the main host is hidden.
+        let mut w = windows();
+        w.start_hidden();
+        open(&mut w, MAIN, "main", WindowKind::Normal);
+        open_with_parent(&mut w, NOTES, "notes", WindowKind::Normal, Some(MAIN));
+        open_with_parent(&mut w, POPUP, "popup", WindowKind::Popup, Some(NOTES));
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        w.press_close(MAIN, CloseReason::CloseButton).unwrap();
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (MAIN, WindowCloseCause::ClosePress),
+                (NOTES, WindowCloseCause::ParentClose),
+                (POPUP, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert!(!w.state(NOTES).unwrap().visible);
+        assert!(!w.state(POPUP).unwrap().visible);
+        assert_eq!(w.focused(), None);
+        assert!(!w.main().focused);
+
+        // `escape` cascades to owned children.
+        let mut w = windows();
+        open(&mut w, MAIN, "dialog", WindowKind::Dialog);
+        open_with_parent(&mut w, CHILD, "child", WindowKind::Panel, Some(MAIN));
+        assert_eq!(w.focused(), Some(MAIN));
+        w.take_reports();
+        assert!(w.escape());
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (MAIN, WindowCloseCause::Escape),
+                (CHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+
+        // `WindowRequest::Close` cascades to owned children.
+        let mut w = windows();
+        open(&mut w, MAIN, "parent", WindowKind::Normal);
+        open_with_parent(&mut w, CHILD, "child", WindowKind::Panel, Some(MAIN));
+        w.take_reports();
+        request(&mut w, MAIN, WindowRequest::Close);
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (MAIN, WindowCloseCause::ClosePress),
+                (CHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+
+        // `Blur` close cascades to owned children.
+        let mut w = windows();
+        open(&mut w, POPUP, "popup", WindowKind::Popup);
+        open_with_parent(&mut w, CHILD, "child", WindowKind::Panel, Some(POPUP));
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        w.pressed_in(ROOT_ID);
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (POPUP, WindowCloseCause::Blur),
+                (CHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert!(!w.state(CHILD).unwrap().visible);
+
+        // `removed(grandparent)` closes descendants before rebalancing focus
+        // so doomed children never transiently steal focus or report `Blur`.
+        let mut w = windows();
+        w.start_hidden();
+        open(&mut w, OTHER, "other", WindowKind::Normal);
+        open(&mut w, MAIN, "grandparent", WindowKind::Normal);
+        open_with_parent(&mut w, CHILD, "parent", WindowKind::Panel, Some(MAIN));
+        open_with_parent(&mut w, SIBLING, "sibling", WindowKind::Panel, Some(CHILD));
+        open_with_parent(
+            &mut w,
+            GRANDCHILD,
+            "grandchild",
+            WindowKind::Panel,
+            Some(CHILD),
+        );
+        let mut blur_close = WindowAttributes::default();
+        blur_close.close_on_blur = Some(true);
+        w.command(
+            GRANDCHILD,
+            &DesktopCommand::SetAttributes(Box::new(blur_close)),
+        );
+        assert_eq!(w.focused(), Some(MAIN));
+        w.take_reports();
+        w.removed(MAIN);
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (CHILD, WindowCloseCause::ParentClose),
+                (SIBLING, WindowCloseCause::ParentClose),
+                (GRANDCHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert!(!w.state(CHILD).unwrap().visible);
+        assert!(!w.state(SIBLING).unwrap().visible);
+        assert!(!w.state(GRANDCHILD).unwrap().visible);
+        assert_eq!(w.focused(), Some(OTHER));
+        assert!(w.state(OTHER).unwrap().focused);
+        assert!(!w.main().focused);
+
+        // Removing a grandparent when a grandchild holds focus still
+        // rebalances focus only after closing the entire subtree.
+        let mut w = windows();
+        w.start_hidden();
+        open(&mut w, MAIN, "grandparent", WindowKind::Normal);
+        open_with_parent(&mut w, CHILD, "parent", WindowKind::Panel, Some(MAIN));
+        open_with_parent(&mut w, SIBLING, "sibling", WindowKind::Panel, Some(CHILD));
+        open_with_parent(
+            &mut w,
+            GRANDCHILD,
+            "grandchild",
+            WindowKind::Popup,
+            Some(CHILD),
+        );
+        assert_eq!(w.focused(), Some(GRANDCHILD));
+        w.take_reports();
+        w.removed(MAIN);
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (CHILD, WindowCloseCause::ParentClose),
+                (SIBLING, WindowCloseCause::ParentClose),
+                (GRANDCHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert_eq!(w.focused(), None);
+        assert!(!w.main().focused);
+    }
+
+    #[test]
+    fn closing_main_window_cascades_parent_close_to_owned_descendants() {
+        const OTHER: NodeId = 14;
+        const CHILD: NodeId = 16;
+        const GRANDCHILD: NodeId = 18;
+
+        // `press_close(ROOT_ID)` closes multi-level owned descendants even
+        // when a `closeOnBlur` grandchild holds focus, then focuses an
+        // unowned surviving window.
+        let mut w = windows();
+        open_with_parent(&mut w, OTHER, "other", WindowKind::Normal, None);
+        open_with_parent(&mut w, CHILD, "child", WindowKind::Panel, Some(ROOT_ID));
+        open_with_parent(
+            &mut w,
+            GRANDCHILD,
+            "grandchild",
+            WindowKind::Popup,
+            Some(CHILD),
+        );
+        assert_eq!(w.focused(), Some(GRANDCHILD));
+        w.take_reports();
+        w.press_close(ROOT_ID, CloseReason::CloseButton).unwrap();
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (CHILD, WindowCloseCause::ParentClose),
+                (GRANDCHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert!(!w.main().visible && !w.main().focused);
+        assert!(!w.state(CHILD).unwrap().visible);
+        assert!(!w.state(GRANDCHILD).unwrap().visible);
+        assert_eq!(w.focused(), Some(OTHER));
+        assert!(w.state(OTHER).unwrap().focused);
+
+        // `WindowRequest::Close` on `ROOT_ID` while `ROOT_ID` holds focus
+        // cascades to descendants before rebalancing focus to `OTHER`.
+        let mut w = windows();
+        open_with_parent(&mut w, OTHER, "other", WindowKind::Normal, None);
+        w.pressed_in(ROOT_ID);
+        assert_eq!(w.focused(), Some(ROOT_ID));
+        open_with_parent(&mut w, CHILD, "child", WindowKind::Panel, Some(ROOT_ID));
+        open_with_parent(
+            &mut w,
+            GRANDCHILD,
+            "grandchild",
+            WindowKind::Panel,
+            Some(CHILD),
+        );
+        let mut blur_close = WindowAttributes::default();
+        blur_close.close_on_blur = Some(true);
+        w.command(
+            GRANDCHILD,
+            &DesktopCommand::SetAttributes(Box::new(blur_close)),
+        );
+        assert_eq!(w.focused(), Some(ROOT_ID));
+        w.take_reports();
+        request(&mut w, ROOT_ID, WindowRequest::Close);
+        assert_eq!(
+            closed(&w.take_reports()),
+            [
+                (CHILD, WindowCloseCause::ParentClose),
+                (GRANDCHILD, WindowCloseCause::ParentClose),
+            ]
+        );
+        assert!(!w.main().visible && !w.main().focused);
+        assert!(!w.state(CHILD).unwrap().visible);
+        assert!(!w.state(GRANDCHILD).unwrap().visible);
+        assert_eq!(w.focused(), Some(OTHER));
+        assert!(w.state(OTHER).unwrap().focused);
+    }
+
+    #[test]
+    fn disabling_focusable_blurs_to_next_visible_window_not_hidden_main() {
+        let mut w = windows();
+        w.start_hidden();
+        open(&mut w, MAIN, "main", WindowKind::Normal);
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        assert_eq!(w.focused(), Some(NOTES));
+
+        // Disabling `focusable` moves focus to the other visible window,
+        // never to the hidden `ROOT_ID` host.
+        set_focusable(&mut w, NOTES, false);
+        assert!(!w.state(NOTES).unwrap().focused);
+        assert_eq!(w.focused(), Some(MAIN));
+        assert!(w.state(MAIN).unwrap().focused);
+        assert!(!w.main().focused);
+        assert!(!w.main().visible);
+
+        // With no other focusable visible window left, focus becomes `None`.
+        set_focusable(&mut w, MAIN, false);
+        assert!(!w.state(MAIN).unwrap().focused);
+        assert_eq!(w.focused(), None);
+        assert!(!w.main().focused);
+
+        // Disabling `focusable` on a visible `ROOT_ID` blurs it to the next
+        // visible focusable window, and `focus_next` skips it thereafter.
+        let mut w = windows();
+        open(&mut w, NOTES, "panel", WindowKind::Panel);
+        assert_eq!(w.focused(), Some(ROOT_ID));
+        set_focusable(&mut w, ROOT_ID, false);
+        assert!(!w.main().focused);
+        assert_eq!(w.focused(), Some(NOTES));
+        assert!(w.state(NOTES).unwrap().focused);
+
+        request(&mut w, NOTES, WindowRequest::Hide);
+        assert_eq!(w.focused(), None);
+        assert!(!w.main().focused);
+    }
+
+    #[test]
+    fn a_close_on_blur_window_closes_when_it_can_no_longer_have_the_focus() {
+        let mut w = windows();
+        open(&mut w, POPUP, "popup", WindowKind::Popup);
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        set_focusable(&mut w, POPUP, false);
+        assert_eq!(closed(&w.take_reports()), [(POPUP, WindowCloseCause::Blur)]);
+        assert!(!w.state(POPUP).unwrap().visible);
+        assert_eq!(w.focused(), Some(ROOT_ID));
+    }
+
+    #[test]
+    fn focus_and_restore_requests_do_not_focus_unfocusable_windows() {
+        const OVERLAY: NodeId = 14;
+
+        let mut w = windows();
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        open(&mut w, OVERLAY, "overlay", WindowKind::Overlay);
+        assert_eq!(w.focused(), Some(NOTES));
+        assert!(!w.state(OVERLAY).unwrap().focused);
+
+        // `Focus` shows an unfocusable window without stealing focus.
+        request(&mut w, OVERLAY, WindowRequest::Hide);
+        assert!(!w.state(OVERLAY).unwrap().visible);
+        request(&mut w, OVERLAY, WindowRequest::Focus);
+        let state = w.state(OVERLAY).unwrap();
+        assert!(state.visible && !state.minimized && !state.focused);
+        assert_eq!(w.focused(), Some(NOTES));
+        assert!(w.state(NOTES).unwrap().focused);
+
+        // `Restore` unminimizes an unfocusable window without stealing focus.
+        request(&mut w, OVERLAY, WindowRequest::Minimize);
+        assert!(w.state(OVERLAY).unwrap().minimized);
+        request(&mut w, OVERLAY, WindowRequest::Restore);
+        let state = w.state(OVERLAY).unwrap();
+        assert!(!state.minimized && state.visible && !state.focused);
+        assert_eq!(w.focused(), Some(NOTES));
+        assert!(w.state(NOTES).unwrap().focused);
+
+        // An unfocusable `Focus`/`Restore` also does not blur a `closeOnBlur` popup.
+        open(&mut w, POPUP, "popup", WindowKind::Popup);
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        request(&mut w, OVERLAY, WindowRequest::Focus);
+        request(&mut w, OVERLAY, WindowRequest::Minimize);
+        request(&mut w, OVERLAY, WindowRequest::Restore);
+        assert!(closed(&w.take_reports()).is_empty());
+        assert_eq!(w.focused(), Some(POPUP));
+        assert!(w.state(POPUP).unwrap().visible);
+
+        // Unfocusable `ROOT_ID` likewise stays unfocused on `pressed_in`,
+        // `Focus`, and `Restore`.
+        set_focusable(&mut w, ROOT_ID, false);
+        w.pressed_in(ROOT_ID);
+        assert_eq!(w.focused(), Some(POPUP));
+        request(&mut w, ROOT_ID, WindowRequest::Minimize);
+        request(&mut w, ROOT_ID, WindowRequest::Restore);
+        assert!(w.main().visible && !w.main().minimized && !w.main().focused);
+        request(&mut w, ROOT_ID, WindowRequest::Focus);
+        assert!(w.main().visible && !w.main().focused);
+        assert_eq!(w.focused(), Some(POPUP));
+    }
+
+    #[test]
+    fn pressed_in_does_not_focus_hidden_or_minimized_windows() {
+        // Hidden `ROOT_ID` (`start_hidden()`) must not take focus or blur an
+        // active `closeOnBlur` popup when pressed.
+        let mut w = windows();
+        w.start_hidden();
+        open(&mut w, POPUP, "popup", WindowKind::Popup);
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        w.pressed_in(ROOT_ID);
+        assert!(!w.main().visible && !w.main().focused);
+        assert_eq!(w.focused(), Some(POPUP));
+        assert!(w.state(POPUP).unwrap().focused);
+        assert!(w.state(POPUP).unwrap().visible);
+        assert!(closed(&w.take_reports()).is_empty());
+
+        // Hidden or minimized own windows likewise must not take focus or blur
+        // an active `closeOnBlur` popup when pressed.
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        request(&mut w, NOTES, WindowRequest::Hide);
+        open(&mut w, MAIN, "main", WindowKind::Normal);
+        request(&mut w, MAIN, WindowRequest::Minimize);
+        open(&mut w, POPUP + 2, "popup2", WindowKind::Popup);
+        assert_eq!(w.focused(), Some(POPUP + 2));
+        w.take_reports();
+
+        w.pressed_in(NOTES);
+        assert!(!w.state(NOTES).unwrap().visible);
+        assert!(!w.state(NOTES).unwrap().focused);
+        assert_eq!(w.focused(), Some(POPUP + 2));
+
+        w.pressed_in(MAIN);
+        assert!(w.state(MAIN).unwrap().minimized);
+        assert!(!w.state(MAIN).unwrap().visible);
+        assert!(!w.state(MAIN).unwrap().focused);
+        assert_eq!(w.focused(), Some(POPUP + 2));
+        assert!(w.state(POPUP + 2).unwrap().visible);
+        assert!(closed(&w.take_reports()).is_empty());
     }
 }

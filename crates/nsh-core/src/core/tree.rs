@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The states of the view with the focus and of those around it.
+const FOCUS_IN: u16 = crate::tailwind::state::FOCUSED | crate::tailwind::state::FOCUS_WITHIN;
+
 impl<M: TextEngine> Core<M> {
     /// Puts loose run `child_id` in text block or span `parent` without a
     /// node when it is the only child there; false when it cannot.
@@ -339,12 +342,14 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
+        self.drag_inserted(parent, new_key, NO_KEY);
         let group_readers = self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
         let _ = self.nodes.remove(old_key as usize);
+        self.tab_beside.released(old_key, old_id);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
@@ -477,7 +482,8 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
-        let child_kind = self.nodes[child as usize].kind;
+        let node = &self.nodes[child as usize];
+        let (child_kind, old_parent) = (node.kind, node.parent);
         // A page pushed in this commit may grow its heroes out of the page
         // below (`pair_heroes`); its `animation` may come after.
         if child_kind == Kind::Screen {
@@ -491,10 +497,9 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.heroes.is_empty() {
             self.hero_source_inserted(child);
         }
-        let from = self.nodes[child as usize].parent;
-        if from != NO_KEY {
+        if old_parent != NO_KEY {
             self.input_bar_moves(child);
-            self.note_move(from, parent);
+            self.note_move(old_parent, parent);
         }
         let styled_dark = self.styled_dark(child);
         let mut before = before.map(|b| self.key(b)).transpose()?;
@@ -553,7 +558,7 @@ impl<M: TextEngine> Core<M> {
         let parent_created = self.nodes[parent as usize].created;
         // A modal moving into a hidden view leaves its native place below
         // (`hold_hidden_modal`): whether it has one to leave.
-        let old_parent = self.nodes[child as usize].parent;
+        debug_assert_eq!(old_parent, self.nodes[child as usize].parent);
         let was_attached = old_parent != NO_KEY
             && child_kind == Kind::Modal
             && self.nodes[child as usize].created
@@ -573,6 +578,9 @@ impl<M: TextEngine> Core<M> {
                 IN_REORDER_BATCH,
                 old_parent != parent,
             );
+        }
+        if (self.tab_beside).misses_moves(!self.placeholders.is_empty()) {
+            self.tab_beside_put(child, parent, old_parent != NO_KEY);
         }
 
         let p = &self.nodes[parent as usize];
@@ -609,10 +617,11 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
-        if from == NO_KEY {
+        if old_parent == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
+        self.drag_inserted(parent, child, old_parent);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -672,11 +681,10 @@ impl<M: TextEngine> Core<M> {
         } else if inline && !self.overlay_state.explicit_anchors.is_empty() {
             self.dirty_overlay_hints();
         }
-        if !self.opaque_overlay(child) {
-            let (u, n) = {
-                let c = &self.nodes[child as usize];
-                (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
-            };
+        // As `opaque_overlay` tells.
+        let c = &self.nodes[child as usize];
+        if c.created || !c.is_overlay() {
+            let (u, n) = (c.unreclaimable_count as i32, c.reclaim_nodes as i32);
             self.adjust_reclaim_ancestors(parent, u, n);
         }
         if self.modal_count > 0 {
@@ -872,6 +880,9 @@ impl<M: TextEngine> Core<M> {
             self.note_taken_out(key);
         }
         self.anchor_path_changed(key);
+        if self.tab_beside.watches() && !self.tab_beside.kept.is_empty() {
+            self.tab_beside_left(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -975,9 +986,11 @@ impl<M: TextEngine> Core<M> {
                 self.dirty_overlay_watch();
             }
         }
-        if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
-            // The focus left the views around it with it.
-            self.focus_moved = true;
+        // The views around a focus just reported do not show it yet.
+        if self.nodes[key as usize].states & FOCUS_IN != 0
+            || self.focus_moved && !self.window_ids.is_empty()
+        {
+            self.focus_taken_out(key, parent);
         }
         if self.nodes[parent as usize]
             .rare()
@@ -1258,7 +1271,7 @@ impl<M: TextEngine> Core<M> {
             self.tooltip_released(id);
         }
         self.hide_cut_text(id);
-        // So does its drag preview; a drag of it ends.
+        // So does its drag preview; a drag of it goes on.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);
         }
@@ -1297,7 +1310,8 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
-        let node = self.nodes.remove(key as usize);
+        let mut node = self.nodes.remove(key as usize);
+        self.tab_beside.released(key, id);
         // Its children, orphaned below, keep what it kept.
         let kept_scheme = if self.taken_out_schemes.is_empty() {
             None
@@ -1398,10 +1412,13 @@ impl<M: TextEngine> Core<M> {
         if around_anchor {
             self.forget_anchor_paths();
         }
-        if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
+        if node.states & (FOCUS_IN | input::AWAITS_FOCUS) != 0 {
             // The focus went with it, or is inside a child no longer in
             // it.
-            self.focus_moved = true;
+            self.focus_moved |= node.states & crate::tailwind::state::FOCUS_WITHIN != 0;
+            if let Some(input) = node.input.as_mut() {
+                self.note_replaced_input((key, id), input);
+            }
         }
         if let Some(layout) = node.layout {
             self.layout.remove(layout);

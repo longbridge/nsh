@@ -296,7 +296,18 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let typed = stored(code.get_untracked().to_string());
     // The codes reported and not yet seen come back as `value`.
     let echoes = stored(Vec::<String>::new());
+    let edits = stored(0u64);
     let correction = stored(None::<Spawned<()>>);
+    // While an input method is composing, selection changes belong to the
+    // marked range; characters already valid for the code update the cells
+    // live without writing back to the native field, while invalid or
+    // unconverted text waits until the composition ends.
+    let composing = stored(false);
+    let pending_text = stored(None::<String>);
+    let raw_field = stored(None::<String>);
+    let compose_field_base = stored(None::<String>);
+    let compose_code_base = stored(None::<String>);
+    let owner = Owner::current();
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
@@ -306,6 +317,59 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         disabled,
     });
 
+    let clear_composition = move || {
+        composing.replace(false);
+        pending_text.replace(None);
+        raw_field.replace(None);
+        compose_field_base.replace(None);
+        compose_code_base.replace(None);
+    };
+
+    let sync_field = move |raw: Option<String>, snap_selection: bool| {
+        let shown = typed.get();
+        let before = field.get_untracked();
+        if raw.as_deref() == Some(shown.as_str()) || shown != before {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            let end = utf16_len(&shown);
+            field.set(shown);
+            if snap_selection && !disabled.get_untracked() {
+                field_ref.set_selection(end, end);
+            }
+        } else if let Some(drifted) = raw
+            && drifted != shown
+        {
+            if let Some(task) = correction.replace(None) {
+                task.cancel();
+            }
+            field.set(drifted);
+            let task = owner.run(|| {
+                spawn(async move {
+                    if composing.get() {
+                        return;
+                    }
+                    let target = typed.get();
+                    let end = utf16_len(&target);
+                    field.set(target);
+                    if snap_selection && !disabled.get_untracked() {
+                        field_ref.set_selection(end, end);
+                    }
+                })
+            });
+            correction.replace(Some(task));
+        } else if snap_selection && !disabled.get_untracked() {
+            let end = utf16_len(&shown);
+            field_ref.set_selection(end, end);
+        }
+    };
+
+    let abort_composition = move || {
+        let raw = raw_field.get();
+        clear_composition();
+        sync_field(raw, false);
+    };
+
     // Turning disabled while focused drops the keyboard focus, hides the
     // caret and stops blinking immediately so no platform can leave a stale
     // focus or running blink animation behind.
@@ -313,6 +377,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         if disabled.get() {
             untracked(move || {
                 blink.stop();
+                abort_composition();
                 if focused.get() {
                     focused.set(false);
                     field_ref.blur();
@@ -332,6 +397,15 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 return;
             }
             echoes.with(Vec::clear);
+            pending_text.replace(None);
+            raw_field.replace(None);
+            if composing.get() {
+                compose_field_base.replace(Some(value.clone()));
+                compose_code_base.replace(Some(value.clone()));
+            } else {
+                compose_field_base.replace(None);
+                compose_code_base.replace(None);
+            }
             typed.replace(value.clone());
             if field.get() != value {
                 field.set(value);
@@ -354,7 +428,116 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         frames: signal(Vec::new()),
     };
 
+    let apply_edit = move |base_field: &str, base_code: &str, text: &str, update_field: bool| {
+        let before = field.get_untracked();
+        let shown = typed.get();
+        let (deleted, inserted) = diff(base_field, text);
+        let next = edit(
+            base_code,
+            deleted,
+            inserted,
+            props.length.get_untracked() as usize,
+            props.validation_type.get_untracked(),
+        );
+        let controlled = code.controlled.get_untracked().is_some();
+        let mut emitted = false;
+        if next != shown {
+            emitted = true;
+            typed.replace(next.clone());
+            echoes.with(|echoes| {
+                if echoes.len() == ECHOES {
+                    echoes.remove(0);
+                }
+                echoes.push(next.clone());
+            });
+            if !controlled {
+                code.own.set(next.clone().into());
+            }
+            if focused.get_untracked() {
+                blink.start(BLINK_PAUSE);
+            }
+            cx.emit(OtpInputEvent::Change(next.clone().into()));
+            if next.chars().count() == props.length.get_untracked() as usize {
+                cx.emit(OtpInputEvent::Complete(OtpInputCompleteEvent {
+                    value: next.clone().into(),
+                }));
+            }
+        }
+        if update_field {
+            if next == text {
+                field.set(next);
+            } else if next != before {
+                // The binding's last value differs: setting it sends it.
+                field.set(next.clone());
+                field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+            } else {
+                // The binding's last value is the code already (the edit
+                // changed nothing): the field's text goes there first, then
+                // back, in a run of its own, so the field gets the code.
+                field.set(text.to_owned());
+                let task = spawn(async move {
+                    if composing.get() {
+                        return;
+                    }
+                    field.set(next.clone());
+                    if !disabled.get_untracked() {
+                        field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                    }
+                });
+                correction.replace(Some(task));
+            }
+        }
+        // In controlled mode, if the app refused the edit (`props.value` did
+        // not move), restore `typed` and the native field once the app has
+        // answered so subsequent keys build on the displayed code.
+        if emitted && controlled {
+            let last = edits.with(|n| {
+                *n += 1;
+                *n
+            });
+            owner.run(|| {
+                after_answer(move || {
+                    if edits.get() != last || code.controlled.get_untracked().is_none() {
+                        return;
+                    }
+                    echoes.with(Vec::clear);
+                    let current = code.get_untracked().to_string();
+                    if composing.get() {
+                        if typed.get() != current {
+                            typed.replace(current);
+                        }
+                    } else if typed.get() != current || field.get_untracked() != current {
+                        if let Some(task) = correction.replace(None) {
+                            task.cancel();
+                        }
+                        typed.replace(current.clone());
+                        field.set(current.clone());
+                        if !disabled.get_untracked() {
+                            field_ref.set_selection(utf16_len(&current), utf16_len(&current));
+                        }
+                    }
+                });
+            });
+        }
+    };
+
     let changed = move |text: &str| {
+        if composing.get() {
+            raw_field.replace(Some(text.to_owned()));
+            let base_field = compose_field_base
+                .get()
+                .unwrap_or_else(|| field.get_untracked());
+            let (_, inserted) = diff(&base_field, text);
+            let validation = props.validation_type.get_untracked();
+            if inserted.chars().all(|c| code_char(c, validation).is_some()) {
+                pending_text.replace(None);
+                let base_code = compose_code_base.get().unwrap_or_else(|| typed.get());
+                apply_edit(&base_field, &base_code, text, false);
+            } else {
+                pending_text.replace(Some(text.to_owned()));
+            }
+            return;
+        }
         if let Some(task) = correction.replace(None) {
             task.cancel();
         }
@@ -375,54 +558,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             }
             return;
         }
-        let (deleted, inserted) = diff(&before, text);
-        let next = edit(
-            &shown,
-            deleted,
-            inserted,
-            props.length.get_untracked() as usize,
-            props.validation_type.get_untracked(),
-        );
-        if next != shown {
-            typed.replace(next.clone());
-            echoes.with(|echoes| {
-                if echoes.len() == ECHOES {
-                    echoes.remove(0);
-                }
-                echoes.push(next.clone());
-            });
-            if code.controlled.get_untracked().is_none() {
-                code.own.set(next.clone().into());
-            }
-            if focused.get_untracked() {
-                blink.start(BLINK_PAUSE);
-            }
-            cx.emit(OtpInputEvent::Change(next.clone().into()));
-            if next.chars().count() == props.length.get_untracked() as usize {
-                cx.emit(OtpInputEvent::Complete(OtpInputCompleteEvent {
-                    value: next.clone().into(),
-                }));
-            }
-        }
-        if next == text {
-            field.set(next);
-        } else if next != before {
-            // The binding's last value differs: setting it sends it.
-            field.set(next.clone());
-            field_ref.set_selection(utf16_len(&next), utf16_len(&next));
-        } else {
-            // The binding's last value is the code already (the edit
-            // changed nothing): the field's text goes there first, then
-            // back, in a run of its own, so the field gets the code.
-            field.set(text.to_owned());
-            let task = spawn(async move {
-                field.set(next.clone());
-                if !disabled.get_untracked() {
-                    field_ref.set_selection(utf16_len(&next), utf16_len(&next));
-                }
-            });
-            correction.replace(Some(task));
-        }
+        apply_edit(&before, &shown, text, true);
     };
 
     let (groups, group_class, group_style) = (props.groups, props.group_class, props.group_style);
@@ -526,8 +662,47 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
-                .on_selection_change(move |selection: &Selection| {
+                .on_composition_change(move |c: &Composition| {
                     if disabled.get_untracked() {
+                        abort_composition();
+                        return;
+                    }
+                    if c.composing {
+                        if let Some(task) = correction.replace(None) {
+                            task.cancel();
+                        }
+                        if !composing.replace(true) {
+                            compose_field_base.replace(Some(field.get_untracked()));
+                            compose_code_base.replace(Some(typed.get()));
+                            raw_field.replace(None);
+                            pending_text.replace(None);
+                        }
+                        return;
+                    }
+                    let was_composing = composing.get();
+                    let pending = pending_text.get();
+                    let raw = raw_field.get();
+                    let base_field = compose_field_base
+                        .get()
+                        .unwrap_or_else(|| field.get_untracked());
+                    let base_code = compose_code_base.get().unwrap_or_else(|| typed.get());
+                    clear_composition();
+                    if let Some(text) = pending {
+                        apply_edit(&base_field, &base_code, &text, true);
+                        if was_composing
+                            && !disabled.get_untracked()
+                            && correction.with(|task| task.is_none())
+                            && text == field.get_untracked()
+                        {
+                            let end = utf16_len(&field.get_untracked());
+                            field_ref.set_selection(end, end);
+                        }
+                    } else if was_composing {
+                        sync_field(raw, true);
+                    }
+                })
+                .on_selection_change(move |selection: &Selection| {
+                    if disabled.get_untracked() || composing.get() {
                         return;
                     }
                     // The caret stays at the end: nothing is edited in the
@@ -551,6 +726,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     cx.emit(OtpInputEvent::Focus);
                 })
                 .on_blur(move || {
+                    abort_composition();
                     let was_focused = focused.get_untracked();
                     focused.set(false);
                     blink.stop();

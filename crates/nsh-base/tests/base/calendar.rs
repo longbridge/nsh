@@ -434,6 +434,43 @@ fn a_press_picks_a_day_and_the_header_turns_the_month() {
 }
 
 #[test]
+fn todays_mark_follows_the_day_and_leaves_the_view_and_the_keyboard() {
+    let day = |n: u64| Duration::from_secs(n * 24 * 60 * 60);
+    let stops = |app: &App| app.seen.lock().unwrap().focusable_days();
+    let mut app = start(props());
+    see(&mut app, "10-28@");
+    assert_eq!(stops(&app), ["10-28@"]);
+    app.fast_forward(day(1)).unwrap();
+    see(&mut app, "10-29@");
+    see(&mut app, "10-28");
+    assert_eq!(stops(&app), ["10-29@"]);
+
+    // The keyboard stays on its day: Previous, the toggles and Next, then
+    // the days, and a day back.
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-29@^");
+    app.press_key("left").unwrap();
+    see(&mut app, "10-28^");
+    app.fast_forward(day(1)).unwrap();
+    see(&mut app, "10-30@");
+    see(&mut app, "10-28^");
+    assert_eq!(stops(&app), ["10-28"]);
+
+    // A sleep into November holds the timers, and the month stays too.
+    let slept = SystemTime::UNIX_EPOCH + Duration::from_millis(app.clock().unix_ms() as u64);
+    app.set_system_time(slept + day(3)).unwrap();
+    app.set_environment("wake", |env| env.wake_count += 1)
+        .unwrap();
+    see(&mut app, "10-30");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-28^");
+    app.press("label:Next month").unwrap();
+    see(&mut app, "11-2@");
+}
+
+#[test]
 fn a_value_the_app_sets_shows_its_month() {
     let mut app = start(HarnessProps {
         value: d(2027, 3, 9).into(),
@@ -969,6 +1006,52 @@ fn right_to_left_left_is_the_next_month() {
     app.press_key("right").unwrap();
     app.press_key("right").unwrap();
     see(&mut app, "m9^");
+}
+
+#[test]
+fn horizontal_keys_follow_the_local_row_direction() {
+    #[component]
+    fn LocalCalendar() -> impl IntoElement {
+        let direction = signal(LayoutDirection::Rtl);
+        on_key("f2", move |_| direction.set(LayoutDirection::Ltr));
+        view().direction(move || direction.get()).child(
+            calendar()
+                .default_value(Date::from(d(2026, 10, 30)))
+                .item_class(ITEM_CLASS)
+                .render_item(|e: &CalendarEntry| text(item(e))),
+        )
+    }
+
+    for (toggle, tabs, start, next) in [
+        (None, 5, "10-30*^", "10-31^"),
+        (Some("text:M10/2026"), 3, "m10*^", "m11^"),
+        (Some("text:Y2026"), 5, "y2026*^", "y2027^"),
+    ] {
+        for surface_rtl in [false, true] {
+            let mut app = launch_in(nsh_testing::windowed_root::<LocalCalendar>(), surface_rtl);
+            if let Some(toggle) = toggle {
+                app.press(toggle).unwrap();
+            }
+            for _ in 0..tabs {
+                app.press_key("tab").unwrap();
+            }
+            see(&mut app, start);
+            app.press_key("left").unwrap();
+            see(&mut app, next);
+            app.press_key("f2").unwrap();
+            app.press_key("left").unwrap();
+            see(&mut app, start);
+            app.press_key("right").unwrap();
+            see(&mut app, next);
+            if let Some(toggle) = toggle {
+                app.press_key("enter").unwrap();
+                let month = if toggle == "text:M10/2026" { 11 } else { 10 };
+                see(&mut app, &format!("{month}-1^"));
+                app.press_key("right").unwrap();
+                see(&mut app, &format!("{month}-2^"));
+            }
+        }
+    }
 }
 
 #[test]

@@ -298,8 +298,8 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 
 `searchMatches` draws ranges of the document's plain text as search matches, the way a find bar shows its results:
 a background behind their glyphs (the `searchMatch` part, a translucent amber), and a stronger one behind
-`currentSearchMatch` (the `currentSearchMatch` part). Bold text and links keep their styles. A match inside inline
-code keeps the code font and changes the background of just the matching characters. A match that wraps shows
+`currentSearchMatch` (the `currentSearchMatch` part). Bold text and links keep their styles. Inline code and keycaps
+(`<kbd>`) keep their font and change the background of just the matching characters. A match that wraps shows
 on each line. Changing the ranges or the current match redraws the matches without changing the layout.
 Selection, copying and link presses work over them as elsewhere. The ref's
 `revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
@@ -314,6 +314,9 @@ split: a range that cuts one takes all of it. Ranges inside code blocks, formula
 but are not drawn. Ranges inside custom nodes are drawn where the nodes show as their content; with `renderCustom` or
 Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
 when the text changes, they stop showing until new ranges are given.
+
+Footnote text follows the body in `TextView.plainText(document)`. You can highlight a match in a footnote and
+scroll to it with `revealRange` just as you would in the body.
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
@@ -513,7 +516,9 @@ a link to a page is an `<a href>` and the browser shows its own menu for links.
 
 On iOS and Android a long press on a link, or on a linked image, opens the system's context menu with **Open Link** and
 **Copy Link**, instead of selecting the link's text. On iOS the link itself lifts, and the page is not loaded; the menu's
-title is the link's scheme, host and port. A long press anywhere else selects text as always.
+title is the link's scheme, host and port. A long press anywhere else selects text as always. A view in the link that
+listens to `onLongPress` itself or has a [`ContextMenu`](./menu.md), such as an image that `renderImage` draws, gets the
+long press instead.
 
 `linkMenus` gives links a menu of the app's, on these and on the desktops (a right click). It takes the same items as
 [`ContextMenu`'s `items`](./menu.md): ids, labels, icons, submenus and sections. The ids `openLink` and `copyLink` do
@@ -569,9 +574,10 @@ rendered again.
 | `renderCustom` | `.render_custom(\|node\| ..)` | `TextViewCustomNode` (`CustomNode`) | Shows a custom node, by its `name` ([Markdown extensions](#markdown-extensions)). |
 
 Code blocks carry actions over their top right corner, all drawn alike: ghost buttons whose background shows while
-hovered or pressed, shown while a pointer is over the block on desktops and always on touch screens. `copy` is built
-in: it copies the code and shows a check for a moment. Other actions are the app's: `renderCodeBlockAction` draws
-their icon and `onCodeBlockAction` reports their presses (the built-in `copy` too, after it copied). `copy` writes the
+hovered or pressed, shown on desktops while a pointer is over the block or the keyboard focus is on one of them, and
+always on touch screens. The one with the keyboard focus has a ring in the theme's `ring` color. `copy` is built in:
+it copies the code and shows a check for a moment. Other actions are the app's: `renderCodeBlockAction` draws their
+icon and `onCodeBlockAction` reports their presses (the built-in `copy` too, after it copied). `copy` writes the
 clipboard as `Clipboard` does, so it needs the app's `clipboard` capability (`nsh.json`).
 
 ```tsx tabs
