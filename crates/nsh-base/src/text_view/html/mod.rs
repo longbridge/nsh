@@ -424,11 +424,11 @@ impl<'p> Reader<'p> {
     fn blocks_of(&mut self, node: &Handle, depth: usize, skip: Option<&Handle>) -> Vec<Block> {
         let mut flow = Flow::default();
         if depth < MAX_DEPTH {
-            for child in children(node) {
-                if skip.is_some_and(|s| Rc::ptr_eq(s, &child)) {
+            for child in node.children.borrow().iter() {
+                if skip.is_some_and(|s| Rc::ptr_eq(s, child)) {
                     continue;
                 }
-                self.block_node(&child, &mut flow, depth + 1);
+                self.block_node(child, &mut flow, depth + 1);
             }
         }
         self.flush(&mut flow);
@@ -437,6 +437,9 @@ impl<'p> Reader<'p> {
 
     /// The run of inline content as a paragraph, unless it shows nothing.
     fn flush(&mut self, flow: &mut Flow) {
+        if flow.run.is_empty() {
+            return;
+        }
         let content = self.finish(mem::take(&mut flow.run));
         if !content.is_empty() {
             flow.blocks.push(Block::paragraph(content));
@@ -452,7 +455,11 @@ impl<'p> Reader<'p> {
     fn block_node(&mut self, node: &Handle, flow: &mut Flow, depth: usize) {
         let NodeData::Element { name, .. } = &node.data else {
             if let NodeData::Text { contents } = &node.data {
-                push_text(&mut flow.run, &contents.borrow());
+                let text = contents.borrow();
+                // A line starts without whitespace, as between two tags.
+                if !flow.run.is_empty() || !text.bytes().all(|b| is_html_space(b.into())) {
+                    push_text(&mut flow.run, &text);
+                }
             }
             return;
         };
@@ -510,10 +517,9 @@ impl<'p> Reader<'p> {
             "hr" => self.push_block(flow, Block::Rule),
             "table" => self.table(node, flow, depth),
             "details" => {
-                let summary = children(node)
-                    .into_iter()
-                    .find(|c| element_name(c) == Some("summary"));
-                let summary_content = match &summary {
+                let children = node.children.borrow();
+                let summary = children.iter().find(|c| element_name(c) == Some("summary"));
+                let summary_content = match summary {
                     Some(summary) => {
                         // A press on it opens the section, as in a browser,
                         // not the link around that.
@@ -525,7 +531,7 @@ impl<'p> Reader<'p> {
                     }
                     None => Vec::new(),
                 };
-                let children = self.blocks_of(node, depth, summary.as_ref());
+                let children = self.blocks_of(node, depth, summary);
                 self.push_block(
                     flow,
                     Block::Details {

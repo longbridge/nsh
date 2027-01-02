@@ -267,6 +267,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     "show",
                     Box::new(|a| a.run(EditorCommand::ShowCompletions)),
                 ))
+                .child(button("show-direct", Box::new(|a| a.show_completions())))
                 .child(button("blur", Box::new(|a| a.blur())))
                 .child(button(
                     "edit",
@@ -313,6 +314,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .h(px(20.0))
                         .focusable(false)
                         .on_press(move || read_only.set(false)),
+                )
+                .child(
+                    view()
+                        .test_id("prepend-line")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || value.set("TOP\nmid\nab cd".into())),
                 )
                 .child(button(
                     "answer-inline",
@@ -633,17 +642,31 @@ fn a_composition_keeps_the_decorations_of_its_row() {
 
 #[test]
 fn a_composition_follows_the_caret_to_another_line() {
-    let mut app = start(props("ab cd\nef"));
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("top\nab cd")
+    });
     typed(&mut app, "");
+    app.press_key("down").unwrap();
+    see(&mut app, "Selected 1:0");
     compose(&mut app, true, "da");
     see(&mut app, "daab cd");
-    // The caret moves down while composing: the composition goes along,
-    // the line it left shows its own text again.
-    app.press_key("down").unwrap();
-    see(&mut app, "daef");
-    assert_eq!(rows(&app, "ab cd"), 1);
-    assert_eq!(rows(&app, "daab cd"), 0);
-    see(&mut app, &value("ab cd\nef"));
+    // Arrow keys are suspended while composing so the IME keeps them.
+    app.press_key("up").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Selected 1:0"));
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "top"), 1);
+    // An external edit on an earlier line keeps the composition and shifts its
+    // row: the row it left shows its own text again.
+    app.press("id:prepend-line").unwrap();
+    see(&mut app, "Selected 2:0");
+    see(&mut app, "mid");
+    assert_eq!(rows(&app, "TOP"), 1);
+    assert_eq!(rows(&app, "mid"), 1);
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "damid"), 0);
+    see(&mut app, &value("TOP\nmid\nab cd"));
 }
 
 #[test]
@@ -2263,6 +2286,89 @@ fn typing_before_empty_stops_keeps_the_active_stop() {
     see(&mut app, "Selected 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:6");
+}
+
+#[test]
+fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    let keymap_updates = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = keymap_updates.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if matches!(item, nsh_core::MountItem::Keymap(_)) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+
+    // Starting a composition must not rebuild the mounted key table.
+    let before_start = keymap_updates.load(Ordering::SeqCst);
+    compose(&mut app, true, "ni");
+    see(&mut app, "x .fn nameni(arg) {}");
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_start,
+        "composition start must not rebuild the keymap"
+    );
+
+    // Snippet, editor, clipboard, and direct completion commands no-op while
+    // composing so the OS input method owns Tab, Escape, arrows, and Backspace.
+    for key in [
+        "tab",
+        "shift+tab",
+        "escape",
+        "down",
+        "left",
+        "right",
+        "backspace",
+        "mod+x",
+    ] {
+        app.press_key(key).unwrap();
+    }
+    app.press("id:show-direct").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .fn name(arg) {}")));
+    assert!(app.shows("Selected 0:6-0:10"));
+    assert!(app.shows("x .fn nameni(arg) {}"));
+    assert!(app.shows("Requests 1"));
+
+    // Committing multi-byte CJK text updates snippet stop bounds and resumes
+    // snippet Tab / Shift+Tab cleanly.
+    sink_text(&mut app, "你好");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(arg) {}"));
+    gone(&mut app, "x .fn nameni(arg) {}");
+
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:6-0:8");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    typed(&mut app, "v");
+    see(&mut app, &value("x .fn 你好(v) {}"));
+
+    // A full composition start + commit at a caret emits zero keymap rebuilds.
+    let before_cycle = keymap_updates.load(Ordering::SeqCst);
+    compose(&mut app, true, "de");
+    see(&mut app, "x .fn 你好(vde) {}");
+    sink_text(&mut app, "v的");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(v的) {}"));
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_cycle,
+        "composition start and end must not rebuild the keymap"
+    );
 }
 
 #[test]

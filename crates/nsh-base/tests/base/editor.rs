@@ -2833,10 +2833,25 @@ struct CompositionProps {
 fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
     let value = signal(String::from("one\ntwo\nthree"));
     let heard = signal(Vec::<String>::new());
+    let selections = signal(String::from("0:0"));
+    let search = signal(None::<EditorSearch>);
+    let replaced = signal(0u32);
     let shown = signal(true);
     let ed = component_ref::<Editor>();
     let button =
         move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+    let action = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .focusable(false)
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    f(&api);
+                }
+            })
+    };
     view()
         .child(when(
             move || shown.get(),
@@ -2844,9 +2859,13 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
                 view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
                     editor()
                         .value(move || SharedString::from(value.get()))
+                        .search(move || search.get())
                         .on_change(move |e: &EditorChange| {
                             value.set(e.value.to_string());
                             heard.update(|h| h.push(format!("change {:?}", &*e.value)));
+                        })
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
                         })
                         .on_composition_change(move |composing: &bool| {
                             heard.update(|h| h.push(composing.to_string()));
@@ -2864,24 +2883,83 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
         ))
         .child(text(move || format!("Heard [{}]", heard.get().join(", "))))
         .child(text(move || format!("Value {:?}", value.get())))
+        .child(text(move || format!("Sel {}", selections.get())))
+        .child(text(move || format!("Replaced {}", replaced.get())))
         .child(text(move || if shown.get() { "Open" } else { "Closed" }))
-        .child(button(
-            "replace",
-            Box::new(move || value.set("new\ntext".into())),
-        ))
-        .child(button("clear", Box::new(move || value.set(String::new()))))
-        .child(button(
-            "last-line",
-            Box::new(move || value.set("one\ntwo\nTHREE".into())),
-        ))
-        .child(button(
-            "set-value",
-            Box::new(move || {
-                if let Some(api) = ed.api::<EditorApi>() {
-                    api.set_value("new\ntext".into());
-                }
-            }),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .child(button(
+                    "replace",
+                    Box::new(move || value.set("new\ntext".into())),
+                ))
+                .child(button("clear", Box::new(move || value.set(String::new()))))
+                .child(button(
+                    "last-line",
+                    Box::new(move || value.set("one\ntwo\nTHREE".into())),
+                ))
+                .child(button(
+                    "set-value",
+                    Box::new(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            api.set_value("new\ntext".into());
+                        }
+                    }),
+                ))
+                .child(action(
+                    "set-selections",
+                    Box::new(|a| {
+                        let at = EditorPosition::new(1, 0);
+                        a.set_selections(vec![EditorSelection::new(at, at)]);
+                    }),
+                ))
+                .child(action("insert", Box::new(|a| a.insert("X".into()))))
+                .child(action("go-to-line", Box::new(|a| a.go_to_line(2))))
+                .child(action(
+                    "edit",
+                    Box::new(|a| {
+                        a.edit(vec![EditorEdit::new(
+                            nsh_base::editor::EditorRange::new(
+                                EditorPosition::new(1, 0),
+                                EditorPosition::new(1, 3),
+                            ),
+                            "TWO",
+                        )]);
+                    }),
+                ))
+                .child(
+                    view()
+                        .test_id("search-two")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || search.set(Some(EditorSearch::new("two")))),
+                )
+                .child(action(
+                    "replace-current",
+                    Box::new(|a| a.replace("TWO".into())),
+                ))
+                .child(action(
+                    "replace-all",
+                    Box::new(move |a| replaced.set(a.replace_all("TWO".into()).count)),
+                ))
+                .child(action("indent", Box::new(|a| a.run(EditorCommand::Indent))))
+                .child(action(
+                    "insert-and-indent",
+                    Box::new(|a| {
+                        a.insert("!".into());
+                        a.run(EditorCommand::Indent);
+                    }),
+                ))
+                .child(action(
+                    "insert-and-undo",
+                    Box::new(|a| {
+                        a.insert("!".into());
+                        a.run(EditorCommand::Undo);
+                    }),
+                ))
+                .child(action("blur", Box::new(|a| a.blur()))),
+        )
 }
 
 /// The probe with the caret at the start of its text.
@@ -3069,6 +3147,164 @@ fn a_text_the_app_changes_on_another_line_keeps_the_composition() {
     sink_text(&mut app, "你");
     compose(&mut app, false, "");
     see(&mut app, "Value \"你one\\ntwo\\nTHREE\"");
+}
+
+#[test]
+fn programmatic_edits_and_selection_moves_end_active_composition() {
+    // 1. `set_selections` commits the active composition in place before
+    //    moving the caret once the platform confirms the end.
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    app.press("id:set-selections").unwrap();
+    assert!(commit_sent(&app));
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"nione\\ntwo\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false]",
+    );
+    see(&mut app, "Sel 1:0");
+    sink_text(&mut app, "x");
+    see(&mut app, "Value \"nione\\nxtwo\\nthree\"");
+
+    // 2. `insert` preserves composed text even if a backend never answers
+    //    `CompositionChange(false)` (falls back after `COMPOSITION_END_WAIT`).
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    app.press("id:insert").unwrap();
+    assert!(commit_sent(&app));
+    see(&mut app, "Value \"niXone\\ntwo\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false, change \"niXone\\ntwo\\nthree\"]",
+    );
+    sink_text(&mut app, "y");
+    see(&mut app, "Value \"niXyone\\ntwo\\nthree\"");
+
+    // 3. `go_to_line`, `edit`, and `replace_current` commit and preserve
+    //    composed text before running.
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    app.compose("id:editor", "ni").unwrap();
+    app.press("id:go-to-line").unwrap();
+    see(&mut app, "Value \"nione\\ntwo\\nthree\"");
+    see(&mut app, "Sel 2:0");
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false]",
+    );
+
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    app.compose("id:editor", "ni").unwrap();
+    app.press("id:edit").unwrap();
+    see(&mut app, "Value \"nione\\nTWO\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false, change \"nione\\nTWO\\nthree\"]",
+    );
+
+    let mut app = composing_editor(false, false);
+    app.press("id:search-two").unwrap();
+    app.compose("id:editor", "ni").unwrap();
+    app.press("id:replace-current").unwrap();
+    see(&mut app, "Value \"nione\\ntwo\\nthree\"");
+    see(&mut app, "Sel 1:0-1:3");
+
+    // 4. Synchronous `replace_all` commits composed text first so matches in
+    //    the committed text are included, and drops any delayed platform echo.
+    let mut app = composing_editor(false, false);
+    app.press("id:search-two").unwrap();
+    app.clear_commands();
+    compose(&mut app, true, "two");
+    sink_text(&mut app, "two");
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Value \"TWOone\\nTWO\\nthree\"");
+    see(&mut app, "Replaced 2");
+    assert!(commit_sent(&app));
+    sink_text(&mut app, "two");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"TWOone\\nTWO\\nthree\"");
+}
+
+#[test]
+fn latin_composition_commits_before_insert_and_public_commands() {
+    // 1. Synthetic Android-style Latin word composition: queued `insert` and
+    //    `EditorCommand::Indent` run in FIFO order after `"hel"` commits.
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "hel");
+    sink_text(&mut app, "hel");
+    see(&mut app, "helone");
+
+    app.press("id:insert-and-indent").unwrap();
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"hel!    one\\ntwo\\nthree\"");
+
+    // 2. Real headless `compose`: `insert` then `Undo` keeps `"hel"` in the
+    //    text, and a subsequent `Indent` command commits `"lo"` first.
+    let mut app = composing_editor(false, false);
+    app.compose("id:editor", "hel").unwrap();
+    app.press("id:insert-and-undo").unwrap();
+    see(&mut app, "Value \"helone\\ntwo\\nthree\"");
+
+    app.compose("id:editor", "lo").unwrap();
+    app.press("id:indent").unwrap();
+    see(&mut app, "Value \"hello   one\\ntwo\\nthree\"");
+}
+
+#[test]
+fn blur_during_active_composition_types_it_and_emits_end() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    // Blur arrives without a platform `CompositionChange(false)`.
+    app.press("id:blur").unwrap();
+    // What the sink held is typed, and the composition ends once.
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false]",
+    );
+    see(&mut app, "Value \"nione\\ntwo\\nthree\"");
+
+    // A late platform end event must not emit a duplicate `false`.
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Heard [true, change \"nione\\ntwo\\nthree\", false]"));
+
+    // Refocusing restores key bindings and normal typing immediately.
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 0:3");
+    app.type_text("id:editor", "X").unwrap();
+    see(&mut app, "Value \"nioXne\\ntwo\\nthree\"");
+}
+
+/// A browser whose tab goes to the back reports the blur, then the
+/// composition's end, and no change: the word composed stays, once.
+#[test]
+fn a_blur_before_the_composition_s_end_keeps_what_the_sink_held() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "hel");
+    sink_text(&mut app, "hel");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+    app.press("id:blur").unwrap();
+    see(&mut app, "Value \"helone\\ntwo\\nthree\"");
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, "Value \"helone\\ntwo\\nthree\"");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as
