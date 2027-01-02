@@ -85,7 +85,8 @@ appointment window. A step that would go past a bound lands on it, and one at th
 does nothing (it does not wrap out of it). Typed digits that make a time outside the range are held to the nearest
 bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). On a
 12-hour clock, a typed hour outside the range first takes the half of the day that is in it, or nearer to it: from
-`09:00` to `17:00`, a `2` typed over 10 AM is 2 PM. With `min` later than `max`, neither applies. Without them the
+`09:00` to `17:00`, a `2` typed over 10 AM is 2 PM. `onChange` reports the time held to the range from the first digit,
+so the value is in range whenever the app reads it. With `min` later than `max`, neither applies. Without them the
 field accepts any time, as before.
 
 ## Editing
