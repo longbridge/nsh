@@ -14,7 +14,7 @@ use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, SVG_NS, XLINK_NS,
-    arcs::{Arcs, Curves},
+    arcs::{Arcs, Curves, MAX_RADIUS},
     href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
@@ -197,6 +197,14 @@ pub(super) struct Rules<'t> {
 }
 
 impl Rules<'_> {
+    /// Whether their selectors take little to read once more.
+    pub(super) fn are_few(&self) -> bool {
+        const MAX_LENGTH: usize = 1024;
+
+        let all = self.selectors.iter().flatten();
+        self.selectors.len() <= 64 && all.map(|it| it.len()).sum::<usize>() <= MAX_LENGTH
+    }
+
     /// Whether each is only for elements that have a class, or are in one that has.
     pub(super) fn are_for_classes(&self) -> bool {
         let mut selectors = self.selectors[1..].iter();
@@ -245,6 +253,78 @@ pub(super) enum Reach {
     Drawn,
     /// Resources too.
     Resource,
+}
+
+/// How many times more a document may take than was counted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rounds {
+    /// The vertices of a shape.
+    pub(super) vertices: u64,
+    /// What is drawn, without what rules add.
+    pub(super) all: u64,
+    /// The most vertices that were counted of the shapes with so many, in the document
+    /// and in each resource.
+    pub(super) counted: u64,
+}
+
+impl Rounds {
+    pub(super) const NONE: Self = Self {
+        vertices: 1,
+        all: 1,
+        counted: 0,
+    };
+}
+
+/// The largest radii of the round shapes in a document with markers.
+#[derive(Clone, Copy, Default)]
+struct Radii {
+    /// Of a `<circle>` that [`is_near`] the origin.
+    even: f64,
+    any: f64,
+    /// As a percentage.
+    percent: f64,
+    /// The shapes with a radius that is not small.
+    shapes: u64,
+}
+
+impl Radii {
+    /// Reads those of `node` that are not small, for the most of all. One that is not
+    /// more than `any` changes nothing.
+    fn read(&mut self, node: Node<'_, '_>) {
+        if !is_round(node.tag_name().name()) {
+            return;
+        }
+        let mut is_small = true;
+        for attribute in node.attributes() {
+            let (name, value) = (attribute.name().as_bytes(), attribute.value());
+            if !matches!(name, [b'r'] | [b'r', b'x' | b'y']) {
+                continue;
+            }
+            let is_circle = name.len() == 1;
+            match whole(value) {
+                Some((_, most)) if most <= SMALL => continue,
+                Some((_, most)) if f64::from(most) <= self.any => {}
+                Some((least, most)) if is_circle && is_near(node, least.into()) => {
+                    self.even = self.even.max(most.into());
+                }
+                Some((_, most)) => self.any = self.any.max(most.into()),
+                None => self.read_odd(node, value, is_circle),
+            }
+            is_small = false;
+        }
+        self.shapes += u64::from(!is_small);
+    }
+
+    #[inline(never)]
+    fn read_odd(&mut self, node: Node<'_, '_>, value: &str, is_circle: bool) {
+        if let Some(percent) = value.strip_suffix('%').and_then(number) {
+            self.percent = self.percent.max(percent.abs());
+        } else if is_circle && number(value).is_some_and(|radius| is_near(node, radius)) {
+            self.even = self.even.max(most_points(value, None));
+        } else {
+            self.any = self.any.max(most_points(value, None));
+        }
+    }
 }
 
 /// The values a child that says `inherit` gets, those usvg keeps, by
@@ -412,18 +492,31 @@ pub(super) struct References<'a, 'input> {
     has_styles: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
-    has_markers: bool,
+    pub(super) has_markers: bool,
     has_patterns: bool,
     /// The most vertices of an element that was read.
     pub(super) most_vertices: u32,
     /// Whether what was read may miss a reference that usvg finds.
     pub(super) unsure: bool,
+    /// Whether a middle marker is drawn on a shape that may be round:
+    /// then [`vertex_bound`] may be less than its vertices.
+    pub(super) marks_round: bool,
+    /// How many `<svg>` were read, in a document with markers.
+    svgs: u32,
+    /// Whether a marker is drawn at middle vertices, as far as that is known. Only
+    /// then the radii matter.
+    pub(super) has_middle: bool,
+    /// The most [`whole_digits`] of a radius, 0 if there is none. [`UNKNOWN`] if one is
+    /// no plain number, or was read before there was such a marker.
+    digits: u32,
     /// Whether an element inherits a value by the word.
     inherits: bool,
     /// Whether it is a clip path, a mask or a filter.
     inherits_group: bool,
     /// Whether there is a `<use>`, once it was read.
     has_uses: bool,
+    /// Whether there is a `<tref>`, once it was read.
+    pub(super) has_trefs: bool,
     /// Whether there is an `<feImage>` of an element, once it was read.
     pub(super) has_images: bool,
     /// By [`NodeId`]: whether an element or one around it names a marker or a
@@ -479,9 +572,14 @@ impl<'a, 'input> References<'a, 'input> {
             has_patterns: false,
             most_vertices: 0,
             unsure: false,
+            marks_round: false,
+            svgs: 0,
+            has_middle: false,
+            digits: 0,
             inherits: false,
             inherits_group: false,
             has_uses: false,
+            has_trefs: false,
             has_images: false,
             painted: Vec::new(),
             first_painted: None,
@@ -831,13 +929,13 @@ impl<'a, 'input> References<'a, 'input> {
     /// is for resources whose content is counted already: others are not drawn.
     /// `sheets` are those of the document, and `drawn` is how many elements it draws.
     /// Returns also how many resources are named for what a resource draws, or for
-    /// one.
+    /// one, and whether these rules are for nothing outside of a resource.
     pub(super) fn reach(
         &mut self,
         rules: Rules<'_>,
         sheets: &Sheets<'a, 'input>,
         drawn: u32,
-    ) -> (Vec<SheetName>, u64) {
+    ) -> (Vec<SheetName>, u64, bool) {
         let Rules {
             mut names,
             selectors: rules,
@@ -895,7 +993,7 @@ impl<'a, 'input> References<'a, 'input> {
             });
             self.find(&mut found, &sheets.uses, is_passed_on, drawn);
         }
-        let mut nested = 0;
+        let (mut nested, mut is_inside) = (0, true);
         // Of the rule that was looked at last.
         let mut last = (0, None);
         let mut told = (Reached::ALL, Matched::ANY);
@@ -916,9 +1014,10 @@ impl<'a, 'input> References<'a, 'input> {
             (name.reach, name.matched) = (told.0.of(of.kind), told.1);
             if name.reach >= Reach::Drawn {
                 nested += u64::from(std::mem::take(&mut of.named) > 0);
+                is_inside &= told.0.0 & Place::Outside.bit() == 0;
             }
         }
-        (names, nested)
+        (names, nested, is_inside)
     }
 
     /// The [`class_bit`] of each class that [`Self::find`] looks at: of what was read,
@@ -985,9 +1084,14 @@ impl<'a, 'input> References<'a, 'input> {
         let copied = Ranges::of(copied);
         let mut copies = drawn / least.max(1);
         let mut whole = Vec::with_capacity(self.resources.len());
+        // Whether another resource has no children. One without an id is never drawn.
+        let mut has_empty = false;
         for index in 0..self.resources.len() {
+            let node = self.resources[index].node;
             if self.is_whole(index) {
-                whole.push(range(self.resources[index].node));
+                whole.push(range(node));
+            } else {
+                has_empty |= !node.has_children();
             }
         }
         starts.extend(whole.iter().map(|it| it.start));
@@ -1010,71 +1114,125 @@ impl<'a, 'input> References<'a, 'input> {
             ..Matched::ANY
         };
         let has_entities = is_passed_on && has_entities(self.doc);
-        let look = |node: Node<'_, '_>| {
-            let own = range(node);
+        // `near` is the range of `inside` that the last one was in, or what is between two
+        // of them: most elements are in the same. Nothing of `copied` is there.
+        let look = |node: Node<'_, '_>, near: &mut (Range<usize>, bool)| {
+            let start = node.id().get_usize();
+            let nodes = match node.has_children() {
+                true => node.descendants().len(),
+                false => 1,
+            };
+            let own = start..start + nodes;
+            if start < near.0.start || near.0.end <= start {
+                let (one, is_inside) = inside.near(start);
+                let (other, is_copied) = copied.near(start);
+                let end = one.end.min(other.end);
+                *near = match is_copied {
+                    true => (0..0, false),
+                    false => (one.start.max(other.start)..end, is_inside),
+                };
+            }
+            let is_near = near.0.start <= start && own.end <= near.0.end;
+            let (is_inside, has_inside) = match is_near {
+                true => (near.1, false),
+                false => inside.meets(&own),
+            };
             let mut places = 0;
             if ResourceKind::of(node.tag_name().name()).is_some() {
                 places |= Place::Resource.bit();
             }
-            let (is_inside, is_around) = inside.meets(&own);
-            if is_inside {
-                places |= Place::Drawn.bit();
-            }
+            places |= match is_inside {
+                true => Place::Drawn.bit(),
+                false => Place::Outside.bit(),
+            };
             // Where it is only matters if what is in it gets the value too.
-            if is_around || !is_passed_on {
+            if has_inside || !is_passed_on {
                 places |= Place::Around.bit();
             }
-            let matched = if copied.meets(&own).0 {
+            let matched = if !is_near && copied.meets(&own).0 {
                 copies
             } else if is_passed_on {
-                self.drawn_with(node, own.len() as u32, has_entities)
+                self.drawn_with(node, nodes as u32, has_entities)
             } else {
                 Matched::ONE
             };
             Key { places, matched }
         };
-        // What was found of the last element: most that have one class asked for
-        // have the others too.
-        let mut last = (None, Key::default());
+        // Most are shapes, which are alike but for how long they are.
+        let is_plain = is_passed_on && !self.has_uses && !has_entities;
         // This tells most others before `add` is called.
         let lasts = found.lasts;
         let class_end = found.class_end;
-        let mut add = |node: Node<'_, '_>, sign, name: &[u8]| {
-            if let Some(key) = found.key(sign, name) {
-                if last.0 != Some(node.id()) {
-                    last = (Some(node.id()), look(node));
+        let has_classes = signs & sign_bit(b'.') != 0;
+        let mut near = (0..0, false);
+        for (place, &(classes, first, others)) in self.classes.iter().enumerate() {
+            if !has_classes {
+                break;
+            }
+            let classes = classes.as_bytes();
+            let (mut asked, mut key) = (0, 0);
+            each_asked(classes, class_end, lasts, |class| {
+                if let Some(place) = found.place(b'.', class) {
+                    (asked, key) = (asked + 1, place);
                 }
-                key.places |= last.1.places;
-                key.matched.add(last.1.matched);
+            });
+            if asked == 0 {
+                continue;
+            }
+            // These have the same classes, so each is looked at once for all keys.
+            let next = self.classes.get(place + 1);
+            let end = next.map_or(self.classed.len(), |next| next.2 as usize);
+            let same = &self.classed[others as usize..end];
+            let mut all = Key::default();
+            let (mut shapes, mut bytes) = (0, 0);
+            for &id in std::iter::once(&first).chain(same) {
+                let Some(node) = self.doc.get_node(id) else {
+                    continue;
+                };
+                let is_shape = || {
+                    let may_be_resource = near.1 || has_empty;
+                    !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
+                };
+                let is_near = near.0.contains(&id.get_usize());
+                if is_plain && is_near && !node.has_children() && is_shape() {
+                    all.places |= match near.1 {
+                        true => Place::Drawn.bit(),
+                        false => Place::Outside.bit(),
+                    };
+                    shapes += 1;
+                    bytes += node.range().len();
+                } else {
+                    all.add(look(node, &mut near));
+                }
+            }
+            // As `drawn_with` has it for each.
+            all.matched.add(Matched {
+                elements: shapes,
+                around: shapes,
+                vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
+            });
+            if asked == 1 {
+                found.keys[key].add(all);
+                continue;
+            }
+            each_asked(classes, class_end, lasts, |class| {
+                if let Some(place) = found.place(b'.', class) {
+                    found.keys[place].add(all);
+                }
+            });
+        }
+        // What was found of the last element: most that have one name asked for
+        // have the others too.
+        let mut last = (None, Key::default());
+        let mut add = |node: Node<'_, '_>, sign, name: &[u8]| {
+            if let Some(place) = found.place(sign, name) {
+                if last.0 != Some(node.id()) {
+                    last = (Some(node.id()), look(node, &mut near));
+                }
+                found.keys[place].add(last.1);
             }
         };
-        if signs & sign_bit(b'.') != 0 {
-            for (place, &(classes, first, others)) in self.classes.iter().enumerate() {
-                let classes = classes.as_bytes();
-                let mut id = first;
-                let mut others = others as usize..usize::MAX;
-                loop {
-                    let mut is_asked = false;
-                    each_asked(classes, class_end, lasts, |class| {
-                        is_asked = true;
-                        if let Some(node) = self.doc.get_node(id) {
-                            add(node, b'.', class);
-                        }
-                    });
-                    if !is_asked {
-                        // Nor for the others, which most of the time end here.
-                        break;
-                    }
-                    if others.end == usize::MAX {
-                        let next = self.classes.get(place + 1);
-                        others.end = next.map_or(self.classed.len(), |next| next.2 as usize);
-                    }
-                    let Some(next) = others.next() else {
-                        break;
-                    };
-                    id = self.classed[next];
-                }
-            }
+        if has_classes {
             // What is around a resource, or around what is copied, may not have been
             // read, as a `<defs>` in another resource.
             let mut seen = Vec::new();
@@ -1288,11 +1446,99 @@ impl<'a, 'input> References<'a, 'input> {
         !self.unsure && !(self.inherits && self.has_uses)
     }
 
+    /// What large round shapes make more than was counted: by the most digits of a
+    /// radius, or by each of them if it `is_told` to look.
+    pub(super) fn rounds(&self, is_told: bool) -> Rounds {
+        if !self.marks_round || self.digits == 0 {
+            return Rounds::NONE;
+        }
+        let mut radii = Radii::default();
+        if is_told {
+            for node in self.doc.descendants() {
+                radii.read(node);
+            }
+        } else {
+            radii.any = 10f64.powi(self.digits as i32);
+        }
+        let Radii {
+            even,
+            any,
+            percent,
+            shapes,
+        } = radii;
+        let of_side = if percent > 0.0 {
+            percent / 100.0 * self.most_side()
+        } else {
+            0.0
+        };
+        // `vertex_bound` has two for each quarter.
+        let most = curves(even, true).max(curves(any.max(of_side), false));
+        let vertices = u64::from(most.div_ceil(2));
+        if vertices == 1 {
+            return Rounds::NONE;
+        }
+        let mut all = 1;
+        if self.links.iter().any(|link| link.middle) {
+            // Again for each marker, as one may be drawn on a shape in another, but only
+            // in the document and in each resource that may hold such a shape.
+            let markers = self.resources.iter();
+            let markers = markers.filter(|of| of.kind == ResourceKind::Marker).count();
+            let holders = (0..self.resources.len()).filter(|&index| self.may_be_round(index));
+            let more = holders.take(markers.saturating_sub(1)).count();
+            all = vertices.saturating_pow(1 + more as u32);
+        }
+        // A copy has the vertices of its shapes once more.
+        let counted = match is_told && !self.has_uses {
+            true => shapes * u64::from(ROUND_VERTICES),
+            false => u64::MAX,
+        };
+        Rounds {
+            vertices,
+            all,
+            counted,
+        }
+    }
+
+    /// Whether the resource at `index` may hold a shape that is round, or a copy of one,
+    /// without what it refers to for how it looks. One that holds more nodes than an arrow
+    /// head may: this is asked for each rule, and for each resource in another.
+    pub(super) fn may_be_round(&self, index: usize) -> bool {
+        const MAX_NODES: usize = 64;
+
+        let of = &self.resources[index];
+        let nodes = of.node.descendants();
+        let is_one = |node: Node<'_, '_>| {
+            let tag = node.tag_name().name();
+            is_round(tag) || matches!(tag, "use" | "feImage")
+        };
+        nodes.len() > MAX_NODES || href(of.node, "use").is_some() || { nodes }.any(is_one)
+    }
+
+    /// See [`most_side`]. In most documents, all is in one `<svg>`.
+    fn most_side(&self) -> f64 {
+        if self.has_uses || self.svgs != 1 {
+            return most_side(self.doc.descendants());
+        }
+        most_side(std::iter::once(self.doc.root_element()))
+    }
+
     /// Whether the content of the resource is known, all of it.
     pub(super) fn is_whole(&self, index: usize) -> bool {
         let Resource { id, .. } = self.resources[index];
         let known = self.known(id, Expanded::Content, usize::MAX);
         known.is_some()
+    }
+
+    /// Whether the resource at `index` has no class, nor does an element in it or around
+    /// it. It may have one if there are more than so many nodes and attributes `left` to
+    /// look at: this is asked for each rule, and many may have the same around them.
+    pub(super) fn has_no_class(&self, index: usize, left: &mut usize) -> bool {
+        let node = self.resources[index].node;
+        node.ancestors().chain(node.descendants()).all(|node| {
+            let attributes = node.attributes();
+            *left = left.saturating_sub(1 + attributes.len());
+            *left > 0 && !{ attributes }.any(|it| it.name() == "class")
+        })
     }
 
     /// See [`ResourceKind::cached`].
@@ -1452,6 +1698,7 @@ impl<'a, 'input> References<'a, 'input> {
                 }
                 _ => named.first,
             };
+            self.has_trefs |= tag == "tref";
             element.target = match place.checked_sub(1) {
                 Some(place) => Target::Id(self.ids[place as usize].first),
                 None => Target::Missing,
@@ -1466,14 +1713,26 @@ impl<'a, 'input> References<'a, 'input> {
     /// Adds what the attributes of `node` say to `element`.
     #[inline(always)]
     fn read_own(&mut self, node: Node<'a, 'input>, tag: &str, mut element: Element) -> Element {
-        if self.has_markers {
-            element.vertices = vertex_bound(node, tag);
-            self.most_vertices = self.most_vertices.max(element.vertices);
-        }
         let start = self.value_links.len();
-        self.read_values(node, None);
+        if self.has_markers {
+            let length = self.read_values::<true>(node, None);
+            element.vertices = vertex_bound(tag, length);
+            self.most_vertices = self.most_vertices.max(element.vertices);
+            if element.vertices == 0 {
+                self.svgs += u32::from(tag == "svg");
+            }
+        } else {
+            self.read_values::<false>(node, None);
+        }
         element.values = Span::since(start, &self.value_links);
         element
+    }
+
+    /// Reads a radius, for the largest one.
+    #[inline(always)]
+    fn read_radius(&mut self, value: &str) {
+        let digits = whole_digits(value.as_bytes());
+        self.digits = self.digits.max(digits.unwrap_or(UNKNOWN));
     }
 
     #[inline(always)]
@@ -1497,17 +1756,56 @@ impl<'a, 'input> References<'a, 'input> {
     /// value counts, but a child inherits the one usvg keeps, which goes into
     /// `kept`: the first attribute, then the declarations of the
     /// first `style`, each in place of the one before unless that is important.
+    /// If it is `MARKED`, as there are markers, this reads its radii too and returns the
+    /// length of its path data or points.
     #[inline(always)]
-    fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) {
+    fn read_values<const MARKED: bool>(
+        &mut self,
+        node: Node<'a, 'input>,
+        mut kept: Option<&mut Kept>,
+    ) -> usize {
         let mut styled = false;
+        let mut length = 0;
         for attribute in node.attributes() {
-            // Both are found by one length.
-            if attribute.name().len() == 5 {
-                styled |= attribute.name() == "style";
-                if self.has_styles && attribute.name() == "class" {
-                    self.read_class(node.id(), attribute.value());
+            let name = attribute.name();
+            // No property has so short a name, and the first byte tells these.
+            if let [first] | [first, _] = *name.as_bytes() {
+                if !MARKED {
+                    continue;
                 }
-            } else if let Some(property) = Property::of(attribute.name()) {
+                if first == b'r' {
+                    if self.has_middle {
+                        self.read_radius(attribute.value());
+                    } else {
+                        self.digits = UNKNOWN;
+                    }
+                } else if name == "d" {
+                    length = length.max(attribute.value().len());
+                }
+                continue;
+            }
+            // The first byte tells most others, as `width` and `transform`.
+            let property = match name.as_bytes().first() {
+                Some(b'c') if name == "class" => {
+                    if self.has_styles {
+                        self.read_class(node.id(), attribute.value());
+                    }
+                    continue;
+                }
+                Some(b's') if name == "style" => {
+                    styled = true;
+                    continue;
+                }
+                Some(b'p') if MARKED && name == "points" => {
+                    length = length.max(attribute.value().len());
+                    continue;
+                }
+                Some(b'f') if name == "fill" => Some(Property::Fill),
+                Some(b's') if name == "stroke" => Some(Property::Stroke),
+                Some(b'c' | b'f' | b'm') => Property::of(name),
+                _ => None,
+            };
+            if let Some(property) = property {
                 // Most are a color, which names nothing.
                 let is_color = attribute.value().starts_with('#') && property != Property::Filter;
                 if is_color && kept.is_none() || !is_read(&attribute) {
@@ -1522,6 +1820,7 @@ impl<'a, 'input> References<'a, 'input> {
         if styled {
             self.read_styles(node, kept);
         }
+        length
     }
 
     #[inline(never)]
@@ -1596,6 +1895,7 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     fn link(&mut self, id: &str, property: Property) {
+        self.has_middle |= property == Property::MarkerMid;
         if let Some(resource) = self.resource(id, property.kind()) {
             self.links.push(Link {
                 resource,
@@ -1643,7 +1943,7 @@ impl<'a, 'input> References<'a, 'input> {
             let mut kept = Kept::default();
             // The values are of an ancestor, not of the element being read.
             let values = self.value_links.len();
-            self.read_values(top, Some(&mut kept));
+            self.read_values::<true>(top, Some(&mut kept));
             self.value_links.truncate(values);
             let place = if kept.iter().flatten().all(Value::is_none) {
                 1
@@ -1676,27 +1976,265 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 }
 
 /// An upper bound on the vertices a shape has, for counting middle markers:
-/// the length of its path data or points list, as counting characters cannot
-/// overrun the number of vertices. 0 for an element no marker is drawn on.
-#[inline]
-fn vertex_bound(node: Node<'_, '_>, tag: &str) -> u32 {
-    match tag.as_bytes() {
-        // Each on its own, as comparing with a name known here takes less.
-        b"path" => length_of(node, |name| name == b"d"),
-        b"polyline" | b"polygon" => length_of(node, |name| name == b"points"),
-        b"line" => 2,
-        b"rect" | b"circle" | b"ellipse" => 8,
+/// the `length` of its path data or points list, as counting characters cannot
+/// overrun the number of vertices. 0 for an element no marker is drawn on. One
+/// with a large radius can have more: see [`References::rounds`].
+fn vertex_bound(tag: &str, length: usize) -> u32 {
+    match (tag.len(), start(tag)) {
+        (4, PATH) | (7 | 8, POLY) => length.max(1) as u32,
+        (4, LINE) => 2,
+        (4, RECT) => ROUND_VERTICES,
+        (6, CIRCLE) | (7, ELLIPSE) => ROUND_VERTICES - 4,
         _ => 0,
     }
 }
 
-/// The length of the attribute that `is_it` tells by its name, 1 at least.
+/// The first bytes of a tag, 0 for a shorter one. With its length they tell the shapes
+/// from all other elements of an SVG, which takes less than to compare each byte.
+#[inline(always)]
+fn start(tag: &str) -> u32 {
+    tag.as_bytes()
+        .first_chunk()
+        .map_or(0, |&first| u32::from_le_bytes(first))
+}
+
+const PATH: u32 = u32::from_le_bytes(*b"path");
+const POLY: u32 = u32::from_le_bytes(*b"poly");
+const LINE: u32 = u32::from_le_bytes(*b"line");
+const RECT: u32 = u32::from_le_bytes(*b"rect");
+const CIRCLE: u32 = u32::from_le_bytes(*b"circ");
+const ELLIPSE: u32 = u32::from_le_bytes(*b"elli");
+
+/// Whether an element with the `tag` is a round shape, or a rectangle that can have round
+/// corners.
+#[inline(always)]
+fn is_round(tag: &str) -> bool {
+    matches!(
+        (tag.len(), start(tag)),
+        (4, RECT) | (6, CIRCLE) | (7, ELLIPSE)
+    )
+}
+
+/// The most vertices of a round shape that is not large: two curves for each
+/// quarter, as what a quarter is can be rounded up, and the sides of a `<rect>`.
+pub(super) const ROUND_VERTICES: u32 = 12;
+
+/// The radius up to which [`curves`] says two for any shape.
+const SMALL: u32 = 180;
+
+/// For [`References::digits`]: more than any number has that is taken for plain.
+const UNKNOWN: u32 = 99;
+
+/// How many digits `value` has before the point, or a few more, if it has up to eight
+/// characters, none of them of a unit or an exponent: it surely is less than a power of
+/// ten with so many zeros, or no number at all. Most radii of a document with middle
+/// markers are read by this alone.
+#[inline(always)]
+fn whole_digits(value: &[u8]) -> Option<u32> {
+    let mut digits = value.len() as u32;
+    let all = if (4..=8).contains(&value.len())
+        && let Some(&[a, b, c, d]) = value.first_chunk()
+        && let Some(&last) = value.last_chunk()
+    {
+        if (b == b'.') | (c == b'.') | (d == b'.') {
+            digits = 3;
+        }
+        u32::from_le_bytes([a, b, c, d]) | u32::from_le_bytes(last)
+    } else {
+        match *value {
+            [a] => a.into(),
+            [a, b] => (a | b).into(),
+            [a, b, c] => (a | b | c).into(),
+            _ => return None,
+        }
+    };
+    // Letters have these bits. A `%`, or a space after it, is below the point.
+    let is_plain = all & 0xc0c0_c0c0 == 0 && value.last().is_some_and(|&last| last >= b'.');
+    is_plain.then_some(digits)
+}
+
+/// The whole numbers around `value`, if it is a few digits, maybe with a fraction
+/// or in `px`, as most lengths are: that takes less than to parse any.
 #[inline]
-fn length_of(node: Node<'_, '_>, is_it: impl Fn(&[u8]) -> bool) -> u32 {
-    let mut attributes = node.attributes();
-    let is_it = |it: &Attribute<'_, '_>| is_it(it.name().as_bytes()) && is_read(it);
-    let found = attributes.find(is_it);
-    found.map_or(1, |it| it.value().len().max(1) as u32)
+fn whole(value: &str) -> Option<(u32, u32)> {
+    let bytes = value.as_bytes();
+    let bytes = bytes.strip_suffix(b"px").unwrap_or(bytes);
+    let mut least = 0u32;
+    for (at, byte) in bytes.iter().enumerate() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit <= 9 && at < 9 {
+            least = 10 * least + u32::from(digit);
+            continue;
+        }
+        let rest = &bytes[at + 1..];
+        let is_fraction = *byte == b'.' && at + rest.len() > 0;
+        return (is_fraction && rest.iter().all(u8::is_ascii_digit)).then_some((least, least + 1));
+    }
+    (!bytes.is_empty()).then_some((least, least))
+}
+
+/// An upper bound on the vertices of a round shape, which may be large. `side`
+/// is at most the sides of what a percentage is of.
+pub(super) fn round_vertices(node: Node<'_, '_>, side: impl FnOnce() -> f64) -> u32 {
+    let mut most = radius(node, None);
+    if most.is_infinite() {
+        most = radius(node, Some(side()));
+    }
+    4 * curves(most, is_even(node))
+        + if node.tag_name().name() == "rect" {
+            4
+        } else {
+            0
+        }
+}
+
+/// The most curves that kurbo makes of a quarter of a shape of at most `radius`:
+/// one if it is small, and more of a large one with the sixth root. A quarter can
+/// be rounded up to a little more, and to much more if it is not `is_even`.
+fn curves(radius: f64, is_even: bool) -> u32 {
+    if radius <= if is_even { 21_000.0 } else { SMALL.into() } {
+        return 2;
+    }
+    // usvg makes no curves of a larger one: see `check_drawn`.
+    let radius = radius.min(MAX_RADIUS);
+    let (radius, of_parts) = if is_even {
+        (1.01 * radius, 1.01 / 4.0)
+    } else {
+        // An `f32` may be too coarse for it: then the arc is up to half of an
+        // ellipse, which may be larger too.
+        (2.0 * radius, 1.0 / 2.0)
+    };
+    // The parts of an ellipse for an error of a tenth: `n` are enough up to this.
+    let most = |n: u32| (f64::from(n) / of_parts).powi(6) / 11.163;
+    if let Some(few) = (2..8).find(|&n| radius <= most(n)) {
+        return few;
+    }
+    ((11.163 * radius).powf(1.0 / 6.0) * of_parts).ceil() as u32
+}
+
+/// Whether the quarters of a `<circle>` or an `<ellipse>` surely are equal: see
+/// [`is_near`].
+fn is_even(node: Node<'_, '_>) -> bool {
+    let is_near = |name| {
+        let radius = attribute(node, name).and_then(number);
+        radius.is_some_and(|radius| is_near(node, radius))
+    };
+    match node.tag_name().name() {
+        "circle" => is_near("r"),
+        "ellipse" => is_near("rx") && is_near("ry"),
+        _ => false,
+    }
+}
+
+/// Whether the center of `node` surely is not so far from the origin for its
+/// `radius` that its quarters are not equal.
+fn is_near(node: Node<'_, '_>, radius: f64) -> bool {
+    radius.is_finite()
+        && node.attributes().all(|attribute| {
+            !matches!(attribute.name().as_bytes(), [b'c', b'x' | b'y']) || {
+                let value = attribute.value();
+                let most = whole(value.strip_prefix('-').unwrap_or(value));
+                let center = most.map(|(_, most)| most.into()).or_else(|| number(value));
+                center.is_some_and(|center| center.abs() <= 1000.0 * radius)
+            }
+        })
+}
+
+/// At most the radius of a round shape, the larger one of two. `side` is at most
+/// the sides of what a percentage is of: without it, that is infinite.
+fn radius(node: Node<'_, '_>, side: Option<f64>) -> f64 {
+    let length = |name| attribute(node, name).map(|value| most_points(value, side));
+    let radii = || {
+        let (rx, ry) = (length("rx"), length("ry"));
+        // One that is not given, or not valid, is as the other.
+        let most = rx.unwrap_or(0.0).max(ry.unwrap_or(0.0));
+        (most, most)
+    };
+    match node.tag_name().name().as_bytes() {
+        b"circle" => length("r").unwrap_or(0.0),
+        b"ellipse" => radii().0,
+        b"rect" => {
+            let (rx, ry) = radii();
+            if rx <= SMALL.into() {
+                return rx;
+            }
+            // Not more than half a side.
+            let half = |name| length(name).unwrap_or(0.0) / 2.0;
+            rx.min(half("width")).max(ry.min(half("height")))
+        }
+        _ => 0.0,
+    }
+}
+
+/// At most the points of a length, whatever its sign: infinite if that takes
+/// more than its number and `side`, what a percentage is of.
+fn most_points(value: &str, side: Option<f64>) -> f64 {
+    if let Some(number) = digits(value) {
+        return number;
+    }
+    let value = value.trim_ascii();
+    let number = value.trim_end_matches(|c: char| c == '%' || c.is_ascii_alphabetic());
+    let unit = &value[number.len()..];
+    let Ok(number) = number.parse::<f64>().map(f64::abs) else {
+        return f64::INFINITY;
+    };
+    match unit {
+        "" | "px" => number,
+        "in" | "cm" | "mm" | "pt" | "pc" => 96.0 * number,
+        "%" => side.map_or(f64::INFINITY, |side| number / 100.0 * side),
+        _ => f64::INFINITY,
+    }
+}
+
+fn number(value: &str) -> Option<f64> {
+    digits(value).or_else(|| value.parse().ok())
+}
+
+/// The number that `value` is if it is a few digits, which takes less than to
+/// parse any.
+#[inline]
+fn digits(value: &str) -> Option<f64> {
+    if value.is_empty() || value.len() > 9 {
+        return None;
+    }
+    let mut number = 0u32;
+    for byte in value.bytes() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        number = 10 * number + u32::from(digit);
+    }
+    Some(number.into())
+}
+
+/// At most the sides of what percentages in a document of `nodes` are of: that is what a
+/// `viewBox` or the size of an `<svg>` says.
+pub(super) fn most_side<'a, 'input: 'a>(nodes: impl Iterator<Item = Node<'a, 'input>>) -> f64 {
+    let mut most = 100f64;
+    for node in nodes {
+        let tag = node.tag_name().name();
+        if !matches!(tag, "svg" | "use" | "symbol" | "marker" | "pattern") {
+            continue;
+        }
+        for attribute in node.attributes() {
+            let value = attribute.value();
+            let side = match attribute.name() {
+                "viewBox" => value
+                    .split([' ', ',', '\t', '\n', '\r'])
+                    .filter(|number| !number.is_empty())
+                    .fold(0.0, |most, number| most_points(number, None).max(most)),
+                // Of the sides around it, which count themselves.
+                "width" | "height" if value == "100%" => continue,
+                "width" | "height" if matches!(tag, "svg" | "use" | "symbol") => {
+                    most_points(value, None)
+                }
+                _ => continue,
+            };
+            most = most.max(side);
+        }
+    }
+    most
 }
 
 /// Whether a declaration in `style` may name a resource or `inherit` a value, by
@@ -1909,7 +2447,10 @@ fn is_at_end(text: &str, at: usize) -> bool {
 /// is one that may be read in another way, with an escape, a brace in a string or
 /// parentheses or in a comment among declarations, any sign in a comment in the
 /// selectors, or if `f` is.
-fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool) -> bool {
+pub(super) fn each_rule(
+    sheet: &str,
+    mut f: impl FnMut(Range<usize>, Range<usize>) -> bool,
+) -> bool {
     let bytes = sheet.as_bytes();
     let mut quote = None;
     let mut parentheses = 0;
@@ -2071,6 +2612,8 @@ enum Place {
     Drawn,
     /// It is a resource.
     Resource,
+    /// In no resource.
+    Outside,
 }
 
 /// Ranges of [`NodeId`]s, apart from each other and in order.
@@ -2082,6 +2625,18 @@ impl Ranges {
         // Of elements, one is in the other if they meet.
         all.dedup_by(|next, last| next.start < last.end);
         Self(all)
+    }
+
+    /// The one that `at` is in, or what is between two of them there, and which it is.
+    fn near(&self, at: usize) -> (Range<usize>, bool) {
+        let next = self.0.partition_point(|it| it.start <= at);
+        let before = next.checked_sub(1);
+        let last = before.map_or(0..0, |before| self.0[before].clone());
+        if at < last.end {
+            return (last, true);
+        }
+        let end = self.0.get(next).map_or(usize::MAX, |it| it.start);
+        (last.end..end, false)
     }
 
     /// Whether the `range` of an element is in one of them, and whether one of them
@@ -2122,6 +2677,11 @@ impl Key {
         places: Reached::ALL.0,
         matched: Matched::ANY,
     };
+
+    fn add(&mut self, other: Self) {
+        self.places |= other.places;
+        self.matched.add(other.matched);
+    }
 }
 
 /// For a class, an id, an attribute, a value of one or a tag, by the sign before
@@ -2141,7 +2701,12 @@ fn sign_bit(sign: u8) -> u8 {
 struct Reached(u8);
 
 impl Reached {
-    const ALL: Self = Self(7);
+    const ALL: Self = Self(15);
+
+    /// Whether this is for what a resource draws, or around or is one.
+    fn is_of_resource(places: u8) -> bool {
+        places & !Place::Outside.bit() != 0
+    }
 
     /// For a rule that names a resource of `kind`. What a resource draws inherits
     /// a marker and a pattern from the elements around it.
@@ -2149,7 +2714,7 @@ impl Reached {
         let is_inherited = matches!(kind, ResourceKind::Marker | ResourceKind::Pattern);
         if self.0 & Place::Resource.bit() != 0 {
             Reach::Resource
-        } else if self.0 & Place::Drawn.bit() != 0 || is_inherited && self.0 != 0 {
+        } else if self.0 & Place::Drawn.bit() != 0 || is_inherited && Self::is_of_resource(self.0) {
             Reach::Drawn
         } else {
             Reach::Outside
@@ -2189,13 +2754,14 @@ impl Found {
         (mix(all, rest) >> 32) as usize & (self.places.len() - 1)
     }
 
+    /// Where the key is, if it is asked for.
     #[inline(always)]
-    fn key(&mut self, sign: u8, name: &[u8]) -> Option<&mut Key> {
+    fn place(&self, sign: u8, name: &[u8]) -> Option<usize> {
         if self.lasts & class_bit(name) == 0 {
             return None;
         }
         let place = self.places[self.slot(sign, name)];
-        (place > 0).then(|| &mut self.keys[place as usize])
+        (place > 0).then_some(place as usize)
     }
 
     /// Adds what the `selectors` of a rule ask for, to look for that. Returns the
@@ -2338,7 +2904,7 @@ fn reach_of(
         let byte = *bytes.get(at).unwrap_or(&b',');
         let sign = SELECTOR[usize::from(byte)];
         if is_after_space && matches!(sign, Sign::Name | Sign::Key | Sign::Part) {
-            is_around &= part.take() != Some(0);
+            is_around &= part.take().is_none_or(Reached::is_of_resource);
             own = None;
         }
         is_after_space &= matches!(sign, Sign::Space);
@@ -2410,15 +2976,17 @@ fn reach_of(
                 let places = part.take()?;
                 own = None;
                 // The one before is not around it.
-                is_around = byte == b'+' || is_around && places != 0;
+                is_around = byte == b'+' || is_around && Reached::is_of_resource(places);
                 continue;
             }
             Sign::Comma => {
                 let places = part.take()?;
                 count += 1;
-                if is_around {
-                    all |= places;
-                }
+                // Else it is for nothing in a resource, but may be for what is outside.
+                all |= match is_around {
+                    true => places,
+                    false => places & Place::Outside.bit(),
+                };
                 is_around = true;
                 matched.add(own.take().unwrap_or(Matched::ANY));
                 continue;
@@ -2505,10 +3073,13 @@ const IS_SIGN: [bool; 256] = {
 };
 
 /// What laying out a text of `chars` characters once more takes, as so many
-/// elements: more for each character of a long one.
-pub(super) fn layout_cost(chars: usize) -> u64 {
+/// elements: more for each character of a long one, and what [`layout`] is more
+/// than if it was all in one span.
+///
+/// [`layout`]: super::spans::layout
+pub(super) fn layout_cost(chars: usize, layout: u64) -> u64 {
     let chars = chars as u64;
-    4 * chars + chars * chars / 256
+    4 * chars + chars * chars / 256 + layout.saturating_sub(chars) / 2
 }
 
 #[cfg(test)]
@@ -3106,6 +3677,110 @@ mod tests {
                 expected,
                 "{sheet}"
             );
+        }
+    }
+
+    #[test]
+    fn svg_references_read_radii() {
+        let digits = |value: &str| whole_digits(value.as_bytes());
+        for (value, plain, around) in [
+            ("0", Some(1), Some((0, 0))),
+            ("7", Some(1), Some((7, 7))),
+            ("42", Some(2), Some((42, 42))),
+            (".5", Some(2), Some((0, 1))),
+            ("5.", Some(2), Some((5, 6))),
+            ("120.5", Some(3), Some((120, 121))),
+            ("1200.5", Some(6), Some((1200, 1201))),
+            ("1.234567", Some(3), Some((1, 2))),
+            ("12345678", Some(8), Some((12_345_678, 12_345_678))),
+            ("120.12345678", None, Some((120, 121))),
+            ("4px", None, Some((4, 4))),
+            ("999999999", None, Some((999_999_999, 999_999_999))),
+            ("1234567890", None, None),
+        ] {
+            assert_eq!(digits(value), plain, "{value}");
+            assert_eq!(whole(value), around, "{value}");
+        }
+        // Each of these may be more than its digits say, or is no number.
+        for value in [
+            "", "9%", "9% ", "1e9", "1e30", "-1e9", "5em", "\u{b2}", "9in", "px",
+        ] {
+            assert_eq!(digits(value), None, "{value}");
+            assert_eq!(whole(value), None, "{value}");
+        }
+        // With a sign it is as long, and others are no number.
+        for value in ["-5", "+5", ".", "1.2.3", "1 2", "1/2"] {
+            assert!(digits(value).is_some(), "{value}");
+            assert_eq!(whole(value), None, "{value}");
+        }
+        // Each byte at each place.
+        for byte in 0..128u8 {
+            for length in 1..=8 {
+                for at in 0..length {
+                    let mut value = [b'7'; 8];
+                    value[at] = byte;
+                    let is_last = at == length - 1;
+                    let is_plain = byte < b'@' && (byte >= b'.' || !is_last);
+                    let has_point = byte == b'.' && length > 3 && (1..4).contains(&at);
+                    let most = if has_point { 3 } else { length as u32 };
+                    let found = whole_digits(&value[..length]);
+                    assert_eq!(found, is_plain.then_some(most), "{byte} {at} {length}");
+                }
+            }
+        }
+        // Whether the marker or the radius comes first, and in what unit.
+        for (shape, vertices) in [
+            (r#"<circle marker-mid="url(#a)" r="100.5"/>"#, 1),
+            (r#"<circle r="100.5" marker-mid="url(#a)"/>"#, 1),
+            (r#"<circle r="2e4" cx="-9" marker-mid="url(#a)"/>"#, 1),
+            (r#"<ellipse rx="4000" ry="1" marker-mid="url(#a)"/>"#, 2),
+            (
+                r#"<g marker-mid="url(#a)"><ellipse rx="4000" ry="1"/></g>"#,
+                2,
+            ),
+            (
+                r#"<g marker-mid="url(#a)"><ellipse rx="1e3in" ry="1"/></g>"#,
+                3,
+            ),
+            (r#"<g marker-mid="url(#a)"><rect rx="5%"/></g>"#, 1),
+            // One that is read after another that is behind it.
+            (
+                r##"<use href="#x" marker-mid="none"/><path marker-mid="url(#a)"/><ellipse id="x" rx="4000"/>"##,
+                2,
+            ),
+        ] {
+            read(&format!(r#"<marker id="a"/>{shape}"#), |references| {
+                references.marks_round = true;
+                assert_eq!(references.rounds(true).vertices, vertices, "{shape}");
+                // Without a look at each it may be more, but not less.
+                let first = references.rounds(false).vertices;
+                assert!(first >= vertices && first <= 91, "{shape} {first}");
+            });
+        }
+        // Which of them are large, and how often one may be drawn in another.
+        let (path, circle) = (r#"<path d="M0 0"/>"#, r#"<circle r="9"/>"#);
+        let shapes = r#"<path marker-mid="url(#a)"/><circle r="4"/><ellipse rx="4000"/>"#;
+        for (first, second, all, counted) in [
+            (path, path, 2, 12),
+            (path, circle, 4, 12),
+            (circle, circle, 4, 12),
+            (path, r##"<use href="#x"/>"##, 4, u64::MAX),
+            // So many that they are not looked at.
+            (path, &path.repeat(64), 4, 12),
+        ] {
+            let doc = format!(
+                r#"<marker id="a">{first}</marker><marker id="b">{second}</marker>{shapes}"#
+            );
+            read(&doc, |references| {
+                references.marks_round = true;
+                let rounds = references.rounds(true);
+                let expected = Rounds {
+                    vertices: 2,
+                    all,
+                    counted,
+                };
+                assert_eq!(rounds, expected, "{doc}");
+            });
         }
     }
 

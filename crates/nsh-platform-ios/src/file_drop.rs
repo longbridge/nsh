@@ -20,6 +20,8 @@
 
 use std::{
     ffi::CStr,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -269,6 +271,19 @@ fn file_name(suggested: &str, written: &std::path::Path) -> String {
     }
 }
 
+/// Copies `written` into a new per-item folder `item_dir`, removing any
+/// partial destination file and the empty `item_dir` if copying fails.
+fn copy_item(written: &Path, item_dir: &Path, suggested: &str) -> io::Result<PathBuf> {
+    let to = item_dir.join(file_name(suggested, written));
+    std::fs::create_dir_all(item_dir)?;
+    if let Err(err) = std::fs::copy(written, &to) {
+        let _ = std::fs::remove_file(&to);
+        let _ = std::fs::remove_dir(item_dir);
+        return Err(err);
+    }
+    Ok(to)
+}
+
 /// Reads the files `session` offers into the app's temporary directory, then
 /// calls `done` with their `file:` URLs in the drag's order (on a queue of
 /// the providers'; empty when none could be read).
@@ -282,11 +297,13 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
         return;
     };
     struct Reading<F> {
+        dir: PathBuf,
         uris: Vec<Option<String>>,
         left: usize,
         done: Option<F>,
     }
     let reading = Arc::new(Mutex::new(Reading {
+        dir: dir.clone(),
         uris: vec![None; files.len()],
         left: files.len(),
         done: Some(done),
@@ -301,21 +318,30 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
             // SAFETY: the URL of the file the provider wrote, valid until
             // this returns (null on failure).
             let url = unsafe { url.as_ref() };
+            let mut logged = false;
             let uri = url
                 .and_then(|url| url.path())
                 .and_then(|path| {
-                    let written = std::path::PathBuf::from(path.to_string());
-                    let to = item_dir.join(file_name(&suggested, &written));
-                    std::fs::create_dir_all(&item_dir).ok()?;
-                    std::fs::copy(&written, &to).ok()?;
-                    Some(to)
+                    let written = PathBuf::from(path.to_string());
+                    match copy_item(&written, &item_dir, &suggested) {
+                        Ok(to) => Some(to),
+                        Err(err) => {
+                            log::warn!("cannot copy a dropped file: {err}");
+                            logged = true;
+                            None
+                        }
+                    }
                 })
                 .and_then(|to| {
                     let path = NSString::from_str(&to.to_string_lossy());
-                    NSURL::fileURLWithPath(&path).absoluteString()
+                    NSURL::fileURLWithPath(&path).absoluteString().or_else(|| {
+                        let _ = std::fs::remove_file(&to);
+                        let _ = std::fs::remove_dir(&item_dir);
+                        None
+                    })
                 })
                 .map(|uri| uri.to_string());
-            if uri.is_none() {
+            if uri.is_none() && !logged {
                 log::warn!("a dropped file could not be read");
             }
             let mut state = reading.lock().unwrap_or_else(|e| e.into_inner());
@@ -324,8 +350,12 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
             if state.left == 0
                 && let Some(done) = state.done.take()
             {
-                let uris = state.uris.drain(..).flatten().collect();
+                let uris: Vec<String> = state.uris.drain(..).flatten().collect();
+                let dir = std::mem::take(&mut state.dir);
                 drop(state);
+                if uris.is_empty() {
+                    let _ = std::fs::remove_dir(&dir);
+                }
                 done(uris);
             }
         });
@@ -424,9 +454,38 @@ impl TextReading {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
-    use super::file_name;
+    use super::{copy_item, file_name};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nsh-ios-file-drop-{label}-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn copies_keep_the_suggested_name_with_the_written_extension() {
@@ -436,5 +495,23 @@ mod tests {
         assert_eq!(file_name("", written), "IMG_0001.jpeg");
         assert_eq!(file_name("a/b", written), "a_b.jpeg");
         assert_eq!(file_name("Notes", Path::new("/tmp/x/notes")), "Notes");
+    }
+
+    #[test]
+    fn failed_copies_leave_no_empty_item_directory() {
+        let dir = TempDir::new("cleanup");
+        let src = dir.path().join("photo.jpeg");
+        let payload = b"jpeg-bytes";
+        fs::write(&src, payload).unwrap();
+
+        let ok_dir = dir.path().join("0");
+        let copied = copy_item(&src, &ok_dir, "Beach").unwrap();
+        assert_eq!(copied, ok_dir.join("Beach.jpeg"));
+        assert_eq!(fs::read(&copied).unwrap(), payload);
+
+        let missing_src = dir.path().join("missing.jpeg");
+        let failed_dir = dir.path().join("1");
+        assert!(copy_item(&missing_src, &failed_dir, "Missing").is_err());
+        assert!(!failed_dir.exists());
     }
 }

@@ -868,6 +868,13 @@ fn focus_stop(
     activation: Activation,
 ) {
     let window = window_of(surface, &target.view);
+    // A window that is not `focusable` only notes which of its stops has the
+    // focus, as an inactive one: the keyboard stays where it is.
+    let keyboard = crate::app_window::hwnd_showing(surface, &target.view);
+    let activation = match activation {
+        Activation::Request if !crate::window::takes_keyboard(keyboard) => Activation::Defer,
+        _ => activation,
+    };
     if surface
         .keyboard
         .focus

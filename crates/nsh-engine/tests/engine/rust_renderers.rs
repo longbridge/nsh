@@ -450,6 +450,13 @@ fn updating_a_render_slot_reuses_its_plain_views_and_disposes_previous_roots() {
             .any(|i| matches!(i, MountItem::Text { text, .. } if text.text == "Third c=2 l=0 n=3")),
         "third render should run after second cleanup with fresh signal state: {items:?}"
     );
+    if crate::vm::nshs() {
+        // nshs keeps no views to use again: the new one takes the old one's
+        // place, which goes.
+        let gone = (items.iter()).filter(|i| matches!(i, MountItem::Remove { .. }));
+        assert_eq!(gone.count(), 1, "the view before goes: {items:?}");
+        return;
+    }
     assert!(
         !items.iter().any(|i| matches!(i, MountItem::Create { .. })),
         "re-rendering a tracked key of the same shape must not create views: {items:?}"

@@ -299,10 +299,44 @@ fn typed_digits_outside_the_bounds_are_held_to_them() {
     app.press_key("0").unwrap();
     see(&mut app, "17");
     see(&mut app, "45");
-    assert_eq!(
-        log(&app),
-        "00:30:00 09:15:00 01:15:00 17:45:00 17:05:00 17:45:00"
-    );
+    // The app heard no time out of range on the way: 00:30 and 01:15 were
+    // held to 09:15.
+    assert_eq!(log(&app), "09:15:00 17:45:00 17:05:00 17:45:00");
+}
+
+#[test]
+fn a_twelve_hour_time_is_typed_into_the_other_half_of_the_day() {
+    let business_hours = || HarnessProps {
+        h12: true,
+        min: at(9, 0),
+        max: at(17, 0),
+        ..props()
+    };
+    let mut app = start(business_hours());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    // 2:45 PM from 9:30 AM: the range has the 2 in the afternoon only.
+    app.press_key("2").unwrap();
+    see(&mut app, "02");
+    see(&mut app, "PM");
+    app.press_key("4").unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "PM^");
+    app.press_key("p").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "14:30:00 14:04:00 14:45:00");
+
+    // A half-typed hour too, once the selection leaves it.
+    let mut app = start(business_hours());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    app.press_key("1").unwrap();
+    see(&mut app, "01^");
+    app.press_key("right").unwrap();
+    see(&mut app, "30^");
+    see(&mut app, "PM");
+    // The app heard the time it becomes from the digit on.
+    assert_eq!(log(&app), "13:30:00");
 }
 
 #[test]
@@ -895,15 +929,17 @@ fn disabled_time_field_does_not_commit_on_blur_or_keep_pending_digit() {
     app.press("text:09").unwrap();
     app.press_key("1").unwrap();
     app.wait_for("text:01").unwrap();
-    assert_eq!(log(&app), "01:30:00");
+    // The app hears the time held to min, which it may read before the field
+    // is left.
+    assert_eq!(log(&app), "09:15:00");
 
-    // Disable while focused: the resulting blur must not clamp 01:30 to min (09:15)
-    // or emit Change while disabled.
+    // Disable while focused: the half-typed time goes back to the app's, and
+    // no Change is emitted while disabled.
     app.press_key("f7").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
-    assert!(app.screen().shows("01"));
-    assert!(app.screen().shows("30"));
-    assert_eq!(log(&app), "01:30:00");
+    assert!(app.screen().shows("09"));
+    assert!(app.screen().shows("15"));
+    assert_eq!(log(&app), "09:15:00");
 
     // Re-enable, focus via Tab (keeping hour selected), and type "2":
     // stale pending_digit (Some(1)) must not combine into 12:30.
@@ -913,14 +949,15 @@ fn disabled_time_field_does_not_commit_on_blur_or_keep_pending_digit() {
     app.idle(Duration::from_millis(50)).unwrap();
     app.press_key("2").unwrap();
     app.wait_for("text:02").unwrap();
-    assert!(app.screen().shows("30"));
-    assert_eq!(log(&app), "01:30:00 02:30:00");
+    assert!(app.screen().shows("15"));
+    assert_eq!(log(&app), "09:15:00");
 
-    // A normal blur while enabled still commits and clamps 02:30 to min (09:15).
+    // A normal blur while enabled shows the time 02:15 was held to, which the
+    // app was told already.
     app.press_key("escape").unwrap();
     app.wait_for("text:09").unwrap();
     assert!(app.screen().shows("15"));
-    assert_eq!(log(&app), "01:30:00 02:30:00 09:15:00");
+    assert_eq!(log(&app), "09:15:00");
 }
 
 /// A field at midnight with seconds on a 12-hour clock that keeps its own

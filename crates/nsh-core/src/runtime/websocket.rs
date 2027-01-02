@@ -376,22 +376,27 @@ impl WebSocket {
             ..HostState::default()
         }));
         let events = state.clone();
-        // The transport owns the callback; its weak task reference in State
-        // lets an ending connection cancel I/O without retaining a cycle.
-        let task = transport.connect(
+        // The transport owns the callback; its weak transport reference in
+        // HostState lets an ending connection cancel I/O without retaining a
+        // cycle.
+        let host = match transport.connect(
             WebSocketRequest {
                 url: parsed.into(),
                 protocols: protocols.clone(),
                 headers,
             },
             Box::new(move |event| HostState::event(&events, event)),
-        );
+        ) {
+            Ok(task) => Ok(HostConnection::new(state, task)),
+            Err(error) => {
+                let error = JsError::Error(error);
+                HostState::fail(&state, error.clone());
+                Err(error)
+            }
+        };
         Ok(Later::new(async move {
-            let task = task.map_err(JsError::Error)?;
-            let task = Rc::new(RefCell::new(Some(task)));
-            state.borrow_mut().task = Rc::downgrade(&task);
-            let host = HostConnection { task, state };
-            let opening = host.state.clone();
+            let host = host?;
+            let opening = host.transport.state.clone();
             timeout(
                 "WebSocket handshake",
                 poll_fn(move |cx| {
@@ -409,7 +414,7 @@ impl WebSocket {
                 }),
             )
             .await?;
-            check_protocol(&host.state.borrow().protocol, &protocols)?;
+            check_protocol(&host.transport.state.borrow().protocol, &protocols)?;
             Ok::<_, JsError>(WebSocketConnection {
                 inner: Connection::Host(host),
             })
@@ -542,32 +547,33 @@ impl WebSocketConnection {
                 if data.len() > LIMIT {
                     return Err(too_long(data.len()));
                 }
-                let mut task = host.task.borrow_mut();
-                let result = match task.as_mut() {
-                    None => Err(closed("WebSocket connection is closed")),
-                    Some(task) => {
-                        if task.buffered_amount().saturating_add(data.len()) > LIMIT {
-                            return Err(exceeded(format!(
-                                "WebSocket writes waiting to be sent exceeded the {LIMIT} byte limit"
-                            )));
+                let result = {
+                    let mut task = host.transport.task.borrow_mut();
+                    match task.as_mut() {
+                        None => Err(closed("WebSocket connection is closed")),
+                        Some(task) => {
+                            if task.buffered_amount().saturating_add(data.len()) > LIMIT {
+                                return Err(exceeded(format!(
+                                    "WebSocket writes waiting to be sent exceeded the {LIMIT} byte limit"
+                                )));
+                            }
+                            task.send(data).map_err(JsError::Error)
                         }
-                        task.send(data).map_err(JsError::Error)
                     }
                 };
-                let state = host.state.clone();
-                let task = host.task.clone();
+                let transport = host.transport.clone();
                 Ok(Later::new(async move {
                     if let Err(error) = result {
-                        HostState::fail(&state, error.clone());
+                        HostState::fail(&transport.state, error.clone());
                         return Err(error);
                     }
                     let sent = timeout("WebSocket write", async {
                         loop {
                             {
-                                if let Some(error) = &state.borrow().error {
+                                if let Some(error) = &transport.state.borrow().error {
                                     return Err(error.clone());
                                 }
-                                let task = task.borrow();
+                                let task = transport.task.borrow();
                                 let Some(task) = task.as_ref() else {
                                     return Err(closed("WebSocket connection is closed"));
                                 };
@@ -581,7 +587,7 @@ impl WebSocketConnection {
                     })
                     .await;
                     if let Err(error) = &sent {
-                        HostState::fail(&state, error.clone());
+                        HostState::fail(&transport.state, error.clone());
                     }
                     sent
                 }))
@@ -601,11 +607,11 @@ impl WebSocketConnection {
             #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
             Connection::Native(connection) => connection.read(),
             Connection::Host(host) => {
-                if host.state.borrow_mut().reading.replace(true) {
+                if host.transport.state.borrow_mut().reading.replace(true) {
                     return Err(busy());
                 }
-                let reading = Reading(host.state.clone());
-                let task = host.task.clone();
+                let reading = Reading(host.transport.state.clone());
+                let transport = host.transport.clone();
                 Ok(Later::new(async move {
                     poll_fn(|cx| {
                         let mut state = reading.0.borrow_mut();
@@ -617,7 +623,7 @@ impl WebSocketConnection {
                                 state.paused = false;
                             }
                             drop(state);
-                            if resume && let Some(task) = task.borrow_mut().as_mut() {
+                            if resume && let Some(task) = transport.task.borrow_mut().as_mut() {
                                 task.pause(false);
                             }
                             Poll::Ready(Ok(Some(match message {
@@ -655,7 +661,7 @@ impl WebSocketConnection {
             Connection::Native(connection) => connection.close(frame),
             Connection::Host(host) => {
                 let paused = {
-                    let mut state = host.state.borrow_mut();
+                    let mut state = host.transport.state.borrow_mut();
                     state.messages.clear();
                     state.bytes = 0;
                     // What arrives from now on is dropped, and the close
@@ -664,6 +670,7 @@ impl WebSocketConnection {
                     std::mem::take(&mut state.paused)
                 };
                 let result = host
+                    .transport
                     .task
                     .borrow_mut()
                     .as_mut()
@@ -675,18 +682,16 @@ impl WebSocketConnection {
                             .map_err(JsError::Error)
                     })
                     .unwrap_or(Ok(()));
-                let state = host.state.clone();
-                let task = host.task.clone();
+                let transport = host.transport.clone();
                 Later::new(async move {
-                    let _transport = task;
                     if let Err(error) = result {
-                        HostState::fail(&state, error.clone());
+                        HostState::fail(&transport.state, error.clone());
                         return Err(error);
                     }
                     let closed = timeout(
                         "WebSocket close",
                         poll_fn(|cx| {
-                            let mut state = state.borrow_mut();
+                            let mut state = transport.state.borrow_mut();
                             if state.status.is_some() {
                                 Poll::Ready(Ok(()))
                             } else {
@@ -703,7 +708,7 @@ impl WebSocketConnection {
                     )
                     .await;
                     if let Err(error) = &closed {
-                        HostState::fail(&state, error.clone());
+                        HostState::fail(&transport.state, error.clone());
                     }
                     closed
                 })
@@ -717,7 +722,7 @@ impl WebSocketConnection {
         match &self.inner {
             #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
             Connection::Native(connection) => connection.protocol().to_owned(),
-            Connection::Host(host) => host.state.borrow().protocol.clone(),
+            Connection::Host(host) => host.transport.state.borrow().protocol.clone(),
         }
     }
 
@@ -741,7 +746,7 @@ impl WebSocketConnection {
         match &self.inner {
             #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
             Connection::Native(connection) => connection.status(),
-            Connection::Host(host) => host.state.borrow().status.clone(),
+            Connection::Host(host) => host.transport.state.borrow().status.clone(),
         }
     }
 }
@@ -778,21 +783,37 @@ async fn timeout<T>(
     .await
 }
 
-struct HostConnection {
-    task: Rc<RefCell<Option<Box<dyn WebSocketTask>>>>,
+struct HostTransport {
+    task: RefCell<Option<Box<dyn WebSocketTask>>>,
     state: Rc<RefCell<HostState>>,
 }
-impl Drop for HostConnection {
+impl Drop for HostTransport {
     fn drop(&mut self) {
-        // An operation's promise may outlive its JS receiver, including
-        // `await connect(...).close()`. Its task reference keeps the socket
-        // alive until that operation completes or is cancelled.
-        if Rc::strong_count(&self.task) > 1 {
-            return;
-        }
         HostState::fail(&self.state, closed("WebSocket connection is closed"));
-        self.task.borrow_mut().take();
+        let task = self.task.get_mut().take();
+        drop(task);
         self.state.borrow_mut().held.take();
+    }
+}
+
+struct HostConnection {
+    // An operation's promise may outlive its JS receiver, including
+    // `await connect(...).close()`. Sharing `Rc<HostTransport>` keeps the
+    // socket alive until the last holder drops, which then closes `HostState`,
+    // drops the transport task, and releases the VM's quota slot.
+    transport: Rc<HostTransport>,
+}
+impl HostConnection {
+    fn new(state: Rc<RefCell<HostState>>, task: Box<dyn WebSocketTask>) -> Self {
+        let ended = state.borrow().status.is_some();
+        let transport = Rc::new(HostTransport {
+            task: RefCell::new((!ended).then_some(task)),
+            state: state.clone(),
+        });
+        if !ended {
+            state.borrow_mut().task = Rc::downgrade(&transport);
+        }
+        Self { transport }
     }
 }
 struct Reading(Rc<RefCell<HostState>>);
@@ -823,7 +844,7 @@ struct HostState {
     waker: Option<Waker>,
     close_wakers: Vec<Waker>,
     held: Option<Held>,
-    task: std::rc::Weak<RefCell<Option<Box<dyn WebSocketTask>>>>,
+    task: std::rc::Weak<HostTransport>,
 }
 impl HostState {
     /// Whether the unread messages fill their queue: reading pauses.
@@ -902,13 +923,14 @@ impl HostState {
         let waker = state.waker.take();
         let close_wakers = std::mem::take(&mut state.close_wakers);
         drop(state);
-        if let Some(task) = paused
-            && let Some(task) = task.borrow_mut().as_mut()
+        if let Some(transport) = paused
+            && let Some(task) = transport.task.borrow_mut().as_mut()
         {
             task.pause(true);
         }
-        if let Some(task) = task {
-            task.borrow_mut().take();
+        if let Some(transport) = task {
+            let task = transport.task.borrow_mut().take();
+            drop(task);
         }
         if let Some(waker) = waker {
             waker.wake();
@@ -1207,16 +1229,12 @@ mod tests {
     }
 
     fn host(buffered: usize) -> WebSocketConnection {
-        let task = Rc::new(RefCell::new(Some(
-            Box::new(Task { buffered }) as Box<dyn WebSocketTask>
-        )));
         let state = Rc::new(RefCell::new(HostState {
             open: true,
-            task: Rc::downgrade(&task),
             ..HostState::default()
         }));
         WebSocketConnection {
-            inner: Connection::Host(HostConnection { task, state }),
+            inner: Connection::Host(HostConnection::new(state, Box::new(Task { buffered }))),
         }
     }
 
@@ -1239,11 +1257,11 @@ mod tests {
             unreachable!()
         };
         HostState::event(
-            &host.state,
+            &host.transport.state,
             WebSocketEvent::Message(WebSocketData::Text("before close".into())),
         );
         assert_eq!(connection.close_code(), None);
-        clean_close(&host.state, 4000, "done");
+        clean_close(&host.transport.state, 4000, "done");
         assert_eq!(connection.close_code(), Some(4000));
         assert_eq!(connection.close_reason().as_deref(), Some("done"));
         assert_eq!(
@@ -1267,7 +1285,7 @@ mod tests {
             unreachable!()
         };
         HostState::event(
-            &host.state,
+            &host.transport.state,
             WebSocketEvent::Close {
                 code: 1006,
                 reason: String::new(),
@@ -1292,14 +1310,14 @@ mod tests {
         };
         let message = || WebSocketEvent::Message(WebSocketData::Bytes(vec![1]));
         for _ in 0..UNREAD {
-            HostState::event(&host.state, message());
+            HostState::event(&host.transport.state, message());
         }
         PAUSES.with(|pauses| assert_eq!(*pauses.borrow(), [true]));
         // What was on its way still arrives and is kept.
-        HostState::event(&host.state, message());
-        assert!(host.task.borrow().is_some());
-        assert!(host.state.borrow().error.is_none());
-        assert_eq!(host.state.borrow().messages.len(), UNREAD + 1);
+        HostState::event(&host.transport.state, message());
+        assert!(host.transport.task.borrow().is_some());
+        assert!(host.transport.state.borrow().error.is_none());
+        assert_eq!(host.transport.state.borrow().messages.len(), UNREAD + 1);
         // Reading below the threshold resumes the transport.
         for _ in 0..2 {
             assert!(
@@ -1311,11 +1329,11 @@ mod tests {
         PAUSES.with(|pauses| assert_eq!(*pauses.borrow(), [true, false]));
         // A transport that keeps delivering past twice the queue fails.
         for _ in 0..=UNREAD + 1 {
-            HostState::event(&host.state, message());
+            HostState::event(&host.transport.state, message());
         }
-        assert!(host.task.borrow().is_none());
+        assert!(host.transport.task.borrow().is_none());
         assert_eq!(
-            host.state.borrow().error.as_ref().unwrap().code(),
+            host.transport.state.borrow().error.as_ref().unwrap().code(),
             Some(codes::QUOTA_EXCEEDED)
         );
         assert_eq!(connection.close_code(), Some(ABNORMAL));
@@ -1327,7 +1345,7 @@ mod tests {
         let Connection::Host(ref host) = connection.inner else {
             unreachable!()
         };
-        let state = host.state.clone();
+        let state = host.transport.state.clone();
         HostState::event(
             &state,
             WebSocketEvent::Message(WebSocketData::Text("unread".into())),
@@ -1387,7 +1405,7 @@ mod tests {
         let Connection::Host(ref host) = connection.inner else {
             unreachable!()
         };
-        let state = host.state.clone();
+        let state = host.transport.state.clone();
         drop(connection);
         assert!(poll(read.as_mut()).is_pending());
         assert!(poll(close.as_mut()).is_pending());
@@ -1400,5 +1418,183 @@ mod tests {
             Ok(Some(serde_json::Value::Null))
         );
         assert!(matches!(poll(close.as_mut()), Poll::Ready(Ok(_))));
+    }
+
+    fn open_host_with_quota(sys: &System) -> WebSocketConnection {
+        let held = slot(sys).unwrap();
+        let state = Rc::new(RefCell::new(HostState {
+            held: Some(held),
+            ..HostState::default()
+        }));
+        let events = state.clone();
+        let task = sys
+            .websocket
+            .as_ref()
+            .unwrap()
+            .connect(
+                WebSocketRequest {
+                    url: "ws://example.com/".into(),
+                    protocols: Vec::new(),
+                    headers: Vec::new(),
+                },
+                Box::new(move |event| HostState::event(&events, event)),
+            )
+            .unwrap();
+        let host = HostConnection::new(state, task);
+        emit(WebSocketEvent::Open {
+            protocol: String::new(),
+        });
+        WebSocketConnection {
+            inner: Connection::Host(host),
+        }
+    }
+
+    #[tokio::test]
+    async fn trailing_read_or_write_releases_quota_after_connection_is_dropped() {
+        DROPS.with(|drops| drops.set(0));
+        let sys = system();
+        let connection = open_host_with_quota(&sys);
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+        let Connection::Host(ref host) = connection.inner else {
+            unreachable!()
+        };
+        let state = host.transport.state.clone();
+        {
+            let mut read = std::pin::pin!(connection.read().unwrap().into_future());
+            assert!(poll(read.as_mut()).is_pending());
+            drop(connection);
+            assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+            DROPS.with(|drops| assert_eq!(drops.get(), 0));
+            emit(WebSocketEvent::Message(WebSocketData::Text("hello".into())));
+            let Poll::Ready(Ok(message)) = poll(read.as_mut()) else {
+                panic!("trailing read did not resolve")
+            };
+            assert_eq!(
+                crate::element::json_host::result(Ok(message)),
+                Ok(Some(serde_json::json!("hello")))
+            );
+        }
+        // The host callback is still retained in EVENTS, yet quota and task are released.
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 0);
+        DROPS.with(|drops| assert_eq!(drops.get(), 1));
+        assert!(state.borrow().status.is_some());
+        EVENTS.with(|events| events.borrow_mut().take());
+
+        DROPS.with(|drops| drops.set(0));
+        let connection = open_host_with_quota(&sys);
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+        let Connection::Host(ref host) = connection.inner else {
+            unreachable!()
+        };
+        let state = host.transport.state.clone();
+        {
+            let mut write = std::pin::pin!(
+                connection
+                    .write(Data::Text("hi".into()))
+                    .unwrap()
+                    .into_future()
+            );
+            drop(connection);
+            assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+            DROPS.with(|drops| assert_eq!(drops.get(), 0));
+            assert!(matches!(poll(write.as_mut()), Poll::Ready(Ok(_))));
+        }
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 0);
+        DROPS.with(|drops| assert_eq!(drops.get(), 1));
+        assert!(state.borrow().status.is_some());
+        EVENTS.with(|events| events.borrow_mut().take());
+    }
+
+    #[tokio::test]
+    async fn cancelled_trailing_op_and_unpolled_connect_release_quota() {
+        DROPS.with(|drops| drops.set(0));
+        let sys = system();
+        let connection = open_host_with_quota(&sys);
+        let Connection::Host(ref host) = connection.inner else {
+            unreachable!()
+        };
+        let state = host.transport.state.clone();
+        {
+            let mut close = std::pin::pin!(connection.close(None, None).unwrap().into_future());
+            assert!(poll(close.as_mut()).is_pending());
+            {
+                let mut read = std::pin::pin!(connection.read().unwrap().into_future());
+                assert!(poll(read.as_mut()).is_pending());
+                drop(connection);
+                assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+                DROPS.with(|drops| assert_eq!(drops.get(), 0));
+            }
+            // Dropping read leaves close keeping the transport alive.
+            assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+            DROPS.with(|drops| assert_eq!(drops.get(), 0));
+        }
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 0);
+        DROPS.with(|drops| assert_eq!(drops.get(), 1));
+        assert!(state.borrow().status.is_some());
+        EVENTS.with(|events| events.borrow_mut().take());
+
+        // Dropping an unpolled connect future also releases the quota and task.
+        DROPS.with(|drops| drops.set(0));
+        let connect = WebSocket::connect("ws://example.com".into(), None, sys.clone()).unwrap();
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 1);
+        drop(connect);
+        assert_eq!(sys.quotas.held(WEBSOCKETS), 0);
+        DROPS.with(|drops| assert_eq!(drops.get(), 1));
+        EVENTS.with(|events| events.borrow_mut().take());
+
+        // Failing transport.connect releases quota even if the host retained the callback.
+        struct FailingTransport;
+        impl WebSocketTransport for FailingTransport {
+            fn supports_headers(&self) -> bool {
+                false
+            }
+            fn connect(
+                &self,
+                _request: WebSocketRequest,
+                events: WebSocketEvents,
+            ) -> Result<Box<dyn WebSocketTask>, String> {
+                EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
+                Err("connect failed".into())
+            }
+        }
+        let mut failing_sys = System::default().with_websocket(Some(Arc::new(FailingTransport)));
+        failing_sys.access = Arc::new(Access::all());
+        let connect =
+            WebSocket::connect("ws://example.com".into(), None, failing_sys.clone()).unwrap();
+        assert_eq!(failing_sys.quotas.held(WEBSOCKETS), 0);
+        assert!(settled(connect).await.is_err());
+        assert_eq!(failing_sys.quotas.held(WEBSOCKETS), 0);
+        EVENTS.with(|events| events.borrow_mut().take());
+
+        // Synchronous Close during transport.connect releases quota and drops task immediately.
+        struct ImmediateCloseTransport;
+        impl WebSocketTransport for ImmediateCloseTransport {
+            fn supports_headers(&self) -> bool {
+                false
+            }
+            fn connect(
+                &self,
+                _request: WebSocketRequest,
+                mut events: WebSocketEvents,
+            ) -> Result<Box<dyn WebSocketTask>, String> {
+                events(WebSocketEvent::Close {
+                    code: 1006,
+                    reason: String::new(),
+                    was_clean: false,
+                });
+                EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
+                Ok(Box::new(Task { buffered: 0 }))
+            }
+        }
+        DROPS.with(|drops| drops.set(0));
+        let mut closed_sys =
+            System::default().with_websocket(Some(Arc::new(ImmediateCloseTransport)));
+        closed_sys.access = Arc::new(Access::all());
+        let connect =
+            WebSocket::connect("ws://example.com".into(), None, closed_sys.clone()).unwrap();
+        assert_eq!(closed_sys.quotas.held(WEBSOCKETS), 0);
+        DROPS.with(|drops| assert_eq!(drops.get(), 1));
+        assert!(settled(connect).await.is_err());
+        EVENTS.with(|events| events.borrow_mut().take());
     }
 }

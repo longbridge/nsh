@@ -736,10 +736,10 @@ it near the bottom of the window):
   disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
   or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
   you type and cancels acceptance if you edit inside an extra replacement.
-- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
-  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text, opening a list of its options while
-  on that stop), `${VAR:default}` a variable (`$VAR` and
-  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
+- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are placeholders without
+  text (they take the text of another one with their number), `${n:default}` a placeholder with text,
+  `${n|one,two|}` a choice (the first text, opening a list of its options while on that stop),
+  `${VAR:default}` a variable (`$VAR` and `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
   Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
   `insertText: "${1|a\\,b,c|}"` inserts `a,b`. When a choice stop has multiple options, use Up and Down
   (or Control+P / Control+N), Page Up and Page Down, and Enter or click (tap on touch screens) to replace the stop

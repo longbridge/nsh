@@ -288,6 +288,7 @@ final class FileDrops implements View.OnDragListener {
             Log.w(TAG, "cannot create the dropped files' cache");
             return new String[0];
         }
+        boolean usedDirectory = false;
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
             if ("file".equals(uri.getScheme())) {
@@ -298,14 +299,14 @@ final class FileDrops implements View.OnDragListener {
             File parent = new File(directory, Integer.toString(i));
             File file = new File(parent, name(resolver, uri));
             try (InputStream in = resolver.openInputStream(uri)) {
-                if (!parent.mkdir()) throw new java.io.IOException("cannot create the dropped file's folder");
-                PickedPaths.copy(in, file);
+                PickedPaths.copyIntoFolder(in, parent, file);
                 copied.add(Uri.fromFile(file).toString());
+                usedDirectory = true;
             } catch (Exception e) {
                 Log.w(TAG, "cannot copy a dropped file", e);
             }
         }
-        if (copied.isEmpty() && !directory.delete()) directory.deleteOnExit();
+        if (!usedDirectory && !directory.delete()) directory.deleteOnExit();
         return copied.toArray(new String[0]);
     }
 

@@ -65,31 +65,45 @@ impl<M: TextEngine> Core<M> {
             }
         }
         ranges.extend(self.scrollbar_ranges());
-        let mut views: Vec<Key> = ranges.iter().map(|r| r.0).collect();
-        views.extend_from_slice(&self.sticky_scrollers);
+        if ranges.is_empty() && self.sticky_scrollers.is_empty() {
+            return;
+        }
+        ranges.sort_by_key(|&(view, ref r)| (view, r.cell));
+        // Visit the union in key order so a view losing its last sticky
+        // child still gets a clear. Reuse the previous scroller buffer.
+        let views = &mut self.sticky_scrollers;
+        for &(view, _) in &ranges {
+            if views.last() != Some(&view) {
+                views.push(view);
+            }
+        }
         views.sort_unstable();
         views.dedup();
-        let mut scrollers = Vec::new();
-        for view in views {
-            let mut set: Vec<StickyRange> =
-                ranges.iter().filter(|r| r.0 == view).map(|r| r.1).collect();
-            set.sort_by_key(|r| r.cell);
+        let mut groups = ranges.chunk_by(|a, b| a.0 == b.0).peekable();
+        views.retain(|&view| {
+            let group = groups
+                .next_if(|group| group[0].0 == view)
+                .unwrap_or_default();
             let Some(scroll) = self
                 .nodes
                 .get_mut(view as usize)
                 .and_then(|n| n.scroll.as_mut())
             else {
-                continue;
+                return false;
             };
-            if !set.is_empty() {
-                scrollers.push(view);
-            }
-            if scroll.view_sticky != set {
-                scroll.view_sticky = set;
+            let unchanged = scroll.view_sticky.len() == group.len()
+                && scroll
+                    .view_sticky
+                    .iter()
+                    .zip(group)
+                    .all(|(a, (_, b))| a == b);
+            if !unchanged {
+                scroll.view_sticky.clear();
+                scroll.view_sticky.extend(group.iter().map(|r| r.1));
                 self.sticky_views.push(view);
             }
-        }
-        self.sticky_scrollers = scrollers;
+            !group.is_empty()
+        });
     }
 
     /// Where sticky view `key` travels: the scroll view around it and its
