@@ -299,6 +299,39 @@ fn small_steps_add_up_without_float_noise() {
 }
 
 #[test]
+fn steps_keep_the_full_precision_of_small_increments() {
+    let mut props = controlled(Some(0.0));
+    props.step = 1.25e-12;
+    props.max = Some(2.5e-12);
+    let mut app = start(props);
+    app.press("More").unwrap();
+    assert_eq!(field(&app), "0.00000000000125");
+    focus(&mut app);
+    app.press_key("up").unwrap();
+    assert_eq!(field(&app), "0.00000000000250");
+    assert_eq!(app.screen().press_target("More").unwrap(), None);
+    app.press_key("pagedown").unwrap();
+    assert_eq!(field(&app), "-0.00000000001000");
+    app.press_key("pageup").unwrap();
+    assert_eq!(field(&app), "0.00000000000250");
+    assert!(
+        app.shows("Changes 0.00000000000125, 0.0000000000025, -0.00000000001, 0.0000000000025")
+    );
+}
+
+#[test]
+fn steps_still_remove_float_noise_from_the_increment() {
+    let mut props = controlled(Some(0.0));
+    props.step = 10.1 - 10.0;
+    props.max = Some(0.1);
+    let mut app = start(props);
+    app.press("More").unwrap();
+    assert_eq!(field(&app), "0.1");
+    assert_eq!(app.screen().press_target("More").unwrap(), None);
+    assert!(app.shows("Changes 0.1"));
+}
+
+#[test]
 fn the_buttons_step_and_leave_the_focus_in_the_field() {
     let mut app = start(controlled(Some(1.0)));
     focus(&mut app);

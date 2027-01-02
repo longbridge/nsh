@@ -4041,12 +4041,16 @@ mod tests {
             gdk::Display::default().is_some_and(|display| display.type_().name() == "GdkX11Display")
         }
 
-        /// A menu item with Ctrl+N that does `role`.
+        /// A menu item with Ctrl+N, or Quit's Ctrl+Q, that does `role`.
         fn menu_item(role: MenuRole) -> MenuItem {
+            let shortcut = match role {
+                MenuRole::Quit => "mod+q",
+                _ => "mod+n",
+            };
             MenuItem::Action(MenuAction {
                 id: 1,
                 label: "Test".into(),
-                shortcut: Some(Shortcut::parse("mod+n", false).expect("a shortcut")),
+                shortcut: Some(Shortcut::parse(shortcut, false).expect("a shortcut")),
                 enabled: true,
                 checked: None,
                 role: Some(role),
@@ -4058,7 +4062,7 @@ mod tests {
             })
         }
 
-        /// The application menu of `surface`: one Ctrl+N item with `role`.
+        /// The application menu of `surface`: one item, with `role`.
         fn set_menu(surface: &Rc<Surface>, role: MenuRole) {
             crate::chrome::command(
                 surface,
@@ -4167,6 +4171,46 @@ mod tests {
                 host.destroy();
                 assert!(ran, "a menu shortcut works in the app's own windows");
                 assert!(host_shows);
+            });
+        }
+
+        /// Alt+F4 closes the window it is pressed in, also with Quit in the
+        /// menu, here without a window manager to take the key.
+        #[test]
+        fn alt_f4_closes_its_window_and_does_not_choose_quit() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                views(&surface);
+                let host = show(&surface);
+                let first = view(&surface, 2);
+                assert!(wait_until(|| first.is_mapped()));
+                set_menu(&surface, MenuRole::Quit);
+                let root = NshView::new(40, ViewKind::View);
+                crate::window::command(
+                    &surface,
+                    40,
+                    Some(&root),
+                    &DesktopCommand::OpenWindow(Box::default()),
+                );
+                let app_window = root.root().and_downcast::<gtk::Window>().expect("a window");
+                app_window.present();
+                assert!(wait_until(|| app_window.is_mapped()));
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&app_window);
+                    assert!(wait_until(|| app_window.is_active()));
+                    let f4 = crate::xtest::key_keysym(nsh_core::keymap::Key::F(4));
+                    assert!(x.stroke(&[crate::xtest::ALT_L], f4));
+                })
+                .expect("real XTest is required");
+                let closed = wait_until(|| !app_window.is_visible());
+                assert!(crate::window::removed(&surface, &root));
+                let host_shows = host.is_visible();
+                host.destroy();
+                assert!(closed, "the window it is pressed in closes");
+                assert!(host_shows, "the app goes on");
             });
         }
 
