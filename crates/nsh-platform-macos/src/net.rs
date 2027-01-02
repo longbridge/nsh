@@ -23,7 +23,7 @@ use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
-    body_stream::body_stream,
+    body_stream::{self, body_stream},
     head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
@@ -350,7 +350,7 @@ impl UrlSessionNetwork {
                     return Box::new(Failed);
                 };
                 ns.setHTTPBodyStream(Some(&input));
-                writer = Some(output);
+                writer = Some((input, output));
             }
         }
         let sessions = &**self.sessions;
@@ -366,7 +366,8 @@ impl UrlSessionNetwork {
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
-        let writer = writer.map(|output| {
+        let writer = writer.map(|(input, output)| {
+            body_stream::attach(&task, &input);
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
             let reported = shared.clone();
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
@@ -568,6 +569,7 @@ define_class!(
                 Some(e) => FetchEvent::Failed(e.localizedDescription().to_string()),
                 None => FetchEvent::End,
             };
+            body_stream::finish(task);
             report(self.ivars().session, task, event);
         }
     }
@@ -1385,6 +1387,50 @@ mod tests {
                 assert!(why.contains("`big` changed after it was read"), "{why}");
             }
             _ => panic!("a changed file was sent"),
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A request that fails or is canceled before it is connected never opens
+    /// the stream its body comes from. The body is let go of all the same.
+    #[test]
+    fn a_body_that_is_never_asked_for_is_let_go() {
+        use nsh_core::pieces::SourceFile;
+        let path = std::env::temp_dir().join(format!("nsh-mac-unsent-{}", std::process::id()));
+        std::fs::write(&path, vec![0; 300_000]).unwrap();
+        // Nobody listens there any more.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        for (streamed, canceled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let file = std::fs::File::open(&path).unwrap();
+            let file = Arc::new(SourceFile::new(file, "big".into(), Default::default()).unwrap());
+            let held = file.clone();
+            let mut request = HttpRequest::new("PUT", url.as_str());
+            let mut events: FetchEvents = Box::new(|_| {});
+            if streamed {
+                // The thread that writes the body reports, too.
+                request.body = HttpBody::Stream;
+                events = Box::new(move |_| _ = &held);
+            } else {
+                request.body = HttpBody::Pieces(Pieces::file(held, 0..300_000));
+            }
+            let mut task = network().fetch(request, events);
+            if streamed {
+                task.send(vec![0; 300_000]);
+            }
+            if canceled {
+                task.cancel();
+            }
+            let start = Instant::now();
+            while Arc::strong_count(&file) > 1 {
+                let waited = start.elapsed();
+                assert!(
+                    waited < Duration::from_secs(10),
+                    "kept: streamed {streamed}, canceled {canceled}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         std::fs::remove_file(&path).unwrap();
     }

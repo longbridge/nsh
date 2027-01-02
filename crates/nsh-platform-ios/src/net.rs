@@ -23,7 +23,7 @@ use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
-    body_stream::body_stream,
+    body_stream::{self, body_stream},
     head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
@@ -358,7 +358,7 @@ impl UrlSessionNetwork {
                     return Box::new(Failed);
                 };
                 ns.setHTTPBodyStream(Some(&input));
-                writer = Some(output);
+                writer = Some((input, output));
             }
         }
         let sessions = &**self.sessions;
@@ -374,7 +374,8 @@ impl UrlSessionNetwork {
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
-        let writer = writer.map(|output| {
+        let writer = writer.map(|(input, output)| {
+            body_stream::attach(&task, &input);
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
             let reported = shared.clone();
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
@@ -576,6 +577,7 @@ define_class!(
                 Some(e) => FetchEvent::Failed(e.localizedDescription().to_string()),
                 None => FetchEvent::End,
             };
+            body_stream::finish(task);
             report(self.ivars().session, task, event);
         }
     }
@@ -736,5 +738,27 @@ mod tests {
         );
         assert_eq!(sent_type("PUT", &[1, 2], false, None), None);
         assert_eq!(sent_type("POST", &[], false, None), None);
+    }
+
+    /// A request that fails before it is connected never opens the stream its
+    /// body comes from. The thread that writes the body ends all the same.
+    #[test]
+    fn a_body_that_is_never_asked_for_is_let_go() {
+        // Nobody listens there any more.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request =
+            HttpRequest::new("PUT", format!("http://{}/", closed.local_addr().unwrap()));
+        drop(closed);
+        request.body = HttpBody::Stream;
+        // That thread reports, too.
+        let body = Arc::new(());
+        let held = body.clone();
+        let mut task = UrlSessionNetwork::new(None).fetch(request, Box::new(move |_| _ = &held));
+        task.send(vec![0; 300_000]);
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&body) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
