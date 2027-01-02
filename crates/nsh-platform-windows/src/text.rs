@@ -109,7 +109,7 @@ mod font_set;
 mod grown;
 mod language;
 
-use language::{Han, HanFonts, han_runs};
+use language::{HanFonts, HanRun, han_runs, set_language_of};
 pub(crate) use language::{has_han_fonts, locale_name, set_han_language};
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -1517,11 +1517,11 @@ pub(crate) fn fallback_faces(
         // Its Han characters in the user's language, the rest in the app's.
         let app = source(locale);
         let mut parts = Vec::new();
-        let runs = han_runs(text, locale);
+        let runs = han_runs(text, locale, |_| false);
         if !runs.is_empty() {
             let user = source(Some(crate::system::han_language()));
-            for (start, end) in runs {
-                parts.extend([(start, app.clone()), (end, user.clone())]);
+            for run in runs {
+                parts.extend([(run.start, app.clone()), (run.end, user.clone())]);
             }
         }
         parts.push((text.len() as u32, app));
@@ -1608,10 +1608,10 @@ struct Face {
 impl Face {
     /// Its fonts for `style`, which names it, if one draws Han characters by the
     /// language.
-    fn han(&self, style: &ResolvedTextStyle) -> Option<&HanFonts> {
+    fn han(&self, style: &ResolvedTextStyle) -> Option<Rc<HanFonts>> {
         let first = (&self.name, self.custom);
         let fonts = || HanFonts::of(first, &self.fallback_families, style);
-        self.han.get_or_init(fonts).as_deref()
+        self.han.get_or_init(fonts).clone()
     }
 }
 
@@ -2214,7 +2214,7 @@ struct Block<'a> {
     /// The leading margins, where they are in [`Self::text`].
     indents: &'a [(u32, IDWriteInlineObject)],
     /// The Han characters of the original text.
-    han: &'a Han,
+    han: &'a [HanRun],
 }
 
 /// `text` with a leading margin of `indent` points before every non-empty
@@ -2354,7 +2354,7 @@ struct DWriteState {
     per_span_fallback: bool,
     /// The Han characters of the text: a cut line keeps the fonts it has in the
     /// whole.
-    han: Han,
+    han: Vec<HanRun>,
 }
 
 /// Shared context for mapping explicit per-span fallback families in `build`.
@@ -3137,28 +3137,40 @@ impl DWriteTextEngine {
         }
     }
 
-    /// Whether the fonts that `t` names draw Han characters by the language and have
-    /// all of its own, `runs` of its UTF-16 `text` ([`HanFonts`]).
-    fn fonts_have(
+    /// The Han characters of `t`, whose UTF-16 `text` is given. A paragraph keeps the
+    /// app's language where its own fonts have all of them ([`HanFonts`]).
+    fn han_runs(
         &self,
         t: &AttributedText,
         text: &[u16],
-        runs: &[(u32, u32)],
         custom: Option<&IDWriteFontCollection>,
-    ) -> bool {
-        custom.is_some()
-            && t.spans.iter().all(|span| {
-                let from = runs.partition_point(|run| run.1 <= span.start);
-                let its = runs[from..].iter().take_while(|run| run.0 < span.end);
-                let mut its = its
-                    .map(|run| run.0.max(span.start) as usize..run.1.min(span.end) as usize)
-                    .peekable();
-                its.peek().is_none() || {
-                    let face = self.face_in(&span.style, custom);
-                    let fonts = face.han(&span.style);
-                    fonts.is_some_and(|fonts| its.all(|run| fonts.have(&text[run])))
+    ) -> Vec<HanRun> {
+        // A merge walk of the spans and the runs, `fonts` being those of the span at `at`.
+        let (mut at, mut fonts) = (0, None);
+        let mut have = |mut run: std::ops::Range<u32>| {
+            while let Some(span) = t.spans.get(at) {
+                if span.end <= run.start {
+                    (at, fonts) = (at + 1, None);
+                    continue;
                 }
-            })
+                let look_up = || self.face_in(&span.style, custom).han(&span.style);
+                let Some(fonts) = fonts.get_or_insert_with(look_up) else {
+                    return false;
+                };
+                let end = run.end.min(span.end);
+                if !fonts.have(text, run.start..end) {
+                    return false;
+                }
+                if end == run.end {
+                    return true;
+                }
+                run.start = end;
+            }
+            false
+        };
+        han_runs(text, t.locale, |runs| {
+            custom.is_some() && runs.iter().all(|run| have(run.start..run.end))
+        })
     }
 
     /// The paragraph format of `t`. When `format_fallback` is false, the
@@ -3258,15 +3270,18 @@ impl DWriteTextEngine {
                 .factory
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
-            let han = &block.han.runs;
-            block.han.set_language_of(
+            set_language_of(
                 &layout,
                 block.pieces.iter().flat_map(|&(s, e, at)| {
-                    let from = han.partition_point(|run| run.1 <= s);
-                    han[from..]
+                    let from = block.han.partition_point(|run| run.end <= s);
+                    let its = block.han[from..]
                         .iter()
-                        .take_while(move |run| run.0 < e)
-                        .map(move |run| (at + run.0.max(s) - s, at + run.1.min(e) - s))
+                        .take_while(move |run| run.start < e);
+                    its.map(move |run| HanRun {
+                        start: at + run.start.max(s) - s,
+                        end: at + run.end.min(e) - s,
+                        ..*run
+                    })
                 }),
             );
             let custom = self.custom();
@@ -3435,9 +3450,7 @@ impl DWriteTextEngine {
             })
             .collect();
         let indents = p.indented.inline_objects();
-        let han = Han::new(&p.text, t.locale, |runs| {
-            self.fonts_have(t, &p.text, runs, custom.as_ref())
-        });
+        let han = self.han_runs(t, &p.text, custom.as_ref());
         let Some(layout) = self.build(
             t,
             &format,
@@ -8372,8 +8385,8 @@ mod tests {
     /// and Korean (`locl`).
     const LOCALIZED: &[u8] = include_bytes!("../tests/fonts/Han-Localized.ttf");
 
-    /// It keeps the shapes of the app's language in a text whose Han characters the
-    /// font has. Beside one it lacks it has the user's, as that one has.
+    /// It keeps the shapes of the app's language in a paragraph whose Han characters
+    /// the font has. Beside one it lacks it has the user's, as that one has.
     #[test]
     fn a_fonts_own_characters_stay_in_the_apps_language() {
         add_font(LOCALIZED).unwrap();
@@ -8391,6 +8404,7 @@ mod tests {
                 ("直", "ja", 10.0),
                 ("直直", "en", 40.0),
                 ("直请", "en", 30.0),
+                ("直直直\n请直", "en", 60.0),
             ];
             for (s, app, width) in [cases, cases].concat() {
                 let mut t = text(&[(s, style)]);

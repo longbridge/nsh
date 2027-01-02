@@ -7,11 +7,11 @@
 //! language, and everything else keeps the app's.
 //!
 //! Some fonts draw a Han character by the language too. Where the app brings such
-//! a font and the fonts of a text have all of its Han characters, the text takes
+//! a font and the fonts of a paragraph have all of its Han characters, it takes
 //! none of the system's. It keeps the app's language, and with it the shapes that
 //! the app chose the font for ([`HanFonts`]).
 
-use std::{cell::RefCell, rc::Rc, sync::OnceLock};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::OnceLock};
 
 use nsh_core::{ResolvedTextStyle, platform::Locale};
 use windows::{
@@ -39,13 +39,28 @@ pub(crate) fn has_han_fonts(locale: Locale) -> bool {
     matches!(locale.language(), "zh" | "ja" | "ko")
 }
 
-/// The Han characters of `text` that take the fonts of the user's language
-/// ([`crate::system::han_language`]) in an app of `locale`, in runs; none when
-/// that has fonts for them, or is not known, as in a canvas. A paragraph with
-/// kana is Japanese and has none either: DirectWrite sets it in a Japanese
-/// font in any app.
-pub(crate) fn han_runs(text: &[u16], locale: Option<Locale>) -> Vec<(u32, u32)> {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
+/// A run of Han characters that need another language than the app's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HanRun {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Its paragraph keeps the shapes of the app's language: the fonts have all of
+    /// its Han characters ([`HanFonts`]). Others take the user's language.
+    pub(super) own: bool,
+}
+
+/// The Han characters of `text` in an app of `locale`, in runs; none when that has
+/// fonts for them, or is not known, as in a canvas. They take the fonts of the
+/// user's language ([`crate::system::han_language`]), but for the paragraphs whose
+/// own fonts have them all (`are_own`, by a paragraph's runs). A paragraph with
+/// kana is Japanese and has none either: DirectWrite sets it in a Japanese font in
+/// any app.
+pub(crate) fn han_runs(
+    text: &[u16],
+    locale: Option<Locale>,
+    mut are_own: impl FnMut(&[HanRun]) -> bool,
+) -> Vec<HanRun> {
+    let mut runs: Vec<HanRun> = Vec::new();
     // Most texts have nothing from there on. The compiler vectorizes `max`, not `all`.
     if locale.is_none_or(has_han_fonts) || text.iter().copied().max() < Some(0x3000) {
         return runs;
@@ -54,19 +69,37 @@ pub(crate) fn han_runs(text: &[u16], locale: Option<Locale>) -> Vec<(u32, u32)> 
     for paragraph in text.split_inclusive(|unit| matches!(unit, 0x0A | 0x0D | 0x2029)) {
         let end = at + paragraph.len() as u32;
         if !paragraph.iter().any(|&unit| is_kana(unit)) {
+            let before = runs.len();
             for c in char::decode_utf16(paragraph.iter().copied()) {
                 let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
                 let next = at + c.len_utf16() as u32;
                 match runs.last_mut() {
                     // One font has a character with its variation selector.
-                    Some(last) if last.1 == at && (is_han(c) || is_selector(c)) => last.1 = next,
-                    _ if is_han(c) => runs.push((at, next)),
+                    Some(last) if last.end == at && (is_han(c) || is_selector(c)) => {
+                        last.end = next;
+                    }
+                    _ if is_han(c) => runs.push(HanRun {
+                        start: at,
+                        end: next,
+                        own: false,
+                    }),
                     _ => {}
                 }
                 at = next;
             }
+            let its = &mut runs[before..];
+            if !its.is_empty() && are_own(its) {
+                its.iter_mut().for_each(|run| run.own = true);
+            }
         }
         at = end;
+    }
+    // Alone they stay in the app's language.
+    if let [run] = runs[..]
+        && run.own
+        && run.end - run.start == at
+    {
+        runs.clear();
     }
     runs
 }
@@ -99,48 +132,20 @@ fn is_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// The Han characters of a text in an app whose language has no fonts for them.
-pub(super) struct Han {
-    /// Those that need another language than the app's, in runs.
-    pub(super) runs: Vec<(u32, u32)>,
-    /// DirectWrite's name of it.
-    language: &'static HSTRING,
-}
-
-impl Han {
-    /// Those of `text` in an app of `locale`: [`han_runs`]. They take the user's
-    /// language, unless the fonts of the text have them all (`are_own`, by their runs).
-    pub(super) fn new(
-        text: &[u16],
-        locale: Option<Locale>,
-        are_own: impl FnOnce(&[(u32, u32)]) -> bool,
-    ) -> Self {
-        static USERS: OnceLock<HSTRING> = OnceLock::new();
-        let mut runs = han_runs(text, locale);
-        if !runs.is_empty() && !are_own(&runs) {
-            let language = USERS.get_or_init(|| locale_name(Some(crate::system::han_language())));
-            return Self { runs, language };
-        }
-        // Alone they stay in the app's. Beside others they get a name of their own for
-        // the same shapes: DirectWrite shapes what follows in one language together, and
-        // Latin takes longer together with a Han character that needs no shaping.
-        if runs == [(0, text.len() as u32)] {
-            runs.clear();
-        }
-        let language = h!("en-x-han");
-        Self { runs, language }
-    }
-
-    /// Gives `runs` of `layout` their language.
-    pub(super) fn set_language_of(
-        &self,
-        layout: &IDWriteTextLayout,
-        runs: impl IntoIterator<Item = (u32, u32)>,
-    ) {
-        for (start, end) in runs {
-            // SAFETY: a COM call on a live layout, with a range of its text.
-            let _ = unsafe { layout.SetLocaleName(self.language, range(start, end)) };
-        }
+/// Gives `runs` of `layout` their language.
+pub(super) fn set_language_of(layout: &IDWriteTextLayout, runs: impl IntoIterator<Item = HanRun>) {
+    static USERS: OnceLock<HSTRING> = OnceLock::new();
+    for run in runs {
+        let language = if run.own {
+            // A name of their own for the same shapes: DirectWrite shapes what follows in
+            // one language together, and Latin takes longer together with a Han character
+            // that needs no shaping.
+            h!("en-x-han")
+        } else {
+            USERS.get_or_init(|| locale_name(Some(crate::system::han_language())))
+        };
+        // SAFETY: a COM call on a live layout, with a range of its text.
+        let _ = unsafe { layout.SetLocaleName(language, range(run.start, run.end)) };
     }
 }
 
@@ -153,13 +158,11 @@ pub(crate) fn set_han_language(
     family: &ResolvedFamily,
     style: &ResolvedTextStyle,
 ) {
-    let han = Han::new(text, locale, |runs| {
-        family.han(style).is_some_and(|fonts| {
-            let mut runs = runs.iter();
-            runs.all(|&(start, end)| fonts.have(&text[start as usize..end as usize]))
-        })
+    let runs = han_runs(text, locale, |runs| {
+        let fonts = family.han(style);
+        fonts.is_some_and(|fonts| runs.iter().all(|run| fonts.have(text, run.start..run.end)))
     });
-    han.set_language_of(layout, han.runs.iter().copied());
+    set_language_of(layout, runs);
 }
 
 /// A family an app names for a text, and whether the app brings it.
@@ -231,8 +234,9 @@ impl HanFonts {
         })
     }
 
-    /// Whether they have all of `text`, Han characters.
-    pub(super) fn have(&self, text: &[u16]) -> bool {
+    /// Whether they have all of `range` of `text`, Han characters.
+    pub(super) fn have(&self, text: &[u16], range: Range<u32>) -> bool {
+        let text = &text[range.start as usize..range.end as usize];
         let mut known = self.known.borrow_mut();
         char::decode_utf16(text.iter().copied()).all(|c| {
             let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -277,9 +281,9 @@ mod tests {
 
     fn runs(text: &str, app: &str) -> Vec<String> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        han_runs(&units, Locale::parse(app))
+        han_runs(&units, Locale::parse(app), |_| false)
             .into_iter()
-            .map(|(start, end)| String::from_utf16(&units[start as usize..end as usize]).unwrap())
+            .map(|run| String::from_utf16(&units[run.start as usize..run.end as usize]).unwrap())
             .collect()
     }
 
