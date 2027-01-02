@@ -25,8 +25,10 @@
 //!   after a step or AM / PM, when it is left (or disabled) after typing.
 //! - **`min` and `max`** bound the time (both optional). A step that would
 //!   go past a bound lands on it, and a typed time is held to the range
-//!   when its segment completes (or the field is left). A `min` after
-//!   `max` leaves both out.
+//!   when its segment completes (or the field is left); `onChange` reports
+//!   it held from the first digit. On a 12-hour clock a typed hour first
+//!   takes the half of the day the range allows. A `min` after `max` leaves
+//!   both out.
 
 use std::rc::Rc;
 
@@ -216,11 +218,29 @@ impl SegmentEditor {
     /// Holds the time to the bounds: a typed time's commit, or a step past
     /// one.
     pub(crate) fn hold(&mut self) -> bool {
-        self.pending_digit = None;
-        let time = self.held(self.time);
-        let changed = time != self.time;
-        self.time = time;
-        changed
+        let before = self.time;
+        if self.pending_digit.take().is_some() {
+            self.take_nearer_half();
+        }
+        self.time = self.held(self.time);
+        self.time != before
+    }
+
+    /// Moves a typed hour to the other half of the day where that is nearer
+    /// to the bounds. On a 12-hour clock the digits name no half, and AM / PM
+    /// comes after them: held in the half shown, `2` typed in the morning
+    /// would be the earliest time before `p` could make it the afternoon's.
+    fn take_nearer_half(&mut self) {
+        if self.segment != TimeSegment::Hour || self.hour_cycle != HourCycle::H12 {
+            return;
+        }
+        let Some(other) = self.time.with_hour((self.time.hour() + 12) % 24) else {
+            return;
+        };
+        let outside = |time: NaiveTime| (self.held(time) - time).abs();
+        if outside(other) < outside(self.time) {
+            self.time = other;
+        }
     }
 
     /// The segments shown, in reading order.
@@ -375,21 +395,23 @@ impl SegmentEditor {
     /// other half of the day, so the hour of the day is stepped: 11 AM
     /// steps to 12 PM, and 11 PM to 12 AM.
     pub(crate) fn step(&mut self, delta: i32) -> bool {
-        self.pending_digit = None;
+        let before = self.time;
+        // From the half of the day a typed hour takes, as it was reported.
+        if self.pending_digit.take().is_some() {
+            self.take_nearer_half();
+        }
         // At a bound, a step out of the range does nothing: the segment
         // would otherwise wrap (09:00's minute down to 09:59) inside it.
         if (delta > 0 && self.max.is_some_and(|max| self.time >= max))
             || (delta < 0 && self.min.is_some_and(|min| self.time <= min))
         {
-            return false;
+            return self.time != before;
         }
         if let Some(bound) = self.bound_crossed(delta) {
-            let before = self.time;
             self.time = bound;
             self.hold();
             return self.time != before;
         }
-        let before = self.time;
         if self.segment == TimeSegment::Hour && self.hour_cycle == HourCycle::H12 {
             let hour = (self.time.hour() as i32 + delta).rem_euclid(24) as u32;
             self.time = self.time.with_hour(hour).unwrap_or(self.time);
@@ -423,6 +445,7 @@ impl SegmentEditor {
         if complete {
             // A digit held awaiting its second is no time yet: only a
             // complete segment's time is held to the bounds.
+            self.take_nearer_half();
             self.hold();
             self.move_segment(1);
         }
@@ -599,6 +622,9 @@ pub(crate) fn field(
     // text is the correction's to set.
     let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
+    // The time the app last set or was told: a half-typed time out of range
+    // is reported as the time it will be held to, which may be it already.
+    let told = stored(untracked(&time));
     // The edits so far, for `settle` to tell a later one.
     let edits = stored(0_u32);
     let focused = signal(false);
@@ -621,6 +647,7 @@ pub(crate) fn field(
                 // The app may still set a refused time: no echo then.
                 echoes.with(Vec::clear);
                 let mut e = editor.get_untracked();
+                told.replace(time.get_untracked());
                 if e.set_time(time.get_untracked()) {
                     editor.set(e);
                 }
@@ -641,6 +668,7 @@ pub(crate) fn field(
                 return;
             }
             echoes.with(Vec::clear);
+            told.replace(t);
             editor.update(|e| {
                 e.set_time(t);
             });
@@ -697,15 +725,23 @@ pub(crate) fn field(
         if did || e.pending_digit.is_some() {
             edits.replace(edits.get().wrapping_add(1));
         }
-        if did {
-            let key = e.time.to_string();
+        // In range also while a segment is half typed: a press on the app's
+        // own Save button need not take the focus from the field, so the app
+        // may read the value before the field is left: the time it becomes
+        // then.
+        let mut to_be = e;
+        to_be.hold();
+        let time = to_be.time;
+        if did && told.get() != time {
+            told.replace(time);
+            let key = time.to_string();
             echoes.with(|echoes| {
                 if echoes.len() == ECHOES {
                     echoes.remove(0);
                 }
                 echoes.push(key);
             });
-            changed(e.time);
+            changed(time);
         }
     });
     // For what is no typing (a step, AM / PM pressed): what the app refuses
@@ -1248,6 +1284,63 @@ mod tests {
         assert!(e.step(-1));
         assert_eq!(e.time, t(11, 45, 0));
         assert!(!e.step(-1));
+    }
+
+    #[test]
+    fn a_typed_twelve_hour_hour_takes_the_half_the_bounds_allow() {
+        let bounded = |hour| {
+            let mut e = SegmentEditor::new(t(hour, 0, 0), TimePrecision::Minute, HourCycle::H12);
+            e.set_bounds(Some(t(9, 0, 0)), Some(t(17, 0, 0)));
+            e
+        };
+
+        // 2:30 PM typed in order from 10:00 AM.
+        let mut e = bounded(10);
+        e.input_digit(2);
+        assert_eq!((e.time, e.segment), (t(14, 0, 0), TimeSegment::Minute));
+        e.input_digit(3);
+        e.input_digit(0);
+        e.input_period(true);
+        assert_eq!(e.time, t(14, 30, 0));
+
+        // Back to the morning from there.
+        e.select_segment(TimeSegment::Hour);
+        e.input_digit(9);
+        assert_eq!(e.time, t(9, 30, 0));
+
+        // A half-typed hour, held as the selection moves or the field is left.
+        let mut e = bounded(10);
+        e.input_digit(1);
+        assert_eq!(e.time, t(1, 0, 0));
+        assert!(e.hold());
+        assert_eq!(e.time, t(13, 0, 0));
+
+        // A step from there goes on in that half.
+        for (delta, hour) in [(-1, 12), (1, 14)] {
+            let mut e = bounded(10);
+            e.input_digit(1);
+            assert!(e.step(delta));
+            assert_eq!(e.time, t(hour, 0, 0));
+        }
+
+        // Neither half is in the range at 7: the nearer bound, and the half
+        // shown where both are as near (7 AM to 9 AM, 5 PM to 7 PM).
+        for (from, held) in [(10, 9), (14, 17)] {
+            let mut e = bounded(from);
+            e.input_digit(7);
+            assert_eq!(e.time, t(held, 0, 0), "7 typed at {from}:00");
+        }
+
+        // An hour the range has in both halves stays in the one shown, and
+        // AM / PM typed out of the range is held to it.
+        let mut e = bounded(10);
+        e.set_bounds(Some(t(1, 0, 0)), Some(t(17, 0, 0)));
+        e.input_digit(2);
+        assert_eq!(e.time, t(2, 0, 0));
+        let mut e = bounded(14);
+        e.select_segment(TimeSegment::Period);
+        e.input_period(false);
+        assert_eq!(e.time, t(9, 0, 0));
     }
 
     #[test]

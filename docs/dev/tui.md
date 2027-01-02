@@ -321,7 +321,8 @@ compared side by side with the others. Its layout and colors' meanings are the g
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
   press and returns `Handled::Ignored`. Unused keys and pastes are ignored. `set_focused` lets an embedder remove
-  keyboard focus and cancel a pending press.
+  keyboard focus and cancel a pending press; the control focused in the surface stays so, with no `Blur`, as in a
+  desktop's inactive window, and typing goes on in it once the surface has the focus again.
 - **Scheduling is passive.** The wake callback only schedules a render on the embedding thread. Wakeups coalesce
   until rendering begins. `next_frame_deadline` is immediate for pending messages, timed for an engine display
   frame request or native animation, and `None` while idle. Error and appearance callbacks run during render on the embedding thread.
@@ -455,7 +456,9 @@ draws, in order:
    filled box has no border Cells, at every color depth (the layout never depends on it: at 16 colors the box is
    laid out as with surfaces, a small one's fill in the standard colors), nor on the user's hand: a box is laid out
    by the fill it rests with (`Node::resting_fill`), so a row's hover or press band keeps its line and moves nothing,
-   and a fill inside a frame (an
+   and is laid out again for a new color only where the layout tells it from the old one (`terminal_layout::Look`; an
+   opaque fill counts for the boxes over it too: `LayoutTree::backdrop_changed`), as is a box in it only where it
+   read what is around it that changed (each layout is cached by the part it read: `terminal_layout::Around`); a fill inside a frame (an
    inset palette in a padded card) is laid out against the frame's line, across its padding (`band_reach`), its
    rows' text in the column where the frame's other content (a caption under it) starts. A popup's panel (the
    first face in an anchored overlay: a popover, a hover card, a menu, a tooltip; the overlay itself when the app

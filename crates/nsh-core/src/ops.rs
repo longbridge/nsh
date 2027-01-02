@@ -1566,9 +1566,10 @@ pub enum EventPayload {
     Text {
         /// The whole text.
         text: String,
-        /// Number of edits the input has reported so far. A value set by JS
-        /// based on an older edit is stale and must not overwrite newer
-        /// typing.
+        /// Number of edits the input has reported so far, in the low 24 bits;
+        /// the rest are those of the last value it took
+        /// ([`crate::MountItem::InputValue`]). A value set by JS based on an
+        /// older edit is stale and must not overwrite newer typing.
         count: u32,
     },
     /// Touches (`onTouch`).
@@ -4348,6 +4349,9 @@ pub enum Prop {
     /// spelling off also stops autocorrection.
     #[prop(js = "spellCheck", on = INPUT)]
     SpellCheck(Option<bool>),
+    /// Whether a touch elsewhere has the keyboard make the correction it has
+    /// pending in an editor's sink (iOS, Rust components; default true).
+    CorrectOnPress(bool),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
