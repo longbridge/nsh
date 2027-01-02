@@ -524,7 +524,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sync_orientations();
         // Each window's attributes, once per commit.
-        self.flush_windows();
+        let quits = self.flush_windows();
         // The components' measurements, with this commit's layout as JS's.
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
@@ -992,6 +992,14 @@ impl<M: TextEngine> Core<M> {
                 self.scroll_sent(key, (x.0, y.0), animated);
             }
             self.mount.push(MountItem::Command { id, command });
+        }
+        // Not among the app's commands: the core quits it with its last
+        // window, which an app without `application` cannot ask for.
+        if quits {
+            self.mount.push(MountItem::Command {
+                id: crate::ROOT_ID,
+                command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Quit)),
+            });
         }
         self.commands.append(&mut kept);
         self.lap(Phase::Commands);

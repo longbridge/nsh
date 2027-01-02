@@ -234,9 +234,10 @@ impl<M: TextEngine> Core<M> {
 
     /// Sends each window's attributes that changed since the last commit,
     /// one command per window; forgets the windows whose root is gone.
-    pub(super) fn flush_windows(&mut self) {
+    /// Whether the app quits, as the last of them went.
+    pub(super) fn flush_windows(&mut self) -> bool {
         if self.windows.is_empty() {
-            return;
+            return false;
         }
         let had_windows = !self.window_ids.is_empty();
         let gone: Vec<NodeId> = self
@@ -283,6 +284,7 @@ impl<M: TextEngine> Core<M> {
         // reopen flow of its own: unless the app explicitly chose a quit
         // mode, closing it quits on every platform instead of leaving a
         // windowless Dock process on macOS.
+        let mut quits = false;
         if had_windows && self.window_ids.is_empty() {
             self.last_window_closed();
             let mode = self.quit_mode.unwrap_or(if closed_implicit {
@@ -290,12 +292,7 @@ impl<M: TextEngine> Core<M> {
             } else {
                 self.default_quit_mode
             });
-            if mode.quits(self.components.environment.os) {
-                self.commands.push((
-                    ROOT_ID,
-                    Command::Desktop(Box::new(crate::desktop::DesktopCommand::Quit)),
-                ));
-            }
+            quits = mode.quits(self.components.environment.os);
         }
         let mut ids: Vec<NodeId> = self.windows.keys().copied().collect();
         ids.sort_unstable();
@@ -324,6 +321,7 @@ impl<M: TextEngine> Core<M> {
                 ),
             );
         }
+        quits
     }
 
     /// A window that fits its content (`sizeToContent`), the main one or

@@ -1512,6 +1512,37 @@ fn closing_the_last_window_quits_under_the_quit_mode() {
     );
 }
 
+/// The app asks for nothing when the quit mode ends it with its last window.
+#[test]
+fn the_last_window_quits_an_app_without_the_application_capability() {
+    use crate::element::desktop::{open_window, quit};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    c.__set_default_quit_mode(crate::desktop::QuitMode::Platform);
+    let declared = serde_json::json!({ "windows": true });
+    c.set_access(std::sync::Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&declared).unwrap(),
+        granted: None,
+    }));
+    c.mount_root(&Root::of::<Empty>());
+    let only = {
+        let _entered = c.components.runtime.enter();
+        quit();
+        open_window(window().id("only").content(view)).unwrap()
+    };
+    let batch = c.commit().unwrap();
+    assert_eq!(app_commands(&batch), [], "the app's own quit is refused");
+    {
+        let _entered = c.components.runtime.enter();
+        only.close();
+    }
+    let batch = c.commit().unwrap();
+    assert_eq!(app_commands(&batch), [DesktopCommand::Quit]);
+}
+
 #[test]
 fn closing_the_implicit_main_window_quits_unless_a_quit_mode_is_set() {
     let open_and_close = |implicit: bool, explicit_mode: Option<crate::desktop::QuitMode>| {
