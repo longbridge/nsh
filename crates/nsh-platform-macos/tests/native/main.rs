@@ -215,6 +215,8 @@ mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
 #[cfg(target_os = "macos")]
+mod scroll_to_held;
+#[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod scrollbar_selection;
@@ -587,6 +589,8 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_SCROLL_TO_HELD_CHECK_ONLY").is_some() {
+                scroll_to_held::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
             } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
@@ -839,6 +843,7 @@ fn main() {
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 wheel_momentum::run();
+                scroll_to_held::run();
                 fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
