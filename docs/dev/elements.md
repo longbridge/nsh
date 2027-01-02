@@ -981,7 +981,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
   applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
-  the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
+  the platform reported), unless nothing moved since it last did (`OverlayState::placed_in`).
+  `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was
   told (a select's or a date picker's popup, held to the room and scrolling past it) chooses its side at its natural
   size, not the size that room gave it (`Core::natural_extent`, `nsh_core::overlay::place_fitted`): one that grew
