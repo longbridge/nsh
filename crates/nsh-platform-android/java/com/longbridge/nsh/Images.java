@@ -261,7 +261,7 @@ final class Images {
         final List<Callback> waiters = new ArrayList<>();
         /** The version of the file its bytes are of, once read; null for other images. */
         String stamp;
-        /** A pixel buffer's copy into a bitmap ({@link #copyPixels}); null for other images, which download. */
+        /** The pixel copy or decode, once queued. Until then the request waits for its bytes. */
         Future<?> task;
         /** The copy's own native handle, released once: by the copy, or by a cancel that comes first. */
         final AtomicLong handle = new AtomicLong();
@@ -597,7 +597,7 @@ final class Images {
         int svgPx = Math.max(request.maxPx, 0), blurPx = request.blurPx;
         int maxPx = unsized ? displayPx() : request.maxPx;
         int coverWidth = unsized ? 0 : request.coverWidth, coverHeight = unsized ? 0 : request.coverHeight;
-        POOL.submit(() -> {
+        request.task = POOL.submit(() -> {
             Image image = null;
             String error = null;
             try {
