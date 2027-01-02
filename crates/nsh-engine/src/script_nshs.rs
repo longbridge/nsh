@@ -324,9 +324,9 @@ impl Script {
         self.app.borrow_mut().list_item_key(list, index)
     }
 
-    /// nshs asks no `itemType` of a list yet: its cells are of one type.
-    pub(crate) fn list_item_type(&self, _: NodeId, _: u32) -> u32 {
-        0
+    pub(crate) fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.call()
+            .map_or(0, |mut app| app.list_item_type(list, index))
     }
 
     pub(crate) fn set_lazy_rows(&self, lazy: bool) {

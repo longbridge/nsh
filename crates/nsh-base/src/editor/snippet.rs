@@ -7,12 +7,15 @@
 //! and `${VAR:default}`), `$0` and the escapes `\$`, `\}` and `\\`. A choice
 //! also recognizes `\,` and `\|`, inserts its first text, and keeps all
 //! options for the editor's choice picker. A variable inserts its default or
-//! nothing. A nested placeholder inserts its default. The editor asks neither
-//! the app nor the environment for values. An unfinished choice stays literal.
-//! An unfinished default keeps its opening as text and still expands the
-//! complete placeholders inside.
+//! nothing. A nested placeholder inserts its default. A placeholder without a
+//! default inserts the first one written for its number, as VS Code's do. The
+//! editor asks neither the app nor the environment for values. An unfinished
+//! choice stays literal. An unfinished default keeps its opening as text and
+//! still expands the complete placeholders inside.
 
 use std::{borrow::Cow, ops::Range};
+
+use rustc_hash::FxHashMap;
 
 /// A snippet's text and the placeholders in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,7 +32,7 @@ pub(crate) struct Parsed {
 pub(crate) struct Placeholder {
     /// The tab stop it belongs to.
     pub(crate) number: u32,
-    /// Its default text (empty for a bare `$n`).
+    /// Its default text (for a bare `$n`, that of its number, or empty).
     pub(crate) range: Range<usize>,
     /// The options of a choice placeholder (empty for non-choice stops).
     pub(crate) choices: Vec<String>,
@@ -42,10 +45,33 @@ impl Parsed {
             true => Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n")),
             false => Cow::Borrowed(source),
         };
+        let parsed = Self::read(&source, FxHashMap::default());
+        let bare = |p: &Placeholder| p.number != 0 && p.range.is_empty();
+        if !parsed.placeholders.iter().any(bare) {
+            return parsed;
+        }
+        // The default may come after the placeholder that takes it, so the
+        // source is read again once they are known.
+        let mut defaults = FxHashMap::default();
+        for p in &parsed.placeholders {
+            if p.number != 0 && !p.range.is_empty() {
+                defaults
+                    .entry(p.number)
+                    .or_insert_with(|| parsed.text[p.range.clone()].to_owned());
+            }
+        }
+        if defaults.is_empty() {
+            return parsed;
+        }
+        Self::read(&source, defaults)
+    }
+
+    fn read(source: &str, defaults: FxHashMap<u32, String>) -> Parsed {
         let mut parser = Parser {
-            source: &source,
+            source,
             at: 0,
             depth: 0,
+            defaults,
             text: String::new(),
             placeholders: Vec::new(),
         };
@@ -125,6 +151,8 @@ struct Parser<'a> {
     at: usize,
     /// How many defaults are being read.
     depth: usize,
+    /// What a placeholder without a default inserts, by its number.
+    defaults: FxHashMap<u32, String>,
     text: String,
     placeholders: Vec<Placeholder>,
 }
@@ -167,7 +195,7 @@ impl Parser<'_> {
         if next.is_ascii_digit() {
             self.at = after;
             let number = self.number();
-            self.placeholder(number, self.text.len());
+            self.bare(number);
         } else if next == b'{' && self.depth < MAX_DEPTH {
             self.depth += 1;
             self.braced();
@@ -194,6 +222,7 @@ impl Parser<'_> {
             _ => return self.literal(open),
         };
         let start = self.text.len();
+        let mut bare = true;
         match self.source.as_bytes().get(self.at) {
             Some(b'}') => {}
             Some(b':') => {
@@ -211,6 +240,7 @@ impl Parser<'_> {
                     }
                     return;
                 }
+                bare = self.at == open + prefix.len();
             }
             Some(b'|') => {
                 self.at += 1;
@@ -235,8 +265,10 @@ impl Parser<'_> {
             _ => return self.literal(open),
         }
         self.at += 1;
-        if let Some(number) = number {
-            self.placeholder(number, start);
+        match number {
+            Some(number) if bare => self.bare(number),
+            Some(number) => self.placeholder(number, start),
+            None => {}
         }
     }
 
@@ -289,6 +321,15 @@ impl Parser<'_> {
             self.at += 1;
         }
         number
+    }
+
+    /// A placeholder written without a default.
+    fn bare(&mut self, number: u32) {
+        let start = self.text.len();
+        if let Some(default) = self.defaults.get(&number) {
+            self.text.push_str(default);
+        }
+        self.placeholder(number, start);
     }
 
     fn placeholder(&mut self, number: u32, start: usize) {
@@ -422,8 +463,8 @@ mod tests {
         assert_eq!(
             mixed.stops_with_choices(),
             vec![
-                (vec![0..1, 2..3, 4..4], vec!["a".into(), "".into()],),
-                (std::iter::once(4..4).collect(), Vec::new()),
+                (vec![0..1, 2..3, 4..5], vec!["a".into(), "".into()],),
+                (std::iter::once(5..5).collect(), Vec::new()),
             ]
         );
 
@@ -435,6 +476,33 @@ mod tests {
                 (std::iter::once(3..3).collect(), Vec::new()),
             ]
         );
+    }
+
+    /// As VS Code's `Repeated snippet placeholder should always inherit`.
+    #[test]
+    fn a_placeholder_without_a_default_takes_its_numbers() {
+        let parsed = Parsed::parse("for (let ${1:i} = 0; $1 < ${2:n}; $1++) {$0}");
+        assert_eq!(parsed.text, "for (let i = 0; i < n; i++) {}");
+        assert_eq!(
+            parsed.stops(),
+            vec![vec![9..10, 16..17, 23..24], vec![20..21], vec![29..29]]
+        );
+        for (source, expected) in [
+            ("${1:foo}-abc-$1", "foo-abc-foo"),
+            ("${1:foo}-abc-${1}", "foo-abc-foo"),
+            ("${1:foo}-abc-${1:}", "foo-abc-foo"),
+            ("${1}-abc-${1:foo}", "foo-abc-foo"),
+            ("$1$2 ${2:b}${1:a}", "ab ba"),
+            ("${1|one,two|} $1", "one one"),
+            ("${2:<$1>} ${1:a}", "<a> a"),
+            // A default written as a variable without one is not missing.
+            ("${1:a} ${1:$VAR}", "a "),
+            // No number has a default, and the final stop never does.
+            ("$1 $1 ${2:b}", "  b"),
+            ("${0:end} $0", "end "),
+        ] {
+            assert_eq!(text(source), expected, "{source}");
+        }
     }
 
     #[test]

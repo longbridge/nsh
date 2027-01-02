@@ -290,6 +290,8 @@ On macOS, `activate` is the element's press and `increment` / `decrement` are it
 
 On Windows, screen readers use UI Automation's `RangeValue.SetValue` to request an `increment` or `decrement`. A change of up to `SmallChange` (one twentieth of the range) requests one step in that direction. Your handler decides how far to step. NSH rejects larger jumps.
 
+When a splitter has no `max`, Windows reports a range with room for another step above the current size. The splitter still stops at the space available to the panel.
+
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 
 ```tsx

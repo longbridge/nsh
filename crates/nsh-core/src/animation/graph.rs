@@ -340,7 +340,8 @@ struct Program {
 
 #[derive(Debug, Clone)]
 struct ProgramSlot {
-    program: Option<Program>,
+    /// Boxed: each step takes it out and puts it back.
+    program: Option<Box<Program>>,
     prev: u32,
     next: u32,
 }
@@ -415,7 +416,7 @@ impl ProgramTable {
         for &node in &program.nodes {
             self.by_node.entry(node).or_default().push(idx);
         }
-        self.slots[idx as usize].program = Some(program);
+        self.slots[idx as usize].program = Some(Box::new(program));
         self.len += 1;
         idx
     }
@@ -433,11 +434,11 @@ impl ProgramTable {
             .map(|p| p.seq)
     }
 
-    fn take_program(&mut self, idx: u32) -> Option<Program> {
+    fn take_program(&mut self, idx: u32) -> Option<Box<Program>> {
         self.slots.get_mut(idx as usize)?.program.take()
     }
 
-    fn put_program(&mut self, idx: u32, program: Program) {
+    fn put_program(&mut self, idx: u32, program: Box<Program>) {
         self.slots[idx as usize].program = Some(program);
     }
 
@@ -742,8 +743,14 @@ impl Step {
                                 }
                             }
                             **current = Step::new(template);
-                            at = end;
-                            *start = Some(end);
+                            let missed = now - end >= end - at && end > at;
+                            let skipped = if missed {
+                                missed_runs(template, now - end, end - at, runs, *iterations)
+                            } else {
+                                0.0
+                            };
+                            at = end + skipped;
+                            *start = Some(at);
                         }
                     }
                 }
@@ -938,6 +945,29 @@ impl Step {
                 .zip(ends)
                 .any(|(s, end)| end.is_none() && s.has_active_leaf(target, g)),
             Step::Loop { current, .. } => current.has_active_leaf(target, g),
+        }
+    }
+
+    /// Calls `f` with the node of each step in this subtree (completed or
+    /// remaining), more than once for one that several move.
+    fn for_each_node(&self, f: &mut impl FnMut(NodeId)) {
+        match self {
+            Step::Run { node, .. } => f(*node),
+            Step::Delay { .. } => {}
+            Step::Sequence { steps, .. } | Step::Parallel { steps, .. } => {
+                steps.iter().for_each(|step| step.for_each_node(f));
+            }
+            Step::Loop { current, .. } => current.for_each_node(f),
+        }
+    }
+
+    /// Whether a parallel is in this subtree (completed or remaining).
+    fn has_parallel(&self) -> bool {
+        match self {
+            Step::Run { .. } | Step::Delay { .. } => false,
+            Step::Sequence { steps, .. } => steps.iter().any(Step::has_parallel),
+            Step::Parallel { .. } => true,
+            Step::Loop { current, .. } => current.has_parallel(),
         }
     }
 
@@ -1237,6 +1267,43 @@ fn composite_targets_node(spec: &Composite, target: NodeId) -> bool {
     }
 }
 
+/// How long the whole runs of a loop of `template` take that went by without
+/// a frame (a hidden window draws none), counted in `runs`: the loop goes on
+/// in the run due `late` after the last one's end, or in its last, which ends
+/// it. Out of line: frames within a run do not pay for it.
+#[cold]
+#[inline(never)]
+fn missed_runs(
+    template: &Composite,
+    late: f64,
+    period: f64,
+    runs: &mut u32,
+    iterations: Option<u32>,
+) -> f64 {
+    if !lasts_the_same(template) {
+        return 0.0;
+    }
+    let mut missed = (late / period).floor();
+    if let Some(n) = iterations {
+        missed = missed.min(f64::from(n - *runs - 1));
+        *runs += missed as u32;
+    }
+    missed * period
+}
+
+/// Whether every run of `spec` takes the same time. One with a spring or a
+/// decay does not: those end at the frame that finds them at rest.
+fn lasts_the_same(spec: &Composite) -> bool {
+    match spec {
+        Composite::Run { driver, .. } => matches!(driver, Driver::Timing { .. }),
+        Composite::Sequence(children) | Composite::Parallel { children, .. } => {
+            children.iter().all(lasts_the_same)
+        }
+        Composite::Delay(_) => true,
+        Composite::Loop { child, .. } => lasts_the_same(child),
+    }
+}
+
 fn composite_has_run(spec: &Composite) -> bool {
     match spec {
         Composite::Run { .. } => true,
@@ -1255,6 +1322,146 @@ impl Graph {
             track_dirty: true,
             ..Self::default()
         }
+    }
+
+    /// A copy of `nodes` and what their values come from now and later: the
+    /// nodes they read, the animations that move those, and all that a
+    /// composite among them moves, but for the parts of a parallel that go on
+    /// by themselves ([`Graph::apart`]). It goes on as this graph does,
+    /// without the rest to step.
+    pub(super) fn part(&self, nodes: impl IntoIterator<Item = NodeId>) -> Self {
+        let mut left: Vec<NodeId> = nodes.into_iter().collect();
+        let mut kept = FxHashSet::default();
+        // The programs, and the parts kept of one that comes apart.
+        let mut programs = FxHashMap::default();
+        while let Some(id) = left.pop() {
+            if !kept.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.node(id) {
+                node.for_each_input(|input| left.push(input));
+            }
+            for &idx in self.programs.by_node.get(&id).into_iter().flatten() {
+                let Some(p) = &self.programs.slots[idx as usize].program else {
+                    continue;
+                };
+                let (_, apart) = programs.entry(idx).or_insert_with(|| {
+                    let apart = self.apart(p);
+                    if apart.is_none() {
+                        left.extend(&p.nodes);
+                    }
+                    (p, apart.map(|of| (of, FxHashSet::default())))
+                });
+                if let Some((of, parts)) = apart
+                    && let Step::Parallel { steps, .. } = &p.root
+                    && parts.insert(of[&id])
+                {
+                    steps[of[&id]].for_each_node(&mut |node| left.push(node));
+                }
+            }
+        }
+        let mut part = Self {
+            input_scale: self.input_scale,
+            leaf_ends: self.leaf_ends.clone(),
+            next_leaf: self.next_leaf,
+            ..Self::default()
+        };
+        let mut animating = Vec::new();
+        for &id in &kept {
+            if let Some(slot) = self.slot(id) {
+                part.insert(id, slot.node.clone());
+                if slot.animating_pos != NONE_SLOT {
+                    animating.push((slot.animating_pos, id));
+                }
+            }
+        }
+        // What runs is stepped in the order it is here.
+        animating.sort_unstable();
+        for (_, id) in animating {
+            part.push_animating(part.index[&id], id);
+        }
+        let mut programs: Vec<_> = programs.into_values().collect();
+        programs.sort_unstable_by_key(|(p, _)| p.seq);
+        for (p, apart) in programs {
+            part.programs.push(match (apart, &p.root) {
+                (
+                    Some((of, parts)),
+                    Step::Parallel {
+                        steps,
+                        ends,
+                        stop_together,
+                        at,
+                    },
+                ) => {
+                    let mut parts: Vec<usize> = parts.into_iter().collect();
+                    parts.sort_unstable();
+                    Program {
+                        nodes: kept
+                            .iter()
+                            .copied()
+                            .filter(|id| of.contains_key(id))
+                            .collect(),
+                        root: Step::Parallel {
+                            steps: parts.iter().map(|&i| steps[i].clone()).collect(),
+                            ends: parts.iter().map(|&i| ends[i]).collect(),
+                            stop_together: *stop_together,
+                            at: *at,
+                        },
+                        ..**p
+                    }
+                }
+                _ => (**p).clone(),
+            });
+        }
+        // What was read stays read: a clamp read again rounds again.
+        for &id in &kept {
+            if let (Some(slot), Some(of)) = (part.slot(id), self.slot(id)) {
+                slot.value.set(of.value.get());
+                slot.dirty.set(of.dirty.get());
+            }
+        }
+        let of_part = |ids: &[NodeId]| ids.iter().copied().filter(|id| kept.contains(id)).collect();
+        part.snaps = of_part(&self.snaps);
+        part.preserved_velocities = of_part(&self.preserved_velocities);
+        part
+    }
+
+    /// The part of `program`, a parallel, that moves each of its nodes, where
+    /// no part can change how another goes on: none was interrupted, each
+    /// moves values of its own that no other program does, and none that would
+    /// stop the others has a parallel in it, whose parts can interrupt each
+    /// other.
+    fn apart(&self, program: &Program) -> Option<FxHashMap<NodeId, usize>> {
+        let Step::Parallel {
+            steps,
+            stop_together,
+            ..
+        } = &program.root
+        else {
+            return None;
+        };
+        if *stop_together && steps.iter().any(Step::has_parallel)
+            || self.leaf_ends.values().any(|(ok, _)| !ok)
+        {
+            return None;
+        }
+        let mut of = FxHashMap::with_capacity_and_hasher(program.nodes.len(), Default::default());
+        for (i, step) in steps.iter().enumerate() {
+            let mut alone = true;
+            step.for_each_node(&mut |node| {
+                alone &= of.insert(node, i).is_none_or(|part| part == i);
+            });
+            if !alone {
+                return None;
+            }
+        }
+        of.keys()
+            .all(|node| {
+                let programs = self.programs.by_node.get(node);
+                programs.is_some_and(|p| p.len() == 1)
+                    && matches!(self.node(*node), Some(Node::Value { .. }))
+            })
+            .then_some(of)
     }
 
     /// Moves the node ids invalidated since the last call into `out`.
@@ -4040,6 +4247,108 @@ mod tests {
         assert_eq!(g.value(1), Some(10.0));
     }
 
+    /// A loop that gets no frames for a while (a hidden window) goes on
+    /// where it would be by then, without playing the runs it missed.
+    #[test]
+    fn a_loop_goes_on_at_its_phase_after_time_without_frames() {
+        let up_and_down = |node| {
+            Composite::Sequence(
+                [1.0, 0.0]
+                    .map(|to| Composite::Run {
+                        node,
+                        driver: timing(to, 500.0),
+                    })
+                    .into(),
+            )
+        };
+        let repeat = |child, iterations| Composite::Loop {
+            child: Box::new(child),
+            iterations,
+            reset: false,
+        };
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2, 3]);
+        for (animation, spec) in [
+            (
+                1,
+                Composite::Parallel {
+                    children: vec![
+                        repeat(up_and_down(1), None),
+                        repeat(repeat(up_and_down(2), Some(3)), None),
+                    ],
+                    stop_together: true,
+                },
+            ),
+            (2, repeat(up_and_down(3), Some(3602))),
+        ] {
+            g.apply(
+                AnimationOp::StartComposite {
+                    animation,
+                    key: animation,
+                    spec,
+                },
+                &mut f,
+            );
+        }
+        g.tick(0.0, &mut f);
+        g.tick(0.016, &mut f);
+        for (now, value) in [(3600.25, 0.5), (3601.75, 0.5), (3601.9, 0.2)] {
+            g.tick(now, &mut f);
+            for node in 1..=3 {
+                let v = g.value(node).unwrap();
+                assert!((v - value).abs() < 0.01, "value {node} at {now}: {v}");
+            }
+            assert!(f.is_empty(), "{f:?} at {now}");
+        }
+        // The runs missed count: the last one ends the loop on time.
+        g.tick(3602.25, &mut f);
+        assert_eq!(
+            f,
+            vec![Finished {
+                animation: 2,
+                finished: true,
+                value: None,
+            }]
+        );
+    }
+
+    /// A spring ends at the frame that finds it at rest, so a loop around
+    /// one has missed nothing: it starts over from that frame.
+    #[test]
+    fn a_loop_around_a_spring_starts_over_after_time_without_frames() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1]);
+        g.apply(
+            AnimationOp::StartComposite {
+                animation: 1,
+                key: 1,
+                spec: Composite::Loop {
+                    child: Box::new(Composite::Sequence(vec![
+                        Composite::Run {
+                            node: 1,
+                            driver: spring(1.0),
+                        },
+                        Composite::Run {
+                            node: 1,
+                            driver: timing(0.0, 1000.0),
+                        },
+                    ])),
+                    iterations: None,
+                    reset: false,
+                },
+            },
+            &mut f,
+        );
+        // At rest at 1 after about 1.5 s: hidden on its way back.
+        run(&mut g, &mut f, 0.0, 2.0);
+        g.tick(3599.25, &mut f);
+        assert_eq!(g.value(1), Some(1.0));
+        g.tick(3599.5, &mut f);
+        assert_eq!(g.value(1), Some(0.75));
+    }
+
     #[test]
     fn endless_loops_do_not_finish() {
         let forever = |node, ms| Composite::Loop {
@@ -6570,5 +6879,168 @@ mod tests {
             "bench_composite_parallel_leaf_ends ({leaves} leaves x {rounds} rounds): {elapsed:?} ({:?}/round)",
             elapsed / rounds,
         );
+    }
+
+    /// A part of a graph goes on as the whole does, whatever runs in it.
+    #[test]
+    fn a_part_goes_on_as_the_whole_graph() {
+        let mut seed = 1_u32;
+        let mut pick = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        fn composite(pick: &mut impl FnMut(u32) -> u32, last: u32, depth: u32) -> Composite {
+            let some = |pick: &mut _, depth| {
+                let mut children = Vec::new();
+                for _ in 0..1 + depth {
+                    children.push(composite(pick, last, depth - 1));
+                }
+                children
+            };
+            match if depth == 0 { 0 } else { pick(5) } {
+                0 | 1 => Composite::Run {
+                    node: 1 + pick(last),
+                    driver: driver(pick),
+                },
+                2 => Composite::Sequence(some(pick, depth)),
+                3 => Composite::Parallel {
+                    children: some(pick, depth),
+                    stop_together: pick(2) == 0,
+                },
+                _ => Composite::Loop {
+                    child: Box::new(composite(pick, last, depth - 1)),
+                    iterations: Some(1 + pick(3)),
+                    reset: pick(2) == 0,
+                },
+            }
+        }
+        fn driver(pick: &mut impl FnMut(u32) -> u32) -> Driver {
+            match pick(4) {
+                0 => spring(pick(10) as f32),
+                _ => timing(pick(10) as f32, 50.0 * (1 + pick(6)) as f32),
+            }
+        }
+        let (mut moved, mut cut) = (0, 0);
+        for round in 0..4_000 {
+            // Few values meet often, many leave the parts of a parallel alone.
+            let last = if round % 2 == 0 { 8 } else { 40 };
+            let mut g = graph_of(0.0, []);
+            let mut f = Vec::new();
+            for node in 1..=last {
+                let value = node as f32;
+                g.apply(AnimationOp::CreateValue { node, value }, &mut f);
+            }
+            for node in last + 1..=last + 6 {
+                let (a, b) = (1 + pick(node - 1), 1 + pick(node - 1));
+                g.apply(
+                    if pick(3) == 0 {
+                        snap_clamp(node, a, 5.0)
+                    } else {
+                        add(node, a, Operand::Node(b))
+                    },
+                    &mut f,
+                );
+            }
+            let mut now = 0.0;
+            for id in 1..=6 {
+                let op = match pick(5) {
+                    0 | 1 => AnimationOp::StartComposite {
+                        animation: id,
+                        key: id,
+                        spec: composite(&mut pick, last, 2),
+                    },
+                    2 => AnimationOp::Stop {
+                        node: 1 + pick(last),
+                    },
+                    _ => AnimationOp::Start {
+                        node: 1 + pick(last),
+                        animation: id,
+                        driver: driver(&mut pick),
+                    },
+                };
+                g.apply(op, &mut f);
+                if pick(2) == 0 {
+                    now += f64::from(pick(20)) / 100.0;
+                    g.tick(now, &mut f);
+                }
+                if pick(4) == 0 {
+                    g.settle(1 + pick(last));
+                }
+            }
+            let of = 1 + pick(last + 6);
+            let mut part = g.part([of]);
+            let parts = |g: &Graph| -> usize {
+                let of = |p: &Program| match &p.root {
+                    Step::Parallel { steps, .. } => steps.len(),
+                    _ => 0,
+                };
+                g.programs.iter().map(of).sum()
+            };
+            cut += u32::from((1..parts(&g)).contains(&parts(&part)));
+            let same = |g: &Graph, part: &Graph| {
+                let (whole, part) = (g.eval(of).number(), part.eval(of).number());
+                assert_eq!(whole.to_bits(), part.to_bits(), "{whole} and {part}");
+                whole
+            };
+            let first = same(&g, &part);
+            for _ in 0..40 {
+                now += f64::from(1 + pick(10)) / 100.0;
+                g.tick(now, &mut f);
+                part.tick(now, &mut Vec::new());
+                same(&g, &part);
+            }
+            moved += u32::from(same(&g, &part) != first);
+        }
+        assert!(moved > 1_000 && cut > 100, "{moved} moved, {cut} cut");
+    }
+
+    /// A part that stops the others of its parallel stays with them.
+    #[test]
+    fn a_part_keeps_what_can_stop_it() {
+        let parallel = |stop_together, children| Composite::Parallel {
+            children,
+            stop_together,
+        };
+        let to = |node, to, ms| Composite::Run {
+            node,
+            driver: timing(to, ms),
+        };
+        // Two runs of one value: the second interrupts the first.
+        let twice = parallel(true, vec![to(1, 1.0, 100.0), to(1, 0.5, 100.0)]);
+        // A value set while it waits: its parallel fails once 2 has ended.
+        let waits = Composite::Sequence(vec![Composite::Delay(200.0), to(1, 1.0, 100.0)]);
+        let waits = parallel(false, vec![waits, to(2, 1.0, 300.0)]);
+        for (part, set) in [(twice, false), (waits, true)] {
+            let values = (1..=3).map(|node| AnimationOp::CreateValue { node, value: 0.0 });
+            let mut g = graph_of(0.0, []);
+            let mut f = Vec::new();
+            values.for_each(|op| g.apply(op, &mut f));
+            let spec = parallel(true, vec![part, to(3, 1.0, 1_000.0)]);
+            let (animation, key) = (1, 1);
+            g.apply(
+                AnimationOp::StartComposite {
+                    animation,
+                    key,
+                    spec,
+                },
+                &mut f,
+            );
+            if set {
+                g.tick(0.0, &mut f);
+                g.tick(0.1, &mut f);
+                let (node, value) = (1, 0.2);
+                g.apply(AnimationOp::Set { node, value }, &mut f);
+            }
+            let mut part = g.part([3]);
+            for step in 0..20 {
+                let now = 0.1 + f64::from(step) * 0.1;
+                g.tick(now, &mut f);
+                part.tick(now, &mut Vec::new());
+                assert_eq!(part.eval(3).number(), g.eval(3).number(), "set: {set}");
+            }
+            assert!(g.eval(3).number() < 1.0, "set: {set}");
+        }
     }
 }

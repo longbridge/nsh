@@ -50,17 +50,22 @@ pub(crate) fn registry_packages(lock: &str, names: &[&str]) -> Vec<String> {
 /// Moves the packages of `names` that the workspace `ws`'s lock still takes
 /// from crates.io onto the patches its manifest has for them. Returns the
 /// ones Cargo keeps on crates.io ([`warn_unpatched`]).
-pub(crate) fn follow_patches(ws: &Path, names: &[&str]) -> Vec<String> {
+pub(crate) fn follow_patches(
+    ws: &Path,
+    names: &[&str],
+    cargo: impl Fn() -> Command,
+) -> Vec<String> {
     let lock = ws.join("Cargo.lock");
     let read = || std::fs::read_to_string(&lock).unwrap_or_default();
     let stale = registry_packages(&read(), names);
     if stale.is_empty() {
         return stale;
     }
-    let mut cmd = crate::rust_app::cargo_command();
+    let mut cmd = cargo();
     cmd.arg("update")
         .arg("--manifest-path")
-        .arg(ws.join("Cargo.toml"));
+        .arg(ws.join("Cargo.toml"))
+        .current_dir(ws);
     for spec in &stale {
         cmd.args(["-p", spec]);
     }

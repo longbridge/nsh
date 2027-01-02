@@ -7,7 +7,7 @@ use nsh_core::{
     shape::{Segment, rounded_rect},
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGMutablePath;
+use objc2_core_graphics::{CGContext, CGMutablePath};
 
 /// `rect` shrunk by `d` on every side.
 pub fn inset(rect: CGRect, d: CGFloat) -> CGRect {
@@ -32,6 +32,29 @@ pub fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
 pub fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, reverse: bool) {
     let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
     add_outline(path, rect, corners, radii.continuous, reverse);
+}
+
+/// Adds the outline of [`rounded`] to the path `cx` is building: for a box that
+/// is only drawn, without a path object in between.
+pub fn add_rounded_to(cx: &CGContext, rect: CGRect, radii: CornerRadii) {
+    let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
+    let c = Some(cx);
+    let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
+    segments(rect, corners, radii.continuous, false, &mut |s| match s {
+        Segment::Move(to) => {
+            let (x, y) = cg(to);
+            CGContext::move_to_point(c, x, y);
+        }
+        Segment::Line(to) => {
+            let (x, y) = cg(to);
+            CGContext::add_line_to_point(c, x, y);
+        }
+        Segment::Cubic([c1, c2, to]) => {
+            let ((x1, y1), (x2, y2), (x, y)) = (cg(c1), cg(c2), cg(to));
+            CGContext::add_curve_to_point(c, x1, y1, x2, y2, x, y);
+        }
+        Segment::Close => CGContext::close_path(c),
+    });
 }
 
 /// The area between the outer edge of `rect` (corners `radii`) and the inner
@@ -219,7 +242,7 @@ mod tests {
     use objc2_core_graphics::{CGPath, CGPathElementType};
 
     use super::*;
-    use crate::animated_path::elements;
+    use crate::{animated_path::elements, canvas_image::bitmap_context};
 
     /// The area `path` runs around clockwise, less what it runs around the
     /// other way, with curves as straight lines.
@@ -314,6 +337,36 @@ mod tests {
                     "side {side}, {radii:?}: {b:?}"
                 );
                 assert_eq!(kinds(&path), square, "side {side}, {radii:?}");
+            }
+        }
+    }
+
+    /// A box drawn straight into a context has the outline of its path.
+    #[test]
+    fn an_outline_added_to_a_context_is_that_of_the_path() {
+        let cx = bitmap_context(8, 8).expect("a context");
+        let c = Some(&*cx);
+        let rect = CGRect::new(CGPoint::new(1.25, -2.5), CGSize::new(100.0, 60.0));
+        let uneven = CornerRadii {
+            top_left: px(3.0),
+            bottom_right: px(24.0),
+            ..CornerRadii::default()
+        };
+        let points = |path: &CGPath| -> Vec<_> {
+            let elements = elements(path);
+            elements.iter().map(|e| (e.kind, e.points)).collect()
+        };
+        let even = [0.0, 0.25, 12.0, 30.0, 400.0].map(|r| CornerRadii::all(px(r)));
+        for radii in even.into_iter().chain([uneven]) {
+            for continuous in [false, true] {
+                let radii = CornerRadii {
+                    continuous,
+                    ..radii
+                };
+                CGContext::begin_path(c);
+                add_rounded_to(&cx, rect, radii);
+                let added = CGContext::path(c).expect("a path");
+                assert_eq!(points(&added), points(&rounded(rect, radii)), "{radii:?}");
             }
         }
     }
