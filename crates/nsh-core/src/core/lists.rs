@@ -976,7 +976,7 @@ impl<M: TextEngine> Core<M> {
                     .list
                     .as_mut()
                     .expect("list")
-                    .unplace(cell);
+                    .unplace(i);
             }
         }
         let mut sticky_cells = Vec::new();
