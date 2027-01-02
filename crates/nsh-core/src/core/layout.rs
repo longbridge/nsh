@@ -1,9 +1,6 @@
 //! Layout, origins and headers.
 
-use super::{
-    measure::{INLINE_EPSILON, has_place, reaches_out},
-    *,
-};
+use super::{measure::reaches_out, *};
 
 /// Where an inline view that its text has no room for is put: far away, out
 /// of sight ([`Core::place_attachments`]).
@@ -1319,12 +1316,11 @@ impl<M: TextEngine> Core<M> {
             let measured_width = unrounded.map(|size| snap_to_pixel(size.width, ratio));
             // Attachments that take another size in this box's width build
             // the text again: it is laid out with them in another round.
-            if !hidden
-                && !self.nodes[key as usize].rare().attached.is_empty()
-                && self.fit_attachments(key, content.size.width.0)
-            {
+            let holds_views = !hidden && !self.nodes[key as usize].rare().attached.is_empty();
+            if holds_views && self.fit_attachments(key, content.size.width.0) {
                 continue;
             }
+            let placed = placements.len();
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
@@ -1621,6 +1617,10 @@ impl<M: TextEngine> Core<M> {
                     cx.prepared = None;
                 }
             }
+            // Its lines stay, and the views in them, while its box changed.
+            if holds_views && placements.len() == placed {
+                self.queue_text_overflow(key);
+            }
         }
         // The texts in attachments that took another size above
         // (`fit_attachments`) were queued meanwhile: they make their final
@@ -1670,7 +1670,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let node = &mut self.nodes[key as usize];
-        let room = node.frame.size;
+        let size_around = node.frame.size;
         let (attached, mut out) = node
             .rare
             .as_deref_mut()
@@ -1683,19 +1683,18 @@ impl<M: TextEngine> Core<M> {
             };
             // Its placeholder is its margin box.
             let (size, margin) = self.attachment_box(l);
-            let (x, y) = match points.get(i).copied().flatten() {
+            let point = points.get(i).copied().flatten();
+            let (x, y) = match point {
                 Some(p) => (
                     content.origin.x.0 + p.x.0 + margin.left,
                     content.origin.y.0 + p.y.0 + margin.top,
                 ),
                 None => (CUT_OFF_X.0, 0.0),
             };
-            // One that stays was looked at as the text's frame went out
-            // (`emit_attached_frames`).
-            if self.set_frame(a, rect(x, y, size.width, size.height)) {
-                let view = &self.nodes[a as usize];
-                out = out || has_place(view) && reaches_out(room, view, INLINE_EPSILON);
-            }
+            self.set_frame(a, rect(x, y, size.width, size.height));
+            // Also one that did not move: the text may have a new view, which
+            // has no area yet.
+            out = out || point.is_some() && reaches_out(size_around, &self.nodes[a as usize]);
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
         if out {

@@ -3780,35 +3780,41 @@ fn a_text_that_was_a_span_mounts_its_area_again() {
     assert_eq!(overflow(&batch, 2), area);
 }
 
-/// A view comes from another text to the place it had there, in a text of the
-/// same size: no frame changes, yet its new text has to reach out to it.
+/// Scrolled far away, a text gives up its view; near again, its new one is
+/// told the area of what stands outside it, though nothing in it moved.
 #[test]
-fn a_view_from_another_text_grows_the_area_of_its_new_one() {
+fn a_text_made_again_as_it_comes_near_mounts_its_area_again() {
     let mut c = core();
     let mut ops = text_with_a_box([-20.0, 0.0, 10.0, 10.0]);
-    ops.extend(text_block(7, "ab"));
-    ops.push(style_op(
-        7,
-        &[
-            ("width", StyleValue::Number(100.0)),
-            ("height", StyleValue::Number(16.0)),
-        ],
-    ));
+    ops.extend([
+        Op::Create {
+            id: 20,
+            tag: Tag::Scroll,
+        },
+        style_op(20, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 20,
+            before: None,
+        },
+    ]);
+    ops.extend(child_view(21, 20, 4000.0, &[]));
+    ops.push(Op::Insert {
+        parent: 21,
+        child: 9,
+        before: None,
+    });
     apply(&mut c, ops);
     let area = Some(Some(rect(-4.0, 0.0, 104.0, 16.0)));
+    assert_eq!(overflow(&c.commit().unwrap(), 2), area);
+    c.set_scroll_offset(20, point(px(0.0), px(3000.0)), u32::MAX);
     let batch = c.commit().unwrap();
-    assert_eq!([2, 7].map(|id| overflow(&batch, id)), [area, None]);
-    apply(
-        &mut c,
-        vec![Op::Insert {
-            parent: 7,
-            child: 4,
-            before: None,
-        }],
-    );
+    let gone = |i: &MountItem| matches!(i, MountItem::Delete { id: 2 });
+    assert!(batch.items.iter().any(gone));
+    c.set_scroll_offset(20, point(px(0.0), px(0.0)), u32::MAX);
     let batch = c.commit().unwrap();
-    assert_eq!(frame_of(&batch, 4), None);
-    assert_eq!([2, 7].map(|id| overflow(&batch, id)), [Some(None), area]);
+    assert_eq!(overflow(&batch, 2), area);
+    assert!(matches!(overflow(&batch, 9), Some(Some(_))));
 }
 
 /// Texts under each other, each with a view on its baseline. Their frames are
@@ -3875,36 +3881,6 @@ fn a_view_that_rounding_puts_out_of_its_text_mounts_no_area() {
     assert_eq!(areas(&batch), 0);
     apply(&mut c, vec![card(290.0)]);
     assert_eq!(areas(&c.commit().unwrap()), 0);
-}
-
-/// The card around a text gets another width as what stands outside the text
-/// goes: its area goes with the text's, without one for what stood there.
-#[test]
-fn the_area_around_a_text_waits_for_the_area_of_the_text() {
-    let mut c = core();
-    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
-    assert!(matches!(overflow(&c.commit().unwrap(), 9), Some(Some(_))));
-    apply(
-        &mut c,
-        vec![
-            style_op(9, &[("width", StyleValue::Number(200.0))]),
-            Op::SetText {
-                id: 3,
-                text: "abc".into(),
-            },
-        ],
-    );
-    let batch = c.commit().unwrap();
-    assert!(frame_of(&batch, 9).is_some());
-    let areas: Vec<_> = batch
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            MountItem::Overflow { id: 9, extent } => Some(*extent),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(areas, [None]);
 }
 
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches

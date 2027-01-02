@@ -526,10 +526,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
   ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
   area (`Core::flush_overflow`). An inline view and the text block it is in (not a span around it, which has no view)
-  get theirs there too, once the text has placed the view: a checkbox to the left of its line. The views around the text
-  wait for its area. An inline view counts from a point outside on: the text's frame is rounded to whole pixels, the
-  view's place in the lines is not, so an icon on the baseline can end up to a pixel below it. Inline views the text has
-  no room for are left out. Android's `TextBox` does not look for touches by area yet: there, what an inline view holds
+  get theirs there too, once the text has placed the view: a checkbox to the left of its line. An inline view counts
+  from a point outside on: the text's frame is rounded to whole pixels, the view's place in the lines is not, so an icon
+  on the baseline can end up to a pixel below it. Inline views the text has no room for are left out. Android's `TextBox` does not look for touches by area yet: there, what an inline view holds
   outside its own bounds takes none. A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch

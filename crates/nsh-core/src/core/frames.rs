@@ -1,9 +1,6 @@
 //! Frame geometry and emitting frames.
 
-use super::{
-    measure::{INLINE_EPSILON, OVERFLOW_EPSILON, has_place, reaches_out},
-    *,
-};
+use super::{measure::reaches_out, *};
 
 impl<M: TextEngine> Core<M> {
     /// The frame geometry of laid-out `key` (`unrounded`, the view around
@@ -314,7 +311,6 @@ impl<M: TextEngine> Core<M> {
         let mut escapes = escaping;
         if kind.is_container() && kind != Kind::List {
             let children = std::mem::take(&mut self.nodes[key as usize].children);
-            let waiting = self.pending_overflow.len();
             for &child in &children {
                 if !self.nodes[child as usize].is_layout_root() {
                     self.emit_frames_in(child, false, inner);
@@ -322,14 +318,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.nodes[key as usize].children = children;
-            // The area of a text in it is known once its views are placed, at
-            // the end of the commit: with the former one it would be mounted
-            // twice.
-            if self.pending_overflow.len() == waiting {
-                self.update_overflow(key);
-            } else {
-                self.queue_overflow(key);
-            }
+            self.update_overflow(key);
         }
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
@@ -338,25 +327,20 @@ impl<M: TextEngine> Core<M> {
 
     /// Emits the frames of text block `key`'s inline attachments.
     pub(super) fn emit_attached_frames(&mut self, key: Key, hidden: bool) {
-        let node = &mut self.nodes[key as usize];
-        let size = node.frame.size;
-        let Some(rare) = node.rare.as_deref_mut().filter(|r| !r.attached.is_empty()) else {
+        if self.nodes[key as usize].rare().attached.is_empty() {
             return;
-        };
-        let attached = std::mem::take(&mut rare.attached);
-        // Its box can change around lines that stay, which places none anew.
-        let mut out = rare.overflow.is_some();
+        }
+        let attached = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
         for &id in &attached {
             if let Ok(a) = self.key(id) {
                 self.emit_attachment_frames(a, hidden);
-                let view = &self.nodes[a as usize];
-                out = out || has_place(view) && reaches_out(size, view, INLINE_EPSILON);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
-        if out && !hidden {
-            self.queue_overflow(key);
-        }
     }
 
     /// Emits the frames inside inline attachment `key` (and its own content
@@ -434,7 +418,7 @@ impl<M: TextEngine> Core<M> {
                     self.emit_frames_in(child, false, inner);
                     let child = &self.nodes[child as usize];
                     escapes |= child.escapes;
-                    out = out || reaches_out(size, child, OVERFLOW_EPSILON);
+                    out = out || reaches_out(size, child);
                 }
             }
             self.nodes[key as usize].children = children;
@@ -522,15 +506,13 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sets the frame of `key`; whether it is another. Most frames a layout or
-    /// a list gives are the ones there already.
+    /// Sets the frame of `key`. Most frames a layout or a list gives are the
+    /// ones there already.
     #[inline]
-    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) -> bool {
-        let changed = self.nodes[key as usize].frame != frame;
-        if changed {
+    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
+        if self.nodes[key as usize].frame != frame {
             self.change_frame(key, frame);
         }
-        changed
     }
 
     #[inline(never)]
