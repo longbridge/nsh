@@ -763,6 +763,12 @@ impl Completion {
             list: element_ref(),
         }
     }
+
+    /// Whether a completion list, snippet walk, choice list, or inline
+    /// completion owns Escape ahead of the editor's own `SingleSelection`.
+    pub(crate) fn has_escape(&self) -> bool {
+        self.open.get() || self.snippet.get() || self.choice_open.get() || self.ghost.get()
+    }
 }
 
 impl Ed {
@@ -776,47 +782,11 @@ impl Ed {
         self.props.read_only.get_untracked()
     }
 
-    /// The keys of the list and of inline completion, bound while they
-    /// show (after the editor's own, so they win), and the list closing
-    /// when the caret scrolls out of view.
-    pub(crate) fn follow_completion(&self) {
-        let ed = self.clone();
-        effect(move || {
-            if !ed.completion.open.get() {
-                return;
-            }
-            let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn(&Ed)>| {
-                let e = ed.clone();
-                on_key_with(
-                    keys,
-                    KeyOptions {
-                        when: When::Always,
-                        repeat,
-                        for_focus: true,
-                        ..Default::default()
-                    },
-                    move |_| f(&e),
-                );
-            };
-            bind("up", true, Rc::new(|e| e.move_completion(-1, true)));
-            bind("down", true, Rc::new(|e| e.move_completion(1, true)));
-            bind("ctrl+p", true, Rc::new(|e| e.move_completion(-1, true)));
-            bind("ctrl+n", true, Rc::new(|e| e.move_completion(1, true)));
-            let page = PAGE_ROWS as isize;
-            bind(
-                "pageup",
-                true,
-                Rc::new(move |e| e.move_completion(-page, false)),
-            );
-            bind(
-                "pagedown",
-                true,
-                Rc::new(move |e| e.move_completion(page, false)),
-            );
-            bind("enter", false, Rc::new(|e| e.accept_completion(None)));
-            bind("tab", false, Rc::new(|e| e.accept_completion(None)));
-            bind("escape", false, Rc::new(|e| e.hide_completions()));
-        });
+    /// The keys of snippets, choice lists, inline completions, and the
+    /// completion list, created inside `Ed::bind_keys` (while focused and not
+    /// composing) in ascending precedence order so they tear down during IME
+    /// composition and always re-register after the editor's own keys.
+    pub(crate) fn bind_completion_keys(&self) {
         let ed = self.clone();
         effect(move || {
             if !ed.completion.snippet.get() {
@@ -897,6 +867,47 @@ impl Ed {
             let e = ed.clone();
             on_key_with("escape", always(), move |_| e.hide_inline_completion());
         });
+        let ed = self.clone();
+        effect(move || {
+            if !ed.completion.open.get() {
+                return;
+            }
+            let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn(&Ed)>| {
+                let e = ed.clone();
+                on_key_with(
+                    keys,
+                    KeyOptions {
+                        when: When::Always,
+                        repeat,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| f(&e),
+                );
+            };
+            bind("up", true, Rc::new(|e| e.move_completion(-1, true)));
+            bind("down", true, Rc::new(|e| e.move_completion(1, true)));
+            bind("ctrl+p", true, Rc::new(|e| e.move_completion(-1, true)));
+            bind("ctrl+n", true, Rc::new(|e| e.move_completion(1, true)));
+            let page = PAGE_ROWS as isize;
+            bind(
+                "pageup",
+                true,
+                Rc::new(move |e| e.move_completion(-page, false)),
+            );
+            bind(
+                "pagedown",
+                true,
+                Rc::new(move |e| e.move_completion(page, false)),
+            );
+            bind("enter", false, Rc::new(|e| e.accept_completion(None)));
+            bind("tab", false, Rc::new(|e| e.accept_completion(None)));
+            bind("escape", false, Rc::new(|e| e.hide_completions()));
+        });
+    }
+
+    /// Closes completion overlays when the caret scrolls out of view.
+    pub(crate) fn follow_completion(&self) {
         let ed = self.clone();
         effect(move || {
             ed.scroll_y.get();
@@ -1126,9 +1137,6 @@ impl Ed {
         let (ended, close_choices) = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
-            if inner.inserting {
-                return;
-            }
             let Some(snippet) = inner.snippet.as_mut() else {
                 return;
             };
@@ -1226,7 +1234,7 @@ impl Ed {
 
     /// `showCompletions`: asks at the caret, the query the word before it.
     pub(crate) fn show_completions(&self) {
-        if !self.completion_on() || self.read_only() {
+        if !self.completion_on() || self.read_only() || self.is_composing() {
             return;
         }
         let start = {
@@ -1724,6 +1732,9 @@ impl Ed {
     /// Tab in a snippet: the next placeholder, or with `back` the one
     /// before. Tab after the last stop ends the walk.
     fn snippet_tab(&self, back: bool) {
+        if self.is_composing() {
+            return;
+        }
         if self.read_only() {
             self.end_snippet();
             return;
@@ -1810,6 +1821,9 @@ impl Ed {
     /// The ref's `edit`: the app's replacements, by position, as one undo
     /// step; overlapping ones after the first are dropped.
     pub(crate) fn edit(&self, edits: &[EditorEdit]) {
+        if self.read_only() {
+            return;
+        }
         let ranges = {
             let st = self.st.borrow();
             let mut ranges: Vec<(Range<usize>, String)> = edits
@@ -1832,7 +1846,11 @@ impl Ed {
             kept
         };
         if !ranges.is_empty() {
+            let ended = self.end_composition_for_app();
             self.replace_in_one_step(ranges);
+            if ended {
+                self.cx.emit(EditorEvent::CompositionChange(false));
+            }
         }
     }
 
@@ -1893,7 +1911,10 @@ impl Ed {
             self.hide_inline_completion();
             return;
         }
-        if self.completion.open.get_untracked() || !self.focused.get_untracked() {
+        if self.completion.open.get_untracked()
+            || !self.focused.get_untracked()
+            || self.is_composing()
+        {
             return;
         }
         let event = {

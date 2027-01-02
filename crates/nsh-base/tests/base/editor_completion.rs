@@ -311,6 +311,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .focusable(false)
                         .on_press(move || read_only.set(false)),
                 )
+                .child(
+                    view()
+                        .test_id("prepend-line")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || value.set("TOP\nmid\nab cd".into())),
+                )
                 .child(button(
                     "answer-inline",
                     Box::new(move |a| {
@@ -630,17 +638,31 @@ fn a_composition_keeps_the_decorations_of_its_row() {
 
 #[test]
 fn a_composition_follows_the_caret_to_another_line() {
-    let mut app = start(props("ab cd\nef"));
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("top\nab cd")
+    });
     typed(&mut app, "");
+    app.press_key("down").unwrap();
+    see(&mut app, "Selected 1:0");
     compose(&mut app, true, "da");
     see(&mut app, "daab cd");
-    // The caret moves down while composing: the composition goes along,
-    // the line it left shows its own text again.
-    app.press_key("down").unwrap();
-    see(&mut app, "daef");
-    assert_eq!(rows(&app, "ab cd"), 1);
-    assert_eq!(rows(&app, "daab cd"), 0);
-    see(&mut app, &value("ab cd\nef"));
+    // Arrow keys are suspended while composing so the IME keeps them.
+    app.press_key("up").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Selected 1:0"));
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "top"), 1);
+    // An external edit on an earlier line keeps the composition and shifts its
+    // row: the row it left shows its own text again.
+    app.press("id:prepend-line").unwrap();
+    see(&mut app, "Selected 2:0");
+    see(&mut app, "mid");
+    assert_eq!(rows(&app, "TOP"), 1);
+    assert_eq!(rows(&app, "mid"), 1);
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "damid"), 0);
+    see(&mut app, &value("TOP\nmid\nab cd"));
 }
 
 #[test]
@@ -2260,4 +2282,104 @@ fn typing_before_empty_stops_keeps_the_active_stop() {
     see(&mut app, "Selected 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:6");
+}
+
+#[test]
+fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    let latest_keymap: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<nsh_core::keymap::Keymap>>>,
+    > = std::sync::Arc::default();
+    let seen = latest_keymap.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Keymap(km) = item {
+                *seen.lock().unwrap() = Some(km.clone());
+            }
+        }
+    });
+    let has_binding = |key: &str| {
+        let stroke = nsh_core::keymap::Keystroke::parse(key, Os::Linux).unwrap();
+        latest_keymap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|km| km.bindings().iter().any(|b| b.keystroke == stroke))
+    };
+
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+    for key in ["tab", "shift+tab", "escape", "down"] {
+        assert!(has_binding(key), "expected {key} bound before composition");
+    }
+
+    // Start CJK composition over the first snippet placeholder.
+    compose(&mut app, true, "ni");
+    see(&mut app, "x .fn nameni(arg) {}");
+
+    // Snippet, editor, clipboard, and completion bindings are suspended while
+    // composing so the OS input method owns Tab, Escape, arrows, and Backspace.
+    for key in [
+        "tab",
+        "shift+tab",
+        "escape",
+        "down",
+        "left",
+        "right",
+        "backspace",
+        "mod+x",
+    ] {
+        assert!(
+            !has_binding(key),
+            "expected {key} suspended during composition"
+        );
+    }
+    // Note: Escape is verified via the mounted keymap above because synthetic
+    // `compose()` does not set Headless's platform-side `input.composition`,
+    // so an unbound Escape falls through to `Headless::escape_field` blur.
+    for key in [
+        "tab",
+        "shift+tab",
+        "down",
+        "left",
+        "right",
+        "backspace",
+        "mod+x",
+    ] {
+        app.press_key(key).unwrap();
+    }
+    app.press("id:show").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .fn name(arg) {}")));
+    assert!(app.shows("Selected 0:6-0:10"));
+    assert!(app.shows("x .fn nameni(arg) {}"));
+    assert!(app.shows("Requests 1"));
+
+    // Committing multi-byte CJK text updates snippet stop bounds and restores
+    // snippet Tab / Shift+Tab precedence over editor indent bindings.
+    sink_text(&mut app, "你好");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(arg) {}"));
+    gone(&mut app, "x .fn nameni(arg) {}");
+    for key in ["tab", "shift+tab", "escape", "down"] {
+        assert!(
+            has_binding(key),
+            "expected {key} restored after composition"
+        );
+    }
+
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:6-0:8");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    typed(&mut app, "v");
+    see(&mut app, &value("x .fn 你好(v) {}"));
 }

@@ -2833,10 +2833,23 @@ struct CompositionProps {
 fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
     let value = signal(String::from("one\ntwo\nthree"));
     let heard = signal(Vec::<String>::new());
+    let selections = signal(String::from("0:0"));
     let shown = signal(true);
     let ed = component_ref::<Editor>();
     let button =
         move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+    let action = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .focusable(false)
+            .on_press(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    f(&api);
+                }
+            })
+    };
     view()
         .child(when(
             move || shown.get(),
@@ -2847,6 +2860,9 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
                         .on_change(move |e: &EditorChange| {
                             value.set(e.value.to_string());
                             heard.update(|h| h.push(format!("change {:?}", &*e.value)));
+                        })
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
                         })
                         .on_composition_change(move |composing: &bool| {
                             heard.update(|h| h.push(composing.to_string()));
@@ -2864,24 +2880,51 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
         ))
         .child(text(move || format!("Heard [{}]", heard.get().join(", "))))
         .child(text(move || format!("Value {:?}", value.get())))
+        .child(text(move || format!("Sel {}", selections.get())))
         .child(text(move || if shown.get() { "Open" } else { "Closed" }))
-        .child(button(
-            "replace",
-            Box::new(move || value.set("new\ntext".into())),
-        ))
-        .child(button("clear", Box::new(move || value.set(String::new()))))
-        .child(button(
-            "last-line",
-            Box::new(move || value.set("one\ntwo\nTHREE".into())),
-        ))
-        .child(button(
-            "set-value",
-            Box::new(move || {
-                if let Some(api) = ed.api::<EditorApi>() {
-                    api.set_value("new\ntext".into());
-                }
-            }),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .child(button(
+                    "replace",
+                    Box::new(move || value.set("new\ntext".into())),
+                ))
+                .child(button("clear", Box::new(move || value.set(String::new()))))
+                .child(button(
+                    "last-line",
+                    Box::new(move || value.set("one\ntwo\nTHREE".into())),
+                ))
+                .child(button(
+                    "set-value",
+                    Box::new(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            api.set_value("new\ntext".into());
+                        }
+                    }),
+                ))
+                .child(action(
+                    "set-selections",
+                    Box::new(|a| {
+                        let at = EditorPosition::new(1, 0);
+                        a.set_selections(vec![EditorSelection::new(at, at)]);
+                    }),
+                ))
+                .child(action("insert", Box::new(|a| a.insert("X".into()))))
+                .child(action("go-to-line", Box::new(|a| a.go_to_line(2))))
+                .child(action(
+                    "edit",
+                    Box::new(|a| {
+                        a.edit(vec![EditorEdit::new(
+                            nsh_base::editor::EditorRange::new(
+                                EditorPosition::new(0, 0),
+                                EditorPosition::new(0, 3),
+                            ),
+                            "ONE",
+                        )]);
+                    }),
+                ))
+                .child(action("blur", Box::new(|a| a.blur()))),
+        )
 }
 
 /// The probe with the caret at the start of its text.
@@ -3069,6 +3112,118 @@ fn a_text_the_app_changes_on_another_line_keeps_the_composition() {
     sink_text(&mut app, "你");
     compose(&mut app, false, "");
     see(&mut app, "Value \"你one\\ntwo\\nTHREE\"");
+}
+
+#[test]
+fn programmatic_edits_and_selection_moves_end_active_composition() {
+    // 1. `set_selections` ends composition and drops any delayed stale commit.
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    app.press("id:set-selections").unwrap();
+    see(&mut app, "Heard [true, false]");
+    see(&mut app, "Sel 1:0");
+    assert!(commit_sent(&app));
+    app.wait_for_gone("text:nione", Duration::from_secs(5))
+        .unwrap();
+    see(&mut app, "one");
+
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+    see(&mut app, "Heard [true, false]");
+    sink_text(&mut app, "x");
+    see(&mut app, "Value \"one\\nxtwo\\nthree\"");
+
+    // 2. `insert` ends composition, reports the edit then `false`, and drops
+    //    delayed stale preedit commits.
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    app.press("id:insert").unwrap();
+    see(&mut app, "Value \"Xone\\ntwo\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"Xone\\ntwo\\nthree\", false]",
+    );
+    assert!(commit_sent(&app));
+    app.wait_for_gone("text:nione", Duration::from_secs(5))
+        .unwrap();
+
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"Xone\\ntwo\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"Xone\\ntwo\\nthree\", false]",
+    );
+    sink_text(&mut app, "y");
+    see(&mut app, "Value \"Xyone\\ntwo\\nthree\"");
+
+    // 3. `go_to_line` and `edit` likewise end composition cleanly.
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    app.press("id:go-to-line").unwrap();
+    see(&mut app, "Heard [true, false]");
+    see(&mut app, "Sel 2:0");
+    assert!(commit_sent(&app));
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+
+    let mut app = composing_editor(false, false);
+    app.clear_commands();
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    app.press("id:edit").unwrap();
+    see(&mut app, "Value \"ONE\\ntwo\\nthree\"");
+    see(
+        &mut app,
+        "Heard [true, change \"ONE\\ntwo\\nthree\", false]",
+    );
+    assert!(commit_sent(&app));
+    sink_text(&mut app, "ni");
+    compose(&mut app, false, "");
+    see(&mut app, "Value \"ONE\\ntwo\\nthree\"");
+}
+
+#[test]
+fn blur_during_active_composition_clears_preedit_and_emits_end() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "nione");
+    see(&mut app, "Heard [true]");
+
+    // Blur arrives without a platform `CompositionChange(false)`.
+    app.press("id:blur").unwrap();
+    see(&mut app, "Heard [true, false]");
+    app.wait_for_gone("text:nione", Duration::from_secs(5))
+        .unwrap();
+    see(&mut app, "one");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+
+    // A late platform end event must not emit a duplicate `false`.
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Heard [true, false]"));
+
+    // Refocusing restores key bindings and normal typing immediately.
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 0:1");
+    app.type_text("id:editor", "X").unwrap();
+    see(&mut app, "Value \"oXne\\ntwo\\nthree\"");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as

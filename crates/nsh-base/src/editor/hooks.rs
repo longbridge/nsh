@@ -726,6 +726,7 @@ impl Ed {
     }
 
     pub(crate) fn go_to_line(&self, line: u32) {
+        let ended = self.end_composition_for_app();
         {
             let mut st = self.st.borrow_mut();
             let offset = st.buffer.line_start(line as usize);
@@ -734,6 +735,9 @@ impl Ed {
         self.after(Outcome::Moved);
         let head = self.st.borrow().primary_head();
         self.reveal_offset(head, true);
+        if ended {
+            self.cx.emit(EditorEvent::CompositionChange(false));
+        }
     }
 }
 
