@@ -209,6 +209,8 @@ pub struct TrustStore {
     state: State,
     /// Where the state persists.
     dir: Option<PathBuf>,
+    /// The revocation list in force is not in `dir` yet.
+    unsaved: bool,
 }
 
 impl TrustStore {
@@ -244,6 +246,7 @@ impl TrustStore {
             roots: Vec::new(),
             state,
             dir: Some(dir),
+            unsaved: false,
         })
     }
 
@@ -263,17 +266,22 @@ impl TrustStore {
     /// than the one the store has. Returns its sequence number.
     pub fn update_revocations(&mut self, list: Revocations) -> Result<u64, Error> {
         let (body, _): (RevocationsBody, _) = list.0.open(REVOCATIONS, &self.roots)?;
-        let have = self.revocations().map_or(0, |r| r.sequence);
-        if body.sequence <= have && self.state.revocations.is_some() {
+        let current = self.revocations();
+        let have = current.as_ref().map_or(0, |r| r.sequence);
+        let again = self.unsaved && current.as_ref() == Some(&body);
+        if body.sequence <= have && self.state.revocations.is_some() && !again {
             return Err(Error::StaleRevocations {
                 got: body.sequence,
                 have,
             });
         }
-        let mut next = self.state.clone();
-        next.revocations = Some(list);
-        self.save_state(&next)?;
-        self.state = next;
+        // In force even when it cannot be saved.
+        if !again {
+            self.state.revocations = Some(list);
+        }
+        self.unsaved = true;
+        self.save_state(&self.state)?;
+        self.unsaved = false;
         Ok(body.sequence)
     }
 
@@ -376,6 +384,7 @@ impl TrustStore {
         *highest = build.max(*highest);
         self.save_state(&next)?;
         self.state = next;
+        self.unsaved = false;
         Ok(())
     }
 
@@ -503,21 +512,137 @@ mod tests {
     }
 
     #[test]
-    fn update_revocations_does_not_mutate_memory_when_save_fails() {
+    fn update_revocations_enforces_in_memory_and_retries_after_failed_save() {
         let (dir, root, release, mut store) = fixture("revoke-save-fail");
-        let pkg = signed_pkg(&root, &release, 1);
-        let sha = store.verify(&pkg, "bc").unwrap().sha256;
-        let list = revoke(&root, 1, &[], std::slice::from_ref(&sha));
-        std::fs::write(&dir, b"blocker").unwrap();
-        let err = store.update_revocations(list.clone());
-        assert!(matches!(err, Err(Error::State(_))));
-        assert!(store.state.revocations.is_none());
-        assert!(store.verify(&pkg, "bc").is_ok());
+        let (p1, p2, p3) = (
+            signed_pkg(&root, &release, 1),
+            signed_pkg(&root, &release, 2),
+            signed_pkg(&root, &release, 3),
+        );
+        let s1 = store.verify(&p1, "bc").unwrap().sha256;
+        let s2 = store.verify(&p2, "bc").unwrap().sha256;
+        let s3 = store.verify(&p3, "bc").unwrap().sha256;
 
+        // First list at sequence 0 fails to save, enforces in memory, then retries cleanly.
+        let l0 = revoke(&root, 0, &[], std::slice::from_ref(&s1));
+        std::fs::write(&dir, b"blocker").unwrap();
+        assert!(matches!(
+            store.update_revocations(l0.clone()),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(store.verify(&p1, "bc"), Err(Error::Revoked(_))));
         std::fs::remove_file(&dir).unwrap();
-        assert_eq!(store.update_revocations(list).unwrap(), 1);
-        let err = open_store(&dir, &root).verify(&pkg, "bc");
-        assert!(matches!(err, Err(Error::Revoked(_))));
+        assert_eq!(store.update_revocations(l0.clone()).unwrap(), 0);
+        assert!(matches!(
+            store.update_revocations(l0),
+            Err(Error::StaleRevocations { got: 0, have: 0 })
+        ));
+        assert!(matches!(
+            open_store(&dir, &root).verify(&p1, "bc"),
+            Err(Error::Revoked(_))
+        ));
+
+        // Same-sequence different list cannot overwrite an unsaved revocation list.
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        let l1 = revoke(&root, 1, &[], std::slice::from_ref(&s2));
+        let l1_empty = revoke(&root, 1, &[], &[]);
+        assert!(matches!(
+            store.update_revocations(l1.clone()),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(store.verify(&p2, "bc"), Err(Error::Revoked(_))));
+        assert!(matches!(
+            store.update_revocations(l1_empty),
+            Err(Error::StaleRevocations { got: 1, have: 1 })
+        ));
+        assert!(matches!(store.verify(&p2, "bc"), Err(Error::Revoked(_))));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(store.update_revocations(l1.clone()).unwrap(), 1);
+        assert!(matches!(
+            store.update_revocations(l1),
+            Err(Error::StaleRevocations { got: 1, have: 1 })
+        ));
+
+        // Strictly newer sequences supersede an unsaved list (both failing and succeeding saves).
+        std::fs::create_dir(&tmp).unwrap();
+        let l2 = revoke(&root, 2, &[], std::slice::from_ref(&s2));
+        let l3 = revoke(&root, 3, &[], std::slice::from_ref(&s3));
+        assert!(matches!(
+            store.update_revocations(l2.clone()),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(
+            store.update_revocations(l3.clone()),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(store.verify(&p3, "bc"), Err(Error::Revoked(_))));
+        assert!(matches!(
+            store.update_revocations(l2),
+            Err(Error::StaleRevocations { got: 2, have: 3 })
+        ));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(store.update_revocations(l3.clone()).unwrap(), 3);
+        assert!(matches!(
+            open_store(&dir, &root).verify(&p3, "bc"),
+            Err(Error::Revoked(_))
+        ));
+
+        std::fs::create_dir(&tmp).unwrap();
+        let l4 = revoke(&root, 4, &[], std::slice::from_ref(&s2));
+        let l5 = revoke(&root, 5, &[], std::slice::from_ref(&s3));
+        assert!(matches!(store.update_revocations(l4), Err(Error::State(_))));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(store.update_revocations(l5.clone()).unwrap(), 5);
+        assert!(matches!(
+            store.update_revocations(l5),
+            Err(Error::StaleRevocations { got: 5, have: 5 })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_receipt_persists_unsaved_revocations() {
+        let (dir, root, release, mut store) = fixture("accept-saves-revoke");
+        let (p1, p2, p3) = (
+            signed_pkg(&root, &release, 1),
+            signed_pkg(&root, &release, 2),
+            signed_pkg(&root, &release, 3),
+        );
+        let r1 = store.verify(&p1, "bc").unwrap().receipt();
+        let r2 = store.verify(&p2, "bc").unwrap().receipt();
+        let s3 = store.verify(&p3, "bc").unwrap().sha256;
+        store.accept_receipt(&r1).unwrap();
+
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        let list = revoke(&root, 1, &[], std::slice::from_ref(&s3));
+        assert!(matches!(
+            store.update_revocations(list.clone()),
+            Err(Error::State(_))
+        ));
+        // Already-accepted early return and failed save both leave `unsaved` set.
+        store.accept_receipt(&r1).unwrap();
+        assert!(matches!(
+            store.update_revocations(list.clone()),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(store.accept_receipt(&r2), Err(Error::State(_))));
+        assert!(matches!(
+            store.update_revocations(list.clone()),
+            Err(Error::State(_))
+        ));
+
+        std::fs::remove_dir(&tmp).unwrap();
+        store.accept_receipt(&r2).unwrap();
+        assert!(matches!(
+            store.update_revocations(list),
+            Err(Error::StaleRevocations { got: 1, have: 1 })
+        ));
+        assert!(matches!(
+            open_store(&dir, &root).verify(&p3, "bc"),
+            Err(Error::Revoked(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
