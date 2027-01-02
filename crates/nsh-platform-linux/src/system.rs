@@ -1661,7 +1661,7 @@ impl DialogAnswer {
 
     /// Takes the dialog off the window.
     fn take_down(&self) {
-        DIALOGS.with(|dialogs| {
+        let _ = DIALOGS.try_with(|dialogs| {
             if let Ok(mut dialogs) = dialogs.try_borrow_mut() {
                 dialogs.retain(|d| !std::ptr::eq(&**d, self));
             }
@@ -1678,15 +1678,17 @@ impl DialogAnswer {
 /// Whether `widget` is in an alert or action sheet, which gives the focus
 /// back as it closes.
 pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
-    DIALOGS.with(|dialogs| {
-        dialogs.try_borrow().is_ok_and(|dialogs| {
-            dialogs.iter().any(|d| {
-                d.backdrop
-                    .upgrade()
-                    .is_some_and(|backdrop| widget.is_ancestor(&backdrop))
+    DIALOGS
+        .try_with(|dialogs| {
+            dialogs.try_borrow().is_ok_and(|dialogs| {
+                dialogs.iter().any(|d| {
+                    d.backdrop
+                        .upgrade()
+                        .is_some_and(|backdrop| widget.is_ancestor(&backdrop))
+                })
             })
         })
-    })
+        .unwrap_or(false)
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`

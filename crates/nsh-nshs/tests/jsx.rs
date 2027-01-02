@@ -192,6 +192,117 @@ console.log(typeof (<Input testID={q}
     assert!(e.contains("app.tsx:5:"), "{e}");
 }
 
+/// `<C<T> …>`: the component is called with the type arguments written.
+#[test]
+fn type_arguments_are_given_to_the_component() {
+    const CHOICE: &str = r#"
+interface Item<T extends string> { value: T; label: string }
+interface ChoiceProps<T extends string> { items: Item<T>[]; value?: T; onChange: (value: T) => void }
+function Choice<T extends string>(props: ChoiceProps<T>): Node {
+  const out = new Node("choice");
+  out.props.push(props.items.map((i) => i.value + ":" + i.label).join());
+  props.onChange(props.items[1].value);
+  return out;
+}
+let picked: "a" | "b" = "a";
+const t = { a: "A" };
+"#;
+    // (`items` reads a member, so it is given by a getter.)
+    let items = r#"items={[{ value: "a", label: t.a }, { value: "b", label: "B" }]}"#;
+    let want = "<choice a:A,b:B></choice> b";
+    let check_choice = |tag: &str, more: &str| {
+        check(
+            &format!(
+                r#"{CHOICE}{more}
+const c: Node = <{tag}<"a" | "b"> value={{picked}} onChange={{(v) => {{ picked = v; }}}} {items} />;
+console.log(dump(c), picked);"#
+            ),
+            want,
+        );
+    };
+    check_choice("Choice", "");
+    check_choice(
+        "Kept",
+        "const Kept = <T extends string>(props: ChoiceProps<T>): Node => <Choice<T> {...props} />;",
+    );
+    check_choice(
+        "ui.Choice",
+        "const ui = { Choice<T extends string>(props: ChoiceProps<T>): Node { return Choice<T>(props); } };",
+    );
+    // No props.
+    check(
+        r#"
+function None<T extends string>(props: { value?: T }): Node { return new Node("none"); }
+console.log(dump(<None<"a"> />));
+"#,
+        "<none></none>",
+    );
+}
+
+/// With a spread the component goes through `merge`, with its type
+/// arguments when it is a function of the module; those of another value
+/// are inferred.
+#[test]
+fn type_arguments_are_given_with_spreads() {
+    const PICK: &str = r#"
+interface Props<T extends string> { first?: any; count?: number; value?: T; onChange?: (value: T) => void }
+function Pick<T extends string>(props: Props<T>): Node {
+  const out = new Node("pick");
+  out.props.push(String(props.count));
+  return out;
+}
+const Arrow = <T extends string>(props: Props<T>): Node => Pick<T>(props);
+const ui = { Pick<T extends string>(props: Props<T>): Node { return Pick<T>(props); } };
+const Held = ui.Pick;
+let picked: "a" | "b" = "a";
+const t = { a: "a" };
+const more = { count: 1 };
+"#;
+    for tag in ["Pick", "Arrow"] {
+        check(
+            &format!(
+                r#"{PICK}
+console.log(dump(<{tag}<"a" | "b"> {{...more}} onChange={{(v) => {{ picked = v; }}}} />));"#
+            ),
+            "<pick 2></pick>",
+        );
+    }
+    for tag in ["ui.Pick", "Held"] {
+        check(
+            &format!(
+                r#"{PICK}
+console.log(dump(<{tag}<string> {{...more}} value={{t.a}} />), dump(<{tag}<"a"> />));"#
+            ),
+            "<pick 2></pick> <pick undefined></pick>",
+        );
+    }
+}
+
+/// TypeScript takes attributes with a hyphen that the props do not declare.
+#[test]
+fn attributes_with_a_hyphen_need_no_prop() {
+    check(
+        r#"
+import { Input } from "nsh/base";
+const t = { on: true };
+console.log(dump(<Input aria-expanded={!t.on} />));
+console.log(dump(<Input testID={String(t.on)} aria-label="x" data-n={3} />));
+"#,
+        concat!(
+            "<input aria-expanded=bound:false></input>\n",
+            r#"<~input1 aria-label="x" data-n=3 testID=bound:"true"></~input1>"#,
+        ),
+    );
+    // Others still are checked, next to them.
+    let e = error(
+        r#"import { Input } from "nsh/base";
+const t = { on: true };
+console.log(typeof (<Input aria-busy={t.on} missing={t.on} />));
+"#,
+    );
+    assert!(e.contains("no property `missing`"), "{e}");
+}
+
 /// A variable gets the node, a parameter's function is called with it.
 #[test]
 fn refs_are_assigned_or_called() {

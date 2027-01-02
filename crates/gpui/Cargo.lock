@@ -6262,9 +6262,9 @@ dependencies = [
 
 [[package]]
 name = "nshs"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf536f0429e5ee40314c3fa622553a6d7dc4c58bcadb07645b6dc65cad878456"
+checksum = "76b5986d7de8286e678d8249aa27cf32d95f40d3eb5441f9e48f58bd83a21f13"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -6295,6 +6295,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "encoding_rs",
  "flate2",
+ "foldhash 0.2.0",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
@@ -6304,6 +6305,7 @@ dependencies = [
  "libc",
  "libloading",
  "md-5 0.10.6",
+ "memchr",
  "memmap2",
  "nshs-macros",
  "ocb3",
@@ -6349,9 +6351,9 @@ dependencies = [
 
 [[package]]
 name = "nshs-macros"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bc7378295a04bdac538a232d42ee43910b9e383ca3edb6f84992dcf730102ed"
+checksum = "9d787188dc7f5fc666de2a6278f4d3ba70f36ddc666861e71f0f70423f916c19"
 dependencies = [
  "proc-macro2",
  "quote",

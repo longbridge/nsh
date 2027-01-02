@@ -4246,6 +4246,9 @@ class Player {
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
     this.storageListener = null;
     this.wasm?.nsh_stop();
+    this.audioDispose();
+    this.askBeforeLeaving(false);
+    this.watchPageEnd(false);
     this.mediaSessionDispose();
     this.releaseClasses();
     } finally { this.stopping = false; }
@@ -15034,6 +15037,7 @@ class Player {
     el.addEventListener("loadedmetadata", () =>
       this.playerEmit(player, "load", { duration: this.playerDuration(el) }));
     el.addEventListener("playing", () => {
+      if (player.closed) return;
       buffer(false);
       this.playerStopTimer(player);
       player.timer = setInterval(() => this.playerProgress(player), 250);
@@ -15041,9 +15045,14 @@ class Player {
       if (player.stopped) this.playerEmit(player, "playing");
       player.stopped = false;
     });
-    el.addEventListener("waiting", () => buffer(true));
-    el.addEventListener("canplay", () => buffer(false));
+    el.addEventListener("waiting", () => {
+      if (!player.closed) buffer(true);
+    });
+    el.addEventListener("canplay", () => {
+      if (!player.closed) buffer(false);
+    });
     el.addEventListener("pause", () => {
+      if (player.closed) return;
       this.playerStopTimer(player);
       player.stopped = true;
       // The end pauses the element too: `ended` is what that reports.
@@ -15052,13 +15061,14 @@ class Player {
       this.playerEmit(player, "paused");
     });
     el.addEventListener("ended", () => {
+      if (player.closed) return;
       this.playerStopTimer(player);
       player.stopped = true;
       this.playerProgress(player);
       this.playerEmit(player, "ended");
     });
     el.addEventListener("error", () => {
-      if (!el.getAttribute("src")) return;
+      if (player.closed || !el.getAttribute("src")) return;
       const http = /^https?:/i.test(player.src);
       this.playerFail(player, http ? "network" : "decode", el.error?.message || `media error ${el.error?.code}`);
     });
@@ -15149,7 +15159,7 @@ class Player {
     }
   }
 
-  /** Frees everything the audio of the engine that ran held (`reset`). */
+  /** Frees everything the audio of the engine that ran held (`stop` / `reset`). */
   audioDispose() {
     const audio = this.audio;
     if (!audio) return;

@@ -550,11 +550,15 @@ impl Compiler<'_> {
         }
     }
 
-    /// `hole`, a value of prop `name`, checked against the prop's type.
+    /// `hole`, a value of prop `name`, checked against the prop's type. Not
+    /// with a hyphen in its name (`aria-expanded`): no prop has one, and
+    /// TypeScript takes such attributes though the props do not declare them.
     fn checked(&self, name: &str, hole: String) -> String {
         match &self.host_props {
-            Some(props) => format!("({hole} satisfies {props}[{}])", quote(name)),
-            None => hole,
+            Some(props) if !name.contains('-') => {
+                format!("({hole} satisfies {props}[{}])", quote(name))
+            }
+            _ => hole,
         }
     }
 

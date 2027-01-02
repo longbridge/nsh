@@ -859,6 +859,79 @@ fn children_beside_a_branch_leave_their_siblings() {
     assert!(remade.is_empty(), "{remade:#?}");
 }
 
+const TYPE_ARGUMENTS: &str = r#"
+import { List, mount, signal, Text, View } from "nsh";
+
+interface Item<T extends string> {
+  value: T;
+  label: string;
+}
+interface ChoiceProps<T extends string> {
+  items: Item<T>[];
+  value: T;
+  onChange: (value: T) => void;
+  hitSlop?: number;
+}
+function Choice<T extends string>(props: ChoiceProps<T>) {
+  return (
+    <Text onPress={() => props.onChange(props.items[1].value)}>
+      {`${props.value}: ${props.items.map((item) => item.label).join()}`}
+    </Text>
+  );
+}
+
+const mode = signal<"a" | "b">("a");
+const label = signal("A");
+const more = { hitSlop: 2 };
+mount(() => (
+  <View role="button" aria-expanded={mode() === "b"}>
+    <Choice<"a" | "b">
+      value={mode()}
+      onChange={(v) => mode.set(v)}
+      items={[
+        { value: "a", label: label() },
+        { value: "b", label: "B" },
+      ]}
+    />
+    <Choice<"a" | "b">
+      {...more}
+      value={mode()}
+      onChange={(v) => mode.set(v)}
+      items={[
+        { value: "a", label: label() },
+        { value: "b", label: "C" },
+      ]}
+    />
+    <List<Item<"a" | "b">> each={[{ value: "b", label: label() }]} style={{ height: 100 }}>
+      {(item) => <Text onPress={() => mode.set(item().value)}>{`row ${item().label}`}</Text>}
+    </List>
+  </View>
+));
+"#;
+
+/// A component gets the type arguments written on its element, where an
+/// array reading a signal would not give them, and an attribute with a
+/// hyphen may change, though no prop has its name.
+#[test]
+fn type_arguments_and_changing_attributes_with_a_hyphen() {
+    let (engine, rx) = start_app(TYPE_ARGUMENTS);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    for shown in ["a: A,B", "a: A,C"] {
+        assert!(text_id(&first, shown).is_some(), "{:?}", texts(&first));
+    }
+    if text_id(&first, "row A").is_none() {
+        next(&rx, |b| text_id(b, "row A").is_some());
+    }
+    let choice = text_id(&first, "a: A,B").expect("the first choice");
+    engine
+        .control()
+        .dispatch_event(choice, EventKind::Press, EventPayload::None);
+    let batch = next(&rx, |b| text_id(b, "b: A,B").is_some());
+    assert!(text_id(&batch, "b: A,C").is_some(), "{:?}", texts(&batch));
+}
+
 const IF_ELSE_EXPRESSION: &str = r#"
 import { mount, signal, Text, View } from "nsh";
 

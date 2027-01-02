@@ -517,6 +517,27 @@ fn typing_an_auto_closed_bracket_reports_the_caret_move() {
     see(&mut app, "Sel 0:2");
     see(&mut app, &value("[]"));
     see(&mut app, "Changes 1");
+
+    // A move as any other: `undoSelection` comes back to where it went.
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 0:1");
+    app.press("id:undo-sel").unwrap();
+    see(&mut app, "Sel 0:2");
+}
+
+#[test]
+fn typing_an_auto_closed_bracket_reports_the_match_the_caret_moved_to() {
+    let mut app = start_regex_search("a", "$");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 1 -");
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Matches 1 0");
+    app.type_text("id:editor", "[").unwrap();
+    see(&mut app, "Matches 1 -");
+    app.type_text("id:editor", "]").unwrap();
+    see(&mut app, "Sel 0:3");
+    see(&mut app, "Matches 1 0");
 }
 
 #[test]
@@ -6303,6 +6324,21 @@ fn paste_behavior_report_delivers_event_without_inserting_text() {
     app.press("id:insert-custom").unwrap();
     see(&mut app, "Events [paste,change]");
     see(&mut app, r#"Value "CUSTOMoriginal""#);
+}
+
+#[test]
+fn text_the_app_inserts_over_a_selection_stays_as_typing_goes_on() {
+    let (mut app, _) = start_paste(PasteHarnessProps {
+        text: "original".into(),
+        paste_behavior: PasteBehavior::Report,
+        read_only: false,
+    });
+    focus(&mut app);
+    keys(&mut app, &["shift+end"]);
+    app.press("id:insert-custom").unwrap();
+    see(&mut app, r#"Value "CUSTOM""#);
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, r#"Value "CUSTOM!""#);
 }
 
 #[test]

@@ -348,6 +348,10 @@ Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
 
+Empty paragraphs stay when you export and reimport Markdown. RichEditor writes two more blank lines for each,
+so three blank lines between two paragraphs read as an empty paragraph between them. Other Markdown readers show
+them as the usual space between paragraphs.
+
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
 To keep a soft break at the end of a paragraph, RichEditor writes a line feed as `&#10;` and a carriage return as `&#13;`.
