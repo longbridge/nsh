@@ -5194,7 +5194,7 @@ mod tests {
                     MountItem::InputValue {
                         id: 2,
                         text: "one\0two".into(),
-                        count: 1,
+                        count: 0,
                     },
                 ],
             );
