@@ -83,8 +83,9 @@ user's is `"h12"` where `localeSettings().hourCycle` is `"h11"` or `"h12"`, else
 `min` and `max` bound the time, in the same `"HH:MM"` or `"HH:MM:SS"` form as `value`: business hours, an
 appointment window. A step that would go past a bound lands on it, and one at the bound that would leave the range
 does nothing (it does not wrap out of it). Typed digits that make a time outside the range are held to the nearest
-bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). With
-`min` later than `max`, neither applies. Without them the field accepts any time, as before.
+bound when the segment completes (a half-typed segment is held when the selection moves or the field is left).
+`onChange` reports the time held to the range from the first digit, so the value is in range whenever the app reads it.
+With `min` later than `max`, neither applies. Without them the field accepts any time, as before.
 
 ## Editing
 
