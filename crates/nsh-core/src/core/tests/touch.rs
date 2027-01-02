@@ -418,6 +418,19 @@ fn a_view_hears_that_one_in_it_has_the_touches() {
         apply(&mut c, vec![Op::Command { id, command }]);
         assert!(moved_to(&mut c, &path, x).ends_with(heard), "at {x}");
     }
+    // Its last move again as the inner view takes the touches, though the finger
+    // rests.
+    let command = Command::SetJsResponder { block: true };
+    apply(&mut c, vec![Op::Command { id: inner, command }]);
+    let heard = log(&c.commit().unwrap()).unwrap();
+    assert!(heard.ends_with("moved false|moved true"), "{heard}");
+    let (id, command) = (ROOT_ID, Command::ClearJsResponder);
+    apply(&mut c, vec![Op::Command { id, command }]);
+    for (view, heard) in [(outer, false), (inner, true)] {
+        c.component_event(view, EventKind::PanStart, &EventPayload::None);
+        c.component_event(view, EventKind::PanEnd, &EventPayload::None);
+        assert_eq!(log(&c.commit().unwrap()).is_some(), heard, "{view}");
+    }
     // A pan of the inner view, and one of the outer view itself.
     for (view, event, heard) in [
         (inner, EventKind::PanStart, "moved true"),

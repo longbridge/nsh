@@ -432,12 +432,7 @@ fn content(rv: Rv) -> impl IntoElement {
     )
     .on_responder_release(
         move |_: &ResponderEvent| match desktop || up_mouse.replace(false) {
-            true => {
-                // A pan starts after the move that starts it is heard here,
-                // which can be the last one.
-                up.leave_press();
-                up.release()
-            }
+            true => up.release(),
             false => up.end_sweep(),
         },
     )

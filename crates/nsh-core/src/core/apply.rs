@@ -560,6 +560,10 @@ impl<M: TextEngine> Core<M> {
                 self.key(id)?;
                 self.hold_pressed(touch::Side::Js, Some(id));
                 self.block_native(touch::Side::Js, block.then_some(id));
+                // One batch, as an event's handlers.
+                crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                    self.touches_taken(id)
+                });
                 Ok(())
             }
             Op::Command {

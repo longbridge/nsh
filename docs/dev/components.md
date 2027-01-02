@@ -1221,7 +1221,9 @@ negotiates its own responder, and the core sends both sides' `SetJsResponder` / 
 blocked last wins while both do, and the other's block comes back when it lets go). Both can have the touches at once,
 so a component that an app's views are in asks `touches_taken_inside` in its claims and its responder's listeners, and
 leaves the drag to a view in it that JS made the responder or whose own pan began (`RichEditor`, for a handle in a node
-view). The core knows the pans by their events: a view that pans mounts `PanStart` and `PanEnd` whatever it listens to.
+view). Its responder hears its last move again as that happens (`Core::touches_taken`): the move that starts a pan is
+reported before the pan, and the finger may rest from there on. The core knows the pans by their events: a view that
+pans mounts `PanStart` and `PanEnd` whatever it listens to.
 
 ## Native components of the embedder
 

@@ -2298,7 +2298,8 @@ pub fn render_round() -> u64 {
 /// responder listener runs, follows the touches too: as JS's responder, which
 /// JS's views negotiate apart from the components, or by a pan of its own
 /// that began. An element that an app's views are in (`nsh_base::RichEditor`,
-/// its node views) leaves the drag to them by this.
+/// its node views) leaves the drag to them by this. It is the responder, and
+/// hears its last move again as soon as a view in it has the touches.
 #[doc(hidden)]
 pub fn touches_taken_inside() -> bool {
     executor().touches_inside.get()
