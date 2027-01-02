@@ -228,7 +228,7 @@ pub(super) const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 10] = [
+pub(super) const DISABLED_OFF: [EventKind; 11] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -239,6 +239,7 @@ pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::FileDragOver,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
+    EventKind::TextDrop,
 ];
 
 /// Whether `disabled` changes what a view with `events` mounts.
@@ -525,12 +526,19 @@ pub(super) fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> b
 
 /// The empty text every text leaf starts with, shared: a nested run of
 /// text is a text leaf that never gets content of its own, and an empty
-/// text per leaf would stay allocated for each.
-pub(super) fn empty_text() -> Arc<AttributedText> {
+/// text per leaf would stay allocated for each. Its layout hash, without
+/// and with `merge_paint_spans`, is kept beside it: no leaf hashes it again.
+fn empty_context<P>(merge_paint_spans: bool) -> TextContext<P> {
     crate::pooled_thread_local! {
-        static EMPTY: Arc<AttributedText> = Arc::default();
+        static EMPTY: (Arc<AttributedText>, [u64; 2]) = {
+            let text = Arc::<AttributedText>::default();
+            let hashes = [false, true].map(|merge| text.layout_hash_for(merge));
+            (text, hashes)
+        };
     }
-    EMPTY.with(Arc::clone)
+    EMPTY.with(|(text, hashes)| {
+        TextContext::with_hash(Arc::clone(text), hashes[usize::from(merge_paint_spans)])
+    })
 }
 
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
@@ -538,8 +546,7 @@ pub(super) fn empty_text() -> Arc<AttributedText> {
 /// text, images their image, native components the size they report.
 pub(super) fn leaf_context<P>(kind: Kind, merge_paint_spans: bool) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new_for(
-            empty_text(),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(empty_context(
             merge_paint_spans,
         )))),
         Kind::Image => Some(LeafContext::Image(None)),

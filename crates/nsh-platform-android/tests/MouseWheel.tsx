@@ -5,6 +5,7 @@ const heard = signal("");
 const turns = signal(0);
 const offset = signal(0);
 const across = signal(0);
+const fixed = signal("");
 const say = (name: string) => (e: WheelEvent) => {
   turns.update((n) => n + 1);
   heard.set(
@@ -17,10 +18,11 @@ mount(() => (
   <View style={{ flex: 1, paddingTop: 40, padding: 16, gap: 12 }}>
     <Text>{`heard ${heard()}`}</Text>
     <Text>{`turns ${turns()}`}</Text>
-    <Text>{`page ${Math.round(offset())}`}</Text>
-    <Text>{`across ${Math.round(across())}`}</Text>
+    <Text onPress={() => fixed.set("page")}>{`page ${Math.round(offset())}`}</Text>
+    <Text onPress={() => fixed.set("strip")}>{`across ${Math.round(across())}`}</Text>
     <Scroll
       testID="page"
+      scrollable={fixed() !== "page"}
       style={{ flex: 1 }}
       onScroll={(e) => offset.set(e.offset.y)}
       contentStyle={{ gap: 12 }}
@@ -38,6 +40,7 @@ mount(() => (
       <View onWheel={say("around")}>
         <Scroll
           testID="strip"
+          scrollable={fixed() !== "strip"}
           horizontal
           onScroll={(e) => across.set(e.offset.x)}
           style={{ height: 60 }}

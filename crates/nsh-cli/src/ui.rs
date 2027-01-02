@@ -1037,11 +1037,13 @@ impl Tail {
 }
 
 /// Spawns `cmd`, a process that runs alongside the CLI (a host): its own
-/// output is kept, not shown ([`Tail`]); verbose runs show it.
+/// output is kept, not shown ([`Tail`]); verbose runs show it. On Windows
+/// always through a pipe: a host has a console of its own
+/// (`run::own_console`), and what it writes to this one is lost.
 pub(crate) fn quiet(cmd: &mut Command) -> std::io::Result<(std::process::Child, Tail)> {
     const KEEP: usize = 200;
     let tail = Tail::default();
-    if verbose() && !LOGGING.load(Ordering::Acquire) {
+    if verbose() && !LOGGING.load(Ordering::Acquire) && !cfg!(windows) {
         return Ok((cmd.spawn()?, tail));
     }
     let (reader, writer) = std::io::pipe()?;

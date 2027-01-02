@@ -500,9 +500,14 @@ fn restore_entry(cache_root: &Path, out_dir: &Path, entry: &CacheEntry) -> bool 
         };
         dep_content = dep_content.replace("$BUILD_OUT_DIR", &build_out);
     }
-    if write_atomic(&out_dir.join(&entry.dep_info_name), dep_content.as_bytes()).is_err() {
+    let dep_info = out_dir.join(&entry.dep_info_name);
+    if write_atomic(&dep_info, dep_content.as_bytes()).is_err() {
         return false;
     }
+    // By the clock that also dates what Cargo compares the outputs with.
+    let Ok(now) = fs::metadata(&dep_info).and_then(|file| file.modified()) else {
+        return false;
+    };
     for (filename, blob_sha) in &entry.outputs {
         let src = blob_path(cache_root, blob_sha);
         let dst = out_dir.join(filename);
@@ -512,6 +517,20 @@ fn restore_entry(cache_root: &Path, out_dir: &Path, entry: &CacheEntry) -> bool 
         // output file so later `rustc` invocations can overwrite it safely.
         if fs::copy(&src, &dst).is_err() {
             return false;
+        }
+        // On macOS and Windows the copy is as old as the blob. Cargo (1.101)
+        // builds a crate again, and all that use it, if its outputs are older
+        // than what it depends on, such as its build script that has just run.
+        let _ = fs::File::options()
+            .append(true)
+            .open(&dst)
+            .and_then(|file| file.set_modified(now));
+        // Crates that use this one hash its `.rmeta`, not its `.rlib`.
+        if !filename.ends_with(".rlib")
+            && let Some(stamp) = file_stamp(&dst)
+        {
+            let text = format!("{RESTORED}{stamp}\t{blob_sha}");
+            let _ = write_atomic(&stamp_path(cache_root, &dst), text.as_bytes());
         }
     }
     true
@@ -692,9 +711,13 @@ fn split_dep_paths(rhs: &str) -> Vec<String> {
 /// Racy-file safety window (2 seconds) for lock-free per-file stat stamps.
 const RACY_WINDOW_NANOS: u128 = 2_000_000_000;
 
+/// Before the stamp of a file that [`restore_entry`] made: its hash is known,
+/// not read from a file that may still be written, so it holds at once.
+const RESTORED: &str = "restored:";
+
 /// Content SHA-256 of `path`, accelerated by a lock-free per-file stamp cache
 /// under `<cache_root>/stamps/`. Files modified within the last 2 seconds are
-/// always re-read and hashed directly.
+/// always re-read and hashed directly, except those just restored.
 fn file_sha256_cached(cache_root: &Path, path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     let len = meta.len();
@@ -709,16 +732,14 @@ fn file_sha256_cached(cache_root: &Path, path: &Path) -> Option<String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let stamp = format!("{len}:{mtime}");
-    let key = hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
-    let stamp_path = cache_root
-        .join("stamps")
-        .join(&key[..2])
-        .join(format!("{key}.txt"));
+    let stamp_path = stamp_path(cache_root, path);
     let safe_to_trust = mtime > 0 && now.saturating_sub(mtime) > RACY_WINDOW_NANOS;
-    if safe_to_trust
-        && let Ok(cached) = fs::read_to_string(&stamp_path)
+    if let Ok(cached) = fs::read_to_string(&stamp_path)
         && let Some((cached_stamp, cached_sha)) = cached.trim().split_once('\t')
-        && cached_stamp == stamp
+        && match cached_stamp.strip_prefix(RESTORED) {
+            Some(restored) => restored == stamp,
+            None => safe_to_trust && cached_stamp == stamp,
+        }
     {
         return Some(cached_sha.to_owned());
     }
@@ -728,6 +749,14 @@ fn file_sha256_cached(cache_root: &Path, path: &Path) -> Option<String> {
         let _ = write_atomic(&stamp_path, format!("{stamp}\t{sha}").as_bytes());
     }
     Some(sha)
+}
+
+fn stamp_path(cache_root: &Path, path: &Path) -> PathBuf {
+    let key = hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    cache_root
+        .join("stamps")
+        .join(&key[..2])
+        .join(format!("{key}.txt"))
 }
 
 fn file_stamp(path: &Path) -> Option<String> {
@@ -907,11 +936,34 @@ mod tests {
         trim(&cache, LIMIT);
 
         // Run 2 (hit in a brand-new out2): restores artifacts and rewrites .d!
+        // A build script of the crate has just run there.
+        let built_before = out2.join("build-script-output");
+        fs::write(&built_before, "").unwrap();
+        let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        for dir in fs::read_dir(cache.join("blobs")).unwrap() {
+            for blob in fs::read_dir(dir.unwrap().path()).unwrap() {
+                set_used(&blob.unwrap().path(), 0);
+            }
+        }
         assert_eq!(
             try_cached(&cache, OsStr::new("rustc"), &make_args(&out2)),
             Some(ExitCode::SUCCESS)
         );
-        assert!(out2.join("libnsh_cache_test-deadbeef.rlib").is_file());
+        for output in ["rlib", "rmeta"] {
+            let output = out2.join(format!("libnsh_cache_test-deadbeef.{output}"));
+            assert!(
+                modified(&output) >= modified(&built_before),
+                "Cargo builds {output:?} again if it is older than what it depends on"
+            );
+        }
+        // Its hash is the one stored with it, until something writes the file.
+        let rmeta = out2.join("libnsh_cache_test-deadbeef.rmeta");
+        let hashed = |path: &Path| hex(&Sha256::digest(fs::read(path).unwrap()));
+        let stamp = fs::read_to_string(stamp_path(&cache, &rmeta)).unwrap();
+        assert!(stamp.starts_with(RESTORED));
+        assert_eq!(file_sha256_cached(&cache, &rmeta).unwrap(), hashed(&rmeta));
+        fs::write(&rmeta, "another compiler wrote this").unwrap();
+        assert_eq!(file_sha256_cached(&cache, &rmeta).unwrap(), hashed(&rmeta));
         let dep2 = fs::read_to_string(out2.join("nsh_cache_test-deadbeef.d")).unwrap();
         assert!(
             dep2.contains(out2.to_str().unwrap()),
@@ -921,7 +973,7 @@ mod tests {
             !dep2.contains(out1.to_str().unwrap()),
             "restored .d must not leak out1: {dep2}"
         );
-        let used = fs::metadata(&entry).unwrap().modified().unwrap();
+        let used = modified(&entry);
         assert!(used > SystemTime::UNIX_EPOCH, "a hit counts as a use");
         assert!(trimmed.exists(), "a hit stores nothing");
 

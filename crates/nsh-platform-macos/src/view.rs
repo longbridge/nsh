@@ -3210,6 +3210,7 @@ impl ViewObj {
     fn pointer(&self, event: &NSEvent) {
         if is_mouse_down(event) {
             ARRIVED.set(event.timestamp());
+            crate::popup::note_press(self);
         }
         #[cfg(feature = "dev")]
         {
@@ -7049,6 +7050,15 @@ impl NshView {
             at = at.parent_view()?;
         }
         at.ns().window().map(crate::popup::key_window)
+    }
+
+    /// The window it shows in, an overlay's panel for what is in one: a
+    /// leaf's is its parent's.
+    pub(crate) fn shown_in(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
+        if !self.is_leaf_layer() {
+            return self.ns().window();
+        }
+        self.parent_view()?.shown_in()
     }
 
     /// Whether it is `ancestor` or in its subtree: `isDescendantOf:`, which

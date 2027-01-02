@@ -679,7 +679,7 @@ let content = view()
 An edge pan starts only when the finger goes down within 20 points of that edge: of the screen on phones and tablets, of the window on desktops and of the page on the web. Its pan event's `origin` tells where.
 
 - **iOS** recognizes the drag as the system's screen edge pan. Inside a navigation stack, swiping back goes first: from the left edge, a screen with one to go back to goes back, and the pan takes the drag on the first screen.
-- **Android** leaves the left and right edges to the system's back gesture under gesture navigation: a swipe it takes there goes back, and a pan that had started ends with `cancelled`. With three-button navigation, the pan takes every drag from its edge.
+- **Android** leaves the left and right edges to the system's back gesture under gesture navigation: a swipe it takes there goes back, and a pan that had started ends with `cancelled`. With three-button navigation, the pan takes every drag from its edge. A slider of your own keeps the drags that start on it, as the thumb of a [`Slider`](../elements/slider.md) does, when it has `role="adjustable"` and `accessibilityOrientation="horizontal"` (Rust `.accessibility_orientation(Some(Axis::Horizontal))`; Android 10 and later).
 
 > [!NOTE]
 > Every velocity is in points per second: the responder gesture's `vx` / `vy`, a pan's velocity and a spring's or a decay's, so `vx` goes to a spring or a decay as it is.

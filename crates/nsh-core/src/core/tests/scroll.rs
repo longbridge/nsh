@@ -2101,6 +2101,28 @@ fn a_scroll_view_in_a_list_cell_makes_its_content_when_the_cell_is_placed() {
     }
 }
 
+/// A scroll view made after another went, before a commit, can have its slot,
+/// which the core still has in its list of those to look at: it is in it once.
+#[test]
+fn a_scroll_view_in_the_slot_of_one_that_went_is_looked_at_once() {
+    let mut c = culled_rows(80, 50.0);
+    let slot = c.key(2);
+    assert_eq!(c.culling.len(), 1);
+    for _ in 0..3 {
+        let mut ops = vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 2,
+        }];
+        // The scroll view last: the next view made takes its slot.
+        let rows = (0..80).map(|i| 10 + 2 * i);
+        ops.extend(rows.chain([4, 2]).map(|id| Op::Release { id }));
+        apply(&mut c, ops);
+        add_culled_rows(&mut c, 80, 50.0);
+        assert_eq!(c.key(2), slot);
+        assert_eq!(c.culling.len(), 1);
+    }
+}
+
 #[test]
 fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
     let row = |i: u32| 10 + 2 * i;
@@ -5660,6 +5682,34 @@ fn a_parent_viewport_list_in_a_row_crossing_the_top_anchors_its_own_changes() {
         }
         platform.apply(&c.commit().unwrap(), id, 400.0);
         assert_eq!(platform.y, end);
+    }
+}
+
+/// The rows of a list in its parent's viewport measure taller than estimated:
+/// the view around it scrolls that much farther only once they are in its
+/// layout, and the list goes on to its target then.
+#[test]
+fn a_list_in_a_page_reaches_its_target_as_the_page_grows() {
+    let to_last_row = Command::ScrollToIndex {
+        index: 2,
+        animated: false,
+        view_position: crate::geometry::Percentage(0.0),
+        view_offset: px(0.0),
+    };
+    // The page ends 10 points below the list.
+    for (command, offset) in [
+        (to_last_row, 210.0),
+        (Command::ScrollToEnd { animated: false }, 200.0),
+    ] {
+        let mut c = core();
+        page(&mut c, 0.0, &[3]);
+        c.apply(Op::Command { id: 4, command }).unwrap();
+        // With rows of 50 all of it shows.
+        assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 0.0)]);
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 200.0);
+        let batch = c.commit().unwrap();
+        assert_eq!(page_scrolls(&batch), [(false, offset)]);
     }
 }
 

@@ -164,7 +164,7 @@ view()
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | 非主鼠标按键在 10 点阈值内按下并松开、且未被既有动作消费：`button`（为 `"other"` 时附带 `nativeButton`）、`position`、`pagePosition` 和 `modifiers`；在 `onMouseUp` 之后从最近存活共享祖先触发（见[辅助按键点击](./index.md#auxiliary-clicks)）。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
-| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | 拖动在当前拖放目标上移动，或停留时修饰键有变化，每帧最多一次（macOS、Windows、Linux、Android 与 Web）。 |
+| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | 拖动在当前拖放目标上移动，或停留时修饰键有变化，每帧最多一次（macOS、Windows、Linux、iOS、Android 与 Web）。 |
 | `onFileDragLeave` | `.on_file_drag_leave` | 无 | 本地文件或网页链接离开当前拖放目标。 |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
@@ -210,7 +210,7 @@ view()
 />
 ```
 
-`onFileDragOver` 适用于 macOS、Windows、Linux、Android 和 Web。Android 的拖动不带按键，所以那里两个事件的 `modifiers` 都为空；iOS 和 GPUI 后端的 `onFileDrop` 也不报告按键。移动或复制文件由应用自己完成：来源得到的操作始终是复制，光标也显示复制。在 macOS 上按住 Control 拖动时系统只提供链接操作，拖动会离开目标，请改用 Option 或 Command。在 Wayland 上，合成器可能不把其他应用拖动时的按键告诉应用，这时 `modifiers` 中没有按键。
+`onFileDragOver` 适用于 macOS、Windows、Linux、iOS、Android 和 Web。iOS 和 Android 的拖动不带按键，所以那里两个事件的 `modifiers` 都为空；GPUI 后端的 `onFileDrop` 也不报告按键。移动或复制文件由应用自己完成：来源得到的操作始终是复制，光标也显示复制。在 macOS 上按住 Control 拖动时系统只提供链接操作，拖动会离开目标，请改用 Option 或 Command。在 Wayland 上，合成器可能不把其他应用拖动时的按键告诉应用，这时 `modifiers` 中没有按键。
 
 ```tsx tabs
 const hint = signal("");

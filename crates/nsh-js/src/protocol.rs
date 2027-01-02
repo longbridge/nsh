@@ -15,10 +15,13 @@ use nsh_core::{
         protocol::*,
     },
 };
-use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value};
+use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::dom::{MAX_ARRAY_ITEMS, MAX_DEPTH};
+use crate::{
+    dom::{MAX_ARRAY_ITEMS, MAX_DEPTH},
+    web::js,
+};
 
 /// The length of the app's array `array`, read once and taken from `budget`
 /// ([`crate::dom::take_len`]: more than is left throws a `RangeError`).
@@ -33,6 +36,81 @@ fn take_len(array: &Array<'_>, budget: &mut u32) -> rquickjs::Result<u32> {
 /// [`take_len`] without a budget: any length an array can have.
 fn length(array: &Array<'_>) -> rquickjs::Result<u32> {
     take_len(array, &mut { u32::MAX })
+}
+
+/// The own enumerable string-keyed properties of `object`, in order, each
+/// read as it is reached. Keys are text an app was given, so they are read
+/// with [`js::atom_to_string`] rather than as the `String` keys of
+/// [`Object::props`].
+pub(crate) fn props<'a, 'js>(object: &'a Object<'js>) -> rquickjs::Result<Props<'a, 'js>> {
+    let mut props = Props {
+        object,
+        table: std::ptr::null_mut(),
+        len: 0,
+        at: 0,
+    };
+    let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as std::ffi::c_int;
+    // SAFETY: a live object; the table, when one is made, is freed with
+    // `props`.
+    let read = unsafe {
+        qjs::JS_GetOwnPropertyNames(
+            props.cx(),
+            &mut props.table,
+            &mut props.len,
+            object.as_raw(),
+            flags,
+        )
+    };
+    if read < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(props)
+}
+
+/// The iterator of [`props`].
+pub(crate) struct Props<'a, 'js> {
+    object: &'a Object<'js>,
+    /// `len` keys, owned.
+    table: *mut qjs::JSPropertyEnum,
+    len: u32,
+    at: u32,
+}
+
+impl Props<'_, '_> {
+    #[inline]
+    fn cx(&self) -> js::Ctx {
+        self.object.ctx().as_raw().as_ptr()
+    }
+}
+
+impl<'js> Iterator for Props<'_, 'js> {
+    type Item = rquickjs::Result<(String, Value<'js>)>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at == self.len {
+            return None;
+        }
+        let cx = self.cx();
+        // SAFETY: one of the table's keys, which live as long as it does.
+        let atom = unsafe { (*self.table.add(self.at as usize)).atom };
+        self.at += 1;
+        let entry = js::atom_to_string(cx, atom).and_then(|key| {
+            let value = js::get_atom(cx, self.object.as_raw(), atom)?.take();
+            // SAFETY: an owned value of the object's context.
+            Ok((key, unsafe {
+                Value::from_raw(self.object.ctx().clone(), value)
+            }))
+        });
+        Some(entry.map_err(|js::Throw| rquickjs::Error::Exception))
+    }
+}
+
+impl Drop for Props<'_, '_> {
+    fn drop(&mut self) {
+        // SAFETY: the table from `props`, or null and empty.
+        unsafe { qjs::JS_FreePropertyEnum(self.cx(), self.table, self.len) };
+    }
 }
 
 /// Reports each distinct problem once, so a bad style in a list does not
@@ -311,7 +389,7 @@ fn web_load(arg: &Value<'_>) -> rquickjs::Result<nsh_core::WebLoad> {
         .ok_or_else(|| invalid("`src` must be a URL"))?;
     let mut headers = Vec::new();
     if let Some(h) = o.get::<_, Option<Object<'_>>>("headers")? {
-        for entry in h.props::<String, Value<'_>>() {
+        for entry in props(&h)? {
             let (name, value) = entry?;
             let value = value
                 .as_string()
@@ -544,13 +622,12 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     }
 
     fn entries(&self) -> Vec<(String, Self)> {
-        match self.value.as_object() {
-            Some(o) => o
-                .props::<String, Value>()
+        match self.value.as_object().map(props) {
+            Some(Ok(entries)) => entries
                 .filter_map(|e| e.ok())
                 .map(|(k, v)| (k, Js::new(v, self.reads)))
                 .collect(),
-            None => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
@@ -568,7 +645,7 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
         // warning, not an uncaught exception.
         to_json(&self.value)
             .inspect_err(|_| {
-                let _ = crate::web::js::take_exception(self.value.ctx().as_raw().as_ptr());
+                let _ = js::take_exception(self.value.ctx().as_raw().as_ptr());
             })
             .ok()
     }
@@ -576,8 +653,7 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
         let cx = self.value.ctx().as_raw().as_ptr();
         let v = self.value.as_raw();
-        crate::web::js::is_function(cx, v)
-            .then(|| crate::classes::new_view_callback(cx, self.reads.view, v))
+        js::is_function(cx, v).then(|| crate::classes::new_view_callback(cx, self.reads.view, v))
     }
 }
 
@@ -979,7 +1055,7 @@ fn shadow_list(key: &str, layers: &rquickjs::Array<'_>, len: u32) -> Result<Stri
             .ok_or_else(|| "a layer is an object".to_owned())?;
         let (mut x, mut y, mut blur, mut spread) = (None, None, 0.0, 0.0);
         let (mut color, mut inset) = (None, false);
-        for entry in object.props::<String, Value>() {
+        for entry in props(object).map_err(|e| e.to_string())? {
             let (field, value) = entry.map_err(|e| e.to_string())?;
             if value.is_undefined() {
                 continue;
@@ -1126,7 +1202,7 @@ fn decode_transform_list<'js>(
     let mut steps = Vec::new();
     let mut step_animated = Vec::new();
     for i in 0..len as usize {
-        for entry in items.get::<Object>(i)?.props::<String, Value>() {
+        for entry in props(&items.get::<Object>(i)?)? {
             let (key, value) = entry?;
             let Some(kind) = TransformKind::parse(&key) else {
                 warnings.warn(format!("unsupported transform `{key}`"));
@@ -1483,8 +1559,10 @@ const JSON_DEPTH: usize = 64;
 pub(crate) const JSON_ENTRIES: usize = 1 << 20;
 
 /// A JS value as JSON for a native component (like `JSON.stringify`:
-/// functions and symbols become `null`, non-finite numbers too). Values
-/// nested deeper than [`JSON_DEPTH`] or larger than [`JSON_ENTRIES`] throw.
+/// functions and symbols become `null`, non-finite numbers too). A lone
+/// surrogate, in a string or a key, becomes U+FFFD, as where a component
+/// takes a string. Values nested deeper than [`JSON_DEPTH`] or larger than
+/// [`JSON_ENTRIES`] throw.
 pub(crate) fn to_json<'js>(value: &Value<'js>) -> rquickjs::Result<nsh_core::JsonValue> {
     let mut entries = 0;
     json(value, 0, &mut entries)
@@ -1519,11 +1597,8 @@ fn json<'js>(
             }
         }
         Type::String => J::String(
-            value
-                .as_string()
-                .map(|s| s.to_string())
-                .transpose()?
-                .unwrap_or_default(),
+            js::to_string(value.ctx().as_raw().as_ptr(), value.as_raw())
+                .map_err(|js::Throw| rquickjs::Error::Exception)?,
         ),
         Type::Array => {
             let array = value.as_array().expect("array");
@@ -1543,7 +1618,7 @@ fn json<'js>(
         Type::Object => {
             let object = value.as_object().expect("object");
             let mut out = serde_json::Map::new();
-            for entry in object.props::<String, Value>() {
+            for entry in props(object)? {
                 let (key, item) = entry?;
                 *entries += 1;
                 if *entries > JSON_ENTRIES {
@@ -2110,6 +2185,91 @@ mod tests {
         assert!(warnings.reported("unsupported style property `opacity\0`"));
         let surrogate = String::from_utf8_lossy(b"\xED\xA0\x80");
         assert!(warnings.reported(&format!("unsupported style property `{surrogate}`")));
+    }
+
+    /// [`to_json`] of `source`, and the exception it threw otherwise.
+    fn json_of(source: &str) -> Result<nsh_core::JsonValue, String> {
+        with_value(source, |v| {
+            to_json(&v.value).map_err(|e| format!("{e}: {:?}", v.value.ctx().catch()))
+        })
+    }
+
+    #[test]
+    fn json_keys_with_a_lone_surrogate_are_text() {
+        let json = json_of(
+            "{ 'half \\uD83D': 1, '\\uDE00 half': { '\\uD800\\uD800': 2 }, 'whole \\uD83D\\uDE00': 3, 'größe': 4, 5: 5 }",
+        )
+        .unwrap();
+        let want = serde_json::json!({
+            "5": 5,
+            "half \u{FFFD}": 1,
+            "\u{FFFD} half": { "\u{FFFD}\u{FFFD}": 2 },
+            "whole \u{1F600}": 3,
+            "größe": 4,
+        });
+        assert_eq!(json, want);
+        // Text that can be written and read again.
+        let text = json.to_string();
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert_eq!(
+            serde_json::from_str::<nsh_core::JsonValue>(&text).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn json_keys_with_a_nul_are_whole() {
+        assert_eq!(
+            json_of("{ 'a\\0b': 1, 'a': 2, '\\0': 3 }").unwrap(),
+            serde_json::json!({ "a\0b": 1, "a": 2, "\0": 3 })
+        );
+    }
+
+    #[test]
+    fn json_strings_with_a_lone_surrogate_are_text() {
+        assert_eq!(
+            json_of("['half \\uD83D', { a: '\\uDE00' }, '\\uD83D\\uDE00', 'a\\0b']").unwrap(),
+            serde_json::json!(["half \u{FFFD}", { "a": "\u{FFFD}" }, "\u{1F600}", "a\0b"])
+        );
+    }
+
+    #[test]
+    fn json_throws_what_reading_a_property_throws() {
+        let thrown = json_of("{ a: 1, get b() { throw new RangeError('no b'); } }").unwrap_err();
+        assert!(thrown.contains("no b"), "{thrown}");
+        // Listing the keys may throw too.
+        let source = "new Proxy({}, { ownKeys() { throw new RangeError('no keys'); } })";
+        let thrown = with_value(source, |v| {
+            let listed = props(v.value.as_object().unwrap()).map(|_| ());
+            assert!(listed.is_err());
+            format!("{:?}", v.value.ctx().catch())
+        });
+        assert!(thrown.contains("no keys"), "{thrown}");
+    }
+
+    #[test]
+    fn object_entries_have_whole_names() {
+        let names = with_value("{ 'a\\0b': 1, '\\uD83D': 2, c: 3 }", |v| {
+            let entries = v.entries().into_iter();
+            entries
+                .map(|(key, v)| (key, v.as_number().unwrap()))
+                .collect::<Vec<_>>()
+        });
+        let names: Vec<_> = names.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        assert_eq!(names, [("a\0b", 1.0), ("\u{FFFD}", 2.0), ("c", 3.0)]);
+        // A transform and a header are no shorter name's.
+        let mut warnings = Warnings::default();
+        with_value("{ transform: [{ 'rotate\\0': '1deg' }] }", |v| {
+            style_patch(&v.value, &mut warnings).unwrap();
+        });
+        assert!(warnings.reported("unsupported transform `rotate\0`"));
+        let load = |name: &str| {
+            let source = format!("{{ src: 'https://a.b', headers: {{ '{name}': 'v' }} }}");
+            with_value(&source, |v| web_load(&v.value).is_ok())
+        };
+        assert!(load("X-Name"));
+        assert!(!load("X-Name\\0"));
+        assert!(!load("\\uD83D"));
     }
 
     #[test]

@@ -223,6 +223,14 @@ made once the commit is in the text (`Ed::after_composition`).
 can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
 composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
 `commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
+Incremental programmatic edits, selection moves and `run(command)` (`insert`, `paste`, `edit`, `setSelections`,
+`replace`, `goToLine`, `run`) instead commit any active composition in place first via `after_composition_action`
+(FIFO queue with a `COMPOSITION_END_WAIT` fallback, or a synchronous commit before `replaceAll`), preserving composed
+words such as Latin typing on Android. If the editor loses focus while a composition is still open (blur without
+`CompositionChange(false)`), `focus_changed(false)` types what the sink holds, clears the preedit and composing state (or
+commits before draining any already-queued programmatic actions) and emits `CompositionChange(false)`. A browser tab or
+window that goes to the back reports the blur first and the end after it, with no change: the held text is all there is
+of the word.
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
@@ -232,7 +240,10 @@ whole lines.
 ### Keys
 
 The bindings of `keymap.rs` are registered with `on_key_with` in an effect that runs while the editor has the focus
-(`focused`), so arrows and Tab reach other inputs when it does not. They are data: `default_bindings(apple)` gives
+(`focused`), so arrows and Tab reach other inputs when it does not. Both the editor's key closures and completion /
+snippet / choice / inline-completion key closures return early while `is_composing()` is true, so platforms that still
+deliver `When::Always` shortcuts during composition leave preedit keys to the input method without rebuilding the key
+table on every composed word. They are data: `default_bindings(apple)` gives
 macOS and iOS their conventions (Option moves by words, Command to line and text ends, Cocoa's Emacs keys) and the
 others theirs (Control by words, Home / End, Control+Home / End), on a common VS Code set. The commands the
 controller runs itself (find next / previous, folding, `findWithSelection`, the selection history, expanding) are bound
@@ -567,14 +578,16 @@ block (`fold::fold_starting_at`, `fold::fold_for`, `fold::fold_ranges_in`), and 
 
 The state keeps every folded range, nested ones included (`State::folded`, as VS Code does); the display map hides the
 outermost ones. Folding a block keeps the folds inside it, so unfolding it shows them folded; an edit that unfolds a
-fold (one of its lines changed) leaves the folds inside it folded. `fold` on a line no fold starts on folds the
-innermost one around it; `foldRecursive` / `unfoldRecursive` take a fold and every fold inside it, `foldLevel(n)` the
-folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelection` / `foldRange` any lines (a fold
-crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first line; a caret
-moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are reported with
-`onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are: the editor owns
-them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the markers
-and the folds.
+fold (one of its lines changed) leaves the folds inside it folded. Folds follow each change of an edit, by the lines it
+ran over (`fold_set::EditedLines`, which looks them up only for a fold or app range that lies among them), not the one
+`LineSpan` around them all: a fold between two carets that type stays folded, as does one with a line added, pasted or
+deleted right above or below it. `fold` on a line no fold starts on folds the innermost one around it; `foldRecursive` / `unfoldRecursive` take a fold and every fold inside it,
+`foldLevel(n)` the folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelection` / `foldRange` any
+lines (a fold crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first
+line; a caret moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are
+reported with `onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are:
+the editor owns them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the
+markers and the folds.
 
 ## Parts and their defaults
 

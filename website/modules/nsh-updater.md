@@ -230,7 +230,8 @@ Calling it again replaces the update that waits (call it after downloading a new
 installs at once instead. An app that quits normally installs it, also when it quits to restart
 (`Application.restart()`, which then starts the new version); a crash or a kill does not, and the next `checkForUpdate`
 offers the update again. If moving it into place fails as the app quits (the user moved the app meanwhile), the app
-stays as it was and quits all the same; the failure is logged.
+stays as it was and quits all the same; the failure is logged. The same happens when something else, such as an
+installer, put another version in the app's place while the update waited: that version stays.
 
 ```tsx
 await downloadUpdate();

@@ -2024,6 +2024,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// How tall a text with `adjustsFontSizeToFit` is at the size it is drawn
+    /// at, which `textAlignVertical` places it by without fitting it again.
+    /// NaN when this layout was not placed by it.
+    fitted_height: Points,
     /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
     /// less or more than that of `content`; infinite when no width would show
     /// more of it.
@@ -2043,8 +2047,14 @@ impl<P> TextContext<P> {
     }
 
     fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
+        let layout_hash = text.layout_hash_for(merge_paint_spans);
+        Self::with_hash(text, layout_hash)
+    }
+
+    /// [`Self::new_for`] of a text whose layout hash is known.
+    fn with_hash(text: Arc<AttributedText>, layout_hash: u64) -> Self {
         Self {
-            layout_hash: text.layout_hash_for(merge_paint_spans),
+            layout_hash,
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2430,6 +2440,8 @@ pub struct Core<M: TextEngine> {
     /// their `TextLayout` events are dispatched ([`keep_geometry`]).
     geometries: rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
     measure_cache: MeasureCache<M::Prepared>,
+    /// The last [`FIELD_SAMPLE`] built, with its layout hash.
+    field_sample: Option<(Arc<AttributedText>, u64)>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
     /// The next layout follows a change of the viewport, or the text that
@@ -2601,11 +2613,11 @@ pub struct Core<M: TextEngine> {
     measure_seen: Vec<watch::SeenMeasure>,
     /// The measure watches whose handlers ran in the last round that
     /// looked at them (`watch.rs`).
-    measure_ran: Vec<u32>,
+    measure_ran: rustc_hash::FxHashSet<u32>,
     /// How many times each measure watch's handler ran in this commit, by
     /// watch: a watch that runs again in every round moves what it
     /// measures itself (`watch.rs`).
-    measure_runs: Vec<(u32, u32)>,
+    measure_runs: rustc_hash::FxHashMap<u32, u32>,
     /// Canvases fitting a view box into their box
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
@@ -2631,6 +2643,9 @@ pub struct Core<M: TextEngine> {
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: relations::Relators,
+    /// Whether something any relator can observe changed since the last
+    /// [`Core::sync_relations`].
+    relations_dirty: bool,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,
@@ -2833,6 +2848,9 @@ pub struct Core<M: TextEngine> {
     /// The view with the keyboard focus, by key and id (keys are reused),
     /// as the platform reports it (`classes::focus_reported`).
     focus: Option<(Key, NodeId)>,
+    /// Inputs released with the focus, until the ones made in their place
+    /// have it: made with the first, as most apps have none.
+    replaced_inputs: Option<Box<input::ReplacedInputs>>,
     /// The focus and the views around it, innermost first: the views in
     /// `focus-within` (`classes::update_focus_within`).
     focus_chain: Vec<(Key, NodeId)>,
