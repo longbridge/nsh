@@ -40,13 +40,16 @@ const ANSWERS: usize = 4;
 /// does.
 const PIECE: CFIndex = 8;
 
+/// Held while a typesetter works whose text was let go, by lines alone.
+static LET_GO: Mutex<()> = Mutex::new(());
+
 /// What answers for a long line in pieces: one that is all of a text. `T` is
 /// what the lock the text is typeset under holds.
 pub struct LongLine<T> {
     string: CFRetained<CFAttributedString>,
     typesetter: CFRetained<CTTypesetter>,
     /// Held while the typesetter works, which is for one thread at a time. Who
-    /// else uses it holds this; once nobody does it is this line's alone.
+    /// else uses it holds this; once the text is let go, [`LET_GO`] is held.
     typesetting: Weak<Mutex<T>>,
     /// Its length in UTF-16 units.
     end: CFIndex,
@@ -57,8 +60,9 @@ pub struct LongLine<T> {
 
 // SAFETY: nobody changes the string, and its attributes are what the line itself
 // holds, which its owner sends and shares as well. The typesetter works under
-// the lock of `typesetting`, or under the state's when no other owner is left
-// to. The lines in the state are immutable, and read under its lock.
+// the lock of `typesetting`, or under `LET_GO` when that has no owner left,
+// and never will again. The lines in the state are immutable, and read under
+// its lock.
 unsafe impl<T: Send> Send for LongLine<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for LongLine<T> {}
@@ -226,8 +230,8 @@ impl<T> LongLine<T> {
         (end <= glyph.x() + 1e-3).then_some(end)
     }
 
-    /// What `read` finds in a piece that answers for `index`; a new one does
-    /// for the characters `of`.
+    /// What `read` finds in a piece that has the carets of the characters
+    /// `of`, `index` among them.
     fn piece<R>(
         &self,
         line: &CTLine,
@@ -253,7 +257,8 @@ impl<T> LongLine<T> {
         found
     }
 
-    /// Makes `piece` one that answers for `index`; whether it is a new one.
+    /// Makes `piece` one that has the carets of the characters `of`, `index`
+    /// among them; whether it is a new one.
     fn find(
         &self,
         piece: &mut Option<Piece>,
@@ -265,7 +270,10 @@ impl<T> LongLine<T> {
         if !(0..=self.end).contains(&index) || self.character(index)?.start != index {
             return None;
         }
-        if piece.as_ref().is_some_and(|p| p.of.contains(&index)) {
+        // All of them: the last character of a piece is not known to be as wide
+        // as in the line, which who looks for the nearest caret has to know.
+        let has = |p: &Piece| p.of.contains(of.start()) && p.of.contains(of.end());
+        if piece.as_ref().is_some_and(has) {
             return Some(false);
         }
         *piece = Some(self.typeset(line, of)?);
@@ -314,6 +322,10 @@ impl<T> LongLine<T> {
                 let _held = typesetting
                     .as_ref()
                     .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+                // Two lines can be of one text, in boxes of two sizes.
+                let _alone = typesetting
+                    .is_none()
+                    .then(|| LET_GO.lock().unwrap_or_else(PoisonError::into_inner));
                 // SAFETY: a range within the typesetter's string.
                 unsafe { self.typesetter.line(part) }
             };
@@ -707,6 +719,20 @@ mod tests {
                     // SAFETY: a valid line.
                     let one = unsafe { line.string_index_for_position(CGPoint::new(x, 0.0)) };
                     assert_eq!(index, one, "{language} {kern} {x} of {text:?}");
+                }
+            }
+            // Right after a caret near by, whose piece can answer as well.
+            for _ in 0..300 {
+                let index = random(range.length as usize) as CFIndex;
+                let x = caret(index) + random(3_000) as f64 / 100.0 - 15.003;
+                let hit = ask(&long, |long| {
+                    long.carets(&line, index);
+                    long.index_at(&line, x)
+                });
+                if let Some(hit) = hit {
+                    // SAFETY: a valid line.
+                    let one = unsafe { line.string_index_for_position(CGPoint::new(x, 0.0)) };
+                    assert_eq!(hit, one, "{language} {kern} {x} after {index} of {text:?}");
                 }
             }
             for index in 0..=range.length {

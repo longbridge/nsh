@@ -1539,7 +1539,7 @@ pub struct TruncationGrowthCache {
 }
 
 // SAFETY: `CTFont` is immutable and thread-safe; the cache is only accessed
-// under `Prepared::typesetting`'s lock (macOS) or engine-thread `RefCell` (iOS).
+// under `Prepared::typesetting`'s lock.
 unsafe impl Send for TruncationGrowthCache {}
 
 /// Collects the deduplicated raw `CTFont` pointers of `line`'s runs on the
