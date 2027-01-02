@@ -1092,24 +1092,72 @@ fn selection_commands_since(app: &Headless, id: NodeId, from: usize) -> Vec<Comm
 }
 
 #[test]
-fn alphanumeric_composition_holds_preedit_and_selection_until_commit() {
+fn alphanumeric_valid_composition_fills_cells_and_completes_without_end_event() {
     let (mut app, state) = start_tracking::<AlphanumericSix>();
     let field_id = state.lock().unwrap().field.expect("the otp field");
     app.type_text("id:otp", "").unwrap();
     state.lock().unwrap().input_values.clear();
 
-    // Preedit text and selection updates during composition must not fill
-    // cells, emit events, write back to the field, or snap the selection.
+    // Android soft keyboards report ordinary Latin words as live compositions
+    // without an end event after the last character: valid alphanumeric input
+    // must fill cells live and complete once without writing back to the field
+    // or clobbering the selection.
     let before = app.screen().commands().len();
-    app.compose("id:otp", "nihao1").unwrap();
-    send_change_text(&app, field_id, "nihao1", 1);
+    for (idx, step) in ["a", "ab", "abc", "abcd", "abcde", "abcdef"]
+        .iter()
+        .enumerate()
+    {
+        let end = step.len() as u32;
+        send_composition(&app, field_id, true, step);
+        send_change_text(&app, field_id, step, (idx + 1) as u32);
+        send_selection(&app, field_id, end, end);
+    }
+
+    see(&mut app, "Changes [A,AB,ABC,ABCD,ABCDE,ABCDEF]");
+    see(&mut app, "Completes [ABCDEF]");
+    for ch in ["A", "B", "C", "D", "E", "F"] {
+        assert!(app.shows(ch), "missing {ch}: {:?}", app.screen().texts());
+    }
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        state.lock().unwrap().input_values.is_empty(),
+        "field value written mid-composition: {:?}",
+        state.lock().unwrap().input_values
+    );
+    assert!(
+        selection_commands_since(&app, field_id, before).is_empty(),
+        "selection was clobbered during valid composition"
+    );
+
+    // Extra characters past the length while still composing emit nothing more.
+    send_composition(&app, field_id, true, "abcdefg");
+    send_change_text(&app, field_id, "abcdefg", 7);
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, "Changes [A,AB,ABC,ABCD,ABCDE,ABCDEF]");
+    see(&mut app, "Completes [ABCDEF]");
+    assert!(state.lock().unwrap().input_values.is_empty());
+}
+
+#[test]
+fn alphanumeric_composition_holds_unconverted_text_and_selection_until_commit() {
+    let (mut app, state) = start_tracking::<AlphanumericSix>();
+    let field_id = state.lock().unwrap().field.expect("the otp field");
+    app.type_text("id:otp", "").unwrap();
+    state.lock().unwrap().input_values.clear();
+
+    // Unconverted / rejected preedit text (segmented pinyin, kana) and
+    // selection updates must not fill cells, emit events, write back to the
+    // field, or snap the selection.
+    let before = app.screen().commands().len();
+    app.compose("id:otp", "ni'hao").unwrap();
+    send_change_text(&app, field_id, "ni'hao", 1);
     send_selection(&app, field_id, 0, 6);
     app.wait(Duration::from_millis(50)).unwrap();
 
     see(&mut app, "Changes []");
     see(&mut app, "Completes []");
     assert!(state.lock().unwrap().input_values.is_empty());
-    for ch in ["N", "I", "H", "A", "O", "1"] {
+    for ch in ["N", "I", "H", "A", "O"] {
         assert!(
             !app.shows(ch),
             "preedit leaked {ch}: {:?}",
@@ -1121,13 +1169,20 @@ fn alphanumeric_composition_holds_preedit_and_selection_until_commit() {
         "selection was clobbered during composition"
     );
 
-    // Platforms that deliver the committed text before `CompositionChange(false)`
-    // still hold it until composition ends, then fill the cells once.
-    send_change_text(&app, field_id, "A1B", 2);
+    app.compose("id:otp", "あ").unwrap();
+    send_change_text(&app, field_id, "あ", 2);
     app.wait(Duration::from_millis(50)).unwrap();
     see(&mut app, "Changes []");
+    see(&mut app, "Completes []");
+    assert!(!app.shows("あ"));
     assert!(state.lock().unwrap().input_values.is_empty());
+    assert!(
+        selection_commands_since(&app, field_id, before).is_empty(),
+        "selection was clobbered during kana preedit"
+    );
 
+    // Committing valid characters fills the cells once with no duplicate on
+    // CompositionChange(false).
     app.compose("id:otp", "A1B").unwrap();
     app.press_key("enter").unwrap();
     see(&mut app, "Changes [A1B]");
@@ -1299,23 +1354,28 @@ fn blur_mid_composition_resets_composing_for_subsequent_typing() {
 
 #[test]
 fn controlled_refused_edit_after_composition_restores_field() {
-    let (mut app, inputs) = start_observing::<ControlledRefusing>();
-    let field_id = otp_field(&inputs);
+    let (mut app, state) = start_tracking::<ControlledRefusing>();
+    let field_id = state.lock().unwrap().field.expect("the otp field");
     app.type_text("id:otp", "").unwrap();
     assert_eq!(field(&mut app, "id:otp"), "12");
+    state.lock().unwrap().input_values.clear();
 
-    // Hold the edit until composition ends; the app refuses '9', so the field
-    // reverts to "12" and subsequent typing builds on "12".
+    // Valid digit '9' reports live during composition without writing back to
+    // the native field or clobbering selection; the app refuses it, and ending
+    // composition restores the native field to "12" without re-emitting Change.
+    let before = app.screen().commands().len();
     send_composition(&app, field_id, true, "9");
     send_change_text(&app, field_id, "129", 1);
-    app.wait(Duration::from_millis(50)).unwrap();
-    see(&mut app, "Changes []");
-    assert_eq!(field(&mut app, "id:otp"), "12");
+    app.idle(Duration::from_millis(20)).unwrap();
+    see(&mut app, "Changes [129]");
+    assert!(state.lock().unwrap().input_values.is_empty());
+    assert!(selection_commands_since(&app, field_id, before).is_empty());
 
     send_composition(&app, field_id, false, "");
     app.idle(Duration::from_millis(20)).unwrap();
-    see(&mut app, "Changes [129]");
     assert_eq!(field(&mut app, "id:otp"), "12");
+    assert_eq!(state.lock().unwrap().input_values, ["12"]);
+    see(&mut app, "Changes [129]");
 
     app.type_text("id:otp", "3").unwrap();
     app.idle(Duration::from_millis(20)).unwrap();
