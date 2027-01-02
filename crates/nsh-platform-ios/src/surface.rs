@@ -1285,7 +1285,7 @@ impl RootView {
 
         // UIKit announces a keyboard that was let go once it is on its way
         // back, with the duration of one that opens: it is followed already.
-        if returned_already(self.release_keyboard(), current, target) {
+        if returned_already(self.end_keyboard_drag(), current, target) {
             return;
         }
 
@@ -1344,7 +1344,7 @@ impl RootView {
         if !starts {
             // One that was moved is followed until UIKit says where it goes.
             if ivars.keyboard_drag.get() == KeyboardDrag::Held {
-                self.release_keyboard();
+                self.end_keyboard_drag();
             }
             return;
         }
@@ -1376,7 +1376,7 @@ impl RootView {
     }
 
     /// Ends [`Self::scroll_drag`]; how far it had come.
-    fn release_keyboard(&self) -> KeyboardDrag {
+    fn end_keyboard_drag(&self) -> KeyboardDrag {
         let drag = self.ivars().keyboard_drag.replace(KeyboardDrag::None);
         if drag != KeyboardDrag::None
             && let Some(edge) = self.ivars().keyboard_edge.get()
