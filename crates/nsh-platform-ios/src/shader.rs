@@ -660,13 +660,22 @@ impl Shaders {
         if self.held.iter().any(|h| h.key == key) || !matches!(self.renderer.get(), Some(Some(_))) {
             return;
         }
-        let Some((pw, ph, scale)) = picture_size(rect.size.width, rect.size.height, scale) else {
+        let Some((pw, ph, picture_scale)) = picture_size(rect.size.width, rect.size.height, scale)
+        else {
             return;
         };
+        let scaled = picture_scale < scale;
         let layers: Vec<Retained<CALayer>> =
             self.overlays.iter().map(|o| o.layer.clone()).collect();
         let pixels = without(&layers, || {
-            render(&host.layer(), (rect.origin.x, rect.origin.y), pw, ph, scale)
+            render(
+                &host.layer(),
+                (rect.origin.x, rect.origin.y),
+                pw,
+                ph,
+                picture_scale,
+                scaled,
+            )
         });
         self.held.push(Held { key, rect, pixels });
     }
@@ -986,7 +995,7 @@ impl ShaderState {
             let at = self
                 .host
                 .convertRect_toView(self.host.bounds(), Some(&window));
-            let Some(size) = picture_size(
+            let Some(size @ (_, _, picture_scale)) = picture_size(
                 at.size.width + 2.0 * o,
                 at.size.height + 2.0 * o,
                 self.scale,
@@ -996,12 +1005,13 @@ impl ShaderState {
             let Some(canvas) = Canvas::of(&mut self.backdrop_canvas, size) else {
                 return;
             };
+            let scaled = picture_scale < self.scale;
             let layer = self.host.layer();
             let picture = quiet(|| {
                 let opacity = layer.opacity();
                 layer.setOpacity(0.0);
                 let origin = (at.origin.x - o, at.origin.y - o);
-                let picture = canvas.render(&window.layer(), origin);
+                let picture = canvas.render_scaled(&window.layer(), origin, scaled);
                 layer.setOpacity(opacity);
                 picture
             });
@@ -1222,12 +1232,14 @@ fn picture_size(w: CGFloat, h: CGFloat, scale: CGFloat) -> Option<(usize, usize,
 
 /// Draws the layers of `layer`'s tree that are due to draw: `renderInContext:`
 /// takes their contents as they are.
-fn display_tree(layer: &CALayer) {
-    layer.displayIfNeeded();
+fn display_tree(layer: &CALayer, scaled_text: bool) {
+    if !(scaled_text && crate::text_view::is_text_layer(layer)) {
+        layer.displayIfNeeded();
+    }
     // SAFETY: a getter; the sublayers are retained while they are drawn.
     if let Some(sublayers) = unsafe { layer.sublayers() } {
         for sublayer in sublayers.iter() {
-            display_tree(&sublayer);
+            display_tree(&sublayer, scaled_text);
         }
     }
 }
@@ -1244,14 +1256,15 @@ fn children_picture<'a>(
     let children = children.as_ref()?;
     let o = view.overflow().0 as f64;
     let b = host.bounds().size;
-    let size = picture_size(b.width + 2.0 * o, b.height + 2.0 * o, scale)?;
+    let size @ (_, _, picture_scale) = picture_size(b.width + 2.0 * o, b.height + 2.0 * o, scale)?;
     let canvas = Canvas::of(canvas, size)?;
+    let scaled = picture_scale < scale;
     let layer = children.layer();
     Some(quiet(|| {
         let mask = layer.mask();
         // SAFETY: clearing and restoring the view's own mask.
         unsafe { layer.setMask(None) };
-        let picture = canvas.render(&layer, (-o, -o));
+        let picture = canvas.render_scaled(&layer, (-o, -o), scaled);
         // SAFETY: the view's own mask, cleared above, set back.
         unsafe { layer.setMask(mask.as_deref()) };
         picture
@@ -1340,10 +1353,19 @@ impl Canvas {
     /// `layer` rendered with its point `origin` at the top-left, top row
     /// first, over what it drew before (cleared first).
     fn render(&mut self, layer: &CALayer, origin: (CGFloat, CGFloat)) -> Pixels<'_> {
+        self.render_scaled(layer, origin, false)
+    }
+
+    fn render_scaled(
+        &mut self,
+        layer: &CALayer,
+        origin: (CGFloat, CGFloat),
+        scaled_text: bool,
+    ) -> Pixels<'_> {
         use objc2_core_graphics::{
             CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGContext,
         };
-        display_tree(layer);
+        display_tree(layer, scaled_text);
         let (pw, ph, scale) = self.size;
         let (cap_w, cap_h) = self.cap;
         let context = &self.context;
@@ -1361,7 +1383,9 @@ impl Canvas {
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
-        nsh_platform_apple::layer_picture::render(layer, context);
+        crate::text_view::with_scaled_text_picture(scaled_text, || {
+            nsh_platform_apple::layer_picture::render(layer, context);
+        });
         CGContext::restore_g_state(Some(context));
         let stride = CGBitmapContextGetBytesPerRow(Some(context));
         let data = CGBitmapContextGetData(Some(context)).cast::<u8>();
@@ -1383,12 +1407,13 @@ fn render(
     pw: usize,
     ph: usize,
     scale: CGFloat,
+    scaled_text: bool,
 ) -> Vec<u8> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
         kCGColorSpaceSRGB,
     };
-    display_tree(layer);
+    display_tree(layer, scaled_text);
     let mut out = vec![0u8; pw * ph * 4];
     // SAFETY: `out` holds `pw * 4 * ph` bytes and outlives the context; the
     // layer is rendered on the main thread, which owns it.
@@ -1411,7 +1436,9 @@ fn render(
         CGContext::translate_ctm(Some(&context), 0.0, ph as CGFloat);
         CGContext::scale_ctm(Some(&context), scale, -scale);
         CGContext::translate_ctm(Some(&context), -origin.0, -origin.1);
-        nsh_platform_apple::layer_picture::render(layer, &context);
+        crate::text_view::with_scaled_text_picture(scaled_text, || {
+            nsh_platform_apple::layer_picture::render(layer, &context);
+        });
     }
     out
 }
@@ -1439,6 +1466,7 @@ struct NavOverlay {
     host: Retained<UIView>,
     rect: CGRect,
     scale: CGFloat,
+    scaled: bool,
     /// The picture before the change.
     before: Option<Vec<u8>>,
     size: (usize, usize),
@@ -1460,10 +1488,18 @@ impl NavOverlay {
         others: &[Retained<CALayer>],
         held: Option<Vec<u8>>,
     ) -> Option<NavOverlay> {
-        let (pw, ph, scale) = picture_size(rect.size.width, rect.size.height, scale)?;
+        let (pw, ph, picture_scale) = picture_size(rect.size.width, rect.size.height, scale)?;
+        let scaled = picture_scale < scale;
         let before = held.filter(|p| p.len() == pw * ph * 4).unwrap_or_else(|| {
             without(others, || {
-                render(&host.layer(), (rect.origin.x, rect.origin.y), pw, ph, scale)
+                render(
+                    &host.layer(),
+                    (rect.origin.x, rect.origin.y),
+                    pw,
+                    ph,
+                    picture_scale,
+                    scaled,
+                )
             })
         });
         let layer = frames_layer(host, OVER);
@@ -1478,7 +1514,7 @@ impl NavOverlay {
                 Points(rect.size.width as f32),
                 Points(rect.size.height as f32),
             ),
-            scale as f32,
+            picture_scale as f32,
         );
         Some(NavOverlay {
             key,
@@ -1486,7 +1522,8 @@ impl NavOverlay {
             layer,
             host: host.retain(),
             rect,
-            scale,
+            scale: picture_scale,
+            scaled,
             before: Some(before),
             size: (pw, ph),
             duration: shader.duration,
@@ -1511,6 +1548,7 @@ impl NavOverlay {
                     pw,
                     ph,
                     self.scale,
+                    self.scaled,
                 )
             });
             let (from, to) = if self.backwards {
@@ -1780,7 +1818,7 @@ mod tests {
         let canvas = Canvas::of(&mut slot, (4, 4, 1.0)).unwrap();
         let (kept, ..) = canvas.render(&red, (0.0, 0.0));
         assert_eq!(kept[..4], [255, 0, 0, 255], "a shader's picture");
-        let page = render(&red, (0.0, 0.0), 4, 4, 1.0);
+        let page = render(&red, (0.0, 0.0), 4, 4, 1.0, false);
         assert_eq!(page[..4], [255, 0, 0, 255], "a page's picture");
     }
 
@@ -1891,5 +1929,138 @@ mod tests {
             [255, 255, 0, 255],
             "nav bottom-right"
         );
+    }
+
+    #[test]
+    fn decorated_text_view_in_scaled_picture_preserves_z_order_and_backing_store() {
+        use nsh_core::{
+            AttributedText, Bounds, Color, Point, ResolvedTextStyle, Size, TextEngine, TextSpan,
+        };
+        use objc2::{MainThreadMarker, MainThreadOnly};
+        use objc2_core_graphics::CGColor;
+
+        // SAFETY: detached views created and rendered on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let ct = crate::text::CoreTextEngine::default();
+        let shader_view = view(ShaderRole::Effect);
+        // A decorated TextView (backgroundColor + sublayer + overflow) renders
+        // in Core Animation's z-order when scaled down past MAX_SIDE: red
+        // background, blue text, then the green inline sublayer on top.
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 5000.0));
+        let host = UIView::initWithFrame(UIView::alloc(mtm), rect);
+        let children = UIView::initWithFrame(UIView::alloc(mtm), rect);
+        let s = "████████████████";
+        let utf16_len = s.encode_utf16().count() as u32;
+        let text = AttributedText {
+            spans: vec![TextSpan {
+                start: 0,
+                end: utf16_len,
+                style: ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    line_height: Points(50.0),
+                    color: Color(0x0000_ffff),
+                    ..Default::default()
+                },
+            }],
+            text: s.into(),
+            ..Default::default()
+        };
+        let prepared = ct.prepare(&text);
+        let tsize = Size::new(Points(280.0), Points(60.0));
+        let layout = ct.layout(&prepared, tsize);
+        let tv = crate::text_view::TextView::new(mtm);
+        tv.setContentScaleFactor(3.0);
+        tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 4800.0),
+            CGSize::new(280.0, 60.0),
+        ));
+        tv.layer()
+            .setBackgroundColor(Some(&CGColor::new_srgb(1.0, 0.0, 0.0, 1.0)));
+        tv.set_layout(
+            Arc::new(text),
+            layout,
+            Bounds::new(Point::new(Points(0.0), Points(0.0)), tsize),
+        );
+        // Inline child subview (green) sitting over the left part of the blue text
+        let badge = CALayer::new();
+        badge.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 60.0)));
+        badge.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 1.0, 0.0, 1.0)));
+        tv.layer().addSublayer(&badge);
+        children.addSubview(&tv);
+        host.addSubview(&children);
+        display_tree(&children.layer(), false);
+        assert!(!tv.layer().needsDisplay(), "3x backing store populated");
+
+        let mut slot = None;
+        let children_opt = Some(children);
+        let (px, pw, ph, stride) =
+            children_picture(&mut slot, &children_opt, &host, &shader_view, 3.0).unwrap();
+        assert!(
+            !tv.layer().needsDisplay(),
+            "3x backing store preserved clean"
+        );
+        let y_mid = ((4830.0 / 5000.0) * ph as f64) as usize;
+        let st = stride as usize;
+        let row_slice = &px[y_mid * st..y_mid * st + pw as usize * 4];
+        // Under the green badge (x ~ 10 pt -> ~8 px): green over the blue text.
+        let badge_px = &row_slice[8 * 4..8 * 4 + 4];
+        // Over the blue block glyphs (x ~ 80 pt -> ~65 px): blue ink over red.
+        let has_blue_glyph = (40..140).any(|x| row_slice[x * 4 + 2] > 180 && row_slice[x * 4] < 80);
+        // Right side past the glyphs (x ~ 260 pt -> ~213 px): red background.
+        let bg_px = &row_slice[210 * 4..210 * 4 + 4];
+        assert_eq!(
+            badge_px,
+            &[0, 255, 0, 255],
+            "inline sublayer stays on top of text"
+        );
+        assert!(
+            has_blue_glyph,
+            "TextLayer painted blue CoreText glyphs directly at the scaled density"
+        );
+        assert_eq!(bg_px, &[255, 0, 0, 255], "backgroundColor sits behind text");
+
+        // Also verify `whitespace-nowrap` text wider than its box (`OverflowDrawer` sublayer).
+        if MainThreadMarker::new().is_some() {
+            let mut nowrap_attr = AttributedText {
+                spans: vec![TextSpan {
+                    start: 0,
+                    end: utf16_len,
+                    style: ResolvedTextStyle {
+                        font_size: Points(40.0),
+                        line_height: Points(50.0),
+                        color: Color(0x0000_ffff),
+                        ..Default::default()
+                    },
+                }],
+                text: s.into(),
+                ..Default::default()
+            };
+            nowrap_attr.no_wrap = true;
+            let nw_prep = ct.prepare(&nowrap_attr);
+            let nw_full = Size::new(Points(280.0), Points(60.0));
+            let nw_layout = ct.layout(&nw_prep, nw_full);
+            let nw_tv = crate::text_view::TextView::new(mtm);
+            nw_tv.setContentScaleFactor(3.0);
+            nw_tv.setFrame(CGRect::new(
+                CGPoint::new(0.0, 4900.0),
+                CGSize::new(40.0, 60.0),
+            ));
+            nw_tv.set_layout(
+                Arc::new(nowrap_attr),
+                nw_layout,
+                Bounds::new(Point::new(Points(0.0), Points(0.0)), nw_full),
+            );
+            nw_tv.layoutSubviews();
+            children_opt.as_ref().unwrap().addSubview(&nw_tv);
+            let (px2, pw2, ph2, stride2) =
+                children_picture(&mut slot, &children_opt, &host, &shader_view, 3.0).unwrap();
+            let y_nw = ((4930.0 / 5000.0) * ph2 as f64) as usize;
+            let row_nw = &px2[y_nw * stride2 as usize..y_nw * stride2 as usize + pw2 as usize * 4];
+            let overflow_blue = (60..130).any(|x| row_nw[x * 4 + 2] > 180 && row_nw[x * 4] < 80);
+            assert!(
+                overflow_blue,
+                "OverflowDrawer TextLayer paints nowrap text past the narrow view bounds"
+            );
+        }
     }
 }

@@ -1,4 +1,7 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use nsh_core::{
     AttributedText, Bounds, Points, TextLayout, TextLink,
@@ -10,22 +13,22 @@ use nsh_platform_apple::core_text::{
     underline_key,
 };
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, ProtocolObject, Sel},
+    runtime::{AnyClass, AnyObject, ProtocolObject, Sel},
     sel,
 };
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFIndex, CFNumber, CFRange, CFRetained, CFString, CFType,
     CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{CGColor, CGContext};
+use objc2_core_graphics::{CGColor, CGContext, CGPath};
 use objc2_core_text::{CTFont, CTRun, kCTBaselineOffsetAttributeName, kCTFontAttributeName};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSInteger, NSObject,
     NSObjectProtocol, NSRange, NSSet, NSString,
 };
-use objc2_quartz_core::{CALayer, CALayerDelegate};
+use objc2_quartz_core::{CALayer, CALayerDelegate, CAShapeLayer};
 use objc2_ui_kit::{
     NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
@@ -38,6 +41,221 @@ use crate::{
     text::{CoreTextLayout, LaidLine},
     text_selection::{self, Selection},
 };
+
+thread_local! {
+    /// True while taking a shader picture scaled below the display density:
+    /// [`TextLayer`] paints CoreText vectors straight into the picture's
+    /// context instead of resampling its full-scale backing bitmap.
+    static SCALED_TEXT_PICTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `draw` with [`TextLayer`] painting directly into scaled-down shader
+/// picture contexts when `scaled` is true.
+pub(crate) fn with_scaled_text_picture<R>(scaled: bool, draw: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCALED_TEXT_PICTURE.with(|f| f.set(self.0));
+        }
+    }
+    let prev = SCALED_TEXT_PICTURE.with(|f| f.replace(scaled));
+    let _reset = Reset(prev);
+    draw()
+}
+
+/// Whether `layer` is a [`TextLayer`] whose backing store does not need to be
+/// rasterized at full display density for a scaled-down shader picture.
+pub(crate) fn is_text_layer(layer: &CALayer) -> bool {
+    layer.isKindOfClass(TextLayer::class())
+}
+
+define_class!(
+    /// Backing layer of [`TextView`] and its overflow layer: on screen and in
+    /// 1:1 pictures it uses Core Animation's cached backing store; in
+    /// pictures scaled down past `MAX_SIDE` it draws CoreText glyphs directly
+    /// at the picture's scale instead of resampling the 3x/2x bitmap.
+    // SAFETY: CALayer can be subclassed; there are no ivars or `Drop`.
+    #[unsafe(super(CALayer, NSObject))]
+    #[name = "NshTextLayer"]
+    pub(crate) struct TextLayer;
+
+    impl TextLayer {
+        #[unsafe(method(renderInContext:))]
+        fn render_in_context(&self, cx: &CGContext) {
+            if !SCALED_TEXT_PICTURE.with(Cell::get) {
+                // SAFETY: CALayer's `renderInContext:`.
+                let _: () = unsafe { msg_send![super(self), renderInContext: cx] };
+                return;
+            }
+            if self.isHidden() || self.opacity() <= 0.0 {
+                return;
+            }
+            let view = self.owner_view();
+            let plain = self.opacity() >= 1.0
+                && self.cornerRadius() <= 0.0
+                && self.mask().is_none()
+                && self.backgroundColor().is_none()
+                && self.borderWidth() <= 0.0
+                // SAFETY: a getter.
+                && unsafe { self.sublayers() }.is_none_or(|s| s.is_empty());
+            if plain {
+                if let Some(view) = view {
+                    if self.masksToBounds() {
+                        let c = Some(cx);
+                        CGContext::save_g_state(c);
+                        CGContext::clip_to_rect(c, self.bounds());
+                        view.paint(cx);
+                        CGContext::restore_g_state(c);
+                    } else {
+                        view.paint(cx);
+                    }
+                }
+                return;
+            }
+            self.render_decorated(view.as_deref(), cx);
+        }
+    }
+);
+
+impl TextLayer {
+    fn new() -> Retained<Self> {
+        // SAFETY: `+new` of a CALayer subclass.
+        unsafe { msg_send![Self::class(), new] }
+    }
+
+    /// The [`TextView`] whose text `self` itself paints (`None` when `self` is
+    /// a `TextView`'s root layer while its overflow sublayer paints the text).
+    fn owner_view(&self) -> Option<Retained<TextView>> {
+        let delegate = self.delegate()?;
+        let obj: &AnyObject = delegate.as_ref();
+        if let Some(view) = obj.downcast_ref::<TextView>() {
+            return view
+                .ivars()
+                .overflow
+                .borrow()
+                .is_none()
+                .then(|| view.retain());
+        }
+        if let Some(drawer) = obj.downcast_ref::<OverflowDrawer>() {
+            return drawer.ivars().load();
+        }
+        None
+    }
+
+    /// Paints a decorated text layer (background, corner radius, mask, opacity,
+    /// CoreText glyphs, sublayers and border) in Core Animation's order without
+    /// reading or mutating `CALayer.contents` (`CABackingStore`).
+    fn render_decorated(&self, view: Option<&TextView>, cx: &CGContext) {
+        let c = Some(cx);
+        let bounds = self.bounds();
+        let half = bounds.size.width.min(bounds.size.height).max(0.0) * 0.5;
+        let radius = (self.cornerRadius() as CGFloat).clamp(0.0, half);
+        CGContext::save_g_state(c);
+        let alpha = self.opacity() as CGFloat;
+        if alpha < 1.0 {
+            CGContext::set_alpha(c, alpha);
+            // SAFETY: no auxiliary dictionary.
+            unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
+        if let Some(mask) = self.mask()
+            && let Some(shape) = mask.downcast_ref::<CAShapeLayer>()
+            && let Some(path) = shape.path()
+        {
+            let origin = mask.frame().origin;
+            CGContext::save_g_state(c);
+            if origin.x != 0.0 || origin.y != 0.0 {
+                CGContext::translate_ctm(c, origin.x, origin.y);
+            }
+            CGContext::add_path(c, Some(&path));
+            CGContext::restore_g_state(c);
+            CGContext::clip(c);
+        }
+        if let Some(bg) = self.backgroundColor() {
+            CGContext::save_g_state(c);
+            CGContext::set_fill_color_with_color(c, Some(&bg));
+            if radius > 0.0 {
+                // SAFETY: `radius <= half` of non-negative `bounds`.
+                let path =
+                    unsafe { CGPath::with_rounded_rect(bounds, radius, radius, std::ptr::null()) };
+                CGContext::add_path(c, Some(&path));
+                CGContext::fill_path(c);
+            } else {
+                CGContext::fill_rect(c, bounds);
+            }
+            CGContext::restore_g_state(c);
+        }
+        CGContext::save_g_state(c);
+        if self.masksToBounds() {
+            if radius > 0.0 {
+                // SAFETY: `radius <= half` of non-negative `bounds`.
+                let path =
+                    unsafe { CGPath::with_rounded_rect(bounds, radius, radius, std::ptr::null()) };
+                CGContext::add_path(c, Some(&path));
+                CGContext::clip(c);
+            } else {
+                CGContext::clip_to_rect(c, bounds);
+            }
+        }
+        if let Some(view) = view {
+            view.paint(cx);
+        }
+        // SAFETY: a getter; sublayers are retained while rendered.
+        if let Some(sublayers) = unsafe { self.sublayers() }
+            && !sublayers.is_empty()
+        {
+            let mut ordered: Vec<Retained<CALayer>> =
+                sublayers.iter().filter(|l| !l.isHidden()).collect();
+            ordered.sort_by(|a, b| a.zPosition().total_cmp(&b.zPosition()));
+            for sub in ordered {
+                let pos = sub.position();
+                let anchor = sub.anchorPoint();
+                let sb = sub.bounds();
+                CGContext::save_g_state(c);
+                CGContext::translate_ctm(c, pos.x, pos.y);
+                CGContext::concat_ctm(c, sub.affineTransform());
+                CGContext::translate_ctm(
+                    c,
+                    -anchor.x * sb.size.width - sb.origin.x,
+                    -anchor.y * sb.size.height - sb.origin.y,
+                );
+                sub.renderInContext(cx);
+                CGContext::restore_g_state(c);
+            }
+        }
+        CGContext::restore_g_state(c);
+        let bw = self.borderWidth() as CGFloat;
+        if bw > 0.0
+            && let Some(bc) = self.borderColor()
+        {
+            let iw = bounds.size.width - bw;
+            let ih = bounds.size.height - bw;
+            if iw > 0.0 && ih > 0.0 {
+                let inset = CGRect::new(
+                    CGPoint::new(bounds.origin.x + bw * 0.5, bounds.origin.y + bw * 0.5),
+                    CGSize::new(iw, ih),
+                );
+                let br = (radius - bw * 0.5).clamp(0.0, iw.min(ih) * 0.5);
+                CGContext::save_g_state(c);
+                CGContext::set_stroke_color_with_color(c, Some(&bc));
+                CGContext::set_line_width(c, bw);
+                if br > 0.0 {
+                    // SAFETY: `br <= half` of positive `inset`.
+                    let path =
+                        unsafe { CGPath::with_rounded_rect(inset, br, br, std::ptr::null()) };
+                    CGContext::add_path(c, Some(&path));
+                    CGContext::stroke_path(c);
+                } else {
+                    CGContext::stroke_rect(c, inset);
+                }
+                CGContext::restore_g_state(c);
+            }
+        }
+        if alpha < 1.0 {
+            CGContext::end_transparency_layer(c);
+        }
+        CGContext::restore_g_state(c);
+    }
+}
 
 /// A run's decoration lines, which [`draw_decorations`] draws once it has
 /// the line's all.
@@ -307,6 +525,11 @@ define_class!(
     pub(crate) struct TextView;
 
     impl TextView {
+        #[unsafe(method(layerClass))]
+        fn layer_class() -> &'static AnyClass {
+            TextLayer::class()
+        }
+
         #[unsafe(method(isAccessibilityElement))]
         fn is_accessibility_element(&self) -> bool {
             // SAFETY: calling the superclass implementation.
@@ -862,7 +1085,7 @@ impl TextView {
         let (layer, _) = overflow.get_or_insert_with(|| {
             let mtm = MainThreadMarker::from(self);
             let drawer = OverflowDrawer::new(self, mtm);
-            let layer = CALayer::new();
+            let layer = Retained::into_super(TextLayer::new());
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
             layer.setContentsScale(self.contentScaleFactor());
             layer.setFrame(frame);
@@ -1214,8 +1437,11 @@ mod tests {
         // thread alone, in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = TextView::new(mtm);
+        assert!(is_text_layer(&view.layer()));
         let drawer = OverflowDrawer::new(&view, mtm);
-        let layer = CALayer::new();
+        let layer = TextLayer::new();
+        layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
+        assert!(layer.owner_view().is_some());
         for key in ["bounds", "contents", "position"] {
             let name = NSString::from_str(key);
             // SAFETY: the method's real signature. Asked directly: off the

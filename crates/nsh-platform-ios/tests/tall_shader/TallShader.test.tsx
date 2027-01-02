@@ -75,7 +75,7 @@ async function colorAt(
 
 async function settledTopLeftColor(app: App): Promise<string> {
   let last = "other";
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 16; i++) {
     last = await colorAt(await app.screenshot(), 0.15, 0.22, () => app.wait(0));
     if (last === "blue") return last;
     await app.wait(250);
@@ -87,6 +87,7 @@ test("sample_content covers the whole box when a shader effect exceeds MAX_SIDE"
   const app = await open("./App.tsx");
   await app.waitFor("text:active:content");
   await app.waitFor("text:size:300x5000");
+  await app.waitFor("text:shader-ready", { timeout: 20_000 });
   expect(await settledTopLeftColor(app)).toBe("blue");
 });
 
@@ -95,6 +96,7 @@ test("sample_backdrop covers the whole box when a backdrop reader exceeds MAX_SI
   await app.press("id:mode-backdrop");
   await app.waitFor("text:active:backdrop");
   await app.waitFor("text:size:300x5000");
+  await app.waitFor("text:shader-ready", { timeout: 20_000 });
   expect(await settledTopLeftColor(app)).toBe("blue");
 });
 

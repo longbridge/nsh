@@ -25,6 +25,7 @@ fn shade(uv: vec2f) -> vec4f {
 type Mode = "content" | "backdrop" | "web";
 const mode = signal<Mode>("content");
 const boxSize = signal("");
+const ready = signal(false);
 const loaded = signal(false);
 const ticks = signal(0);
 setInterval(() => {
@@ -48,6 +49,7 @@ const Controls = () => (
         testID={`mode-${m}`}
         onPress={() => {
           boxSize.set("");
+          ready.set(false);
           loaded.set(false);
           ticks.set(0);
           mode.set(m);
@@ -58,6 +60,7 @@ const Controls = () => (
     ))}
     <Text>{`active:${mode()}`}</Text>
     <Text>{`size:${boxSize()}`}</Text>
+    {ready() && <Text>shader-ready</Text>}
     {ticks() > 30 && <Text>web-drawn</Text>}
   </View>
 );
@@ -67,12 +70,16 @@ mount(() => (
     {mode() === "content" && (
       <ShaderEffect
         source={MIRROR_FLIP_CONTENT}
+        onReady={() => ready.set(true)}
         onLayout={({ bounds }) =>
           boxSize.set(`${Math.round(bounds.size.width)}x${Math.round(bounds.size.height)}`)
         }
         style={{ position: "absolute", left: 0, top: 0, width: WIDTH, height: HEIGHT }}
       >
         <View style={{ width: WIDTH, height: HEIGHT, backgroundColor: "#ff0000" }}>
+          <Text style={{ position: "absolute", left: 8, top: 40, color: "#111827" }}>
+            Tall shader vector text row
+          </Text>
           <View
             style={{
               position: "absolute",
@@ -110,6 +117,7 @@ mount(() => (
         />
         <Shader
           source={MIRROR_FLIP_BACKDROP}
+          onReady={() => ready.set(true)}
           onLayout={({ bounds }) =>
             boxSize.set(`${Math.round(bounds.size.width)}x${Math.round(bounds.size.height)}`)
           }
