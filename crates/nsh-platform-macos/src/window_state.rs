@@ -144,6 +144,8 @@ pub(crate) enum Target {
 pub(crate) struct Watch {
     /// The window observed.
     window: RefCell<Option<Weak<NSWindow>>>,
+    /// The surface that owns this watch (for scoped teardown).
+    surface_key: Cell<Option<u64>>,
     /// The last physical key state, before holding a popup handoff open.
     was_key: Cell<bool>,
     /// Its notifications' observers (tokens of the default center).
@@ -173,7 +175,12 @@ impl Watch {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
-        self.window.replace(None);
+        if let (Some(surface_key), Some(window)) = (
+            self.surface_key.replace(None),
+            self.window.replace(None).and_then(|w| w.load()),
+        ) {
+            crate::caret_blink::detach_window(surface_key, &window);
+        }
         self.was_key.set(false);
     }
 
@@ -474,6 +481,9 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             report(&surface, target);
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
+            if let Some(window) = with_watch(&surface, target, Watch::window).flatten() {
+                crate::caret_blink::sync_window(&window);
+            }
             surface.follow_windows();
             crate::shader::window_shown(&surface);
             crate::system::sync_lifecycle();
@@ -568,6 +578,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
         add(NSWindowDidExitFullScreenNotification, &left_full_screen);
     }
     watch.observers.replace(observers);
+    watch.surface_key.set(Some(key));
     watch
         .window
         .replace(Some(Weak::from_retained(&window.retain())));
@@ -587,6 +598,9 @@ fn left_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScreenH
         });
     }
     crate::window::left_full_screen(surface, target);
+    if let Some(window) = with_watch(surface, target, Watch::window).flatten() {
+        crate::caret_blink::sync_window(&window);
+    }
     report(surface, target);
     // Hidden in full screen: it goes now that it is back on the desktop it
     // came from. Shown again on its way out, it enters the full screen
@@ -626,6 +640,9 @@ fn entered_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScre
         });
     } else {
         apply_held(key, target);
+    }
+    if let Some(window) = with_watch(surface, target, Watch::window).flatten() {
+        crate::caret_blink::sync_window(&window);
     }
     report(surface, target);
     surface.follow_windows();

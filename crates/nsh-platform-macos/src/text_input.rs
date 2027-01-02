@@ -632,6 +632,7 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         input.update_placeholder();
         input.editing.set(false);
         if input.applying.get() {
@@ -681,6 +682,7 @@ impl Ctx {
         let Some(input) = self.input.upgrade() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         // Marked text is in the editor's text, though no change is told.
         input.update_placeholder();
         if input.applying.get() {
@@ -770,6 +772,7 @@ impl Ctx {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
+        crate::caret_blink::sync_pad(&input.pad);
         // A programmatic change is reported once, where it ends.
         if input.applying.get() || input.focusing.get() {
             return;
@@ -958,8 +961,10 @@ impl Ctx {
             if let Some(editor) = editor {
                 input.align_editor(&editor);
             }
+            crate::caret_blink::sync_pad(&input.pad);
         }
         if !focused {
+            crate::caret_blink::detach_pad(&input.pad);
             // Leaving the input ends its composition.
             input.untouched_focus.set(false);
             input.editing.set(false);
@@ -4144,6 +4149,17 @@ pub(crate) fn pad_owner(view: &NSView) -> Option<NshView> {
     NshView::from_ns(&owner)
 }
 
+pub(crate) fn pad_surface_key(view: &NSView) -> Option<u64> {
+    Some(
+        view.downcast_ref::<InputPad>()?
+            .ivars()
+            .cx
+            .surface
+            .upgrade()?
+            .key(),
+    )
+}
+
 define_class!(
     /// Fills an input's view and holds its editor (and placeholder), so a
     /// click anywhere in the input edits, its padding and the space around
@@ -5353,6 +5369,7 @@ fn new_editor(
 
 impl Drop for InputState {
     fn drop(&mut self) {
+        crate::caret_blink::detach_pad(&self.pad);
         let fallback = self.undo_manager.get_mut().clone();
         if let Some(cell) = self.editor.current.get_mut() {
             cell.get_mut().clear_undo(fallback.as_ref());

@@ -32,6 +32,7 @@ mod app;
 mod blur;
 mod box_none;
 mod canvas;
+mod caret_blink;
 mod chrome;
 mod decor;
 #[cfg(feature = "dev")]
