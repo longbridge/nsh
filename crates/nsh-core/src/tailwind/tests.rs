@@ -1852,6 +1852,33 @@ fn data_variants() {
     assert_eq!(s.view.background_color, Color(0xffff_ffff));
 }
 
+/// `rounded-*` is CSS's `border-radius`, every corner's: it replaces the
+/// corners set before it, by its place in the string or its variants'.
+#[test]
+fn a_radius_replaces_the_corners_before_it() {
+    let (none, md, xxl) = (px(0.0), px(6.0), px(16.0));
+    // The days of a range, as the calendar's guide rounds them.
+    let day = |own: &[&str]| {
+        let classes = "rounded-md data-range-middle:rounded-none data-range-start:rounded-r-none \
+                       data-range-end:rounded-l-none data-range-start:data-range-end:rounded-md";
+        styled_data(classes, own, &[], 0).view.radii().to_array()
+    };
+    assert_eq!(day(&["range-start"]), [md, none, none, md]);
+    assert_eq!(day(&["range-end"]), [none, md, md, none]);
+    assert_eq!(day(&["range-start", "range-end"]), [md; 4]);
+    let wide = |classes| {
+        let env = ClassEnvironment::default();
+        styled_with(classes, env, (800.0, 844.0), 0).0
+    };
+    let corners = |classes| wide(classes).view.radii().to_array();
+    assert_eq!(corners("rounded-t-2xl md:rounded-none"), [none; 4]);
+    assert_eq!(corners("rounded-t-2xl rounded-md"), [md; 4]);
+    // The corners after it are their own.
+    assert_eq!(corners("rounded-md rounded-t-2xl"), [xxl, xxl, md, md]);
+    // So with those by the direction.
+    assert!(wide("rounded-s-2xl rounded-none").logical.is_empty());
+}
+
 /// `aria-pressed:`, `aria-busy:`, `aria-checked:`, `aria-invalid:` and
 /// `aria-selected:` as Tailwind v4 has them (`&[aria-pressed="true"]`, ...): the core's
 /// states from the accessibility state, ordered by their names after the

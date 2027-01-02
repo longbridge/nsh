@@ -3631,11 +3631,13 @@ impl StylePatch {
         } else {
             key.logical_counterparts()
         };
-        let Some(at) = self
-            .decls
-            .iter()
-            .position(|d| matches!(d, StyleDecl::Set(k, _) if after.contains(k)))
-        else {
+        let at = if after.is_empty() {
+            None
+        } else {
+            let over = |d: &StyleDecl| matches!(d, StyleDecl::Set(k, _) if after.contains(k));
+            self.decls.iter().position(over)
+        };
+        let Some(at) = at else {
             self.decls.push(decl);
             return Ok(());
         };
@@ -3838,6 +3840,16 @@ impl StyleKey {
                 K::BorderStartColor,
                 K::BorderEndColor,
             ],
+            K::BorderRadius => &[
+                K::BorderTopLeftRadius,
+                K::BorderTopRightRadius,
+                K::BorderBottomRightRadius,
+                K::BorderBottomLeftRadius,
+                K::BorderTopStartRadius,
+                K::BorderTopEndRadius,
+                K::BorderBottomEndRadius,
+                K::BorderBottomStartRadius,
+            ],
             K::Gap => &[K::RowGap, K::ColumnGap],
             K::Flex => &[K::FlexGrow, K::FlexShrink, K::FlexBasis],
             K::GridColumn => &[K::GridColumnStart, K::GridColumnEnd],
@@ -4005,11 +4017,19 @@ const BORDER_ALL_BITS: u16 = BORDER_PHYSICAL_BITS | BORDER_LOGICAL_BITS;
 /// The bits of [`CURRENT_KEYS`] color property `key` sets (`borderColor`:
 /// every physical and logical side's), if it takes `currentColor`.
 fn current_bits(key: StyleKey) -> Option<u16> {
-    if key == StyleKey::BorderColor {
-        return Some(BORDER_ALL_BITS);
-    }
-    let bit = CURRENT_KEYS.iter().position(|k| *k == key)?;
-    Some(1 << bit)
+    /// By key, 0 for one that does not take it: asked for every value set.
+    static BITS: [u16; 256] = {
+        let mut bits = [0; 256];
+        let mut i = 0;
+        while i < CURRENT_KEYS.len() {
+            bits[CURRENT_KEYS[i] as usize] = 1 << i;
+            i += 1;
+        }
+        bits[StyleKey::BorderColor as usize] = BORDER_ALL_BITS;
+        bits
+    };
+    let bits = BITS[key as usize];
+    (bits != 0).then_some(bits)
 }
 
 /// A minimum size: unset is 0, as in Yoga, so that flex items shrink
@@ -5387,16 +5407,60 @@ impl Style {
             }
             V::EnvRems(p, var) => self.apply_value(key, &V::EnvLength(*p, *var)),
             V::GridRems(t) => self.apply_value(key, &V::GridTemplate(t.clone())),
-            V::Deferred(text, probe) => {
-                self.apply_value(key, probe)?;
-                self.pending.current_values.push((key, text.clone()));
-                Ok(())
-            }
             value => match value.at_rem(key, REM_SIZE) {
                 Some(value) => self.apply_value(key, &value?),
                 None => Err(StyleError::InvalidValue),
             },
         }
+    }
+
+    /// Drops what waits for the color in `key` and its longhands: a later
+    /// value takes its place.
+    #[inline(never)]
+    fn forget_current_values(&mut self, key: StyleKey) {
+        let longhands = key.longhands();
+        self.pending
+            .current_values
+            .retain(|(k, _)| *k != key && !longhands.contains(k));
+    }
+
+    /// [`Style::apply_value`] for the values that no property takes as they
+    /// are: the default, `currentColor` and one kept as it was written.
+    #[inline(never)]
+    fn apply_indirect(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
+        match value {
+            PropertyValue::Default => {
+                if key == StyleKey::Overflow {
+                    self.view.overflow_hidden = false;
+                    self.view.overflow_visible = false;
+                    return Ok(());
+                }
+                return self.apply_value(key, &key.default_value());
+            }
+            PropertyValue::Deferred(text, probe) => {
+                self.apply_value(key, probe)?;
+                self.pending.current_values.push((key, text.clone()));
+            }
+            PropertyValue::CurrentColor => {
+                if let Some(bits) = current_bits(key) {
+                    if key == StyleKey::BorderColor {
+                        self.pending.current_colors = (self.pending.current_colors
+                            & !BORDER_LOGICAL_BITS)
+                            | BORDER_PHYSICAL_BITS;
+                    } else {
+                        self.pending.current_colors |= bits;
+                    }
+                    self.record_border_color_order(key);
+                } else if key == StyleKey::Color {
+                    // CSS: `color: currentColor` is the inherited color.
+                    self.text.color = None;
+                } else {
+                    return Err(StyleError::InvalidValue);
+                }
+            }
+            value => return self.apply_written(key, value),
+        }
+        Ok(())
     }
 
     /// Sets property `key` to `value`, parsed before ([`StyleKey::parse_value`])
@@ -5406,15 +5470,13 @@ impl Style {
         use PropertyValue as V;
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
-            let longhands = key.longhands();
-            self.pending
-                .current_values
-                .retain(|(k, _)| *k != key && !longhands.contains(k));
+            self.forget_current_values(key);
         }
         // Variants in a row: one comparison for all other values.
         if matches!(
             value,
-            V::Deferred(..)
+            V::CurrentColor
+                | V::Deferred(..)
                 | V::Rem(..)
                 | V::Rems(_)
                 | V::FlexRems(..)
@@ -5427,39 +5489,11 @@ impl Style {
                 | V::GridRems(_)
                 | V::Default
         ) {
-            if !matches!(value, V::Default) {
-                return self.apply_written(key, value);
-            }
-            if key == K::Overflow {
-                self.view.overflow_hidden = false;
-                self.view.overflow_visible = false;
-                return Ok(());
-            }
-            return self.apply_value(key, &key.default_value());
+            return self.apply_indirect(key, value);
         }
-        let current = matches!(value, V::CurrentColor);
-        if let Some(bits) = current_bits(key) {
-            // The last value wins: `currentColor` is filled in once the
-            // style is in place, another value takes its place.
-            if current {
-                if key == K::BorderColor {
-                    self.pending.current_colors =
-                        (self.pending.current_colors & !BORDER_LOGICAL_BITS) | BORDER_PHYSICAL_BITS;
-                } else {
-                    self.pending.current_colors |= bits;
-                }
-                self.record_border_color_order(key);
-                return Ok(());
-            }
-            self.pending.current_colors &= !bits;
-        } else if current {
-            if key != K::Color {
-                return Err(StyleError::InvalidValue);
-            }
-            // CSS: `color: currentColor` is the inherited color.
-            self.text.color = None;
-            return Ok(());
-        }
+        // The last value wins: `currentColor` is filled in once the style is
+        // in place, another value takes its place.
+        self.pending.current_colors &= !current_bits(key).unwrap_or(0);
         let l = &mut self.layout;
         match (key, value) {
             // Layout
@@ -5622,7 +5656,11 @@ impl Style {
             (K::BackgroundColor, V::Color(c)) => {
                 self.view.background_color = c.unwrap_or(Color::TRANSPARENT)
             }
-            (K::BorderRadius, V::Points(r)) => self.view.border_radius = *r,
+            (K::BorderRadius, V::Points(r)) => {
+                self.view.border_radius = *r;
+                self.view.corner_radius = Corners::default();
+                self.logical.radius = [None; 4];
+            }
             (K::BorderTopLeftRadius, V::OptPoints(r)) => {
                 self.view.corner_radius.top_left = *r;
                 self.pending
@@ -7511,15 +7549,36 @@ mod tests {
 
     #[test]
     fn corner_radii_override_the_shorthand_in_any_order() {
+        use StyleValue::{Null, Number};
+        in_any_order(
+            &[
+                ("borderTopLeftRadius", Number(4.0)),
+                ("borderRadius", Number(10.0)),
+                ("borderBottomEndRadius", Number(6.0)),
+            ],
+            |s| {
+                let r = s.view.radii();
+                assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
+                assert_eq!(r.shared(), None);
+                assert_eq!(s.logical.radius, [None, None, Some(px(6.0)), None]);
+            },
+        );
+        in_any_order(
+            &[
+                ("borderTopLeftRadius", Null),
+                ("borderRadius", Number(10.0)),
+            ],
+            |s| assert_eq!(s.view.radii().shared(), Some(px(10.0))),
+        );
+        // Over the corners of the style before it (its classes).
         let mut s = Style::default();
-        s.set("borderTopLeftRadius", StyleValue::Number(4.0))
+        s.set("borderTopLeftRadius", Number(4.0)).unwrap();
+        s.set("borderBottomEndRadius", Number(6.0)).unwrap();
+        StylePatch::default()
+            .set(&mut s, "borderRadius", Number(0.0))
             .unwrap();
-        s.set("borderRadius", StyleValue::Number(10.0)).unwrap();
-        let r = s.view.radii();
-        assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
-        assert_eq!(r.shared(), None);
-        s.set("borderTopLeftRadius", StyleValue::Null).unwrap();
-        assert_eq!(s.view.radii().shared(), Some(px(10.0)));
+        assert!(s.view.radii().is_zero());
+        assert!(s.logical.is_empty());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use super::{
     common::{Slugger, apply_patterns},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Image, ImageLength, Inline, ListItem,
-        Table, TableCell, fill_row, inline_text,
+        MAX_FILLED_CELLS, Table, TableCell, fill_row, inline_text,
     },
 };
 
@@ -39,6 +39,16 @@ const MAX_AROUND: usize = 16;
 
 /// Columns a cell's `colspan` spans at most.
 const MAX_COLSPAN: usize = 64;
+
+/// A cell whose `rowspan` goes on into the rows below it.
+struct Spanning {
+    /// The column it starts at.
+    column: usize,
+    /// The columns it spans.
+    span: usize,
+    /// How many more rows it covers.
+    rows: usize,
+}
 
 /// Elements that are blocks: read in block context, and the reason an
 /// unknown element holding them is a container.
@@ -644,6 +654,18 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
+        // The rows of a part of the table, each with how many follow it there:
+        // a cell spans rows of its own part only.
+        let part = |node: &Handle| {
+            let rows: Vec<_> = children(node)
+                .into_iter()
+                .filter(|r| element_name(r) == Some("tr"))
+                .collect();
+            let count = rows.len();
+            rows.into_iter()
+                .enumerate()
+                .map(move |(i, row)| (row, count - 1 - i))
+        };
         let mut rows = Vec::new();
         let mut foot = Vec::new();
         let mut has_head = false;
@@ -657,23 +679,12 @@ impl<'p> Reader<'p> {
                 }
                 Some("thead") if !has_head => {
                     has_head = true;
-                    let head = children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr"));
                     // The head goes first wherever it is written.
-                    rows.splice(0..0, head);
+                    rows.splice(0..0, part(&child));
                 }
-                Some("thead" | "tbody") => rows.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tfoot") => foot.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tr") => rows.push(child),
+                Some("thead" | "tbody") => rows.extend(part(&child)),
+                Some("tfoot") => foot.extend(part(&child)),
+                Some("tr") => rows.push((child, 0)),
                 _ => {}
             }
         }
@@ -681,7 +692,7 @@ impl<'p> Reader<'p> {
         // first row of `<th>` alone. A table of `<td>` (as most emails
         // lay out theirs) has none.
         let head_row = has_head
-            || rows.first().is_some_and(|row| {
+            || rows.first().is_some_and(|(row, _)| {
                 let header: Vec<bool> = children(row)
                     .iter()
                     .filter_map(|c| match element_name(c) {
@@ -693,7 +704,10 @@ impl<'p> Reader<'p> {
                 !header.is_empty() && header.iter().all(|&th| th)
             });
         rows.extend(foot);
-        let mut rows = rows.into_iter().map(|row| self.row(&row, depth + 1));
+        let mut spanning = (Vec::new(), Vec::new());
+        let mut rows = rows
+            .into_iter()
+            .map(|(row, below)| self.row(&row, below, &mut spanning, depth + 1));
         let (head, head_align) = match head_row {
             true => match rows.next() {
                 Some(head) => head,
@@ -701,7 +715,15 @@ impl<'p> Reader<'p> {
             },
             false => (Vec::new(), Vec::new()),
         };
-        let rows: Vec<_> = rows.collect();
+        // Only the first row's alignments are used: the others' are dropped as
+        // they are read, as spans can make them long.
+        let mut first_align = None;
+        let rows: Vec<_> = rows
+            .map(|(row, align)| {
+                first_align.get_or_insert(align);
+                row
+            })
+            .collect();
         if head.is_empty() && rows.is_empty() {
             return;
         }
@@ -709,7 +731,7 @@ impl<'p> Reader<'p> {
         let width = |row: &[TableCell]| row.iter().map(TableCell::span).sum::<usize>();
         let columns = rows
             .iter()
-            .map(|(r, _)| width(r))
+            .map(|r| width(r))
             .chain([width(&head)])
             .max()
             .unwrap_or(0);
@@ -720,10 +742,10 @@ impl<'p> Reader<'p> {
         let mut align: Vec<ColumnAlign> = (0..columns)
             .map(|i| head_align.get(i).copied().unwrap_or_default())
             .collect();
-        if let Some((_, first)) = rows.first() {
+        if let Some(first) = first_align {
             for (a, b) in align.iter_mut().zip(first) {
                 if *a == ColumnAlign::None {
-                    *a = *b;
+                    *a = b;
                 }
             }
         }
@@ -735,23 +757,67 @@ impl<'p> Reader<'p> {
             align,
             // No header stays none, not a row of empty cells.
             head: if head.is_empty() { head } else { fill(head) },
-            rows: rows.into_iter().map(|(row, _)| fill(row)).collect(),
+            rows: rows.into_iter().map(fill).collect(),
         };
         self.push_block(flow, Block::Table(table));
     }
 
-    /// The cells of row `node`, and their alignments.
-    fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>) {
+    /// The cells of row `node`, and their alignments. Where a cell of the
+    /// rows before it is still `spanning`, the row has an empty cell, so its
+    /// own cells stay in their columns. `below` rows follow it in its part of
+    /// the table.
+    fn row(
+        &mut self,
+        node: &Handle,
+        below: usize,
+        (spanning, before): &mut (Vec<Spanning>, Vec<Spanning>),
+        depth: usize,
+    ) -> (Vec<TableCell>, Vec<ColumnAlign>) {
         let mut cells = Vec::new();
         let mut align = Vec::new();
+        let mut column = 0;
+        // The columns this row's cells find taken in the next one.
+        let mut taken: usize = spanning.iter().filter(|s| s.rows > 1).map(|s| s.span).sum();
+        // Two buffers in turn: a row reads the last one's and fills its own.
+        mem::swap(spanning, before);
+        let mut above = before.drain(..).peekable();
         for cell in children(node) {
             if !matches!(element_name(&cell), Some("th" | "td")) {
                 continue;
             }
-            let span = attr(&cell, "colspan")
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            let span = number_attr(&cell, "colspan")
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
+            while let Some(s) = above.next_if(|s| s.column <= column) {
+                let covered = (s.column + s.span).saturating_sub(column);
+                if covered > 0 {
+                    cells.push(TableCell {
+                        colspan: (covered > 1).then_some(covered as u32),
+                        ..Default::default()
+                    });
+                    align.extend(std::iter::repeat_n(ColumnAlign::None, covered));
+                    column += covered;
+                }
+                if s.rows > 1 {
+                    spanning.push(Spanning {
+                        rows: s.rows - 1,
+                        ..s
+                    });
+                }
+            }
+            // `rowspan="0"` is the rest of the part.
+            let rows = match number_attr(&cell, "rowspan") {
+                Some(0) => below,
+                Some(n) => (n - 1).min(below),
+                None => 0,
+            };
+            // As many columns as a row is filled up with: a few cells could
+            // ask for thousands in every row below.
+            if rows > 0 && taken + span <= MAX_FILLED_CELLS {
+                taken += span;
+                spanning.push(Spanning { column, span, rows });
+            }
+            column += span;
             let a = element_align(&cell);
             let mut c = TableCell::new(self.inline_content(&cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
@@ -759,6 +825,10 @@ impl<'p> Reader<'p> {
             // Each column it spans takes its alignment.
             align.extend(std::iter::repeat_n(a, span));
         }
+        spanning.extend(above.filter(|s| s.rows > 1).map(|s| Spanning {
+            rows: s.rows - 1,
+            ..s
+        }));
         (cells, align)
     }
 
@@ -1138,6 +1208,11 @@ fn attr(node: &Handle, name: &str) -> Option<String> {
         .iter()
         .find(|a| &*a.name.local == name)
         .map(|a| a.value.to_string())
+}
+
+/// The attribute `name` of an element as a number, where it is one.
+fn number_attr(node: &Handle, name: &str) -> Option<usize> {
+    with_attr(node, name, |value| value.trim().parse().ok())
 }
 
 /// What `read` makes of `node`'s attribute `name`, without a copy of it.
