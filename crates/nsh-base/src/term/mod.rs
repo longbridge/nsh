@@ -1209,12 +1209,16 @@ fn colors(
     if !s.inverse {
         return (fg, bg);
     }
+    let theme = theme();
     (
         Some(
             bg.or_else(|| palette.background.map(Into::into))
-                .unwrap_or(theme().background),
+                .unwrap_or(theme.background),
         ),
-        Some(fg.unwrap_or_else(|| foreground(Some(palette)))),
+        Some(
+            fg.or_else(|| palette.foreground.map(Into::into))
+                .unwrap_or(theme.foreground),
+        ),
     )
 }
 
