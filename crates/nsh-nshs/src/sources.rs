@@ -137,7 +137,13 @@ pub(crate) fn add(
             None => nshs::Resolver(Some(Arc::new(resolve::OnDisk(imports)))),
         },
         global_files: vec!["nsh:globals".into()],
-        web_modules: WEB_GLOBALS.map(|(module, _)| module.into()).into(),
+        // (The canvas is a web API too, though no global.)
+        web_modules: WEB_GLOBALS
+            .iter()
+            .map(|(module, _)| *module)
+            .chain(["nsh:canvas", "nsh:canvas-ops"])
+            .map(Into::into)
+            .collect(),
         ..Default::default()
     });
     if manifest.coverage.is_some() {
