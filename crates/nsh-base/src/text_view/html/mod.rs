@@ -569,8 +569,8 @@ impl<'p> Reader<'p> {
                     self.around.push(node.clone());
                 }
                 if depth < MAX_DEPTH {
-                    for child in children(node) {
-                        self.block_node(&child, flow, depth + 1);
+                    for child in node.children.borrow().iter() {
+                        self.block_node(child, flow, depth + 1);
                     }
                 }
                 self.flush(flow);
@@ -759,8 +759,8 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
-        for child in children(node) {
-            self.inline_node(&child, out, depth + 1);
+        for child in node.children.borrow().iter() {
+            self.inline_node(child, out, depth + 1);
         }
     }
 
@@ -1151,12 +1151,19 @@ fn has_class(node: &Handle, class: &str) -> bool {
 /// Whether `node` is hidden from readers (`hidden`, `aria-hidden`, an
 /// inline `display: none`): KaTeX's HTML beside its MathML, icons.
 fn is_hidden(node: &Handle) -> bool {
-    let has_attributes =
-        matches!(&node.data, NodeData::Element { attrs, .. } if !attrs.borrow().is_empty());
-    has_attributes
-        && (attr(node, "hidden").is_some()
-            || attr(node, "aria-hidden").is_some_and(|v| v.trim() == "true")
-            || style(node, "display", display_none).unwrap_or(false))
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return false;
+    };
+    let mut styled = false;
+    for a in attrs.borrow().iter() {
+        match &*a.name.local {
+            "hidden" => return true,
+            "aria-hidden" if a.value.trim() == "true" => return true,
+            "style" => styled = true,
+            _ => {}
+        }
+    }
+    styled && style(node, "display", display_none).unwrap_or(false)
 }
 
 /// An unknown display value must not undo an earlier `display: none`.
