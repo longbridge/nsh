@@ -2534,22 +2534,26 @@ fn has_strikethrough(prepared: &CorePrepared) -> bool {
     false
 }
 
-/// Whether `line` has a run whose own box already reaches past the root
-/// strut: an attachment delegate, or a larger font the fixed line height
-/// holds as it always has.
+/// An attachment, a shifted run or a larger font can set the baseline
+/// independently of the root strut.
 fn reaches_past_strut(line: &CTLine, strut_size: CGFloat) -> bool {
     // SAFETY: the line's own runs and their attribute dictionaries.
     unsafe {
         let runs = line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<objc2_core_text::CTRun>();
-            let key: *const CFString = kCTRunDelegateAttributeName;
-            if run.attributes().contains_ptr_key(key.cast()) {
-                return true;
-            }
             let attributes = run.attributes();
             let attributes: &objc2_core_foundation::CFDictionary<CFString, CFType> =
                 attributes.cast_unchecked();
+            if attributes.contains_key(kCTRunDelegateAttributeName)
+                || attributes
+                    .get(kCTBaselineOffsetAttributeName)
+                    .and_then(|n| n.downcast::<CFNumber>().ok())
+                    .and_then(|n| n.as_cgfloat())
+                    .is_some_and(|shift| shift.abs() > 0.01)
+            {
+                return true;
+            }
             if let Some(font) = attributes
                 .get(kCTFontAttributeName)
                 .and_then(|f| f.downcast::<CTFont>().ok())
@@ -2711,10 +2715,9 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
             last.break_len = 0;
         }
     }
-    // A line made only of smaller inline spans still contains the root
-    // strut. CoreText centers the line's own extent in the fixed height, so
-    // move such a line down to the strut's baseline; a taller span or
-    // attachment already reaches at least that far and is left as laid out.
+    // CoreText centers each line's own fonts in the fixed height. Smaller
+    // spans can put the baseline too high, and a same-size fallback such
+    // as color emoji can put it too low. Keep the root font's baseline.
     if let Some(strut_up) = prepared.strut_up {
         let count = lines.len();
         // Line `i`'s metrics as CoreText placed it, its move since, and
@@ -2738,7 +2741,10 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
                     line.origin.y + moved,
                     prepared.line_height,
                 );
-            if placed_ascent < strut_up && !reaches_past_strut(&line.line, prepared.strut_size) {
+            // Keep any extra ascent the ellipsis needed.
+            if (placed_ascent < strut_up || (placed_ascent > strut_up && moved == 0.0))
+                && !reaches_past_strut(&line.line, prepared.strut_size)
+            {
                 line.origin.y -= strut_up - placed_ascent;
                 line.strut_ascent = Some(strut_up);
             } else if unexpanded {
@@ -8589,6 +8595,67 @@ mod first_baseline {
                                 "{what}: line {i} has {bounds:?}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_size_fallback_keeps_the_baseline_at_a_fixed_line_height() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        let width = Points(300.0);
+        for family in [
+            "Arial, sans-serif",
+            "Menlo, monospace",
+            "Helvetica Neue, sans-serif",
+        ] {
+            let style = ResolvedTextStyle {
+                font_family: Some(FontFamily::new(family)),
+                font_size: Points(14.0),
+                line_height: Points(21.0),
+                ..Default::default()
+            };
+            let prepare = |content: &str| {
+                let mut text = AttributedText {
+                    paragraph_strut: Some(style),
+                    ..Default::default()
+                };
+                text.push(content, style);
+                engine.prepare(&text)
+            };
+            let baseline = engine.first_baseline(&prepare("123123"), width).unwrap();
+            for content in [
+                "123123🤣",
+                "🤣",
+                "123สวัสดี",
+                "123123\n123123🤣\n🤣\nสวัสดี\n123123",
+            ] {
+                let what = format!("{family} {content:?}");
+                let prepared = prepare(content);
+                let size = engine.measure(&prepared, Some(width));
+                let layout = engine.layout(&prepared, size);
+                let lines = engine.lines(&layout);
+                assert_eq!(lines.len(), content.lines().count(), "{what}");
+                assert_eq!(size.height, Points(21.0 * lines.len() as f32), "{what}");
+                assert_eq!(
+                    engine.first_baseline(&prepared, width),
+                    Some(baseline),
+                    "{what}"
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    let top = Points(21.0 * i as f32);
+                    assert_eq!(line.y, top, "{what}: line {i}");
+                    assert_eq!(line.height, style.line_height, "{what}: line {i}");
+                    assert_eq!(line.ascender, baseline, "{what}: line {i}");
+                    let start = TextPosition::new(line.start, Affinity::Downstream);
+                    let caret = engine.caret_rect(&layout, start).unwrap();
+                    let mut selected = Vec::new();
+                    engine.range_rects(&layout, line.start..line.end, &mut selected);
+                    assert!(!selected.is_empty(), "{what}: line {i}");
+                    for bounds in std::iter::once(caret).chain(selected) {
+                        assert_eq!(bounds.origin.y, top, "{what}: line {i}");
+                        assert_eq!(bounds.size.height, style.line_height, "{what}: line {i}");
                     }
                 }
             }
