@@ -778,10 +778,20 @@ impl Ed {
 
     /// The keys of the list and of inline completion, bound while they
     /// show (after the editor's own, so they win), and the list closing
-    /// when the caret scrolls out of view.
+    /// when the caret scrolls out of view. Closures check `is_composing` so
+    /// platforms that still deliver `When::Always` bindings during IME
+    /// composition leave preedit keys to the input method without rebuilding
+    /// the key table.
     pub(crate) fn follow_completion(&self) {
         let ed = self.clone();
         effect(move || {
+            if !ed.props.completion.get() {
+                untracked(|| {
+                    ed.hide_completions();
+                    ed.hide_inline_completion();
+                });
+                return;
+            }
             if !ed.completion.open.get() {
                 return;
             }
@@ -795,7 +805,11 @@ impl Ed {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| f(&e),
+                    move |_| {
+                        if !e.is_composing() {
+                            f(&e);
+                        }
+                    },
                 );
             };
             bind("up", true, Rc::new(|e| e.move_completion(-1, true)));
@@ -823,11 +837,23 @@ impl Ed {
                 return;
             }
             let e = ed.clone();
-            on_key_with("tab", always(), move |_| e.snippet_tab(false));
+            on_key_with("tab", always(), move |_| {
+                if !e.is_composing() {
+                    e.snippet_tab(false);
+                }
+            });
             let e = ed.clone();
-            on_key_with("shift+tab", always(), move |_| e.snippet_tab(true));
+            on_key_with("shift+tab", always(), move |_| {
+                if !e.is_composing() {
+                    e.snippet_tab(true);
+                }
+            });
             let e = ed.clone();
-            on_key_with("escape", always(), move |_| e.end_snippet());
+            on_key_with("escape", always(), move |_| {
+                if !e.is_composing() {
+                    e.end_snippet();
+                }
+            });
         });
         let ed = self.clone();
         effect(move || {
@@ -844,7 +870,11 @@ impl Ed {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| f(&e),
+                    move |_| {
+                        if !e.is_composing() {
+                            f(&e);
+                        }
+                    },
                 );
             };
             bind("up", true, Rc::new(|e| e.move_choice(-1, true)));
@@ -889,13 +919,23 @@ impl Ed {
                 return;
             }
             let e = ed.clone();
-            on_key_with("tab", always(), move |_| e.accept_inline_completion(false));
-            let e = ed.clone();
-            on_key_with("mod+right", always(), move |_| {
-                e.accept_inline_completion(true)
+            on_key_with("tab", always(), move |_| {
+                if !e.is_composing() {
+                    e.accept_inline_completion(false);
+                }
             });
             let e = ed.clone();
-            on_key_with("escape", always(), move |_| e.hide_inline_completion());
+            on_key_with("mod+right", always(), move |_| {
+                if !e.is_composing() {
+                    e.accept_inline_completion(true);
+                }
+            });
+            let e = ed.clone();
+            on_key_with("escape", always(), move |_| {
+                if !e.is_composing() {
+                    e.hide_inline_completion();
+                }
+            });
         });
         let ed = self.clone();
         effect(move || {
@@ -1126,9 +1166,6 @@ impl Ed {
         let (ended, close_choices) = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
-            if inner.inserting {
-                return;
-            }
             let Some(snippet) = inner.snippet.as_mut() else {
                 return;
             };
@@ -1226,7 +1263,7 @@ impl Ed {
 
     /// `showCompletions`: asks at the caret, the query the word before it.
     pub(crate) fn show_completions(&self) {
-        if !self.completion_on() || self.read_only() {
+        if !self.completion_on() || self.read_only() || self.is_composing() {
             return;
         }
         let start = {
@@ -1251,8 +1288,7 @@ impl Ed {
         items: Vec<EditorCompletionItem>,
         incomplete: bool,
     ) {
-        // Ignore in-flight completion answers once the editor is read-only.
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_completions();
             return;
         }
@@ -1417,6 +1453,9 @@ impl Ed {
     /// Accepts hit `index` (the selected one with `None`): its text
     /// replaces its range, as one undo step.
     fn accept_completion(&self, index: Option<usize>) {
+        if !self.completion_on() {
+            return;
+        }
         // Never start a snippet, move selections, or emit CompletionAccept on a
         // read-only editor even if an accept arrives before the prop effect runs.
         if self.read_only() {
@@ -1724,6 +1763,9 @@ impl Ed {
     /// Tab in a snippet: the next placeholder, or with `back` the one
     /// before. Tab after the last stop ends the walk.
     fn snippet_tab(&self, back: bool) {
+        if self.is_composing() {
+            return;
+        }
         if self.read_only() {
             self.end_snippet();
             return;
@@ -1810,6 +1852,20 @@ impl Ed {
     /// The ref's `edit`: the app's replacements, by position, as one undo
     /// step; overlapping ones after the first are dropped.
     pub(crate) fn edit(&self, edits: &[EditorEdit]) {
+        if self.read_only() || edits.is_empty() {
+            return;
+        }
+        if self.takes_actions_now() {
+            return self.edit_now(edits);
+        }
+        let edits = edits.to_vec();
+        self.after_composition_action(move |ed| ed.edit_now(&edits));
+    }
+
+    fn edit_now(&self, edits: &[EditorEdit]) {
+        if self.read_only() {
+            return;
+        }
         let ranges = {
             let st = self.st.borrow();
             let mut ranges: Vec<(Range<usize>, String)> = edits
@@ -1889,11 +1945,14 @@ impl Ed {
     /// The pause ended: asks, unless the caret or the text moved on or the
     /// list shows.
     fn request_inline_completion(&self) {
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_inline_completion();
             return;
         }
-        if self.completion.open.get_untracked() || !self.focused.get_untracked() {
+        if self.completion.open.get_untracked()
+            || !self.focused.get_untracked()
+            || self.is_composing()
+        {
             return;
         }
         let event = {
@@ -1923,8 +1982,7 @@ impl Ed {
     /// The app's answer to inline request `id`: its text shows at the
     /// caret, unless stale.
     pub(crate) fn present_inline_completion(&self, id: u32, text: String) {
-        // Ignore in-flight inline answers once the editor is read-only.
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_inline_completion();
             return;
         }
@@ -1966,6 +2024,9 @@ impl Ed {
 
     /// Mod+Right inserts one word, Tab the whole remaining suggestion.
     fn accept_inline_completion(&self, word: bool) {
+        if !self.completion_on() {
+            return;
+        }
         if self.read_only() {
             self.hide_inline_completion();
             self.end_snippet();

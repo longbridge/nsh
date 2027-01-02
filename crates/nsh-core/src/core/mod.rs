@@ -48,6 +48,7 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+mod tab_beside;
 #[cfg(not(target_arch = "wasm32"))]
 mod temp_media;
 mod terminal_layout;
@@ -94,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::{InlineMargin, LayoutTree},
+    layout_tree::{Fitted, InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -436,14 +437,16 @@ enum Kind {
     Input,
     Stack,
     Screen,
+    // The four that start a page of their own (`measure.rs`) are in a row, to
+    // be told apart by one comparison.
     Modal,
     HeaderItem,
     InputAccessory,
+    Overlay,
     Canvas,
     WebView,
     Video,
     Native,
-    Overlay,
     Shader,
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
@@ -753,8 +756,13 @@ struct InputState {
     value: String,
     /// JS set `value` (or `defaultValue`) at least once.
     value_set: bool,
-    /// Edits reported by the platform.
+    /// The last count the platform reported ([`crate::input_count`]).
     count: u32,
+    /// The serial of the value the platform was last sent, or of the one
+    /// its last edit was made on.
+    serial: u32,
+    /// What the platform may still show in place of the app's value.
+    typed: Option<Box<input::Typed>>,
     /// What the input shows while an input method composes in it: its
     /// value with the composition at the caret, as the platform reports
     /// it ([`Core::input_composing`]). Measured in place of the value, so
@@ -1175,6 +1183,7 @@ struct Node {
     /// Upper bound on `index + 1` of any created rank-0 child in
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
+    /// Views made for Tab only are not counted ([`Core::far_after`]).
     created_end: u32,
     /// Number of overlay nodes (`Node::is_overlay`) in this node's subtree,
     /// including itself: lets inserts, unlinks, and `display: none` toggles
@@ -1783,6 +1792,10 @@ impl Node {
 enum Cut {
     /// Nothing, or what is around it: it is not looked at again.
     Around,
+    /// Unknown: some came to the text as wide as its width lets them be. Once
+    /// it is laid out they are laid out again if there is more
+    /// ([`Core::find_room`]).
+    Back,
     /// Its own width or maximum: as wide as they came out in that, it does not
     /// get wider by itself once there is more.
     Own,
@@ -2030,8 +2043,14 @@ impl<P> TextContext<P> {
     }
 
     fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
+        let layout_hash = text.layout_hash_for(merge_paint_spans);
+        Self::with_hash(text, layout_hash)
+    }
+
+    /// [`Self::new_for`] of a text whose layout hash is known.
+    fn with_hash(text: Arc<AttributedText>, layout_hash: u64) -> Self {
         Self {
-            layout_hash: text.layout_hash_for(merge_paint_spans),
+            layout_hash,
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
@@ -2417,6 +2436,8 @@ pub struct Core<M: TextEngine> {
     /// their `TextLayout` events are dispatched ([`keep_geometry`]).
     geometries: rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
     measure_cache: MeasureCache<M::Prepared>,
+    /// The last [`FIELD_SAMPLE`] built, with its layout hash.
+    field_sample: Option<(Arc<AttributedText>, u64)>,
     /// Counts the commits of resizes ([`Core::mark_near_screen`]).
     resizing_commit: u32,
     /// The next layout follows a change of the viewport, or the text that
@@ -2492,6 +2513,8 @@ pub struct Core<M: TextEngine> {
     /// last gone through ([`Core::hold_none`]). A hint, checked when it is
     /// read: neither has to be there any more.
     cull_witness: rustc_hash::FxHashMap<Key, Key>,
+    /// The stops of Tab beside the focus, made wherever they are.
+    tab_beside: tab_beside::TabBeside,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
@@ -2818,6 +2841,9 @@ pub struct Core<M: TextEngine> {
     /// The view with the keyboard focus, by key and id (keys are reused),
     /// as the platform reports it (`classes::focus_reported`).
     focus: Option<(Key, NodeId)>,
+    /// Inputs released with the focus, until the ones made in their place
+    /// have it: made with the first, as most apps have none.
+    replaced_inputs: Option<Box<input::ReplacedInputs>>,
     /// The focus and the views around it, innermost first: the views in
     /// `focus-within` (`classes::update_focus_within`).
     focus_chain: Vec<(Key, NodeId)>,
@@ -3080,6 +3106,13 @@ pub struct Core<M: TextEngine> {
     /// Where both write their files, made at the first write.
     #[cfg(not(target_arch = "wasm32"))]
     temp_session: Option<std::sync::Arc<temp_media::Session>>,
+    /// The other hosts a child in `Components::left_each` left, which may
+    /// have an element for it too: a view out of the tree keeps the one of a
+    /// child that left it, which can leave the next host in a later commit,
+    /// the one the first goes in.
+    /// (Boxed and last: hardly ever there, and in between it would move the
+    /// fields every commit reads.)
+    left_too: Option<Box<rustc_hash::FxHashMap<NodeId, Vec<components::LeftEach>>>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {

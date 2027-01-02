@@ -2271,7 +2271,10 @@
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
-						state.set(invoke(802, [handle.id]));
+						reactive.batch(() => {
+							error.set(void 0);
+							state.set(invoke(802, [handle.id]));
+						});
 						letGo();
 						return;
 					}
@@ -2744,6 +2747,46 @@
 	const NUMBER_KEY_GENERATIONS = 2 ** 21;
 	const { setTimeout: collectLater, clearTimeout: cancelCollect } = globalThis;
 	const pageNow = globalThis.performance.now.bind(globalThis.performance);
+	/**
+	* `JsHost::chunk_puller`: iterates `iterable` for Rust, or undefined when it
+	* is no async iterable. `pull(false)` gives the iterator's next result,
+	* `pull(true)` ends an iteration that began and is not over.
+	*/
+	function chunkPuller(iterable) {
+		let begin;
+		if (iterable?.[Symbol.asyncIterator] != null) begin = () => iterable[Symbol.asyncIterator]();
+		else if (globalThis.ReadableStream && iterable instanceof ReadableStream) begin = () => {
+			const reader = iterable.getReader();
+			return {
+				next: () => reader.read(),
+				return: () => reader.cancel()
+			};
+		};
+		else return void 0;
+		let iterator = null, started = false;
+		return async (end) => {
+			if (end) {
+				const left = iterator;
+				iterator = null;
+				try {
+					await left?.return?.();
+				} catch {}
+				return;
+			}
+			if (!started) {
+				started = true;
+				iterator = begin();
+			}
+			try {
+				const result = await iterator.next();
+				if (result?.done) iterator = null;
+				return result;
+			} catch (error) {
+				iterator = null;
+				throw error;
+			}
+		};
+	}
 	var Values = class {
 		constructor() {
 			this.slots = [
@@ -3356,6 +3399,7 @@
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
 						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
+						case 59: return this.put(chunkPuller(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
 							this.edges?.push([
@@ -3907,6 +3951,7 @@
 		"desktop",
 		"web"
 	]);
+	const CONTENT_PROPS = /* @__PURE__ */ new Set(["contentStyle", "contentClass"]);
 	const FOLLOWED = /* @__PURE__ */ new Set(["tooltip", "dragPreview"]);
 	function createDom(invoke, values, reactive, live, wake) {
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
@@ -4119,6 +4164,7 @@
 			if (value === void 0 || value === null) held.delete(name);
 			else held.set(name, value);
 		};
+		const unset = (node, name, value) => value === void 0 && CONTENT_PROPS.has(name) && !heldProps.get(node)?.has(name);
 		const platformProps = (node, name, value) => {
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
@@ -4193,7 +4239,10 @@
 			]);
 			else insert(parent, child);
 		};
-		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
+		const bindProp = (node, name, read) => reactive.renderEffect(() => {
+			const value = read();
+			if (!unset(node, name, value)) prop(node, name, value, true);
+		});
 		const template = (desc) => ({ desc });
 		const make = (desc) => {
 			if (typeof desc === "string") return call(301, [desc]);
@@ -4292,12 +4341,15 @@
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
-				for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, void 0);
+				for (const key of keys) if (!next.includes(key) && !bound.has(key) && !unset(node, key, void 0)) prop(node, key, void 0);
 				for (const key of next) {
 					if (key === "children") continue;
 					if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
 					else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
-					else prop(node, key, props[key]);
+					else {
+						const value = props[key];
+						if (!unset(node, key, value)) prop(node, key, value);
+					}
 				}
 				keys = next;
 			});

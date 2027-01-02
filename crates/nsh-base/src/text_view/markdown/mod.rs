@@ -36,6 +36,7 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 use markdown::{
     Constructs, ParseOptions,
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
+    unist::{Point, Position},
 };
 
 pub use self::incremental::MarkdownStream;
@@ -199,7 +200,7 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     for _ in 0..4 {
         let (root, missed) = read(parser, text, first, &constructs, Some(&wrong));
         if missed.is_empty() {
-            return Tree { source: text, root };
+            return whole_tree(parser, text, root);
         }
         if missed.iter().any(|missed| wrong.contains(missed)) {
             break;
@@ -218,6 +219,15 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
         wrong.sort_unstable_by_key(|wrong| wrong.start);
     }
     let (root, _) = read(parser, text, first, &constructs, None);
+    whole_tree(parser, text, root)
+}
+
+/// The tree `root` of `text`, with its closing tags apart
+/// ([`split_closing_tags`]).
+fn whole_tree<'s>(parser: &Parser, text: &'s str, mut root: Mdast) -> Tree<'s> {
+    if parser.options.html && text.contains('<') {
+        split_closing_tags(parser, text, &mut root);
+    }
     Tree { source: text, root }
 }
 
@@ -328,6 +338,147 @@ fn parses_prose_again() -> bool {
     false
 }
 
+/// Splits each block of HTML under `root` that starts with closing tags into
+/// a node for each of them and one for the rest. Only a blank line ends such
+/// a block, so a `</details>` right above the next `<details>` is in one node
+/// with it, and would close nothing ([`matching_close`]).
+fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let Some(children) = node.children_mut() else {
+            continue;
+        };
+        // Closing tags with no opening one before or beside them close
+        // nothing.
+        let mut opened = false;
+        let first = children.iter().position(|child| {
+            let Node::Html(html) = child else {
+                return false;
+            };
+            opened = opened || has_opening_tag(&html.value);
+            opened && closes_above_more(&html.value)
+        });
+        if let Some(first) = first {
+            let splits =
+                |child: &Node| matches!(child, Node::Html(html) if closes_above_more(&html.value));
+            let more = children[first..]
+                .iter()
+                .filter(|child| splits(child))
+                .count();
+            let mut apart = Vec::with_capacity(children.len() + more);
+            for (i, child) in std::mem::take(children).into_iter().enumerate() {
+                match child {
+                    Node::Html(html) if i >= first && closes_above_more(&html.value) => {
+                        push_closing_tags_apart(parser, source, html, &mut apart);
+                    }
+                    child => apart.push(child),
+                }
+            }
+            *children = apart;
+        }
+        // In text every tag is a node of its own.
+        stack.extend(children.iter_mut().filter(|child| {
+            !matches!(
+                child,
+                Node::Paragraph(_)
+                    | Node::Heading(_)
+                    | Node::Table(_)
+                    | Node::Code(_)
+                    | Node::Html(_)
+            )
+        }));
+    }
+}
+
+/// Whether `html` has a `<` that starts no closing tag. They are counted:
+/// that takes many bytes at a time, a search for the first does not.
+fn has_opening_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let pairs = bytes.iter().zip(bytes.iter().skip(1));
+    pairs.filter(|&(&a, &b)| a == b'<' && b != b'/').count() > 0
+}
+
+/// Whether block of HTML `html` starts with a closing tag and goes on.
+fn closes_above_more(html: &str) -> bool {
+    html.trim_start().starts_with("</")
+        && html
+            .split_once('>')
+            .is_some_and(|(_, below)| !below.trim_start().is_empty())
+}
+
+/// Pushes the closing tags `html` starts with and what follows them, each a
+/// node at its place in `source`, or `html` as it is when there is nothing to
+/// split.
+fn push_closing_tags_apart(
+    parser: &Parser,
+    source: &str,
+    mut html: mdast::Html,
+    out: &mut Vec<Node>,
+) {
+    let first = out.len();
+    match push_closing_tags(parser, source, &html, out) {
+        Some(None) => return,
+        Some(Some((at, start))) if out.len() > first => {
+            html.value.drain(..at);
+            if let Some(position) = &mut html.position {
+                position.start = start;
+            }
+        }
+        _ => out.truncate(first),
+    }
+    out.push(Node::Html(html));
+}
+
+/// Pushes a node for each closing tag `html` starts with. Returns where in it
+/// and in `source` the rest starts, if there is one; `None` when its tags
+/// cannot be told apart.
+fn push_closing_tags(
+    parser: &Parser,
+    source: &str,
+    html: &mdast::Html,
+    out: &mut Vec<Node>,
+) -> Option<Option<(usize, Point)>> {
+    let position = html.position.as_ref()?;
+    let written = source.get(position.start.offset..position.end.offset)?;
+    let mut at = 0;
+    let mut offset = position.start.offset;
+    let lines = html.value.split('\n').zip(written.split('\n'));
+    for (i, (line, written)) in lines.enumerate() {
+        let mut rest = line.trim_start();
+        // The markers of a quote or an item are in the source only.
+        if !written.ends_with(rest) {
+            return None;
+        }
+        while !rest.is_empty() {
+            let before = written.len() - rest.len();
+            let column = if i == 0 { position.start.column } else { 1 };
+            let start = Point::new(position.start.line + i, column + before, offset + before);
+            let Some(tag) = closing_tag(parser, rest) else {
+                return Some(Some((at + line.len() - rest.len(), start)));
+            };
+            let end = Point::new(
+                start.line,
+                start.column + tag.len(),
+                start.offset + tag.len(),
+            );
+            out.push(Node::Html(mdast::Html {
+                value: tag.to_owned(),
+                position: Some(Position { start, end }),
+            }));
+            rest = rest[tag.len()..].trim_start();
+        }
+        at += line.len() + 1;
+        offset += written.len() + 1;
+    }
+    Some(None)
+}
+
+/// The closing tag of an element ([`is_element`]) that `html` starts with.
+fn closing_tag<'h>(parser: &Parser, html: &'h str) -> Option<&'h str> {
+    let (name, _) = html.strip_prefix("</")?.split_once('>')?;
+    is_element(parser, name.trim()).then(|| &html[..name.len() + "</>".len()])
+}
+
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
 /// with the readings of this module that need no option, so a text means the
 /// same in both. Its positions are offsets in the text as parsed, not in
@@ -436,7 +587,7 @@ fn source_tree(text: &str) -> Node {
     #[cfg(test)]
     SOURCES_SHOWN.with(|shown| shown.set(shown.get() + 1));
     let last = text.rfind('\n').map_or(0, |i| i + 1);
-    let position = Some(markdown::unist::Position::new(
+    let position = Some(Position::new(
         1,
         1,
         0,
@@ -1014,19 +1165,24 @@ impl<'a> Converter<'a> {
         let Node::Html(close_node) = &nodes[close] else {
             return None;
         };
-        let mut element = html::blocks(
-            self.parser,
-            &format!("{}\n{}", open.value, close_node.value.trim()),
-        );
+        // The end of the text closes the element as its closing tag does,
+        // but not a tag that is itself cut off.
+        let mut element = match open.value.trim_end().ends_with('>') {
+            true => html::blocks(self.parser, &open.value),
+            false => html::blocks(
+                self.parser,
+                &format!("{}\n{}", open.value, close_node.value.trim()),
+            ),
+        };
         let children = match element.last_mut() {
             Some(Block::Details { children, .. })
             | Some(Block::Blockquote { children, .. })
             | Some(Block::Custom(CustomNode { children, .. })) => children,
             _ => return None,
         };
-        let mut inner = Vec::new();
-        self.blocks_into(&nodes[at + 1..close], &mut inner);
-        children.extend(inner);
+        self.blocks_into(&nodes[at + 1..close], children);
+        // Most sections have a block or two, and a text many sections.
+        children.shrink_to_fit();
         if let Some(Block::Custom(node)) = element.last_mut()
             && node.content.is_empty()
         {
@@ -1436,8 +1592,12 @@ fn unclosed_element(html: &str) -> Option<&str> {
     if inner[..tag_end].ends_with('/') {
         return None;
     }
-    let closing = format!("</{}", name.to_ascii_lowercase());
-    (!inner.to_ascii_lowercase().contains(&closing)).then_some(name)
+    let closed = inner.match_indices("</").any(|(at, _)| {
+        let tag = &inner.as_bytes()[at + 2..];
+        tag.get(..len)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+    });
+    (!closed).then_some(name)
 }
 
 /// Whether `html` is the closing tag of `name` (`</details>`).

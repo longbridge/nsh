@@ -32,7 +32,10 @@ use rustc_hash::FxHashMap;
 
 pub use self::theme::{Theme, ThemeError};
 pub(crate) use self::utilities::{Decl, Len, Part, PropDecl};
-use self::{theme::ClassTokens, utilities::Parts};
+use self::{
+    theme::ClassTokens,
+    utilities::{Given, Parts},
+};
 use crate::{
     geometry::{Points, Size},
     props::PointerEvents,
@@ -720,6 +723,8 @@ pub struct ClassList {
     tracked: u16,
     /// [`rule_flags`] bits summarizing declarations and pseudo rules.
     flags: u8,
+    /// The [`position`] bits its `first:` / `odd:`… variants read.
+    positions: u8,
     /// The view is a `group` (`""`) or named groups (`group/item`).
     groups: Vec<Box<str>>,
     /// The groups its `group-*:` variants read ([`GroupRead`]), one entry
@@ -759,6 +764,12 @@ impl ClassList {
     #[inline]
     pub fn deps(&self) -> u16 {
         self.deps
+    }
+
+    /// Whether the view looks the same at [`position`] bits `a` and `b`.
+    #[inline]
+    pub(crate) fn same_at(&self, a: u8, b: u8) -> bool {
+        (a ^ b) & self.positions == 0
     }
 
     /// [`state`] bits whose changes the platform must report.
@@ -885,6 +896,7 @@ impl ClassList {
                 }
             }
         }
+        let given = Given { cx, current, ch };
         // A background color of an interaction state (`active:bg-*`) hides
         // the gradients unless that state sets one too: drawn over the
         // color, they would hide the feedback (CSS would keep them).
@@ -897,15 +909,7 @@ impl ClassList {
             }
             important |= rule.important;
             for decl in rule.decls.iter() {
-                decl.apply(
-                    cx.env.dark,
-                    rule.important,
-                    current,
-                    ch,
-                    style,
-                    props,
-                    parts.as_mut(),
-                );
+                decl.apply(&given, rule.important, style, props, parts.as_mut());
             }
             if track_interactive_bg {
                 let background = rule.decls.iter().any(Decl::sets_background_color);
@@ -944,7 +948,7 @@ impl ClassList {
         if let Some(p) = parts.as_ref()
             && p.touched != 0
         {
-            p.finish(style, props, theme, cx.window, p.touched);
+            p.finish(style, props, theme, p.touched);
         }
         inline(style);
         if self.deps & deps::CURRENT_COLOR != 0 {
@@ -959,7 +963,6 @@ impl ClassList {
             if let Some(p) = parts.as_mut() {
                 p.touched = 0;
                 p.transform_parts = 0;
-                p.screen.clear();
             }
             for rule in self
                 .rules
@@ -968,22 +971,14 @@ impl ClassList {
             {
                 if rule.cond.matches(cx, data) {
                     for decl in rule.decls.iter() {
-                        decl.apply(
-                            cx.env.dark,
-                            rule.important,
-                            current,
-                            ch,
-                            style,
-                            props,
-                            parts.as_mut(),
-                        );
+                        decl.apply(&given, rule.important, style, props, parts.as_mut());
                     }
                 }
             }
             if let Some(p) = parts.as_ref()
                 && p.touched != 0
             {
-                p.finish(style, props, theme, cx.window, p.touched);
+                p.finish(style, props, theme, p.touched);
             }
             if self.deps & deps::CURRENT_COLOR != 0 {
                 style.apply_current_color(current);
@@ -1050,6 +1045,7 @@ impl ClassList {
     fn add(&mut self, rule: Rule) {
         let rule = normalized(rule);
         self.deps |= rule.cond.deps();
+        self.positions |= rule.cond.position;
         if let Some((name, states)) = &rule.cond.group {
             let data = !rule.cond.group_data.is_empty();
             match self.group_reads.iter_mut().find(|r| r.name == *name) {

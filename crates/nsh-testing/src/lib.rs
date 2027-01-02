@@ -31,6 +31,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent;
+mod bound;
 #[cfg(feature = "js")]
 mod data_dir;
 mod drag;
@@ -38,6 +39,8 @@ mod drag;
 mod driver;
 mod duration;
 mod failure;
+#[cfg(any(test, feature = "agent"))]
+mod followed;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
 #[cfg(not(target_arch = "wasm32"))]

@@ -176,12 +176,15 @@ thread_local! {
 
 /// Whether a selectable text in the window `root` has a selection.
 pub(crate) fn selects_in(root: Option<&gtk::Root>) -> bool {
-    SELECTING.with_borrow(|texts| {
-        texts
-            .iter()
-            .filter_map(glib::WeakRef::upgrade)
-            .any(|text| text.root().as_ref() == root)
-    })
+    SELECTING
+        .try_with(|texts| {
+            texts
+                .borrow()
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .any(|text| text.root().as_ref() == root)
+        })
+        .unwrap_or(false)
 }
 
 /// [`font_description`] on the main thread, with the desktop's UI family.
@@ -4157,7 +4160,8 @@ impl Selection {
             window.remove_controller(&controller);
             window.disconnect(handler);
         }
-        SELECTING.with_borrow_mut(|texts| {
+        let _ = SELECTING.try_with(|texts| {
+            let mut texts = texts.borrow_mut();
             texts.retain(|text| text.upgrade().is_some_and(|text| text != *view));
             if on {
                 texts.push(view.downgrade());

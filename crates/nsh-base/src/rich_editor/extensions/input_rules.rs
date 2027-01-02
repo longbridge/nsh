@@ -169,18 +169,24 @@ impl InputRule {
     pub fn text(regex: Regex, replacement: &str) -> Self {
         let replacement = replacement.to_owned();
         Self::new(regex, move |state, found, start, end| {
+            if end < start {
+                return None;
+            }
             let mut insert = replacement.clone();
             let mut start = start;
             if let (Some(group), Some(offset)) = (found.group(1), found.group_offset(1)) {
+                let committed_end = found
+                    .prefix_len
+                    .map_or(end, |n| start.saturating_add(n).min(end));
                 let group_end = offset + utf16_len(group);
                 insert.push_str(utf16_tail(&found.text, group_end));
                 start += offset;
-                if start > end {
+                if start > committed_end {
                     // The group reaches into the typed text: keep what of
                     // the match comes before the group and is typed.
-                    let cut = start - end;
+                    let cut = start - committed_end;
                     insert = format!("{}{insert}", utf16_range(&found.text, offset - cut, offset));
-                    start = end;
+                    start = committed_end;
                 }
             }
             let mut tr = state.tr();
@@ -1374,5 +1380,80 @@ mod tests {
         assert!(code.is_in_set(paragraph.child(0).marks()).is_none());
         assert_eq!(state.selection().from(), 5);
         assert_eq!(state.selection().to(), 5);
+    }
+
+    fn apply_text_rule(
+        pattern: &str,
+        replacement: &str,
+        text: &str,
+        from: usize,
+        to: usize,
+        typed: &str,
+    ) -> EditorState {
+        let schema = starter::schema();
+        let rule = InputRule::text(Regex::new(pattern).unwrap(), replacement);
+        let plugins = vec![input_rules(vec![rule])];
+        let state = EditorState::create(EditorStateConfig::new(schema).plugins(plugins)).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text(text, Some(1), None);
+        let state = state.apply(tr).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        let state = state.apply(tr).unwrap();
+        type_text(&state, typed)
+    }
+
+    #[test]
+    fn text_rule_selection_replace_keeps_uncommitted_prefix_and_deletes_selection() {
+        // `<p>a|XXX|</p>` + `" \""`: open_double_quote replaces `"XXX"` with `" “"`.
+        let state = state_with_text("aXXX", 2);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 2, Some(5)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, " \"");
+        assert_eq!(state.doc().text_content(), "a \u{201C}");
+        assert_eq!((state.selection().from(), state.selection().to()), (4, 4));
+
+        let mut out = None;
+        assert!(undo_input_rule(&state, Some(&mut |tr| out = Some(tr))));
+        let undone = state.apply(out.unwrap()).unwrap();
+        assert_eq!(undone.doc().text_content(), "a \"");
+
+        // `<p>|XXX|tail</p>` + `" '"`: open_single_quote replaces `"XXX"` with `" ‘"`.
+        let state = state_with_text("XXXtail", 1);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 1, Some(4)));
+        let state = state.apply(tr).unwrap();
+        let state = type_text(&state, " '");
+        assert_eq!(state.doc().text_content(), " \u{2018}tail");
+        assert_eq!((state.selection().from(), state.selection().to()), (3, 3));
+    }
+
+    #[test]
+    fn text_rule_partial_committed_prefix_over_selection_and_emoji() {
+        // Group starts inside uncommitted text over a selection: `<p>fo|XXX|</p>` + `"obar"`.
+        let state = apply_text_rule("foo(bar)$", "BAR", "foXXX", 3, 6, "obar");
+        assert_eq!(state.doc().text_content(), "fooBAR");
+        assert_eq!((state.selection().from(), state.selection().to()), (7, 7));
+
+        // Same rule with trailing text after the replaced range.
+        let state = apply_text_rule("foo(bar)$", "BAR", "foXXXtail", 3, 6, "obar");
+        assert_eq!(state.doc().text_content(), "fooBARtail");
+        assert_eq!((state.selection().from(), state.selection().to()), (7, 7));
+
+        // Group starts inside already-committed doc text: `<p>fo|XXX|</p>` + `"obar"`.
+        let state = apply_text_rule("(f)oobar$", "F", "foXXX", 3, 6, "obar");
+        assert_eq!(state.doc().text_content(), "Foobar");
+        assert_eq!((state.selection().from(), state.selection().to()), (7, 7));
+
+        // Non-BMP emoji in uncommitted prefix (`"🚀"` is 2 UTF-16 units).
+        let state = apply_text_rule("a🚀(bar)$", "BAR", "aXXX", 2, 5, "🚀bar");
+        assert_eq!(state.doc().text_content(), "a🚀BAR");
+        assert_eq!((state.selection().from(), state.selection().to()), (7, 7));
+
+        // Non-BMP emoji in committed prefix.
+        let state = apply_text_rule("🚀o(bar)$", "BAR", "🚀XXX", 3, 6, "obar");
+        assert_eq!(state.doc().text_content(), "🚀oBAR");
+        assert_eq!((state.selection().from(), state.selection().to()), (7, 7));
     }
 }

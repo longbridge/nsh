@@ -315,6 +315,77 @@ fn fixed_elements_keep_their_kind_and_mount_in_the_root() {
 }
 
 #[test]
+fn retagging_a_fixed_element_cleans_up_its_overlay_and_keeps_it_fixed() {
+    for tag in [Tag::Text, Tag::Image, Tag::Input, Tag::Scroll, Tag::Overlay] {
+        let mut c = core();
+        view_with_classes(&mut c, 2, "p-[40px] h-[200px]");
+        c.apply(Op::Create {
+            id: 3,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(class_op(3, "fixed top-0 left-0 w-[80px] h-[20px]"))
+            .unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        })
+        .unwrap();
+        assert_eq!(c.overlays.len(), 1, "{tag:?}");
+        assert!(c.nodes[c.key(3).unwrap() as usize].fixed_view, "{tag:?}");
+
+        assert!(
+            c.retag(3, tag),
+            "retag must succeed before commit for {tag:?}"
+        );
+        c.end_retags();
+        c.commit().unwrap();
+
+        let key = c.key(3).unwrap();
+        assert_eq!(c.nodes[key as usize].kind, Kind::of(tag), "{tag:?}");
+        assert_eq!(c.overlays.len(), 1, "no leaked overlay key for {tag:?}");
+        if tag == Tag::Overlay {
+            assert!(!c.nodes[key as usize].fixed_view);
+        } else {
+            assert!(c.nodes[key as usize].fixed_view, "{tag:?}");
+            assert_eq!(
+                c.measure(3).unwrap().page,
+                point(px(0.0), px(0.0)),
+                "{tag:?}"
+            );
+        }
+
+        // Removing and destroying the retagged node must leave no dangling
+        // overlay keys when a later overlay triggers `sync_overlays`.
+        c.apply(Op::Remove {
+            parent: 2,
+            child: 3,
+        })
+        .unwrap();
+        c.apply(Op::Release { id: 3 }).unwrap();
+        c.commit().unwrap();
+        assert!(c.overlays.is_empty(), "{tag:?}");
+        let parent_key = c.key(2).unwrap();
+        assert_eq!(c.nodes[parent_key as usize].subtree_overlays, 0, "{tag:?}");
+
+        c.apply(Op::Create {
+            id: 4,
+            tag: Tag::Overlay,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        })
+        .unwrap();
+        c.commit().unwrap();
+        assert_eq!(c.overlays, vec![c.key(4).unwrap()], "{tag:?}");
+    }
+}
+
+#[test]
 fn the_content_of_an_attachment_in_a_scroll_view_is_made_with_it() {
     // A view inside a text is placed by the text, not where the scroll
     // view's culling looks for views: what it holds is made with it (a

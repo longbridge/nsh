@@ -118,6 +118,10 @@ pub mod sight;
 // of apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod text_access;
+// How far a text's shadow reaches past its view on macOS and iOS, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod text_shadow;
 // The logger NSH's release runners and its iOS SDK install, no API of apps':
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
