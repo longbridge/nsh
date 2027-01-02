@@ -3929,7 +3929,9 @@ struct FieldOverrides {
     corrections: Option<SpellingSwitches>,
 }
 
-/// Applies a single-line field's spelling and a shown password's corrections.
+/// Applies a single-line field's spelling, and turns the corrections off for
+/// one with `autoCorrect` off and for a shown password. The fields of a window
+/// share the editor: the next one gets AppKit's own settings back.
 fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     let required = field_spelling(config);
     if let Some(editor) = view.downcast_ref::<FieldEditor>() {
@@ -3937,7 +3939,7 @@ fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
         let mut state = editor.ivars().get();
         let (spelling, write) = state.spelling.plan(current, required);
         state.spelling = spelling;
-        let corrections = if config.visible_password() {
+        let corrections = if config.visible_password() || !config.auto_correct {
             state.corrections.get_or_insert_with(|| SpellingSwitches {
                 spelling: current,
                 correction: view.isAutomaticSpellingCorrectionEnabled(),
@@ -4749,10 +4751,11 @@ impl InputState {
         if !self.pending_placeholder.get() {
             return;
         }
-        let Editor::Line { field, .. } = &*self.editor.borrow() else {
+        let Editor::Line { field, .. } = self.editor.borrow().clone() else {
             self.pending_placeholder.set(false);
             return;
         };
+        let editing = field.currentEditor().is_some();
         let empty = field
             .currentEditor()
             .is_none_or(|e| e.string().length() == 0);
@@ -4768,6 +4771,10 @@ impl InputState {
         self.restyling.set(true);
         field.setPlaceholderAttributedString(Some(&hint));
         self.restyling.set(false);
+        if editing && field.currentEditor().is_none() {
+            self.cx.focus_changed(false);
+            restore_root_responder(&self.cx, &field);
+        }
     }
 
     /// Sets the text without reporting it, keeping the caret where it was
@@ -5492,6 +5499,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             if editing && field.currentEditor().is_none() {
                 // Editing did not start again: the focus left after all.
                 input.cx.focus_changed(false);
+                restore_root_responder(&input.cx, field);
             }
             if let Some(editor) = field.currentEditor() {
                 editor.setFont(Some(&font));
@@ -6430,7 +6438,12 @@ fn surroundings(
 
 fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
+        let was_focused = hidden && input.editor.borrow().focused();
         input.pad.setHidden(hidden);
+        if was_focused {
+            let responder = input.editor.borrow().responder();
+            restore_root_responder(&input.cx, &responder);
+        }
         input.cx.shows_anew();
     }
 }
@@ -7238,6 +7251,7 @@ fn place_pad(
     // The focus did not come back after all: that is a blur.
     if focused && !editor.focused() {
         input.cx.focus_changed(false);
+        restore_root_responder(&input.cx, &editor.responder());
     }
 }
 
@@ -7659,6 +7673,26 @@ pub(crate) fn commit_composition(view: &NshView) {
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     crate::popup::make_first_responder(window, None);
     crate::input::release_focus(surface, window);
+}
+
+/// Returns the window's keyboard focus to its root view (or leaves it on an
+/// overlay panel) when AppKit ended editing on its own and dropped
+/// `firstResponder` onto the `NSWindow` itself, where `NshView::keyDown:`
+/// (Escape, Tab, scroll keys) never runs.
+fn restore_root_responder(cx: &Ctx, responder: &NSView) {
+    let Some((surface, _, _)) = cx.get() else {
+        return;
+    };
+    let Some(window) = responder.window() else {
+        return;
+    };
+    let focus = crate::popup::focus_window(&window);
+    if focus
+        .firstResponder()
+        .is_none_or(|r| r.downcast_ref::<NSView>().is_none())
+    {
+        crate::input::release_focus(&surface, &window);
+    }
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
@@ -8119,7 +8153,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shown_password_disables_substitutions_only_while_it_has_the_editor() {
+    fn a_field_without_corrections_disables_them_only_while_it_has_the_editor() {
         let _appkit = crate::test_appkit::lock();
         let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
@@ -8142,21 +8176,31 @@ mod tests {
             ]
         };
         assert_eq!(switches(), [true; 4]);
-        let ordinary = InputConfig {
-            auto_correct: false,
-            ..Default::default()
-        };
+        let ordinary = InputConfig::default();
         apply_field_spelling(&editor, &ordinary);
         assert_eq!(switches(), [true; 4]);
-        let config = InputConfig {
-            auto_correct: false,
+        let password = InputConfig {
             auto_fill: nsh_core::AutoFill::Password,
             ..Default::default()
         };
-        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &password);
         assert!(!editor.isContinuousSpellCheckingEnabled());
         assert_eq!(switches(), [false; 4]);
-        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &password);
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        let code = InputConfig {
+            auto_correct: false,
+            ..Default::default()
+        };
+        let spelling = editor.isContinuousSpellCheckingEnabled();
+        apply_field_spelling(&editor, &code);
+        assert_eq!(switches(), [false; 4]);
+        assert_eq!(editor.isContinuousSpellCheckingEnabled(), spelling);
+        // From one without corrections to another: the saved settings stay.
+        apply_field_spelling(&editor, &password);
+        apply_field_spelling(&editor, &code);
+        assert_eq!(switches(), [false; 4]);
         apply_field_spelling(&editor, &ordinary);
         assert_eq!(switches(), [true; 4]);
         editor.setAutomaticDashSubstitutionEnabled(false);

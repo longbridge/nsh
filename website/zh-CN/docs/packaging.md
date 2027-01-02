@@ -743,6 +743,9 @@ chmod +x Counter-x86_64.AppImage
 ./Counter-x86_64.AppImage
 ```
 
+应用的[登录项](../modules/nsh-desktop.md#登录时打开)、打开链接和文件的 desktop 文件，以及 `Application.restart()` 启动的都是这个
+`.AppImage` 文件，所以不要移动它：移动之后，从新位置运行一次，链接和文件才会再次打开；登录项需要重新开启。
+
 #### Flatpak
 
 ```sh

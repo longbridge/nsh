@@ -309,7 +309,8 @@ when the pixel scale changes.
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
 - **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
-  default, only in a window that can go full screen, as above).
+  default, only in a window that can go full screen, as above). Quit has none
+  (`MenuRole::quit_shortcut`): Alt+F4 goes on to `DefWindowProc`, which closes the window it is pressed in, a dialog too.
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what
@@ -381,8 +382,9 @@ type nothing (Return, Escape, Tab, arrows, function keys) keep their bindings.
 **Hardware keys on custom views** (`keyboard.rs`): a view that is a focus stop (`focusable`, or one that takes
 presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab — the same traversal as fields, in
 the newest dialog of the window the input is in — a click (the view or its nearest focusable ancestor), `ref.focus()`
-/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space) blurs the field of its window: a
-field is drawn here, not a system control that loses the focus to the click by itself. While it has it, every
+/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space, a plain text, a disabled control)
+leaves the focus on the view or link that has it, as a dialog's background and a static text do, and ends the editing of
+a field; one on a text to select takes it from a view, as a read-only edit control does, but not from a field. While it has it, every
 `WM_KEYDOWN` / `WM_KEYUP` becomes a
 `nsh_core::KeyEvent` (`KeyDown` / `KeyUp`) dispatched at that view, which the engine bubbles to enabled listening
 ancestors within the same window:

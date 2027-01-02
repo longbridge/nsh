@@ -260,10 +260,16 @@ mod prop_bit {
     /// Views in it wait to be made while it is out of the tree
     /// ([`super::Core::wait_apart`]): they wait again once it is put back.
     pub(super) const WAITS_APART: u8 = 64;
+    /// Its made view holds views a scroll view around it culled, or did
+    /// ([`super::Core::holds_culled`]): moved, they go with it to what is
+    /// around its new place ([`super::Core::culled_moved`]).
+    pub(super) const HOLDS_CULLED: u8 = 128;
     /// A text whose attachments are cut by a maximum width that is a share of
     /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
-    /// leave them more room though the text comes out as it was.
-    pub(super) const CUT_BY_SHARE: u8 = 128;
+    /// leave them more room though the text comes out as it was. The bit of
+    /// [`OWN_SMOOTH_WHEEL`], which no text has: whoever reads it of any node
+    /// asks for its kind too.
+    pub(super) const CUT_BY_SHARE: u8 = OWN_SMOOTH_WHEEL;
     /// A text whose attachments were fitted to its width in this commit
     /// ([`super::Core::was_fitted`]). The bit of [`BEYOND_PROPS`], which no
     /// text has: a ninth would make every node larger.
@@ -430,14 +436,16 @@ enum Kind {
     Input,
     Stack,
     Screen,
+    // The four that start a page of their own (`measure.rs`) are in a row, to
+    // be told apart by one comparison.
     Modal,
     HeaderItem,
     InputAccessory,
+    Overlay,
     Canvas,
     WebView,
     Video,
     Native,
-    Overlay,
     Shader,
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
@@ -2482,6 +2490,10 @@ pub struct Core<M: TextEngine> {
     cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// By parent, a child that was culled or held culled views when they were
+    /// last gone through ([`Core::hold_none`]). A hint, checked when it is
+    /// read: neither has to be there any more.
+    cull_witness: rustc_hash::FxHashMap<Key, Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,

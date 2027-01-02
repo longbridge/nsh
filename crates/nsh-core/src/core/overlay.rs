@@ -630,6 +630,11 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_watch();
     }
 
+    #[inline]
+    pub(super) fn has_explicit_anchors(&self) -> bool {
+        !self.overlay_state.explicit_anchors.is_empty()
+    }
+
     /// Notes that an explicit anchor or alias id `id` appeared or disappeared.
     pub(super) fn note_explicit_anchor_id(&mut self, id: NodeId, aliased: bool) {
         if self.overlay_state.explicit_anchors.is_empty() {
@@ -796,7 +801,7 @@ impl<M: TextEngine> Core<M> {
         self.overlay_made(key, layout);
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
-        self.uncull_subtree(key);
+        self.uncull_subtree(key, false);
     }
 
     /// Overlay `key`, a view `position: fixed` made one, is a view again:

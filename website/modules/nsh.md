@@ -2886,10 +2886,10 @@ imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
 `"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
-call, a navigation prompt) the player pauses, and plays on once the focus comes back. Where Android refuses it the
-focus, as during a call, `play()` leaves it `"paused"`, and its promise waits until the player plays. In the
-background, where Android 15 refuses the focus to every app without a foreground service, `play()` still plays, so a
-playlist goes on to its next track.
+call, a navigation prompt) the player pauses, and plays on once the focus comes back, unless the headphones were
+unplugged meanwhile. Where Android refuses it the focus, as during a call, `play()` leaves it `"paused"`, and its
+promise waits until the player plays. In the background, where Android 15 refuses the focus to every app without a
+foreground service, `play()` still plays, so a playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3649,7 +3649,7 @@ On iPhone and iPad, Command-period is Escape, for keyboards without that key. It
 | Platform | Reserved |
 |---|---|
 | macOS, iOS | Cmd+Q (quit), Cmd+H (hide), Option+Cmd+H (hide others), Cmd+M (minimize), Ctrl+Cmd+F (full screen) |
-| Linux, Windows, Android | Ctrl+Q (quit), Alt+F4 (close), F11 (full screen) |
+| Linux, Windows, Android | Ctrl+Q (quit, on Linux), Alt+F4 (close), F11 (full screen) |
 | Web | None (the browser keeps its own keys) |
 
 ### While typing
@@ -4038,7 +4038,9 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS, Android and the web today; the other platforms show their style and children while their support lands.
+
+On the web, a published app draws with WebGPU, and with WebGL 2 in browsers without it: only they download the code for it. WebGL 2 has no compute passes or storage buffers. A renderer that needs them reports `onError` there instead of drawing; one that can do without them reads `cx.adapter()`'s `get_info().backend` and `cx.device().limits()` in `prepare`. A view with a side longer than `max_texture_dimension_2d` pixels also reports `onError` there, and draws again once it is smaller.
 
 ## Accessibility
 

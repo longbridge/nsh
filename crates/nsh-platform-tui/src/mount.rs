@@ -48,6 +48,8 @@ pub(crate) struct Mounter {
     pub(crate) clear_selection_requests: Vec<NodeId>,
     /// The views `ref.selectAll()` was called on.
     pub(crate) select_all_requests: Vec<NodeId>,
+    /// Fields whose text the app edited (`insertText`), to report.
+    pub(crate) edited: Vec<NodeId>,
     /// The system dialogs shown (`AlertDialog`), oldest first.
     pub(crate) dialogs: crate::dialog::Dialogs,
     /// The context menu open (`Menu.popup`), and where the pointer last was.
@@ -101,6 +103,7 @@ impl Default for Mounter {
             state_reports: Vec::new(),
             clear_selection_requests: Vec::new(),
             select_all_requests: Vec::new(),
+            edited: Vec::new(),
             scroll_bars: Vec::new(),
             text_cells: Vec::new(),
             links: Default::default(),
@@ -258,6 +261,7 @@ impl Mounter {
         self.state_reports.clear();
         self.clear_selection_requests.clear();
         self.select_all_requests.clear();
+        self.edited.clear();
         self.scroll_bars.clear();
         self.dialogs.clear();
         self.menus.reset();
@@ -459,6 +463,20 @@ impl Mounter {
                         && let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut())
                     {
                         field.select(start, end);
+                    }
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::InsertText(text),
+                } => {
+                    if let Some(NshView {
+                        field: Some(field),
+                        input: Some(input),
+                        ..
+                    }) = self.get_mut(id)
+                        && field.replace(input, &text)
+                    {
+                        self.edited.push(id);
                     }
                 }
                 MountItem::Command {

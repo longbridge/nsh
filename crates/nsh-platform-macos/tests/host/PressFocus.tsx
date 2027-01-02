@@ -2,7 +2,7 @@ import { mount, signal, Text, View } from "nsh";
 import { ShortcutInput, Slider } from "nsh/base";
 import { Window } from "nsh/desktop";
 
-/** Controls the keyboard focuses, one that is no control, a text, an empty part of the page and a shortcut to record. */
+/** Controls the keyboard focuses, one that is no control, a text, an empty part of the page, a shortcut to record, a link, a plain text and a disabled control. */
 function App() {
   const value = signal(25);
   const focused = signal("none");
@@ -34,6 +34,13 @@ function App() {
       <View {...heard("shortcut")}>
         <ShortcutInput testID="shortcut" style={{ width: 200, height: 30 }} />
       </View>
+      <View {...heard("link")}>
+        <Text>
+          <Text testID="link" onPress={() => {}}>Link</Text>
+        </Text>
+      </View>
+      <Text testID="label" style={{ width: 200, height: 20 }}>Plain</Text>
+      <View testID="disabled" disabled focusable onPress={() => {}} style={{ width: 200, height: 20, backgroundColor: "#ccc" }} />
     </View>
   );
 }

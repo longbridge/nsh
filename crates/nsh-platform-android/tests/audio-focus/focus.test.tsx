@@ -62,6 +62,19 @@ test("a player paused during a call stays paused after it", async () => {
   await staysPaused(app);
 });
 
+test("a player whose headphones are unplugged during a call stays paused after it", async () => {
+  const app = await start();
+  await app.press("Play");
+  await app.waitFor("text:/^playing/", { timeout: 5000 });
+  await device(app, "call");
+  await staysPaused(app);
+  await device(app, "unplug");
+  await device(app, "hangup");
+  await staysPaused(app);
+  await app.press("Play");
+  await app.waitFor("text:/^playing/", { timeout: 5000 });
+});
+
 test("a playlist goes on in the background, where Android refuses the focus", async () => {
   const app = await start();
   await app.press("Play");

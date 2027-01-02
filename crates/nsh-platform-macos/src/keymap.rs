@@ -16,7 +16,11 @@
 //! it (its root, one of its views, a field or hosted view inside it), or
 //! nowhere (the window itself).
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
@@ -33,6 +37,9 @@ use crate::surface::Surface;
 #[derive(Default)]
 pub(crate) struct KeymapState {
     table: RefCell<Option<Arc<Keymap>>>,
+    /// Whether [`pressed`] told the engine of a key and no pointer went down
+    /// since: the next key tells it nothing new.
+    pub(crate) told: Cell<bool>,
 }
 
 /// `MountItem::Keymap`: replaces the surface's table.
@@ -65,9 +72,12 @@ pub(crate) fn fires(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// ([`nsh_core::keymap::KeyMatch::Notify`]) without consuming it. Runs in
 /// [`crate::keyboard`]'s monitor, before the raw key and the menus.
 pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
-    let Some(table) = surface.keymap.table.borrow().clone() else {
+    let told = &surface.keymap.told;
+    let tells = !told.get() && !crate::input::modifiers(event.modifierFlags()).holds_shortcut();
+    let table = surface.keymap.table.borrow().clone();
+    if table.is_none() && !tells {
         return false;
-    };
+    }
     // The monitor sees the key before any view: the window it is in (the
     // main one or a window of the app's own) is the one picked in.
     let Some(window) = event.window(surface.mtm) else {
@@ -76,11 +86,17 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let Some(root) = crate::window::root_in(surface, &window) else {
         return false;
     };
-    // Before a binding acts: the focus it moves shows (`focus-visible:`),
-    // unless the key is a shortcut (held with Command, Control or Option).
-    if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
+    // Before the key acts, in an app without bindings too: a field takes the
+    // key, and its Tab moves the focus, with no view hearing it. The focus it
+    // moves shows (`focus-visible:`), unless the key is a shortcut (held with
+    // Command, Control or Option).
+    if tells {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
+        told.set(true);
     }
+    let Some(table) = table else {
+        return false;
+    };
     let control = || crate::input::control_activation_target(surface, event).is_some();
     let around = {
         let root = root.clone();
