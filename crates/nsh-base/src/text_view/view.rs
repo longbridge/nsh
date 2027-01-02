@@ -24,7 +24,10 @@ use super::{
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
     search::{MARKED_CODE, TextViewRange},
-    selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
+    selection::{
+        EmbeddedMarkers, Reported, Source, Start, TextSelectionFormat, TextSelectionOptions,
+        selected,
+    },
 };
 use crate::{
     link_hint::{HintAt, link_hint},
@@ -423,6 +426,7 @@ pub(super) struct RowsShown {
     /// place: what `revealRange` brings into view.
     found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
+    embedded: std::cell::RefCell<Rc<EmbeddedMarkers>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
@@ -657,6 +661,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         os,
         found: Default::default(),
         roots: Default::default(),
+        embedded: Default::default(),
         links: Default::default(),
     });
     let row_blocks = blocks.clone();
@@ -733,6 +738,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let row_plugins = plugins.clone();
     let math_loaded = super::formula::loaded();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
+    let selection_rows = blocks.clone();
     cx.methods(TextViewApi {
         document,
         props,
@@ -777,7 +783,17 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
             *reported.borrow_mut() = Reported {
                 text: e.text.clone(),
-                start: e.start,
+                start: e
+                    .content_start
+                    .map(|at| {
+                        let markers = selection_rows.embedded.borrow();
+                        if markers.is_empty() {
+                            Start::Content(at)
+                        } else {
+                            Start::WithEmbedded(at, Rc::clone(&markers))
+                        }
+                    })
+                    .or_else(|| e.start.map(Start::Copy)),
             };
             cx.emit(TextViewEvent::SelectionChange(TextViewSelectionEvent {
                 text: e.text.clone().into(),
@@ -1963,6 +1979,11 @@ impl Cx {
         // keep their own views.
         let shape = (*ordered, *start, *loose);
         let count = items.len();
+        let index = row.index;
+        let blocks = self.rows.clone();
+        cleanup(move || {
+            Rc::make_mut(&mut blocks.embedded.borrow_mut()).remove(&index);
+        });
         let key = Rc::<str>::from(row.index.to_string());
         let context = Rc::new(self.clone());
         let mut column = self.list_column(*ordered);
@@ -2025,6 +2046,7 @@ impl Cx {
                     unreachable!()
                 };
                 let (ordered, start, _) = shape;
+                let mut widths = [0u8; RUN];
                 let rows = items[from..end].iter().enumerate().map(|(i, item)| {
                     let [Block::Paragraph { content, .. }] = &item.children[..] else {
                         unreachable!()
@@ -2044,20 +2066,36 @@ impl Cx {
                     } else {
                         String::new()
                     };
+                    widths[i] = marker.encode_utf16().count() as u8;
                     text("")
                         .when(!marker.is_empty(), |t| t.child(text(marker)))
                         .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
                         .when(cx.selectable, |t| t.select_text())
                 });
-                vec![
-                    view()
-                        .flex_col()
-                        .gap(px(ITEM_GAP))
-                        .ps(px(list_indent(ordered, start, items.len())))
-                        .children(rows)
-                        .child(probe)
-                        .into_element(),
-                ]
+                let run = view()
+                    .flex_col()
+                    .gap(px(ITEM_GAP))
+                    .ps(px(list_indent(ordered, start, items.len())))
+                    .children(rows)
+                    .child(probe)
+                    .into_element();
+                // Only the unrevealed rows have markers in the text itself.
+                // The copy already accounts for separately drawn markers.
+                if cx.selectable {
+                    let blocks = cx.rows.clone();
+                    Rc::make_mut(&mut blocks.embedded.borrow_mut())
+                        .entry(index)
+                        .or_insert_with(|| vec![0; count])[from..end]
+                        .copy_from_slice(&widths[..lines]);
+                    cleanup(move || {
+                        if let Some(items) =
+                            Rc::make_mut(&mut blocks.embedded.borrow_mut()).get_mut(&index)
+                        {
+                            items[from..end].fill(0);
+                        }
+                    });
+                }
+                vec![run]
             }));
         }
         Some(
@@ -3499,7 +3537,7 @@ impl Cx {
 /// Whether an image may load from `src`: not from a part of an email
 /// (`cid:`, `mid:`, RFC 2392), which only the app that has the email can
 /// resolve (to a `data:` URL, or with its own `renderImage`).
-fn loadable(src: &str) -> bool {
+pub(super) fn loadable(src: &str) -> bool {
     let scheme = src.trim_start().split_once(':').map(|(s, _)| s);
     !scheme.is_some_and(|s| s.eq_ignore_ascii_case("cid") || s.eq_ignore_ascii_case("mid"))
 }

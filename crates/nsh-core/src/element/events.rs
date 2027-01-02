@@ -154,6 +154,10 @@ pub struct TextSelectionEvent {
     /// Where it starts in the copy of the whole view (what a select all
     /// would copy), in UTF-16 code units, when the platform knows it.
     pub start: Option<u32>,
+    /// UTF-16 offset in the copied content without generated markers
+    /// or layout separators. Internal to TextView.
+    #[doc(hidden)]
+    pub content_start: Option<u32>,
     /// The box around the selected text in the view's coordinates (its
     /// border box), when something is selected and the platform knows it:
     /// a bar of actions on the selection goes above it.
@@ -777,7 +781,7 @@ pub(crate) fn selection(p: &EventPayload) -> Option<Cow<'_, Selection>> {
 
 /// The selection of a selectable view (`text`, `start`).
 pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEvent>> {
-    let start = match field(p, "start") {
+    let offset = |key| match field(p, key) {
         Some(PayloadValue::Number(n)) if *n >= 0.0 => Some(*n as u32),
         _ => None,
     };
@@ -797,7 +801,8 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
     let [anchor, focus] = crate::selection::ITEM_FIELDS;
     Some(Cow::Owned(TextSelectionEvent {
         text: string(p, "text").unwrap_or_default().to_owned(),
-        start,
+        start: offset("start"),
+        content_start: offset("_contentStart"),
         bounds: optional_bounds("bounds"),
         page_bounds: optional_bounds("pageBounds"),
         anchor: endpoint(anchor),

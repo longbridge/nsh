@@ -376,15 +376,15 @@ fn report(surface: u64) {
             return None;
         }
         let (text, start, ends, dragging) = if a.model.is_empty() {
-            (String::new(), 0, None, false)
+            (String::new(), (0, 0), None, false)
         } else {
             let active_drag = a.gesture.as_ref().is_some_and(|g| g.dragging);
             AreaTexts::of(&a.area).map_or_else(
-                || (String::new(), 0, None, false),
+                || (String::new(), (0, 0), None, false),
                 |t| {
                     let text = a.model.text(&t);
                     let dragging = !text.is_empty() && active_drag;
-                    (text, a.model.start_offset(&t), a.model.ends(&t), dragging)
+                    (text, a.model.start_offsets(&t), a.model.ends(&t), dragging)
                 },
             )
         };
@@ -409,13 +409,13 @@ fn cleared(old: &mut Active) {
     }
     if !old.reported.is_empty() && old.area.attached() {
         let id = old.area.state().id;
-        send(old.surface, (id, String::new(), 0, None, false));
+        send(old.surface, (id, String::new(), (0, 0), None, false));
     }
 }
 
 /// An `onSelectionChange` due: the area, the selected text, where it
 /// starts, its ends (`SelectionModel::ends`), and whether a drag is active.
-type Change = (NodeId, String, u32, Option<[(u64, u32); 2]>, bool);
+type Change = (NodeId, String, (u32, u32), Option<[(u64, u32); 2]>, bool);
 
 /// Keeps the virtual list rows holding `nodes` of `surface` rendered
 /// (none: releases them).
@@ -431,7 +431,8 @@ fn send(surface: u64, (id, text, start, ends, dragging): Change) {
     if let Some(surface) = Surface::by_key(surface) {
         let mut fields = vec![
             ("text", PayloadValue::Str(text)),
-            ("start", PayloadValue::Number(f64::from(start))),
+            ("start", PayloadValue::Number(f64::from(start.0))),
+            ("_contentStart", PayloadValue::Number(f64::from(start.1))),
             ("dragging", PayloadValue::Bool(dragging)),
         ];
         if let Some(ends) = ends {

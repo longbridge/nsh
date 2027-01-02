@@ -750,12 +750,17 @@ test('a selection in rows of cells starts where it is in the copy of the view', 
           const area = player.views.get(2);
           const chars = (id, n = 0) => player.views.get(id).querySelectorAll(':scope > .nsh-run')[n].firstChild;
           const all = document.createRange(); all.selectNodeContents(area);
-          return { player, chars, copy: player.selectedText(area, all), starts: (what, from, a, to, b, copied, start) => {
+          return { player, chars, copy: player.selectedText(area, all), starts: (what, from, a, to, b, copied, start, contentStart) => {
             getSelection().setBaseAndExtent(from, a, to, b);
             same(player.selectedText(area), copied, what);
             same(player.selectionStart(area), start, 'the start of ' + what);
             getSelection().setBaseAndExtent(to, b, from, a);
             same(player.selectionStart(area), start, 'the start, backwards, of ' + what);
+            if (contentStart !== undefined) {
+              const range = getSelection().getRangeAt(0);
+              const offsets = player._selectionOffsets(area, range, null, player._selectionContext(area));
+              same(offsets.contentStart, contentStart, 'the content start of ' + what);
+            }
           } };
         };
 
@@ -809,7 +814,7 @@ test('a selection in rows of cells starts where it is in the copy of the view', 
           [31, 20, 40, 200, [[0, 'See ', 0], [80, ' here', 5]], [[32, 50, 0, [[33, 0, 0, 30, [[0, 'blue', 0]]]]]]],
         ], [30]);
         same(view.copy, 'Take  north\\tred\\n1. See  here\\tblue', 'the copy of a list item');
-        view.starts('the words in a list item', view.chars(31, 1), 1, view.chars(31, 1), 5, 'here', 24);
+        view.starts('the words in a list item', view.chars(31, 1), 1, view.chars(31, 1), 5, 'here', 24, 19);
 
         // It goes there once when the text begins with an inline view.
         view = show([
@@ -817,7 +822,7 @@ test('a selection in rows of cells starts where it is in the copy of the view', 
           [31, 20, 0, 200, [[40, ' here', 1]], [[32, 0, 0, [[33, 0, 0, 30, [[0, 'blue', 0]]]], 1]]],
         ], [30]);
         same(view.copy, '1.  here\\tblue', 'the copy of a list item that begins with an inline view');
-        view.starts('the view a list item begins with', view.chars(33), 1, view.chars(33), 4, 'lue', 10);
+        view.starts('the view a list item begins with', view.chars(33), 1, view.chars(33), 4, 'lue', 10, 6);
 
         // A selection stays as the view it goes past moves among the runs.
         view = show([[11, 0, 0, 300, [[0, 'one', 0], [60, 'two', 4], [120, 'three', 7]], [[20, 30, 0, []]]]]);

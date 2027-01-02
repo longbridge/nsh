@@ -2686,6 +2686,7 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "bytes" => "bytes",
         "index" => "index",
         "start" => "start",
+        "_contentStart" => "_contentStart",
         "end" => "end",
         "key" => "key",
         "loaded" => "loaded",

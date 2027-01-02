@@ -1021,11 +1021,20 @@ impl SelectionModel {
     /// [`Self::text`] gives once everything is selected), in UTF-16 code
     /// units: what maps it back to the document the texts show.
     pub fn start_offset(&self, texts: &impl SelectionTexts) -> u32 {
+        self.start_offsets(texts).0
+    }
+
+    /// The UTF-16 offset in the copy and in just its content (before
+    /// joining cells and rows and adding markers). TextView uses the
+    /// latter to tell repeated passages of its document apart.
+    #[doc(hidden)]
+    pub fn start_offsets(&self, texts: &impl SelectionTexts) -> (u32, u32) {
         if let Some(start) = self.document_start(texts) {
-            return start;
+            // A selection document has its own lines and no TextView.
+            return (start, 0);
         }
         self.bounds()
-            .map_or(0, |(start, _)| copy_offset(texts, start))
+            .map_or((0, 0), |(start, _)| copy_offsets(texts, start))
     }
 
     /// The anchor and the focus, in the order the user made them (a drag
@@ -1104,44 +1113,48 @@ impl SelectionModel {
 /// [`SelectionModel::text`] gives once everything is selected), in UTF-16
 /// code units.
 pub fn copy_offset(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
+    copy_offsets(texts, pos).0
+}
+
+fn copy_offsets(texts: &impl SelectionTexts, pos: TextPosition) -> (u32, u32) {
     if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
-        return 0;
+        return (0, 0);
     }
     if pos.offset > 0 || pos.text >= texts.len() {
-        return copied_utf16_len_up_to(texts, pos, true);
+        return copied_lengths_up_to(texts, pos, true);
     }
     // The start of a text: where its part begins in a copy up to its end
     // (after the break before it, a line, a blank line or a tab, and
     // before its marker).
     if !texts.content(pos.text).is_empty() {
-        return copied_utf16_len_up_to(texts, TextPosition::new(pos.text, u32::MAX), false);
+        return copied_lengths_up_to(texts, TextPosition::new(pos.text, u32::MAX), false);
     }
     // An empty text: a line after what comes before it.
-    match copied_utf16_len_up_to(texts, pos, true) {
-        0 => 0,
-        len => len + 1,
+    match copied_lengths_up_to(texts, pos, true) {
+        (0, _) => (0, 0),
+        (len, visible) => (len + 1, visible),
     }
 }
 
-/// The UTF-16 length of the copy of `texts` from `(0, 0)` up to `to`,
+/// The UTF-16 lengths of the copy and its content in `texts` from `(0, 0)` up to `to`,
 /// matching `utf16_len(&SelectionModel::text)` without building intermediate
 /// row vectors or strings. When `include_last_part` is false, the last
 /// included text's own part (marker and content) is omitted while keeping
 /// the separator before it and its effect on row cell counts.
-fn copied_utf16_len_up_to(
+fn copied_lengths_up_to(
     texts: &impl SelectionTexts,
     to: TextPosition,
     include_last_part: bool,
-) -> u32 {
+) -> (u32, u32) {
     let last_idx = to.text.min(texts.len() - 1);
     let Some(last) = (0..=last_idx)
         .rev()
         .find(|&i| !texts.content(i).is_empty() && (i != to.text || to.offset > 0))
     else {
-        return 0;
+        return (0, 0);
     };
 
-    let mut total = 0u32;
+    let (mut total, mut visible) = (0u32, 0u32);
     let mut previous: Option<(usize, Bounds<Points>)> = None;
     let mut prev_row_cells = 0u32;
     let mut cur_row_cells = 0u32;
@@ -1157,8 +1170,7 @@ fn copied_utf16_len_up_to(
         let part_len = if empty || (!include_last_part && i == last) {
             0
         } else {
-            let mut len = texts.marker(i).map_or(0, |m| utf16_len(m) + 1);
-            len += match texts.attributed(i) {
+            let len = match texts.attributed(i) {
                 Some(text) => {
                     let end = if i == to.text { to.offset } else { u32::MAX };
                     text.copied_utf16_len(0..end)
@@ -1173,7 +1185,8 @@ fn copied_utf16_len_up_to(
                     utf16_len(&texts.copied(i, 0..end))
                 }
             };
-            len
+            visible += len;
+            len + texts.marker(i).map_or(0, |m| utf16_len(m) + 1)
         };
 
         match previous {
@@ -1208,7 +1221,7 @@ fn copied_utf16_len_up_to(
     if cur_row_gap && cur_row_cells == 1 && prev_row_cells == 1 {
         total += 1;
     }
-    total
+    (total, visible)
 }
 
 /// Where a text goes in a copy ([`SelectionModel::text`]).
@@ -3400,6 +3413,27 @@ mod tests {
 
         fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
             0
+        }
+    }
+
+    #[test]
+    fn content_start_excludes_only_inserted_markers_and_layout_breaks() {
+        for (marker, extra) in [(None, 0), (Some("2."), 3), (Some("✓"), 2)] {
+            for (gap, breaks) in [(0.0, 1), (40.0, 2)] {
+                let texts = Rich(
+                    vec![
+                        (rich(&[("a b", 400, false, None)]), marker),
+                        (rich(&[("😀x", 400, false, None)]), marker),
+                    ],
+                    gap,
+                );
+                let mut model = SelectionModel::new();
+                model.select_range(&texts, TextPosition::new(1, 2), TextPosition::new(1, 3));
+                assert_eq!(model.text(&texts), "x");
+                assert_eq!(model.start_offsets(&texts), (5 + breaks + 2 * extra, 5));
+                model.select_range(&texts, TextPosition::new(1, 0), TextPosition::new(1, 3));
+                assert_eq!(model.start_offsets(&texts), (3 + breaks + extra, 3));
+            }
         }
     }
 

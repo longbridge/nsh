@@ -49,7 +49,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native int[] nativeEnds(long handle, SelectableView area);
 
-    private static native int nativeStart(long handle, SelectableView area);
+    private static native int[] nativeStarts(long handle, SelectableView area);
 
     private static native int[] nativeReadingOrder(int count, float[] runs);
 
@@ -205,7 +205,7 @@ final class SelectableView implements SelectionHandle.Owner {
     }
 
     /**
-     * Reports the selected text, where it starts in the area's copy ({@code nativeStart}), the box around it and
+     * Reports the selected text, where it starts in the area's copy ({@code nativeStarts}), the box around it and
      * its anchor's and focus's text nodes and offsets ({@code nativeEnds}, which the core places in list items) to
      * {@code onSelectionChange} when they changed and JS listens.
      */
@@ -240,8 +240,10 @@ final class SelectableView implements SelectionHandle.Owner {
         }
         java.util.ArrayList<String> keys = new java.util.ArrayList<>();
         java.util.ArrayList<Object> values = new java.util.ArrayList<>();
-        java.util.Collections.addAll(keys, "text", "start", "dragging");
-        java.util.Collections.addAll(values, text, handle == 0 ? 0 : nativeStart(handle, this), dragging);
+        int[] starts = handle == 0 ? null : nativeStarts(handle, this);
+        java.util.Collections.addAll(keys, "text", "start", "_contentStart", "dragging");
+        java.util.Collections.addAll(values, text, starts == null ? 0 : starts[0],
+                starts == null ? 0 : starts[1], dragging);
         if (box != null) {
             float d = mounter.density;
             java.util.Collections.addAll(keys, "boundsX", "boundsY", "boundsWidth", "boundsHeight");

@@ -17492,6 +17492,7 @@ class Player {
     let found = false;
     let begin = null;
     let place = null;
+    let contentStart = 0;
     const write = (run, part, s, skipped = 0) => {
       if (!s) return;
       found = true;
@@ -17516,10 +17517,15 @@ class Player {
       }
       const cells = rows.at(-1).cells;
       cells[cells.length - 1] += s;
-      if (find?.run === run && find.part === part) {
+      // The same prefix without generated markers and layout separators
+      // maps repeated text to its source in TextView.
+      const here = find?.run === run && find.part === part;
+      if (find && !place && !here && part !== "marker") contentStart += s.length;
+      if (here) {
         // Characters and an attachment-only text's copies are taken from an
         // offset on, copy texts beside characters up to their end.
         const at = part === "text" || run._copyOnly ? find.skipped : s.length - find.length;
+        if (part !== "marker") contentStart += at;
         place = { row: rows.length - 1, cell: cells.length - 1, at: cells.at(-1).length - s.length + at };
       }
     };
@@ -17619,6 +17625,7 @@ class Player {
       visibleRuns,
       begin,
       start,
+      contentStart,
     };
   }
 
@@ -17642,10 +17649,10 @@ class Player {
    * order: the DOM's differs in a text with inline views (`copyOrder`). At
    * the start of a text it is after the break a copy puts before that
    * text, as on the native platforms. */
-  _selectionStart(area, range, selInfo, ctx) {
-    if (!area.contains(range.startContainer)) return 0;
+  _selectionOffsets(area, range, selInfo, ctx) {
+    if (!area.contains(range.startContainer)) return null;
     const { begin } = selInfo ?? this._selectedText(area, range, false, ctx) ?? {};
-    return begin ? this._selectedText(area, null, false, ctx, begin).start : 0;
+    return begin ? this._selectedText(area, null, false, ctx, begin) : null;
   }
 
   selectionStart(area) {
@@ -17653,7 +17660,7 @@ class Player {
     if (!sel?.rangeCount) return 0;
     const range = sel.getRangeAt(0);
     const ctx = this._selectionContext(area);
-    return this._selectionStart(area, range, null, ctx);
+    return this._selectionOffsets(area, range, null, ctx)?.start ?? 0;
   }
 
   /** The box around `runs` inside `range` in `area` (`[x, y, width, height]`
@@ -17752,8 +17759,10 @@ class Player {
     area._selectedText = text;
     area._selectedBox = key;
     area._selectedDragging = dragging;
-    const start = !text ? 0 : customStart ? this.selectionStart(area) : this._selectionStart(area, range, selInfo, ctx);
+    const offsets = text && !customStart ? this._selectionOffsets(area, range, selInfo, ctx) : null;
+    const start = text && customStart ? this.selectionStart(area) : offsets?.start ?? 0;
     const payload = { text, start, dragging };
+    if (offsets) payload._contentStart = offsets.contentStart;
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };

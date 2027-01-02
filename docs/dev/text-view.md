@@ -64,7 +64,11 @@ colored with the theme's tokens; the app restyles each part over it.
   item), task boxes (`taskMarker`), alert icons (`alertIcon`), disclosure triangles (`summaryMarker`), footnote numbers
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
-  selections, copies and `selectedText` aligned with `Document::plain_text()`.
+  that chrome out of the selectable text. A copy can still include a marker beside an item. The selection's
+  public `start` counts UTF-16 units in that copy. To find the right occurrence for Markdown and HTML,
+  the copy code also reports the offset without generated markers and layout separators. The plain-text walk
+  maps it to a document byte position, skipping omitted images. Unexpanded list rows include markers in the
+  text itself, so the renderer records those prefix lengths until the rows expand.
 - **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
   view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
   the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent

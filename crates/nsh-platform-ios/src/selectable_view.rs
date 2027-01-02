@@ -371,7 +371,7 @@ pub(crate) fn has_press_target(area: &UIView, location: CGPoint) -> bool {
 #[derive(Clone, Default, PartialEq)]
 struct Selected {
     text: String,
-    start: u32,
+    start: (u32, u32),
     bounds: Option<Bounds<Points>>,
     /// Only for change detection; the core computes the callback's page bounds.
     origin: Point<Points>,
@@ -1535,7 +1535,7 @@ impl AreaResponder {
                         || self.ivars().dragging.get().is_some());
                 Selected {
                     text,
-                    start: model.start_offset(&*texts),
+                    start: model.start_offsets(&*texts),
                     bounds: model.selected_bounds(&*texts),
                     ends: model.ends(&*texts),
                     origin: texts.area.as_ref().map_or(Point::default(), |area| {
@@ -1551,7 +1551,11 @@ impl AreaResponder {
         self.ivars().reported.borrow_mut().clone_from(&selected);
         let mut fields = vec![
             ("text", PayloadValue::Str(selected.text)),
-            ("start", PayloadValue::Number(f64::from(selected.start))),
+            ("start", PayloadValue::Number(f64::from(selected.start.0))),
+            (
+                "_contentStart",
+                PayloadValue::Number(f64::from(selected.start.1)),
+            ),
             ("dragging", PayloadValue::Bool(selected.dragging)),
         ];
         if let Some(bounds) = selected.bounds {

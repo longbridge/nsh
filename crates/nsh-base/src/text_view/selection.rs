@@ -4,9 +4,10 @@
 //!
 //! A platform reports the selected text as a copy gives it, and where it
 //! starts in the copy of the whole view. That text is found again in the
-//! document's own text ([`Document::plain_text`]). Compare without whitespace
-//! and account for list markers in the copy when using its start to tell
-//! repeated text apart. A copy gives a typeset formula as its source
+//! document's own text ([`Document::plain_text`]). Compare the characters
+//! other than whitespace and generated markers. To tell repeated passages
+//! apart, use the start in the copied content without markers or layout
+//! separators. A copy gives a typeset formula as its source
 //! (`$tex$` inline, `$$\ntex\n$$` for a block, via `copyText`), an
 //! un-typesettable formula as its plain TeX without delimiters, and omits
 //! custom-rendered formulas without `copyText` and images, so each atom is
@@ -15,7 +16,7 @@
 //! a selection of all of it gives the source as it came, when it came in
 //! that format.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _, rc::Rc};
 
 use nsh_core::prelude::*;
 
@@ -62,7 +63,28 @@ impl TextSelectionOptions {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Reported {
     pub text: String,
-    pub start: Option<u32>,
+    pub start: Option<Start>,
+}
+
+/// When a long list has not yet shown a run, each marker is part of
+/// its text. Its renderer records these actual UTF-16 widths by block
+/// and item. A selection keeps the snapshot from the time of the copy.
+pub(super) type EmbeddedMarkers = HashMap<usize, Vec<u8>>;
+
+/// The content position excludes generated markers and layout separators.
+/// A backend that only reports the public copy offset gives a UTF-16 hint.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Start {
+    Content(u32),
+    WithEmbedded(u32, Rc<EmbeddedMarkers>),
+    Copy(u32),
+}
+
+/// Where to look for a match in the document's plain text.
+#[derive(Clone, Copy)]
+enum Hint {
+    Byte(usize),
+    Utf16(u32),
 }
 
 /// The source the document came from.
@@ -84,7 +106,7 @@ pub(crate) fn selected(
     if text.is_empty() || format == TextSelectionFormat::Plain {
         return text.to_owned();
     }
-    let (plain, atoms) = atom_spans(doc);
+    let (plain, atoms, start) = atom_spans(doc, reported.start.as_ref());
     let masked = if atoms.is_empty() {
         std::borrow::Cow::Borrowed(plain.as_str())
     } else {
@@ -96,43 +118,57 @@ pub(crate) fn selected(
     };
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
-    let document_start = reported.start.map(|at| plain_start(&plain, &atoms, at));
     let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
     let has_block = atoms.iter().any(|(kind, _)| *kind == Atom::BlockMath);
     let has_math = has_inline || has_block;
-    let has_masked = has_math || atoms.iter().any(|(kind, _)| *kind == Atom::Image);
     let has_both_math = has_inline && has_block;
     let math_count = atoms
         .iter()
         .filter(|(kind, _)| matches!(kind, Atom::InlineMath | Atom::BlockMath))
         .count();
-    let plain_hay = shown(&plain);
+    // An image contributes no characters to a copy. Matching its alt
+    // before the visible text would also shift every later occurrence.
+    let plain_hay = std::cell::LazyCell::new(|| {
+        if matches!(start, Some(Hint::Byte(_)))
+            && atoms.iter().any(|(kind, _)| *kind == Atom::Image)
+        {
+            hay_for(&plain, &atoms, Some(0), Some(0), false)
+        } else {
+            shown(&plain)
+        }
+    });
+    // An exact content position often settles the match without building
+    // the character index for the entire document on every drag event.
+    let exact = |text: &str| {
+        let Some(Hint::Byte(at)) = start else {
+            return None;
+        };
+        let trimmed = text.trim();
+        (atoms.is_empty()
+            && !trimmed.is_empty()
+            && !trimmed.contains([ATOM, '\u{FFFC}'])
+            && plain[at..].starts_with(trimmed))
+        .then_some((at, at + trimmed.len()))
+    };
     let find = |text: &str| {
         let has_dollar = text.contains('$');
-        locate(&plain, &plain_hay, text, document_start)
+        locate(&plain, &plain_hay, text, start)
             .or_else(|| {
                 (has_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(2), false),
                         text,
-                        document_start,
+                        start,
                     )
                 })?
             })
             .or_else(|| {
-                has_masked.then(|| locate(&plain, &shown(&masked), text, document_start))?
+                (!atoms.is_empty()).then(|| locate(&plain, &shown(&masked), text, start))?
             })
             .or_else(|| {
                 (math_count >= 2 && has_dollar)
-                    .then(|| {
-                        locate(
-                            &plain,
-                            &hay_for_typeset(&plain, &atoms, text)?,
-                            text,
-                            document_start,
-                        )
-                    })
+                    .then(|| locate(&plain, &hay_for_typeset(&plain, &atoms, text)?, text, start))
                     .flatten()
             })
             .or_else(|| {
@@ -141,7 +177,7 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), None, false),
                         text,
-                        document_start,
+                        start,
                     )
                 })?
             })
@@ -151,7 +187,7 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(0), false),
                         text,
-                        document_start,
+                        start,
                     )
                 })?
             })
@@ -161,18 +197,24 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(0), Some(2), false),
                         text,
-                        document_start,
+                        start,
                     )
                 })?
             })
             .map(|(from, to)| widen(&masked, text, from, to))
     };
-    // The text as copied first: a paragraph of the document may itself
-    // start with what reads as a marker (`2. place`, #3284).
-    let found = if unmarked == text {
-        find(text)
-    } else {
-        find(text).or_else(|| find(&unmarked))
+    // A paragraph may start with a literal marker (`2. place`, #3284).
+    // Keep that match unless the item without its marker is right at
+    // the reported position and the literal text is somewhere else.
+    let found = match (exact(text).or_else(|| exact(&unmarked)), start) {
+        (Some(range), _) => Some(range),
+        (None, start) => match (find(text), start) {
+            (None, _) if unmarked != text => find(&unmarked),
+            (literal @ Some((from, _)), Some(Hint::Byte(at))) if from != at && unmarked != text => {
+                find(&unmarked).filter(|&(pos, _)| pos == at).or(literal)
+            }
+            (literal, _) => literal,
+        },
     };
     let Some((from, to)) = found else {
         // Not found (text the document does not have, such as custom
@@ -215,7 +257,7 @@ fn without_list_markers(text: &str) -> std::borrow::Cow<'_, str> {
         // `•\tItem` (a marker cell) or `• Item` (a copy's marker, #3284).
         let (cell, _) = line.split_once('\t').or_else(|| line.split_once(' '))?;
         let cell_trimmed = cell.trim_end();
-        let is_marker = matches!(cell_trimmed, "•" | "◦" | "▪" | "☐" | "☑")
+        let is_marker = matches!(cell_trimmed, "•" | "◦" | "▪" | "☐" | "☑" | "✓")
             || cell_trimmed
                 .strip_suffix('.')
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -245,41 +287,75 @@ enum Atom {
     BlockMath,
     /// An image (its `alt`).
     Image,
-    /// A list marker and its following space in a copy. It has no bytes
-    /// in the document text.
-    ListMarker(u8),
 }
 
-/// Map the start in a copy of the whole view to the plain text. A copy
-/// from the start of an item begins before its marker. A copy from
-/// inside the item counts that marker too.
-fn plain_start(plain: &str, atoms: &[(Atom, std::ops::Range<usize>)], mut start: u32) -> u32 {
-    if start == 0 {
-        return 0;
-    }
-    let (mut byte, mut pos) = (0, 0);
-    for (kind, range) in atoms {
-        let Atom::ListMarker(width) = kind else {
-            continue;
-        };
-        pos += plain[byte..range.start].encode_utf16().count() as u32;
-        if pos >= start {
-            break;
-        }
-        start = start.saturating_sub(u32::from(*width)).max(pos);
-        byte = range.start;
-    }
-    start
+/// The plain-text walk already knows what comes from the document and
+/// what is a separator or an image's alt. Count down the content offset
+/// only through actual text. This takes no per-item storage or second
+/// traversal of the prefix in the matcher.
+struct Cursor<'a> {
+    embedded: Option<&'a EmbeddedMarkers>,
+    plain: String,
+    remaining: Option<u32>,
+    found: Option<Hint>,
 }
+
+impl<'a> Cursor<'a> {
+    fn new(start: Option<&'a Start>) -> Self {
+        let (remaining, found, embedded) = match start {
+            Some(Start::Content(at)) => (Some(*at), None, None),
+            Some(Start::WithEmbedded(at, widths)) => (Some(*at), None, Some(widths.as_ref())),
+            Some(Start::Copy(at)) => (None, Some(Hint::Utf16(*at)), None),
+            None => (None, None, None),
+        };
+        Self {
+            plain: String::new(),
+            remaining,
+            found,
+            embedded,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        let start = self.plain.len();
+        self.plain.push_str(text);
+        let Some(remaining) = &mut self.remaining else {
+            return;
+        };
+        // At a boundary the next text owns the position, past any
+        // intervening layout separators and omitted images.
+        if text.is_ascii() {
+            if (*remaining as usize) < text.len() {
+                self.found = Some(Hint::Byte(start + *remaining as usize));
+                self.remaining = None;
+            } else {
+                *remaining -= text.len() as u32;
+            }
+        } else {
+            for (at, ch) in text.char_indices() {
+                let width = ch.len_utf16() as u32;
+                if *remaining < width {
+                    self.found = Some(Hint::Byte(start + at));
+                    self.remaining = None;
+                    break;
+                }
+                *remaining -= width;
+            }
+        }
+    }
+
+    fn hint(&self) -> Option<Hint> {
+        self.found
+            .or_else(|| self.remaining.map(|_| Hint::Byte(self.plain.len())))
+    }
+}
+
+type AtomSpans = Vec<(Atom, std::ops::Range<usize>)>;
 
 /// Writes [`Document::plain_text`] and records each atom's exact byte
 /// range (including empty atoms) in the same walk.
-fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
-    fn walk_custom(
-        node: &CustomNode,
-        out: &mut String,
-        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
-    ) {
+fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Option<Hint>) {
+    fn walk_custom(node: &CustomNode, out: &mut Cursor<'_>, spans: &mut AtomSpans) {
         if !node.content.is_empty() {
             walk_inlines(&node.content, out, spans);
         } else if !node.children.is_empty() {
@@ -288,19 +364,15 @@ fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
             out.push_str(&node.text);
         }
     }
-    fn walk_inlines(
-        list: &[Inline],
-        out: &mut String,
-        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
-    ) {
+    fn walk_inlines(list: &[Inline], out: &mut Cursor<'_>, spans: &mut AtomSpans) {
         for inline in list {
             match inline {
                 Inline::Text { text } | Inline::Keyboard { text } => out.push_str(text),
                 Inline::Code { code } => out.push_str(code),
                 Inline::Math { tex } => {
-                    let start = out.len();
+                    let start = out.plain.len();
                     out.push_str(tex);
-                    spans.push((Atom::InlineMath, start..out.len()));
+                    spans.push((Atom::InlineMath, start..out.plain.len()));
                 }
                 Inline::Strong { content }
                 | Inline::Emphasis { content }
@@ -313,85 +385,68 @@ fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
                 | Inline::Subscript { content }
                 | Inline::Small { content }
                 | Inline::Link { content, .. } => walk_inlines(content, out, spans),
-                Inline::Image(image) => {
-                    let start = out.len();
+                Inline::Image(image)
+                    if !super::view::loadable(&image.src) && !image.alt.trim().is_empty() =>
+                {
+                    // Unresolved mail attachments render their alt as ordinary text.
                     out.push_str(&image.alt);
-                    spans.push((Atom::Image, start..out.len()));
                 }
-                Inline::Break => out.push('\n'),
+                Inline::Image(image) => {
+                    let start = out.plain.len();
+                    out.plain.push_str(&image.alt);
+                    spans.push((Atom::Image, start..out.plain.len()));
+                }
+                Inline::Break => out.push_str("\n"),
                 Inline::FootnoteReference { index, .. } => {
-                    out.push('[');
+                    out.push_str("[");
                     out.push_str(&index.to_string());
-                    out.push(']');
+                    out.push_str("]");
                 }
                 Inline::Custom(node) => walk_custom(node, out, spans),
             }
         }
     }
-    fn walk_blocks(
-        list: &[Block],
-        sep: &str,
-        out: &mut String,
-        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
-    ) {
+    fn walk_blocks(list: &[Block], sep: &str, out: &mut Cursor<'_>, spans: &mut AtomSpans) {
         for (i, block) in list.iter().enumerate() {
             if i > 0 {
-                out.push_str(sep);
+                out.plain.push_str(sep);
             }
-            walk_block(block, out, spans);
+            walk_block(block, out, spans, &[]);
         }
     }
-    fn walk_block(
-        block: &Block,
-        out: &mut String,
-        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
-    ) {
+    fn walk_block(block: &Block, out: &mut Cursor<'_>, spans: &mut AtomSpans, embedded: &[u8]) {
         match block {
             Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 walk_inlines(content, out, spans)
             }
             Block::Blockquote { children, .. } => walk_blocks(children, "\n\n", out, spans),
-            Block::List {
-                ordered,
-                start,
-                items,
-                ..
-            } => {
+            Block::List { items, .. } => {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push('\n');
+                        out.plain.push('\n');
                     }
-                    // As in marker_of, a marker has at most four
-                    // characters. Task boxes are controls, not text.
-                    if item.checked.is_none() && !item.children.is_empty() {
-                        let width = match (*ordered, start.saturating_add(i as u32)) {
-                            (false, _) => 2,
-                            (true, 0..=9) => 3,
-                            (true, 10..=99) => 4,
-                            (true, 100..=999) => 5,
-                            _ => 0,
-                        };
-                        if width > 0 {
-                            spans.push((Atom::ListMarker(width), out.len()..out.len()));
-                        }
+                    if let Some(&width) = embedded.get(i)
+                        && let Some(left) = &mut out.remaining
+                    {
+                        *left = left.saturating_sub(u32::from(width));
                     }
                     walk_blocks(&item.children, "\n", out, spans);
                 }
             }
             Block::CodeBlock(code) => out.push_str(code.code.trim_end_matches('\n')),
             Block::Math { tex } => {
-                let start = out.len();
+                let start = out.plain.len();
                 out.push_str(tex);
-                spans.push((Atom::BlockMath, start..out.len()));
+                spans.push((Atom::BlockMath, start..out.plain.len()));
             }
             Block::Table(table) => {
                 for (i, row) in table.all_rows().enumerate() {
                     if i > 0 {
-                        out.push('\n');
+                        out.plain.push('\n');
                     }
                     for (j, cell) in row.iter().enumerate() {
                         if j > 0 {
-                            out.push('\t');
+                            out.plain.push('\t');
                         }
                         walk_inlines(&cell.content, out, spans);
                     }
@@ -403,7 +458,7 @@ fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
             } => {
                 walk_inlines(summary, out, spans);
                 if !children.is_empty() {
-                    out.push_str("\n\n");
+                    out.plain.push_str("\n\n");
                     walk_blocks(children, "\n\n", out, spans);
                 }
             }
@@ -411,17 +466,22 @@ fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
         }
     }
 
-    let mut out = String::new();
+    let mut out = Cursor::new(start);
     let mut spans = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
-    for block in doc.blocks.iter().chain(notes) {
-        if !out.is_empty() {
-            out.push_str("\n\n");
+    for (index, block) in doc.blocks.iter().chain(notes).enumerate() {
+        if !out.plain.is_empty() {
+            out.plain.push_str("\n\n");
         }
-        walk_block(block, &mut out, &mut spans);
+        let embedded = out
+            .embedded
+            .and_then(|m| m.get(&index))
+            .map_or(&[][..], Vec::as_slice);
+        walk_block(block, &mut out, &mut spans, embedded);
     }
-    debug_assert_eq!(out, doc.plain_text());
-    (out, spans)
+    debug_assert_eq!(out.plain, doc.plain_text());
+    let hint = out.hint();
+    (out.plain, spans, hint)
 }
 
 /// A character of `plain` as a copy may give it, with the byte range it
@@ -517,7 +577,6 @@ fn hay_for(
     images: bool,
 ) -> Vec<Hay> {
     hay_for_with(plain, spans, |kind, _| match kind {
-        Atom::ListMarker(_) => None,
         Atom::Image => images.then_some(0),
         Atom::InlineMath => inline_math,
         Atom::BlockMath => block_math,
@@ -589,7 +648,7 @@ fn hay_for_typeset(
     };
     let mut compact = String::new();
     Some(hay_for_with(plain, spans, |kind, tex| match kind {
-        Atom::Image | Atom::ListMarker(_) => None,
+        Atom::Image => None,
         Atom::InlineMath | Atom::BlockMath => {
             let is_block = kind == Atom::BlockMath;
             let default_wrap = if is_block { 2 } else { 1 };
@@ -696,9 +755,9 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
 /// The byte range of `text` in `plain`, compared without whitespace and
 /// masked atoms by `hay` (`plain`'s characters as a copy may give them,
 /// with their byte ranges: [`shown`], [`sourced`]): of the matches, the
-/// one starting nearest to `start` (UTF-16 units of the view's copy).
+/// one starting nearest to `start`.
 /// Atoms inside the range are in it.
-fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(usize, usize)> {
+fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<Hint>) -> Option<(usize, usize)> {
     let needle: Vec<char> = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
@@ -717,7 +776,11 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(u
         prefix[i] = n + usize::from(needle[n] == needle[i]);
     }
 
-    let want = start.unwrap_or(0) as usize;
+    let want = match start {
+        None => 0,
+        Some(Hint::Byte(at)) => at,
+        Some(Hint::Utf16(at)) => at as usize,
+    };
     let (mut byte, mut utf16) = (0, 0usize);
     let mut best: Option<(usize, usize, usize)> = None;
     let mut matched = 0;
@@ -745,15 +808,19 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(u
         if want == 0 {
             return Some((from, to));
         }
-        // Starts only advance. Count each intervening UTF-16 unit once,
-        // stopping at the first match on or beyond the requested start.
-        utf16 += plain[byte..from].encode_utf16().count();
-        byte = from;
-        let distance = utf16.abs_diff(want);
+        let at = if matches!(start, Some(Hint::Byte(_))) {
+            from
+        } else {
+            // Starts only advance. Count each intervening UTF-16 unit once.
+            utf16 += plain[byte..from].encode_utf16().count();
+            byte = from;
+            utf16
+        };
+        let distance = at.abs_diff(want);
         if best.is_none_or(|(d, _, _)| distance < d) {
             best = Some((distance, from, to));
         }
-        if utf16 >= want {
+        if at >= want {
             break;
         }
     }
@@ -2283,7 +2350,10 @@ mod tests {
             (Some(7), (8, 11)),
             (Some(u32::MAX), (10, 13)),
         ] {
-            assert_eq!(locate(plain, &hay, "a a", start), Some(expected));
+            assert_eq!(
+                locate(plain, &hay, "a a", start.map(Hint::Utf16)),
+                Some(expected)
+            );
         }
         let plain = "abababac";
         assert_eq!(locate(plain, &shown(plain), "ababac", None), Some((2, 8)));
@@ -2296,7 +2366,7 @@ mod tests {
         let hay = shown(&plain);
         let text = "item ".repeat(8);
         let start = std::time::Instant::now();
-        let found = locate(&plain, &hay, &text, Some(90_000));
+        let found = locate(&plain, &hay, &text, Some(Hint::Utf16(90_000)));
         eprintln!("locate repeated: {:?}", start.elapsed());
         assert_eq!(found, Some((90_000, 90_039)));
     }
@@ -2306,7 +2376,7 @@ mod tests {
         let md = "same\n\nsame";
         let reported = Reported {
             text: "same".into(),
-            start: Some(5),
+            start: Some(Start::Copy(5)),
         };
         let d = doc(md);
         let source = Source::Markdown(md.into());
@@ -2314,11 +2384,11 @@ mod tests {
         assert_eq!(out, "<p>same</p>");
         let plain = d.plain_text();
         assert_eq!(
-            locate(&plain, &shown(&plain), "same", Some(5)),
+            locate(&plain, &shown(&plain), "same", Some(Hint::Utf16(5))),
             Some((6, 10))
         );
         assert_eq!(
-            locate(&plain, &shown(&plain), "same", Some(0)),
+            locate(&plain, &shown(&plain), "same", Some(Hint::Utf16(0))),
             Some((0, 4))
         );
     }
@@ -2326,10 +2396,10 @@ mod tests {
     #[test]
     fn repeated_list_items_use_the_start_in_the_copy() {
         let d = doc("1. x\n2. **x**\n3. [x](https://example.com)");
-        for text in ["2. x", "2.\tx"] {
+        for text in ["2. x", "2.\tx", "x"] {
             let reported = Reported {
                 text: text.into(),
-                start: Some(5), // after "1. x\n"
+                start: Some(Start::Content(1)),
             };
             assert_eq!(
                 selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
@@ -2343,11 +2413,26 @@ mod tests {
     }
 
     #[test]
-    fn repeated_list_items_count_markers_before_a_partial_selection() {
+    fn a_copied_marker_does_not_match_literal_text_in_another_block() {
+        let d = doc("- [x] **x**\n\n✓ x");
+        for (at, expected) in [(0, "- [x] **x**"), (1, "✓ x")] {
+            let reported = Reported {
+                text: "✓ x".into(),
+                start: Some(Start::Content(at)),
+            };
+            assert_eq!(
+                selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn partial_selection_counts_utf16_units_in_list_text() {
         let d = doc("- 😀x\n- 😀**x**\n- 😀x");
         let reported = Reported {
             text: "x".into(),
-            start: Some(10), // after "• 😀x\n• 😀"
+            start: Some(Start::Content(5)), // two emoji and the first x
         };
         assert_eq!(
             selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
@@ -2357,15 +2442,16 @@ mod tests {
 
     #[test]
     fn repeated_list_items_skip_controls_and_long_numbers() {
-        // Task boxes are views. Four digits plus the period exceed the
-        // marker length accepted by the selection model.
-        for (md, expected) in [
-            ("- [ ] x\n- [x] **x**\n- [ ] x", "- [x] **x**"),
-            ("1000. x\n1001. **x**\n1002. x", "1001. **x**"),
+        for (md, text, expected) in [
+            ("- [ ] x\n- [x] **x**\n- [ ] x", "✓ x", "- [x] **x**"),
+            ("- [x] x\n- [x] **x**\n- [ ] x", "☑ x", "- [x] **x**"),
+            ("- [x] x\n- [ ] **x**\n- [ ] x", "☐ x", "- [ ] **x**"),
+            ("1000. x\n1001. **x**\n1002. x", "x", "1001. **x**"),
+            ("- ![a](cid:logo)\n- **x**\n- *x*", "x", "- **x**"),
         ] {
             let reported = Reported {
-                text: "x".into(),
-                start: Some(2),
+                text: text.into(),
+                start: Some(Start::Content(1)),
             };
             assert_eq!(
                 selected(
@@ -2377,6 +2463,55 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn repeated_items_count_prefixes_embedded_in_deferred_texts() {
+        let d = doc("1. x\n2. x\n3. **x**\n4. x\n5. x");
+        // Only the second item is a single text containing its own marker.
+        let widths = Rc::new(HashMap::from([(0, vec![0, 3, 0, 0, 0])]));
+        let reported = Reported {
+            text: "3. x".into(),
+            start: Some(Start::WithEmbedded(5, widths)),
+        };
+        assert_eq!(
+            selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+            "3. **x**"
+        );
+    }
+
+    #[test]
+    fn repeated_links_skip_image_alt_in_the_same_or_preceding_item() {
+        for sep in ["", "\n- "] {
+            let md = (0..8)
+                .map(|i| format!("- ![abcd](a.png){sep}[abcd](https://example.com/{i})"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let d = doc(&md);
+            for i in 0..8 {
+                let reported = Reported {
+                    text: "cd".into(),
+                    start: Some(Start::Content(4 * i + 2)),
+                };
+                assert_eq!(
+                    selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+                    format!("- [cd](https://example.com/{i})")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_items_count_internal_breaks_but_not_layout_separators() {
+        let d = doc("a  \nb\n\n- x\n- **x**\n- x");
+        let reported = Reported {
+            text: "x".into(),
+            start: Some(Start::Content(4)), // a, hard break, b, first x
+        };
+        assert_eq!(
+            selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+            "- **x**"
+        );
     }
 
     // #2121: a copy leaves formulas out, so the reported text lacks them.
@@ -2697,9 +2832,9 @@ mod tests {
     #[test]
     fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
         let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
-            let (plain, atoms) = atom_spans(d);
+            let (plain, atoms, _) = atom_spans(d, None);
             let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
-            locate(&plain, &hay, needle, start)
+            locate(&plain, &hay, needle, start.map(Hint::Utf16))
         };
 
         // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
@@ -2773,7 +2908,7 @@ mod tests {
                     &Source::Markdown(md),
                     &Reported {
                         text: "$".into(),
-                        start: Some(near_close),
+                        start: Some(Start::Copy(near_close)),
                     },
                     TextSelectionFormat::Markdown,
                 ),
@@ -2796,7 +2931,7 @@ mod tests {
                 &Source::Markdown(repeated.to_owned()),
                 &Reported {
                     text: "$中".into(),
-                    start: Some(near_close),
+                    start: Some(Start::Copy(near_close)),
                 },
                 TextSelectionFormat::Markdown,
             ),
@@ -2815,7 +2950,7 @@ mod tests {
                     &Source::Markdown(md.to_owned()),
                     &Reported {
                         text: "$".into(),
-                        start: Some(near_end),
+                        start: Some(Start::Copy(near_end)),
                     },
                     TextSelectionFormat::Markdown,
                 ),
@@ -3025,15 +3160,21 @@ mod tests {
                 &Source::Markdown(repeated.into()),
                 &Reported {
                     text: "$$\nx^2\n$$".into(),
-                    start: Some(near_second),
+                    start: Some(Start::Copy(near_second)),
                 },
                 TextSelectionFormat::Markdown,
             ),
             "$$\nx^2\n$$"
         );
-        let (_, atoms) = atom_spans(&d);
+        let (_, atoms, _) = atom_spans(&d, None);
         let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
-        let found_second = locate(&plain_before, &hay, "$$\nx^2\n$$", Some(near_second)).unwrap();
+        let found_second = locate(
+            &plain_before,
+            &hay,
+            "$$\nx^2\n$$",
+            Some(Hint::Utf16(near_second)),
+        )
+        .unwrap();
         assert!(second_start > 0);
         assert_eq!(
             found_second,
@@ -3091,13 +3232,13 @@ mod tests {
     fn single_dollar_inline_query_never_matches_display_block() {
         let md = "$$\nx\n$$\n\n$$\ny\n$$\n\nInline $x$ end";
         let d = doc(md);
-        let (plain, atoms) = atom_spans(&d);
+        let (plain, atoms, _) = atom_spans(&d, None);
         let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
         let inline_pos = plain.rfind('x').unwrap();
         // Even with reported.start pointing at the start (closer to `$$x$$`),
         // `$x$` must not match the display block.
         assert_eq!(
-            locate(&plain, &hay, "$x$", Some(0)),
+            locate(&plain, &hay, "$x$", Some(Hint::Utf16(0))),
             Some((inline_pos, inline_pos + 1))
         );
         assert_eq!(
@@ -3106,7 +3247,7 @@ mod tests {
                 &Source::Markdown(md.into()),
                 &Reported {
                     text: "$x$".into(),
-                    start: Some(0),
+                    start: Some(Start::Copy(0)),
                 },
                 TextSelectionFormat::Markdown,
             ),
@@ -3118,7 +3259,7 @@ mod tests {
                 &Source::Markdown(md.into()),
                 &Reported {
                     text: "$x$".into(),
-                    start: Some(0),
+                    start: Some(Start::Copy(0)),
                 },
                 TextSelectionFormat::Html,
             ),
@@ -3135,7 +3276,7 @@ mod tests {
                 &Source::Markdown(before.into()),
                 &Reported {
                     text: "$x$".into(),
-                    start: Some(near_block),
+                    start: Some(Start::Copy(near_block)),
                 },
                 TextSelectionFormat::Html,
             ),
@@ -3148,7 +3289,7 @@ mod tests {
                 &Source::Markdown(md.into()),
                 &Reported {
                     text: "$$\nx\n$$".into(),
-                    start: Some(0),
+                    start: Some(Start::Copy(0)),
                 },
                 TextSelectionFormat::Html,
             ),
@@ -3179,7 +3320,7 @@ mod tests {
                 &Source::Markdown(md),
                 &Reported {
                     text: copied,
-                    start: Some(near_end),
+                    start: Some(Start::Copy(near_end)),
                 },
                 TextSelectionFormat::Markdown,
             );
@@ -3199,7 +3340,7 @@ mod tests {
             &Source::Markdown(md),
             &Reported {
                 text: copied.clone(),
-                start: Some(near_end),
+                start: Some(Start::Copy(near_end)),
             },
             TextSelectionFormat::Markdown,
         );
@@ -3228,7 +3369,7 @@ mod tests {
                     &source,
                     &Reported {
                         text: query.into(),
-                        start: Some(0),
+                        start: Some(Start::Copy(0)),
                     },
                     TextSelectionFormat::Markdown,
                 );
@@ -3251,7 +3392,7 @@ mod tests {
                 &source,
                 &Reported {
                     text: query.into(),
-                    start: Some(near_end),
+                    start: Some(Start::Copy(near_end)),
                 },
                 TextSelectionFormat::Markdown,
             );
@@ -3277,7 +3418,7 @@ mod tests {
             let _ = write!(half, "$z_{{{i}}} + 1$ ");
         }
         half.push_str("absent_marker");
-        let (plain8, atoms8) = atom_spans(&d8);
+        let (plain8, atoms8, _) = atom_spans(&d8, None);
         for run in 1..=2 {
             let start = std::time::Instant::now();
             let hay8 = hay_for_typeset(&plain8, &atoms8, &half).unwrap();

@@ -43,7 +43,7 @@ pub(super) struct AreaSelection {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Selected {
     text: String,
-    start: u32,
+    start: (u32, u32),
     bounds: Option<Bounds<Points>>,
     /// The anchor's and the focus's text nodes and offsets
     /// ([`SelectionModel::ends`]).
@@ -434,7 +434,7 @@ impl Headless {
             let dragging = !text.is_empty() && selection.dragging;
             Selected {
                 text,
-                start: selection.model.start_offset(texts),
+                start: selection.model.start_offsets(texts),
                 bounds: selection.model.selected_bounds(texts),
                 ends: selection.model.ends(texts),
                 dragging,
@@ -459,7 +459,11 @@ impl Headless {
     fn send_selection(&self, area: NodeId, selected: Selected) {
         let mut fields = vec![
             ("text", PayloadValue::Str(selected.text)),
-            ("start", PayloadValue::Number(f64::from(selected.start))),
+            ("start", PayloadValue::Number(f64::from(selected.start.0))),
+            (
+                "_contentStart",
+                PayloadValue::Number(f64::from(selected.start.1)),
+            ),
             ("dragging", PayloadValue::Bool(selected.dragging)),
         ];
         if let Some(bounds) = selected.bounds {
