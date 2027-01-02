@@ -186,6 +186,26 @@ pub(crate) struct Watches {
     pub(crate) relations_dirty: bool,
 }
 
+/// Watches are appended in id order and removed without swapping. Whole
+/// groups often go in insertion order or in reverse, so try both ends first.
+#[inline]
+fn watch_index<T>(watches: &[T], id: u32, id_of: impl Fn(&T) -> u32) -> Option<usize> {
+    if id_of(watches.first()?) == id {
+        return Some(0);
+    }
+    let last = watches.len() - 1;
+    if last == 0 {
+        return None;
+    }
+    if id_of(&watches[last]) == id {
+        return Some(last);
+    }
+    watches[1..last]
+        .binary_search_by_key(&id, id_of)
+        .ok()
+        .map(|i| i + 1)
+}
+
 impl Watches {
     /// Adds a watch; its id.
     pub(crate) fn add(
@@ -207,27 +227,8 @@ impl Watches {
     /// Removes watch `id`; returns it so it is dropped outside the borrow
     /// (its handler may own what removes others).
     pub(crate) fn remove(&mut self, id: u32) -> Option<Watch> {
-        let i = self.scroll_at(id)?;
+        let i = watch_index(&self.list, id, |w| w.id)?;
         Some(self.list.remove(i))
-    }
-
-    #[inline]
-    fn scroll_at(&self, id: u32) -> Option<usize> {
-        let first = self.list.first()?;
-        if first.id == id {
-            return Some(0);
-        }
-        let last = self.list.len() - 1;
-        if last == 0 {
-            return None;
-        }
-        if self.list[last].id == id {
-            return Some(last);
-        }
-        self.list[1..last]
-            .binary_search_by_key(&id, |w| w.id)
-            .ok()
-            .map(|i| i + 1)
     }
 
     /// Adds an order watch, to look at in this round; its id and what
@@ -365,27 +366,8 @@ impl Watches {
     /// Removes focus watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_focus(&mut self, id: u32) -> Option<FocusWatch> {
-        let i = self.focus_at(id)?;
+        let i = watch_index(&self.focus, id, |w| w.id)?;
         Some(self.focus.remove(i))
-    }
-
-    #[inline]
-    pub(crate) fn focus_at(&self, id: u32) -> Option<usize> {
-        let first = self.focus.first()?;
-        if first.id == id {
-            return Some(0);
-        }
-        let last = self.focus.len() - 1;
-        if last == 0 {
-            return None;
-        }
-        if self.focus[last].id == id {
-            return Some(last);
-        }
-        self.focus[1..last]
-            .binary_search_by_key(&id, |w| w.id)
-            .ok()
-            .map(|i| i + 1)
     }
 
     /// Whether a focus watch has not found its element yet.
@@ -419,21 +401,7 @@ impl Watches {
 
     #[inline]
     pub(crate) fn measure_at(&self, id: u32) -> Option<usize> {
-        let first = self.measures.first()?;
-        if first.id == id {
-            return Some(0);
-        }
-        let last = self.measures.len() - 1;
-        if last == 0 {
-            return None;
-        }
-        if self.measures[last].id == id {
-            return Some(last);
-        }
-        self.measures[1..last]
-            .binary_search_by_key(&id, |w| w.id)
-            .ok()
-            .map(|i| i + 1)
+        watch_index(&self.measures, id, |w| w.id)
     }
 
     pub(crate) fn add_direction(&mut self, target: RefTarget, rtl: Signal<Option<bool>>) -> u32 {

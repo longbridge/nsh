@@ -2733,9 +2733,7 @@ fn the_lists_own_lifecycle_events_never_reach_js_unless_it_listens() {
 }
 
 #[test]
-fn watch_order_tree_paths_and_watch_removals_match_reference() {
-    use std::{cell::RefCell, rc::Rc};
-
+fn watch_order_tree_paths_match_reference() {
     fn ref_tree_paths(
         c: &Core<FakeEngine>,
         top: Key,
@@ -2764,7 +2762,7 @@ fn watch_order_tree_paths_and_watch_removals_match_reference() {
             .collect()
     }
 
-    // 1. Flat container of 2,000 children: in-order, reverse, shuffled, duplicates,
+    // Flat container of 2,000 children: in-order, reverse, shuffled, duplicates,
     // small slices, `top`, sibling of `top`, outside `top`, and `None`.
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[]);
@@ -2782,6 +2780,10 @@ fn watch_order_tree_paths_and_watch_removals_match_reference() {
     for query in [
         ids[..1].to_vec(),
         ids[..3].to_vec(),
+        vec![ids[2], ids[0], ids[1]],
+        vec![ids[4], ids[2], ids[0]],
+        vec![ids[0], ids[4], ids[2]],
+        vec![ids[6], ids[4], ids[2], ids[0]],
         ids[..16].to_vec(),
         ids[..100].to_vec(),
         ids[n as usize - 3..].to_vec(),
@@ -2819,7 +2821,7 @@ fn watch_order_tree_paths_and_watch_removals_match_reference() {
         ref_tree_paths(&c, root_key, &shuffled)
     );
 
-    // 2. Deep multi-row tree (100 rows x 4 items, 6 levels down): in-order and shuffled.
+    // Deep multi-row tree (100 rows x 4 items, 6 levels down): in-order and shuffled.
     let mut c2 = core();
     add(&mut c2, 2, Tag::View, ROOT_ID, &[]);
     let mut next_id = 10u32;
@@ -2855,69 +2857,46 @@ fn watch_order_tree_paths_and_watch_removals_match_reference() {
         c2.tree_paths(top2, &deep_shuffled),
         ref_tree_paths(&c2, top2, &deep_shuffled)
     );
+}
 
-    // 3. Exercise 200 measure watches with FIFO, LIFO, and middle removals.
-    let hits = Rc::new(RefCell::new(0usize));
-    let mut watch_ids = Vec::new();
-    for i in 0..200u32 {
-        let target_id = ids[i as usize].unwrap();
+#[test]
+fn watch_removals_preserve_id_order_across_gaps() {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    let hits = Rc::new(Cell::new(0));
+    let mut ids = Vec::new();
+    for _ in 0..200 {
+        let mut watches = c.components.executor.watches.borrow_mut();
         let hits = hits.clone();
-        let wid = c.components.executor.watches.borrow_mut().add_measure(
-            Rc::new(move || Some(target_id)),
-            Rc::new(move |_, _| *hits.borrow_mut() += 1),
-        );
-        watch_ids.push(wid);
+        ids.push((
+            watches.add(Rc::new(|| None), Rc::new(|_| {})),
+            watches.add_focus(Rc::new(|| None), Rc::new(|_| {})),
+            watches.add_measure(
+                Rc::new(|| Some(2)),
+                Rc::new(move |_, _| hits.set(hits.get() + 1)),
+            ),
+        ));
     }
     c.commit();
-    assert_eq!(*hits.borrow(), 200);
-    // Remove first (FIFO), last (LIFO), missing, and alternating middle entries.
-    assert!(
-        c.components
-            .executor
-            .watches
-            .borrow_mut()
-            .remove_measure(watch_ids[0])
-            .is_some()
-    );
-    assert!(
-        c.components
-            .executor
-            .watches
-            .borrow_mut()
-            .remove_measure(watch_ids[199])
-            .is_some()
-    );
-    assert!(
-        c.components
-            .executor
-            .watches
-            .borrow_mut()
-            .remove_measure(watch_ids[0])
-            .is_none()
-    );
-    for &wid in watch_ids[1..199].iter().step_by(2) {
-        assert!(
-            c.components
-                .executor
-                .watches
-                .borrow_mut()
-                .remove_measure(wid)
-                .is_some()
-        );
+    assert_eq!(hits.get(), 200);
+    let mut watches = c.components.executor.watches.borrow_mut();
+    // Front, back, alternating middle entries, then the rest in order.
+    for i in [0, 199]
+        .into_iter()
+        .chain((1..199).step_by(2))
+        .chain((2..199).step_by(2))
+    {
+        let (scroll, focus, measure) = ids[i];
+        assert_eq!(watches.remove(scroll).unwrap().id, scroll);
+        assert_eq!(watches.remove_focus(focus).unwrap().id, focus);
+        assert_eq!(watches.remove_measure(measure).unwrap().id, measure);
+        assert!(watches.remove(scroll).is_none());
+        assert!(watches.remove_focus(focus).is_none());
+        assert!(watches.remove_measure(measure).is_none());
     }
-    assert_eq!(c.components.executor.watches.borrow().measures.len(), 99);
-    // Remove remaining entries in insertion order (front fast path).
-    for &wid in watch_ids[2..199].iter().step_by(2) {
-        assert!(
-            c.components
-                .executor
-                .watches
-                .borrow_mut()
-                .remove_measure(wid)
-                .is_some()
-        );
-    }
-    assert!(c.components.executor.watches.borrow().measures.is_empty());
+    assert!(watches.list.is_empty() && watches.focus.is_empty() && watches.measures.is_empty());
 }
 
 /// `cargo test --release -p nsh-core --lib bench_watch_lookups -- --ignored --nocapture --test-threads=1`
@@ -2995,18 +2974,28 @@ fn bench_watch_lookups() {
         shuf2000.swap(i, j);
     }
 
-    let p_1of4 = time_paths(&c4, top4, &ids4[..1], 50_000);
-    let p_3of3 = time_paths(&c3, top3, &ids3, 50_000);
-    let p_8of8 = time_paths(&c8, top8, &ids8, 20_000);
-    let p_16of16 = time_paths(&c16, top16, &ids16, 10_000);
-    let p_100of100 = time_paths(&c100, top100, &ids100, 1_000);
-    let p_1of2000 = time_paths(&c2000, top2000, &ids2000[..1], 50_000);
-    let p_3of2000_last = time_paths(&c2000, top2000, &ids2000[1997..], 5_000);
-    let p_12x1_d6 = time_paths(&cr12, topr12, &idsr12, 5_000);
-    let p_100x4_d6 = time_paths(&cr100, topr100, &idsr100, 200);
-    let p_2000_ord = time_paths(&c2000, top2000, &ids2000, 50);
-    let p_2000_rev = time_paths(&c2000, top2000, &rev2000, 50);
-    let p_2000_shuf = time_paths(&c2000, top2000, &shuf2000, 50);
+    for (name, c, top, query, iters) in [
+        ("1of4", &c4, top4, &ids4[..1], 100_000),
+        ("3of3", &c3, top3, &ids3[..], 100_000),
+        ("8of8", &c8, top8, &ids8[..], 50_000),
+        ("16of16", &c16, top16, &ids16[..], 25_000),
+        ("100of100", &c100, top100, &ids100[..], 3_000),
+        ("1of2000", &c2000, top2000, &ids2000[..1], 100_000),
+        ("3of2000_last", &c2000, top2000, &ids2000[1997..], 10_000),
+        ("12x1_d6", &cr12, topr12, &idsr12[..], 20_000),
+        ("100x4_d6", &cr100, topr100, &idsr100[..], 1_000),
+        ("2000_ord", &c2000, top2000, &ids2000[..], 100),
+        ("2000_rev", &c2000, top2000, &rev2000[..], 100),
+        ("2000_shuf", &c2000, top2000, &shuf2000[..], 100),
+    ] {
+        println!("{name}={:.5}us", time_paths(c, top, query, iters));
+    }
+    // Short watches may move backwards by more than one within a wide parent.
+    for positions in [&[2, 0, 1][..], &[4, 2, 0], &[0, 4, 2], &[6, 4, 2, 0]] {
+        let query: Vec<_> = positions.iter().map(|&i| ids2000[i]).collect();
+        let us = time_paths(&c2000, top2000, &query, 100_000);
+        println!("{positions:?}={us:.5}us");
+    }
 
     // Measure watches moving (400).
     let mut cm = core();
@@ -3038,7 +3027,5 @@ fn bench_watch_lookups() {
     }
     let fifo_us = t_fifo.elapsed().as_secs_f64() * 1e6 / 200.0;
 
-    println!(
-        "watch: 1of4={p_1of4:.3}us 3of3={p_3of3:.3}us 8of8={p_8of8:.3}us 16of16={p_16of16:.3}us 100of100={p_100of100:.2}us 1of2000={p_1of2000:.3}us 3of2000_last={p_3of2000_last:.2}us 12x1_d6={p_12x1_d6:.2}us 100x4_d6={p_100x4_d6:.1}us 2000_ord={p_2000_ord:.1}us 2000_rev={p_2000_rev:.1}us 2000_shuf={p_2000_shuf:.1}us measure400={measure_us:.1}us fifo400={fifo_us:.1}us"
-    );
+    println!("measure400={measure_us:.1}us fifo400={fifo_us:.2}us");
 }

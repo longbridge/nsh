@@ -20,6 +20,8 @@ impl<M: TextEngine> Core<M> {
 
     pub(super) fn insert_key(&mut self, idx: usize, key: Key) {
         self.slots.insert(idx, key);
+        // A relation may already name this id, even before its view is mounted.
+        self.mark_relations_dirty();
         self.admitted_id_extent = self.admitted_id_extent.max(self.slots.extent());
     }
 
@@ -70,6 +72,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.mark_relations_dirty();
             self.note_explicit_anchor_id(id, false);
         }
     }

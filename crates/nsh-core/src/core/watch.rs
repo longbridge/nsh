@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Core, Key, NO_KEY, Positional};
 use crate::{
@@ -590,22 +590,20 @@ impl<M: TextEngine> Core<M> {
     /// children, from below `top` down: what orders nodes as the tree does.
     /// `None` for one that is not `top` or below it.
     pub(super) fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
-        // Small and ordered watches stay allocation-free via the last-parent
-        // shortcut and cursor continuation; a per-parent child map is built
-        // only once linear scans in that parent exceed its build cost.
+        // Keep short groups and adjacent siblings off the hash table path.
+        // Index a wide parent only after repeated scans of its children.
         const INDEX_MIN_CHILDREN: usize = 32;
         const MAP_SCAN_FACTOR: usize = 8;
         const ANCESTOR_TRACK_SCANNED: usize = 16;
 
         enum ChildLookup {
             Scanning { last_pos: usize, scanned: usize },
-            Mapped(rustc_hash::FxHashMap<Key, u32>),
+            Mapped(FxHashMap<Key, u32>),
         }
 
         #[inline]
-        fn build_child_map(children: &[Key]) -> rustc_hash::FxHashMap<Key, u32> {
-            let mut map =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(children.len(), Default::default());
+        fn build_child_map(children: &[Key]) -> FxHashMap<Key, u32> {
+            let mut map = FxHashMap::with_capacity_and_hasher(children.len(), Default::default());
             for (i, &c) in children.iter().enumerate() {
                 map.insert(c, i as u32);
             }
@@ -628,22 +626,37 @@ impl<M: TextEngine> Core<M> {
             if children.get(hint) == Some(&key) {
                 return Some((hint, 0));
             }
-            let len = children.len();
-            let tail_start = (next + 1).min(len);
-            if let Some(rel) = children[tail_start..].iter().position(|&c| c == key) {
-                return Some((tail_start + rel, rel + 1));
-            }
-            let head_end = hint.saturating_sub(1).min(len);
-            children[..head_end]
+            // After a reorder the next item can be near the start of a
+            // wide parent. Scanning the tail first would visit every other
+            // child on a short backwards jump.
+            children
                 .iter()
                 .position(|&c| c == key)
-                .map(|pos| (pos, (len - tail_start) + pos + 1))
+                .map(|pos| (pos, pos + 1))
         }
 
+        impl ChildLookup {
+            #[inline]
+            fn position(&mut self, children: &[Key], key: Key) -> Option<u32> {
+                match self {
+                    Self::Mapped(map) => map.get(&key).copied(),
+                    Self::Scanning { last_pos, scanned } => {
+                        let (pos, steps) = find_near(children, key, *last_pos)?;
+                        *last_pos = pos;
+                        *scanned += steps;
+                        if *scanned >= children.len() * MAP_SCAN_FACTOR {
+                            *self = Self::Mapped(build_child_map(children));
+                        }
+                        Some(pos as u32)
+                    }
+                }
+            }
+        }
+
+        let can_index = nodes.len() > 16;
         let lookup_ancestor = |parent: Key,
                                child: Key,
-                               can_index: bool,
-                               indices: &mut Option<rustc_hash::FxHashMap<Key, ChildLookup>>|
+                               indices: &mut Option<FxHashMap<Key, ChildLookup>>|
          -> Option<u32> {
             let children = &self.nodes[parent as usize].children;
             if !can_index || children.len() < INDEX_MIN_CHILDREN {
@@ -653,43 +666,25 @@ impl<M: TextEngine> Core<M> {
                     .map(|at| at as u32);
             }
             if let Some(entry) = indices.as_mut().and_then(|m| m.get_mut(&parent)) {
-                return match entry {
-                    ChildLookup::Mapped(map) => map.get(&child).copied(),
-                    ChildLookup::Scanning { last_pos, scanned } => {
-                        let (pos, steps) = find_near(children, child, *last_pos)?;
-                        *last_pos = pos;
-                        *scanned += steps;
-                        if *scanned >= children.len() * MAP_SCAN_FACTOR {
-                            *entry = ChildLookup::Mapped(build_child_map(children));
-                        }
-                        Some(pos as u32)
-                    }
-                };
+                return entry.position(children, child);
             }
             let pos = children.iter().position(|&c| c == child)?;
-            let steps = pos + 1;
-            if steps >= ANCESTOR_TRACK_SCANNED {
-                let entry = if steps >= children.len() * MAP_SCAN_FACTOR {
-                    ChildLookup::Mapped(build_child_map(children))
-                } else {
+            if pos + 1 >= ANCESTOR_TRACK_SCANNED {
+                indices.get_or_insert_with(FxHashMap::default).insert(
+                    parent,
                     ChildLookup::Scanning {
                         last_pos: pos,
-                        scanned: steps,
-                    }
-                };
-                indices
-                    .get_or_insert_with(rustc_hash::FxHashMap::default)
-                    .insert(parent, entry);
+                        scanned: pos + 1,
+                    },
+                );
             }
             Some(pos as u32)
         };
 
         let mut paths: Vec<Option<Vec<u32>>> = Vec::with_capacity(nodes.len());
         let mut last_parent = NO_KEY;
-        let mut last_pos = 0usize;
         let mut last_parent_scanned = 0usize;
-        let mut indices: Option<rustc_hash::FxHashMap<Key, ChildLookup>> = None;
-        let can_index = nodes.len() > 16;
+        let mut indices: Option<FxHashMap<Key, ChildLookup>> = None;
 
         for node in nodes {
             let key = node.and_then(|id| self.key(id).ok());
@@ -705,14 +700,11 @@ impl<M: TextEngine> Core<M> {
                         if p == NO_KEY {
                             return None;
                         }
-                        let at = lookup_ancestor(p, cur, can_index, &mut indices)?;
+                        let at = lookup_ancestor(p, cur, &mut indices)?;
                         path.push(at);
                         cur = p;
                     }
                     path.reverse();
-                    if let Some(&pos) = path.last() {
-                        last_pos = pos as usize;
-                    }
                     return Some(path);
                 }
                 // A sibling of the last one takes the same way.
@@ -720,34 +712,19 @@ impl<M: TextEngine> Core<M> {
                 let last_slot = path.last_mut()?;
                 let children = &self.nodes[parent as usize].children;
                 let pos = if let Some(entry) = indices.as_mut().and_then(|m| m.get_mut(&parent)) {
-                    match entry {
-                        ChildLookup::Mapped(map) => *map.get(&key)?,
-                        ChildLookup::Scanning {
-                            last_pos: lp,
-                            scanned,
-                        } => {
-                            let (pos, steps) = find_near(children, key, *lp)?;
-                            *lp = pos;
-                            *scanned += steps;
-                            if *scanned >= children.len() * MAP_SCAN_FACTOR {
-                                *entry = ChildLookup::Mapped(build_child_map(children));
-                            }
-                            pos as u32
-                        }
-                    }
+                    entry.position(children, key)?
                 } else {
-                    let (pos, steps) = find_near(children, key, last_pos)?;
+                    let (pos, steps) = find_near(children, key, *last_slot as usize)?;
                     if steps > 0 && can_index && children.len() >= INDEX_MIN_CHILDREN {
                         last_parent_scanned += steps;
                         if last_parent_scanned >= children.len() * MAP_SCAN_FACTOR {
                             indices
-                                .get_or_insert_with(rustc_hash::FxHashMap::default)
+                                .get_or_insert_with(FxHashMap::default)
                                 .insert(parent, ChildLookup::Mapped(build_child_map(children)));
                         }
                     }
                     pos as u32
                 };
-                last_pos = pos as usize;
                 *last_slot = pos;
                 Some(path)
             });

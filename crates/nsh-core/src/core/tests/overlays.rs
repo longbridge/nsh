@@ -6726,7 +6726,7 @@ fn relations_dirty_gate_skips_unrelated_commits_and_syncs_all_kinds() {
         Some("Updated")
     );
 
-    // Tooltip and fallback image button kinds also settle cleanly.
+    // An unmounted tooltip supplies its owner's label.
     add(&mut c, 12, Tag::View, ROOT_ID, &[]);
     apply(
         &mut c,
@@ -6832,4 +6832,51 @@ fn bench_relations_dirty_gate() {
     }
     let us = t0.elapsed().as_secs_f64() * 1e6;
     println!("relations: 500 unrelated commits w/ 400 relators {us:.1} us");
+}
+
+#[test]
+fn a_tooltip_label_also_updates_the_description_read_through_its_parent() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "Help".into(),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(6)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(2),
+                ))),
+            },
+        ],
+    );
+    let check = |batch: MountBatch, text: &str| {
+        let a = a11y_in(&batch, 4).unwrap();
+        assert_eq!(a.label.as_deref(), Some(text));
+        assert_eq!(a.description.as_deref(), Some(text));
+    };
+    check(c.commit().unwrap(), "Help");
+    c.apply(Op::SetText {
+        id: 7,
+        text: "More help".into(),
+    })
+    .unwrap();
+    check(c.commit().unwrap(), "More help");
 }

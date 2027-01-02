@@ -9,7 +9,8 @@
 //! ([`crate::Accessibility::active_descendant`],
 //! [`crate::Accessibility::controls`],
 //! [`crate::Accessibility::described_by`]). What is named is looked up
-//! again before each round's views go out, so it may be rendered after the
+//! again before a round's views go out when a ref, node id, tree or
+//! property it reads changes. It may be rendered after the
 //! view naming it (a virtualized list's row, made as the list lays out), go
 //! away (scrolled out of a list: the relation names nothing then) or be
 //! carried by another element (a ref moved to the row the cursor reached),
@@ -43,7 +44,9 @@
 //! focus to controls in the rendered content. JS can supply that content
 //! after the first commit, or the renderer can change it later.
 //!
-//! The pass returns at once on an empty `relators`.
+//! Changes to Rust refs set a flag on the executor. Changes to the tree
+//! and its props mark the core directly. Each pass consumes both flags
+//! before it runs so a derived label can request another pass.
 
 use std::sync::Arc;
 
@@ -276,9 +279,7 @@ impl<M: TextEngine> Core<M> {
             props.focusable = enabled;
             self.mark(key, dirty::VIEW_PROPS);
             self.sync_grid_role(key);
-            if self.relators.items.len() > 1 {
-                self.relations_dirty = true;
-            }
+            self.mark_relations_dirty();
         }
     }
 
@@ -678,11 +679,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.mark(key, dirty::VIEW_PROPS);
         // A terminal shows an icon button's name in its place.
+        // Even a single relator can read its new label through an ancestor
+        // named by its own accessibilityDescribedBy.
         if relabelled {
             self.sync_grid_role(key);
-            if self.relators.items.len() > 1 {
-                self.relations_dirty = true;
-            }
+            self.mark_relations_dirty();
         }
     }
 
