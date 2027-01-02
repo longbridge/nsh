@@ -769,10 +769,7 @@ final class Mounter {
     private void placeLed() {
         for (int i = 0; i < led.size(); i++) {
             View v = led.get(i);
-            Box.Frame f = Box.frame(v);
-            if (f.led != batch) continue;
-            f.led = 0;
-            Box.place(v);
+            if (Box.frame(v).led == batch) Box.place(v);
         }
         led.clear();
     }
