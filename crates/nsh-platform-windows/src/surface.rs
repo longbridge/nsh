@@ -2414,6 +2414,7 @@ impl Surface {
             Message::Batch(batch, scale) => {
                 self.app_font_scale.set(scale);
                 self.apply(&batch);
+                crate::startup::loaded();
                 return true;
             }
             Message::Error(message, load) => {
