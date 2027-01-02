@@ -2176,7 +2176,9 @@ impl ListState {
     /// After measurements: where a pinned list goes for its target, which
     /// moved as estimated sizes became real ones. The pin ends once the
     /// list is there and every item in the viewport and the target's row
-    /// are measured (nothing visible can move it any more).
+    /// are measured (nothing visible can move it any more). In its parent's
+    /// viewport it gets no further than the end of the last layout: there the
+    /// pin waits for the one with the list's length as measured.
     pub(super) fn follow_pin(&mut self, anchored: f32) -> Follow {
         let Some(mut pin) = self.pin else {
             return Follow::Stay;
@@ -2207,7 +2209,11 @@ impl ListState {
             self.jump(target);
         }
         pin.at = target;
-        self.pin = (!self.viewport_measured() || self.unmeasured_target().is_some()).then_some(pin);
+        let waits = !self.viewport_measured()
+            || self.unmeasured_target().is_some()
+            || target == self.limits.1
+                && (self.spacer).is_some_and(|(_, len)| len < self.content_len());
+        self.pin = waits.then_some(pin);
         if delta == 0.0 {
             Follow::Stay
         } else {
