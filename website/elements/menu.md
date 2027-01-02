@@ -615,6 +615,7 @@ there every choice closes it. When several choices in a row matter on every plat
   bottom, with the first item next to the trigger, as UIKit offers no fixed order there.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
+  Return, Space or a screen reader opens it below the trigger.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
   trigger's end when the trigger is in the end half of the window. `title` is the menu's first row, which cannot be
   chosen (TalkBack reads it as a disabled item); `svg`, an SVG document, is the item's icon, drawn in the item's text

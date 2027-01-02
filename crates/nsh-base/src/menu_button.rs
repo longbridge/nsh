@@ -7,23 +7,25 @@
 //! Glass on iOS 26). The menu is made from the mounted `items`, and a
 //! chosen item comes back as the component's `select` event with the
 //! app's id. On a desktop OS the content is a button whose press shows the
-//! same items as the platform's context menu ([`popup_menu`]). On Android
+//! same items as the platform's context menu ([`popup_menu`]), below the
+//! content when no pointer pressed it. On Android
 //! the same native component is a system popup window anchored to the
 //! content, laid out as Material 3's menus on every vendor's theme. On the
 //! web it is that button with nothing to show: the app uses `Menu` there.
 
 use nsh_core::{
-    JsonValue,
+    JsonValue, PressEvent,
     element::{
         NativeEvent,
-        desktop::{MenuItem as DesktopMenuItem, popup_menu},
-        native,
+        desktop::{MenuItem as DesktopMenuItem, popup_menu, popup_menu_at},
+        layout_rtl, native,
     },
+    input::context_menu_anchor,
     platform::{MENU_BUTTON_COMPONENT, Os},
     prelude::*,
 };
 
-use crate::roving::bar_item;
+use crate::roving::bar_item_at;
 
 /// One item of a [`MenuButton`]'s menu: an action, a submenu (with
 /// `items`), or a section shown in place (`items` with `inline`).
@@ -241,7 +243,8 @@ pub enum MenuButtonEvent {
 /// destructive items; on Android the system's popup menu, anchored below
 /// the content (at its end in the window's end half), shown by a tap or
 /// TalkBack's activation; on a desktop OS the platform's context menu
-/// (`Menu.popup`'s) at the pointer. The app gives the items as data
+/// (`Menu.popup`'s) at the pointer, or below the content for a press from
+/// the keyboard or a screen reader. The app gives the items as data
 /// (`items`, each with an `id` of its own), hears the choice
 /// (`onSelect({ id })`) and draws the content with its children, `class`
 /// and `style`, which stay the app's on every platform. The system's menus show no app content: rows of the app's own
@@ -249,7 +252,8 @@ pub enum MenuButtonEvent {
 /// content shows and opens nothing, and the app uses `Menu`.
 #[component]
 pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl IntoElement {
-    let (view, disabled) = bar_item(view(), None, props.disabled);
+    let button = element_ref();
+    let (view, disabled) = bar_item_at(view(), button, None, props.disabled);
     let items = props.items;
     if matches!(os(), Os::Ios | Os::Android) {
         // The content is the app's; the system's button covers it and is
@@ -295,13 +299,26 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
         .role(AccessibilityRole::Button)
         .optional_label(props.accessibility_label)
         .optional_hint(props.accessibility_hint)
-        .on_press(move |_: &()| {
-            if os().is_desktop() {
-                let select = move |id: SharedString| cx.emit(MenuButtonEvent::Select(id));
-                let menu = items.with_untracked(|items| desktop_items(items, select));
-                // The answer only says it closed: the choice is the item's.
-                drop(popup_menu(menu));
+        .on_press(move |press: &PressEvent| {
+            if !os().is_desktop() {
+                return;
             }
+            let select = move |id: SharedString| cx.emit(MenuButtonEvent::Select(id));
+            let menu = items.with_untracked(|items| desktop_items(items, select));
+            // The answer only says it closed: the choice is the item's.
+            if press.clicks > 0 {
+                drop(popup_menu(menu));
+                return;
+            }
+            // Pressed without a pointer, which may be anywhere.
+            let measured = button.measure();
+            let rtl = untracked(layout_rtl);
+            spawn(async move {
+                if let Some(at) = measured.await {
+                    let corner = context_menu_anchor(at.frame.size, rtl);
+                    drop(popup_menu_at(menu, at.page + corner));
+                }
+            });
         })
         .child(props.children)
         .into_element()
