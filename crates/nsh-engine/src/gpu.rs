@@ -101,7 +101,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: crate::shader::power_preference(
-                    backends,
+                    i,
                     wgpu::PowerPreference::HighPerformance,
                 ),
                 ..Default::default()

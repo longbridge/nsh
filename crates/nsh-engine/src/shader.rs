@@ -260,20 +260,24 @@ enum Submit {
 /// milliseconds of the main thread (a 2000×300 frame: 8–17 ms against
 /// 0.2 ms through OpenGL), unless it loses the bindings there
 /// ([`loses_bindings`]). Elsewhere the platform's own API first. Windows
-/// asks for Direct3D 12 alone first: offered Vulkan and Direct3D 12 at
-/// once, wgpu takes the Vulkan adapter where the driver has one, and its
-/// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
-/// every backend at once, as before, for a machine whose only Direct3D 12
-/// adapter is the software one ([`takes`]). Android offers OpenGL ES alone
-/// second, for a phone whose Vulkan driver the renderer passes over
-/// ([`broken_vulkan`]).
+/// asks for Direct3D 12 first: offered Vulkan and Direct3D 12 at once, wgpu
+/// takes the Vulkan adapter where the driver has one, and its instance alone
+/// takes some 200 ms to open (Direct3D 12's: a few). Then for the other two,
+/// and last for Direct3D 12 again, on a machine whose only adapter for it is
+/// the software one ([`takes`]). Each by itself: a device keeps all backends
+/// of its instance, and OpenGL's has a window whose thread answers no
+/// messages before wgpu 31, so that an installer asks the app to quit in
+/// vain. Android offers OpenGL ES alone second, for a phone whose Vulkan
+/// driver the renderer passes over ([`broken_vulkan`]).
 pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
     } else if cfg!(windows) {
         vec![
             wgpu::Backends::DX12,
-            wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::GL,
+            wgpu::Backends::DX12,
         ]
     } else if cfg!(target_os = "android") {
         vec![
@@ -285,18 +289,15 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
-/// Adapter power preference for an entry of [`backend_order`].
+/// Adapter power preference for entry `i` of [`backend_order`].
 ///
-/// On Windows Direct3D 12 alone, `PowerPreference::None` preserves DXGI's
+/// On Windows the first one's `PowerPreference::None` preserves DXGI's
 /// `EnumAdapters1(0)` order so the D3D12 device opens the same default adapter
 /// as the window's Direct3D 11 device and shares textures without read-back.
-/// Fallback entries and other platforms keep `fallback` so hardware adapters
+/// Later entries and other platforms keep `fallback` so hardware adapters
 /// sort ahead of software ones (WARP).
-pub(crate) fn power_preference(
-    backends: wgpu::Backends,
-    fallback: wgpu::PowerPreference,
-) -> wgpu::PowerPreference {
-    if cfg!(windows) && backends == wgpu::Backends::DX12 {
+pub(crate) fn power_preference(i: usize, fallback: wgpu::PowerPreference) -> wgpu::PowerPreference {
+    if cfg!(windows) && i == 0 {
         wgpu::PowerPreference::None
     } else {
         fallback
@@ -306,10 +307,10 @@ pub(crate) fn power_preference(
 /// Whether the renderer tries `adapter`, found by an entry of
 /// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
-/// from the last entry, which offers every backend, so that a hardware
-/// adapter of another one sorts ahead of it. On Android never one whose
-/// Vulkan driver is known to crash ([`broken_vulkan`]) or crashed in a
-/// previous launch (`guard`): OpenGL ES is next.
+/// from the last entry, after the hardware adapters of every backend. On
+/// Android never one whose Vulkan driver is known to crash
+/// ([`broken_vulkan`]) or crashed in a previous launch (`guard`): OpenGL ES
+/// is next.
 pub(crate) fn takes(
     adapter: &wgpu::AdapterInfo,
     last_entry: bool,
@@ -430,7 +431,7 @@ impl Renderer {
             });
             let adapter =
                 match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: power_preference(backends, wgpu::PowerPreference::LowPower),
+                    power_preference: power_preference(i, wgpu::PowerPreference::LowPower),
                     ..Default::default()
                 })) {
                     Ok(adapter) => adapter,
@@ -3714,28 +3715,25 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 backend_order().last(),
-                Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
-                "the last entry offers every backend"
+                Some(&wgpu::Backends::DX12),
+                "the last entry offers the software adapter"
             );
         }
     }
 
     #[test]
-    fn windows_dx12_entry_uses_default_adapter_preference() {
+    fn windows_first_entry_uses_default_adapter_preference() {
         for fallback in [
             wgpu::PowerPreference::LowPower,
             wgpu::PowerPreference::HighPerformance,
         ] {
-            let dx12 = power_preference(wgpu::Backends::DX12, fallback);
+            let first = power_preference(0, fallback);
             if cfg!(windows) {
-                assert_eq!(dx12, wgpu::PowerPreference::None);
+                assert_eq!(first, wgpu::PowerPreference::None);
             } else {
-                assert_eq!(dx12, fallback);
+                assert_eq!(first, fallback);
             }
-            assert_eq!(
-                power_preference(wgpu::Backends::PRIMARY | wgpu::Backends::GL, fallback),
-                fallback
-            );
+            assert_eq!(power_preference(1, fallback), fallback);
         }
     }
 

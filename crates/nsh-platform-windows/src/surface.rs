@@ -3793,6 +3793,37 @@ mod tests {
         assert_eq!(crate::shader::effect(&surface.root.state()), available);
     }
 
+    /// wgpu's window for OpenGL answers no messages: while it is there, an
+    /// installer asks the app to quit in vain.
+    #[test]
+    fn an_open_shader_device_keeps_no_window_of_wgpu() {
+        unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+            let mut process = 0;
+            let mut class = [0; 32];
+            // SAFETY: plain reads into local buffers.
+            let n = unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                GetClassNameW(hwnd, &mut class)
+            };
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            if process == std::process::id() && class.starts_with("wgpu") {
+                // SAFETY: the `Cell` below, alive during the call.
+                unsafe { &*(found.0 as *const Cell<bool>) }.set(true);
+            }
+            true.into()
+        }
+        let renderer = Renderer::new(PixelFormat::Bgra);
+        let none = || {
+            let found = Cell::new(false);
+            // SAFETY: `each` only uses `found`, which outlives the enumeration.
+            let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw const found as isize)) };
+            !found.get()
+        };
+        // A device that another test opens meanwhile tries OpenGL too.
+        assert!(pump_until(Duration::from_secs(10), none));
+        drop(renderer);
+    }
+
     /// A call a batch makes may pump the thread's messages: opening a link
     /// (`ShellExecuteW`) did, and the engine's wake-up dispatched there
     /// applied its next batch inside this one, the mounter borrowed
