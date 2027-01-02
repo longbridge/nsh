@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
  * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
- * input takes the text before the caret after each step of a held Delete without a restart of its keyboard. A multiline
- * input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key. A stylus
+ * input takes the text before the caret after each step of a held Delete without a restart of its keyboard, and a field
+ * the app empties as a message is sent does without one too. A multiline input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key. A stylus
  * gesture whose text Android cannot find fails rather than ending the app. A view that listens with `onTextInput`
  * hears what a keyboard changes in the text it has typed.
  */
@@ -51,6 +51,7 @@ public final class InputCompositionRegression extends Instrumentation {
                 for (boolean multiline : new boolean[] {false, true}) composes(host, multiline);
                 changesType(host);
                 refills(host);
+                for (float lineHeight : new float[] {0, 28}) empties(host, lineHeight);
                 breaksLines(host);
                 typesIntoView(host);
             });
@@ -148,6 +149,67 @@ public final class InputCompositionRegression extends Instrumentation {
         android.text.Editable was = field.edit.getText();
         field.setValue("one", 0);
         check(field.edit.getText() != was && field.edit.getText().toString().equals("one"), "an input with a caret kept its undo history");
+    }
+
+    /**
+     * The focused field the app empties keeps its `Editable`, and with it the keyboard's connection, which goes on
+     * typing. Nothing of the text that went comes back: not by undo or redo, nor as the style of what is typed next.
+     */
+    private static void empties(HostActivity host, float lineHeightDp) {
+        InputBox field = input(host);
+        configure(field, 0xff000000, false, true, true, 2, lineHeightDp);
+        check(field.edit.requestFocus(), "the field takes no focus");
+        InputConnection method = field.edit.onCreateInputConnection(new EditorInfo());
+        android.text.Editable held = field.edit.getText();
+        int undo = android.R.id.undo, redo = android.R.id.redo;
+
+        // A styled text pasted in, the caret inside what follows it.
+        android.text.SpannableString bold = new android.text.SpannableString("one");
+        bold.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, 3, android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        held.append(bold);
+        method.commitText(" two", 1);
+        method.setSelection(5, 5);
+        field.setValue("", field.count);
+        check(field.edit.getText() == held, "emptying the field restarts its keyboard");
+        check(held.length() == 0 && field.edit.getSelectionStart() == 0 && field.edit.getSelectionEnd() == 0,
+                "the emptied field holds \"" + held + "\"");
+        field.edit.onTextContextMenuItem(undo);
+        field.edit.onTextContextMenuItem(redo);
+        check(held.length() == 0, "undo brought back \"" + held + "\"");
+
+        method.commitText("new", 1);
+        check(held.toString().equals("new"), "after it was emptied the field takes \"" + held + "\"");
+        check(held.getSpans(0, 3, android.text.style.StyleSpan.class).length == 0, "the new text is bold");
+        InputBox fresh = input(host);
+        configure(fresh, 0xff000000, false, true, true, 2, lineHeightDp);
+        fresh.edit.onCreateInputConnection(new EditorInfo()).commitText("new", 1);
+        check(lineHeights(held) == lineHeights(fresh.edit.getText()), "the new text has " + lineHeights(held) + " line heights");
+        for (int i = 0; i < 3; i++) field.edit.onTextContextMenuItem(undo);
+        check(held.length() == 0, "undoing the new text left \"" + held + "\"");
+        for (int i = 0; i < 3; i++) field.edit.onTextContextMenuItem(redo);
+        check(held.toString().equals("new"), "redoing the new text left \"" + held + "\"");
+        // Deleted by the user, it is undone.
+        method.deleteSurroundingText(3, 0);
+        field.edit.onTextContextMenuItem(undo);
+        check(held.toString().equals("new"), "undoing a deletion left \"" + held + "\"");
+
+        // After a hardware key, which needs no connection, the undo history starts anew.
+        long now = SystemClock.uptimeMillis();
+        field.edit.onKeyDown(KeyEvent.KEYCODE_A, new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0));
+        check(held.toString().equals("newa"), "after a hardware key the field holds " + held);
+        field.setValue("", field.count);
+        check(field.edit.getText() != held && field.edit.length() == 0, "emptied after a hardware key the field holds " + held);
+
+        // So it does for any other value.
+        held = field.edit.getText();
+        field.setValue("else", field.count);
+        check(field.edit.getText() != held, "another value kept the undo history");
+        field.edit.onTextContextMenuItem(undo);
+        check(field.edit.getText().toString().equals("else"), "an undo changed the app's text to " + field.edit.getText());
+    }
+
+    private static int lineHeights(android.text.Editable text) {
+        return text.getSpans(0, text.length(), android.text.style.LineHeightSpan.class).length;
     }
 
     /**
