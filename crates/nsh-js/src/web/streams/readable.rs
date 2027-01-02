@@ -2702,6 +2702,9 @@ struct Pipe {
     signal: V,
     abort_algorithm: u32,
     shutting_down: bool,
+    /// The destination's `write` is on the stack: `current_write` is the
+    /// write before it.
+    writing: bool,
     current_write: V,
     promise: Deferred,
 }
@@ -2748,6 +2751,7 @@ pub(crate) fn pipe_to(
             signal: signal.as_ref().map_or_else(V::undefined, V::clone_ref),
             abort_algorithm: 0,
             shutting_down: false,
+            writing: false,
             current_write: js::resolved(cx, js::UNDEFINED)?,
             promise,
         },
@@ -2832,15 +2836,20 @@ fn pipe_loop(cx: Ctx, p: Raw) -> R<()> {
                 |cx, c, chunk| {
                     let p = c[0].raw();
                     let writer = {
-                        let st = pipe(cx, p)?;
+                        let mut st = pipe(cx, p)?;
                         if st.shutting_down {
                             return Ok(());
                         }
+                        st.writing = true;
                         st.writer.clone_ref()
                     };
-                    let w = writable::writer_write(cx, writer.raw(), chunk)?;
+                    let w = writable::writer_write(cx, writer.raw(), chunk);
+                    let mut st = pipe(cx, p)?;
+                    st.writing = false;
+                    let w = w?;
                     js::mark_handled(cx, w.raw());
-                    pipe(cx, p)?.current_write = w;
+                    st.current_write = w;
+                    drop(st);
                     pipe_loop(cx, p)
                 },
                 |_, _, _| Ok(()),
@@ -2957,27 +2966,28 @@ fn pipe_abort(cx: Ctx, p: Raw) -> R<()> {
 /// Waits for the writes in flight unless the destination cannot take
 /// them, then runs `rest`.
 fn pipe_after_writes(cx: Ctx, p: Raw, rest: V) -> R<()> {
-    let (dest, current) = {
+    let (dest, current, writing) = {
         let st = pipe(cx, p)?;
-        (st.dest.clone_ref(), st.current_write.clone_ref())
+        (
+            st.dest.clone_ref(),
+            st.current_write.clone_ref(),
+            st.writing,
+        )
     };
     if writable::state_of(cx, dest.raw())? == WState::Writable
         && !writable::close_queued_or_in_flight(cx, dest.raw())?
     {
-        let check = js::closure(
-            cx,
-            vec![V::dup(cx, p), current.clone_ref(), rest],
-            |cx, c, _| {
-                let latest = pipe(cx, c[0].raw())?.current_write.clone_ref();
-                if js::same(latest.raw(), c[1].raw()) {
-                    js::call(cx, c[2].raw(), js::UNDEFINED, &[])?;
-                } else {
-                    pipe_after_writes(cx, c[0].raw(), c[2].clone_ref())?;
-                }
+        let after = if writing {
+            // The shutdown began inside the destination's `write`, whose
+            // promise is stored only when it returns: look again by then.
+            js::closure(cx, vec![V::dup(cx, p), rest], |cx, c, _| {
+                pipe_after_writes(cx, c[0].raw(), c[1].clone_ref())?;
                 Ok(V::undefined())
-            },
-        )?;
-        let p = js::then(cx, current.raw(), check.raw(), check.raw())?;
+            })?
+        } else {
+            rest
+        };
+        let p = js::then(cx, current.raw(), after.raw(), after.raw())?;
         js::mark_handled(cx, p.raw());
         Ok(())
     } else {
