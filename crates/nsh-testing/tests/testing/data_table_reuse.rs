@@ -1573,6 +1573,55 @@ mount(() => (
     app_mo.wait_for("text:Hit=Mix-39:0").unwrap();
 }
 
+/// The app may hold an element a `ref` was given, which is that of its own row
+/// for good: no other row shows in its views.
+#[test]
+fn tsx_data_table_cells_with_a_ref_do_not_recycle_across_rows() {
+    for cell in [
+        "<View ref={(v) => held.push(v)}><Text>{c.text}</Text></View>",
+        "<View><Text ref={(v) => held.push(v)}>{c.text}</Text></View>",
+        "(() => { let v: any; const cell = <View><Text ref={v}>{c.text}</Text></View>; held.push(v); return cell; })()",
+        "(() => { const v = signal<any>(null); held.push(v); return <View><Text ref={v}>{c.text}</Text></View>; })()",
+    ] {
+        let source = r#"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const held: any[] = [];
+const data = Array.from({ length: 120 }, (_, r) => ({ name: `Ref-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 180 }}
+    rowHeight={40}
+    rowHeader={false}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => CELL}
+  />
+));
+"#
+        .replace("CELL", cell);
+        let mut app = start_tsx(&source, Size::new(px(400.0), px(300.0)));
+        app.wait_for("text:Ref-0").unwrap();
+        app.scroll("id:table", px(1200.0)).unwrap();
+        app.settle();
+        let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+        let into = seen.clone();
+        app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+        app.scroll("id:table", px(1200.0)).unwrap();
+        app.settle();
+        let items = seen.lock().unwrap();
+        let creates = items
+            .iter()
+            .filter(|i| matches!(i, MountItem::Create { .. }))
+            .count();
+        // (30 rows come in sight, of a view and a text at least.)
+        assert!(creates >= 30, "{creates} views made for {cell}");
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Props)]
 struct InlineProbeProps {
     value: Prop<SharedString>,
