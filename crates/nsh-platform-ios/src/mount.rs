@@ -587,6 +587,22 @@ fn set_pan(view: &UIView, shift: CGFloat, motion: &KeyboardMotion, mtm: MainThre
     });
 }
 
+/// Runs `resize`, which changes the size or the insets of `scroll`, a list
+/// that moves the keyboard, and keeps a pull past its top: UIKit takes that
+/// back at each such change, also while a finger holds it or it is on its way
+/// back. The finger then pulls anew, and the content jumps up and down with
+/// each step of the keyboard.
+fn keep_pull(scroll: &UIScrollView, resize: impl FnOnce()) {
+    let at = scroll.contentOffset();
+    // The place first: UIKit takes longer to say whether it moves.
+    let pulled = at.y < -scroll.adjustedContentInset().top
+        && (scroll.isTracking() || scroll.isDecelerating());
+    resize();
+    if pulled && scroll.contentOffset().y != at.y {
+        scroll.setContentOffset(at);
+    }
+}
+
 /// `rect` with the margin an input, or its caret, keeps from the keyboard.
 fn with_keyboard_margin(rect: CGRect) -> CGRect {
     let margin = 12.0;
@@ -625,9 +641,11 @@ fn shown_caret(input: &Input, caret: CGRect) -> Option<CGRect> {
 /// vertical indicator to `indicator` (the app's own insets plus the room
 /// kept for the keyboard), and scrolls `reveal` (a rectangle in its
 /// content) into view in one animation along `motion`, the keyboard's, so
-/// that the content moves with the keyboard.
+/// that the content moves with the keyboard. `dragged`: it is the list that
+/// moves the keyboard ([`keep_pull`]).
 fn set_bottom_inset(
     scroll: &UIScrollView,
+    dragged: bool,
     bottom: CGFloat,
     indicator: CGFloat,
     reveal: Option<CGRect>,
@@ -639,7 +657,11 @@ fn set_bottom_inset(
         let scroll = &target;
         let mut inset = scroll.contentInset();
         inset.bottom = bottom;
-        scroll.setContentInset(inset);
+        if dragged {
+            keep_pull(scroll, || scroll.setContentInset(inset));
+        } else {
+            scroll.setContentInset(inset);
+        }
         let mut indicators = scroll.verticalScrollIndicatorInsets();
         indicators.bottom = indicator;
         scroll.setVerticalScrollIndicatorInsets(indicators);
@@ -990,6 +1012,8 @@ pub(crate) struct Mounter {
     /// the keyboard (the focused input is in no scroll view), and by how
     /// much.
     panned: Option<(NodeId, CGFloat)>,
+    /// The scroll view a finger dragged last that moves the keyboard along.
+    keyboard_scroll: Option<NodeId>,
     /// The keyboard moved and the app's answer to it (a batch laying out
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
@@ -1259,6 +1283,7 @@ impl Mounter {
             },
             avoiding: None,
             panned: None,
+            keyboard_scroll: None,
             keyboard_pending: false,
             auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
@@ -2355,6 +2380,12 @@ impl Mounter {
                                 self.pinned.borrow_mut().push(id);
                             }
                             let target = view.retain();
+                            let scroll = match &s.native {
+                                Native::Scroll(scroll) if self.keyboard_scroll == Some(id) => {
+                                    Some(scroll.clone())
+                                }
+                                _ => None,
+                            };
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).
                             let done = followed.map(|(.., run)| {
@@ -2371,7 +2402,12 @@ impl Mounter {
                                 &self.keyboard_motion,
                                 view,
                                 self.mtm,
-                                move || set_frame(&target, frame),
+                                move || match &scroll {
+                                    Some(scroll) => {
+                                        keep_pull(scroll, || set_frame(&target, frame));
+                                    }
+                                    None => set_frame(&target, frame),
+                                },
                                 done,
                             );
                             if let Some(previews) = previews
@@ -2386,8 +2422,14 @@ impl Mounter {
                             true
                         }
                         _ => {
-                            if matches!(s.native, Native::Scroll(_)) {
-                                self.target.with_discrete_scroll(|| set_frame(view, frame));
+                            if let Native::Scroll(scroll) = &s.native {
+                                self.target.with_discrete_scroll(|| {
+                                    if self.keyboard_scroll == Some(id) {
+                                        keep_pull(scroll, || set_frame(view, frame));
+                                    } else {
+                                        set_frame(view, frame);
+                                    }
+                                });
                             } else {
                                 set_frame(view, frame);
                             }
@@ -2661,6 +2703,7 @@ impl Mounter {
                 let mtm = self.mtm;
                 let mut pinch = None;
                 let target = self.target.clone();
+                let dragged = self.keyboard_scroll == Some(id);
                 if let Some(s) = self.slot_mut(id)
                     && let Native::Scroll(scroll) = &s.native
                 {
@@ -2711,10 +2754,21 @@ impl Mounter {
                     };
                     let (at, rest) = (scroll.contentOffset(), start(scroll));
                     // UIKit rounds an offset to whole pixels.
-                    let still = !scroll.isDragging();
+                    // A list let go while it moves the keyboard is on its way
+                    // back from a pull: it goes on from where it is.
+                    let returning = dragged
+                        && inset.top == scroll.contentInset().top
+                        && scroll.isDecelerating();
+                    let still = !scroll.isDragging() && !returning;
                     let left = still && at.x <= rest.x + 0.5;
                     let top = still && at.y <= rest.y + 0.5;
-                    target.with_discrete_scroll(|| scroll.setContentInset(inset));
+                    target.with_discrete_scroll(|| {
+                        if dragged && !still {
+                            keep_pull(scroll, || scroll.setContentInset(inset));
+                        } else {
+                            scroll.setContentInset(inset);
+                        }
+                    });
                     let (at, rest) = (scroll.contentOffset(), start(scroll));
                     let offset = CGPoint::new(
                         if left { rest.x } else { at.x },
@@ -3851,6 +3905,11 @@ impl Mounter {
         }
     }
 
+    /// A finger drags scroll view `id`, which moves the keyboard along.
+    pub(crate) fn keyboard_dragged_by(&mut self, id: NodeId) {
+        self.keyboard_scroll = Some(id);
+    }
+
     /// The software keyboard now covers `height` points of the surface,
     /// getting there as `motion` says.
     pub(crate) fn keyboard_changed(&mut self, height: f32, motion: KeyboardMotion) {
@@ -4008,7 +4067,7 @@ impl Mounter {
         {
             self.panned = None;
             if let Some(slot) = self.slot(previous) {
-                set_pan(slot.native.view(), 0.0, motion, self.mtm);
+                self.pan_content(slot.native.view(), 0.0, motion);
             }
         }
         let Some((container, shift)) = target else {
@@ -4019,9 +4078,31 @@ impl Mounter {
         };
         let view = slot.native.view();
         if (view.bounds().origin.y - shift).abs() > 0.5 {
-            set_pan(view, shift, motion, self.mtm);
+            self.pan_content(view, shift, motion);
         }
         self.panned = (shift > 0.0).then_some((container, shift));
+    }
+
+    /// Moves the content of `view` up by `shift` along `motion`. In a step of
+    /// a finger that moves the keyboard, which has no duration, the list
+    /// under it moves with the rest: what it shows stays at the finger.
+    fn pan_content(&self, view: &UIView, shift: CGFloat, motion: &KeyboardMotion) {
+        let moved = view.bounds().origin.y - shift;
+        set_pan(view, shift, motion, self.mtm);
+        if motion.duration <= 0.0
+            && let Some(Slot {
+                native: Native::Scroll(scroll),
+                horizontal: false,
+                ..
+            }) = self.keyboard_scroll.and_then(|id| self.slot(id))
+            && scroll.isDragging()
+            && scroll.isDescendantOfView(view)
+        {
+            let mut offset = scroll.contentOffset();
+            offset.y += moved;
+            self.target
+                .with_discrete_scroll(|| scroll.setContentOffset(offset));
+        }
     }
 
     /// Keeps the focused input visible: gives its scroll view a bottom inset
@@ -4040,7 +4121,8 @@ impl Mounter {
                 self.base_inset(previous).bottom,
                 self.base_bar_inset(previous).bottom,
             );
-            set_bottom_inset(view, base, bar, None, motion, self.mtm);
+            let dragged = self.keyboard_scroll == Some(previous);
+            set_bottom_inset(view, dragged, base, bar, None, motion, self.mtm);
         }
         let Some((scroll_id, scroll)) = scroll else {
             return;
@@ -4083,8 +4165,16 @@ impl Mounter {
             }
             _ => None,
         };
+        let dragged = self.keyboard_scroll == Some(scroll_id);
+        // A keyboard let go is back within 60 ms, too short a time to scroll
+        // back to an input in.
+        let slower = (dragged && reveal.is_some() && motion.duration > 0.0)
+            .then(|| KeyboardMotion::now(motion.duration.max(0.25)))
+            .filter(|slower| slower.duration > motion.duration);
+        let motion = slower.as_ref().unwrap_or(motion);
         set_bottom_inset(
             &scroll,
+            dragged,
             base + covered,
             bar + covered,
             reveal,

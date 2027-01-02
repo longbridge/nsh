@@ -1369,7 +1369,11 @@ impl EventTarget {
         if scroll.keyboardDismissMode() != UIScrollViewKeyboardDismissMode::Interactive {
             return;
         }
+        let id = scroll.tag() as NodeId;
         self.with_mounter(move |m| {
+            if starts {
+                m.keyboard_dragged_by(id);
+            }
             let root = m.ui_view(nsh_core::ROOT_ID);
             if let Some(root) = root.as_deref().and_then(|r| r.downcast_ref::<RootView>()) {
                 root.scroll_drag(starts);

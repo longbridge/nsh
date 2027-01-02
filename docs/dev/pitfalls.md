@@ -1339,6 +1339,10 @@ Things that were found the hard way. Read the section of the area you change bef
   to the guide has it laid out, and the layout publishes the new inset; it is there only while such a scroll view is dragged
   (`RootView::scroll_drag`), as it makes each layout of the root cost more. A keyboard let go to come back up moves for about
   60 ms, while the notification that follows says 383: its motion is taken from the layout, inside UIKit's animation.
+  Two things follow from layouts under a finger. A `UIScrollView` takes back a pull past its top whenever its size or
+  insets change, even while the finger holds it, so the list jumps at each step (`keep_pull`). And where NSH moves the whole
+  content for the keyboard (`pan_for_keyboard`), the dragged list moves with it and scrolls as well, at twice the finger's
+  speed, unless its offset gives that back.
   Before iOS 26 what makes room for the keyboard moves once the finger lifts.
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without
   consuming it. The root's `TouchTracker` feeds style-only views through `Pressable`; `Box` and leaf views take

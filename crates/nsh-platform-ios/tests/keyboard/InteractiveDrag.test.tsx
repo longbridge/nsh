@@ -6,10 +6,11 @@
 // software keyboard: turn the simulator's hardware keyboard off.
 import { type App, expect, open, test } from "nsh/test";
 
-const height = (app: App): number => {
-  const text = app.texts().find((t) => t.startsWith("height:")) ?? "height:0";
-  return Number(text.slice("height:".length));
+const shown = (app: App, name: string): number => {
+  const text = app.texts().find((t) => t.startsWith(`${name}:`)) ?? `${name}:0`;
+  return Number(text.slice(name.length + 1));
 };
+const height = (app: App): number => shown(app, "height");
 
 /** Opens the app with the keyboard up; where its bar is then, and how far
  * down from the middle of the list `past` the keyboard's top edge is. */
@@ -32,6 +33,8 @@ test("a bar above the keyboard follows a finger and comes back with it", async (
   await app.wait(200);
   expect(app.layout("id:bar")!.y).toBeGreaterThan(up + 100);
   expect(height(app)).toBeLessThan(before - 100);
+  // The list got taller at each step, and is still pulled past its top.
+  expect(shown(app, "offset")).toBeLessThan(-80);
   // Let go at rest, the keyboard comes back up.
   await app.drop();
   await app.wait(800);
@@ -45,4 +48,23 @@ test("the bar goes down with a keyboard a finger throws away", async () => {
   await app.waitFor("text:keyboard:down");
   await app.wait(600);
   expect(app.layout("id:bar")!.y).toBeGreaterThan(up + before * 0.8);
+});
+
+test("a list that moves down with the whole content stays at the finger", async () => {
+  const app = await open("./InteractivePan.tsx");
+  await app.drag("id:field", { x: 0, y: 0 });
+  await app.waitFor("text:keyboard:up");
+  await app.wait(1000);
+  await app.drag("id:list", { x: 0, y: -250 });
+  await app.wait(1500);
+  const before = shown(app, "offset");
+  expect(before).toBeGreaterThan(150);
+  await app.dragAndHold("id:list", { x: 0, y: 600 });
+  await app.wait(200);
+  // It scrolls until the finger is at the keyboard, and from there on moves
+  // with it, not both.
+  const scrolled = before - shown(app, "offset");
+  expect(scrolled).toBeGreaterThan(300);
+  expect(scrolled).toBeLessThan(515);
+  await app.drop();
 });
