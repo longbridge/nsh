@@ -1516,6 +1516,13 @@ impl WebHosts {
         let plain =
             starts_with_ignoring_case(raw, "http:") || starts_with_ignoring_case(raw, "https:");
         if !plain {
+            // Nothing else can turn out to be `http:`, `https:` or `blob:`.
+            if !matches!(
+                raw.as_bytes().first(),
+                Some(0..=b' ' | b'h' | b'H' | b'b' | b'B')
+            ) {
+                return true;
+            }
             let page = after_scheme(url, "blob").unwrap_or(url);
             if after_scheme(page, "http").is_none() && after_scheme(page, "https").is_none() {
                 return true;
