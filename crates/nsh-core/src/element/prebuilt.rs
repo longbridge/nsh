@@ -255,6 +255,27 @@ impl Taking {
     }
 }
 
+/// Takes the name of a view: a [`Taking`] to the app, which uses `take` alone.
+#[repr(C)]
+struct Viewing {
+    take: extern "C" fn(viewing: *mut Taking, ptr: *const u8, len: usize),
+    name: &'static str,
+}
+
+impl Viewing {
+    #[inline]
+    fn new() -> Viewing {
+        extern "C" fn take(viewing: *mut Taking, ptr: *const u8, len: usize) {
+            // SAFETY: of the library, which waits for the answer, and a `str`
+            // the app lends.
+            let (viewing, view) = unsafe { (&mut *viewing.cast::<Viewing>(), text_at(ptr, len)) };
+            let known = VIEWS.iter().copied().find(|known| *known == view);
+            viewing.name = known.unwrap_or_else(|| name(view));
+        }
+        Viewing { take, name: "" }
+    }
+}
+
 /// Takes the names of an object's fields, one by one: the app lends each, and
 /// says how many there are.
 #[repr(C)]
@@ -337,6 +358,22 @@ const CLASSES: [JsClass; 9] = [
 
 /// How [`Steps::class`] says a view, whose name it gives.
 const VIEW: u32 = u32::MAX;
+/// The names of views, which need no search of [`name`].
+const VIEWS: [&str; 13] = [
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int8Array",
+    "Uint16Array",
+    "Int16Array",
+    "Uint32Array",
+    "Int32Array",
+    "BigUint64Array",
+    "BigInt64Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "DataView",
+];
 /// How it says that the value is no object.
 const NO_CLASS: u32 = u32::MAX - 1;
 
@@ -1870,6 +1907,21 @@ impl LibraryHost<'_> {
     }
 }
 
+/// A text of [`Direct::text`] with lone surrogates: a U+FFFD for each, as the
+/// app's host reads it.
+#[cold]
+fn of_surrogates(text: &[u8]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.utf8_chunks() {
+        out.push_str(part.valid());
+        // Of its three bytes none is valid alone: the first is its.
+        if let [0xED, ..] = part.invalid() {
+            out.push('\u{fffd}');
+        }
+    }
+    out
+}
+
 /// Values a library owns, freed unless they are taken out.
 struct Items<'a> {
     host: &'a LibraryHost<'a>,
@@ -1934,15 +1986,16 @@ impl JsHost for LibraryHost<'_> {
                 let text = (direct.text)(engine, &raw mut len, v, false);
                 if !text.is_null() {
                     let bytes = std::slice::from_raw_parts(text, len);
-                    let string = std::str::from_utf8(bytes).ok().map(str::to_owned);
+                    let string = match std::str::from_utf8(bytes) {
+                        Ok(string) => string.to_owned(),
+                        Err(_) => of_surrogates(bytes),
+                    };
                     (direct.free_text)(engine, text);
-                    if string.is_some() {
-                        return string;
-                    }
+                    return Some(string);
                 }
             }
         }
-        // One with lone surrogates, or of an engine without these.
+        // Of an engine without these.
         let mut taking = Taking::new();
         let taken = self.unbroken((steps.string)(host, v, &raw mut taking));
         (taken != 0).then(|| taking.text())
@@ -1981,17 +2034,16 @@ impl JsHost for LibraryHost<'_> {
 
     fn class(&self, v: JsRaw) -> Option<JsClass> {
         let Values { host, steps, .. } = *self.values;
-        let mut taking = Taking::new();
-        Some(
-            match self.unbroken((steps.class)(host, v, &raw mut taking)) {
-                NO_CLASS => return None,
-                VIEW => JsClass::View(name(&taking.text())),
-                place => CLASSES
-                    .get(place as usize)
-                    .copied()
-                    .unwrap_or(JsClass::Object),
-            },
-        )
+        let mut viewing = Viewing::new();
+        let taking = (&raw mut viewing).cast::<Taking>();
+        Some(match self.unbroken((steps.class)(host, v, taking)) {
+            NO_CLASS => return None,
+            VIEW => JsClass::View(viewing.name),
+            place => CLASSES
+                .get(place as usize)
+                .copied()
+                .unwrap_or(JsClass::Object),
+        })
     }
 
     fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {

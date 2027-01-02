@@ -174,7 +174,8 @@ impl LibraryName {
 
 impl LibraryNames {
     const LEN: usize = 256;
-    const LONGEST: usize = 27;
+    /// So that one is 64 bytes.
+    const LONGEST: usize = 59;
     /// So many names missed leave so many alone.
     const MISSED: u32 = 16;
     const SKIPPED: u32 = 1024;
@@ -204,6 +205,10 @@ impl LibraryNames {
     /// The atom of `name`, if it is kept (or is from now on).
     #[inline(always)]
     fn atom(&self, name: &str) -> Option<qjs::JSAtom> {
+        let len = name.len();
+        if len > Self::LONGEST {
+            return None;
+        }
         let skipped = self.skipped.get();
         if skipped != 0 {
             self.skipped.set(skipped - 1);
@@ -213,10 +218,7 @@ impl LibraryNames {
         // SAFETY: of this thread, and only `keep` writes one, not while it is
         // read.
         let kept = unsafe { &*place.as_ptr() };
-        let len = name.len();
-        let same = len == usize::from(kept.len)
-            && len <= Self::LONGEST
-            && kept.text[..len] == *name.as_bytes();
+        let same = len == usize::from(kept.len) && kept.text[..len] == *name.as_bytes();
         if !same || kept.atom == qjs::JS_ATOM_NULL {
             return self.keep(place, name);
         }
@@ -227,16 +229,23 @@ impl LibraryNames {
         Some(kept.atom)
     }
 
+    /// Another name was not found: after [`Self::MISSED`] of them the next are
+    /// not looked for.
+    #[inline(always)]
+    fn miss(&self) {
+        self.missed.set(self.missed.get() + 1);
+        if self.missed.get() == Self::MISSED {
+            self.missed.set(0);
+            self.skipped.set(Self::SKIPPED);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn keep(&self, place: &Cell<LibraryName>, name: &str) -> Option<qjs::JSAtom> {
         let before = place.get().atom;
         if before != qjs::JS_ATOM_NULL {
-            self.missed.set(self.missed.get() + 1);
-            if self.missed.get() == Self::MISSED {
-                self.missed.set(0);
-                self.skipped.set(Self::SKIPPED);
-            }
+            self.miss();
             // One in four: that is less work, and enough for the names of types
             // to get their places back.
             self.misses.set(self.misses.get().wrapping_add(1));
@@ -252,8 +261,10 @@ impl LibraryNames {
         }
         // Of another name `JS_NewAtomLen` may give another atom another time:
         // it compares bytes.
-        let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic());
-        if !plain || name.len() > Self::LONGEST {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            if before == qjs::JS_ATOM_NULL {
+                self.miss();
+            }
             return None;
         }
         let Ok(atom) = js::new_atom(self.cx, name) else {
@@ -3358,6 +3369,8 @@ pub(crate) mod tests {
                     }
                 };
                 for (const why of ["no", "", "half \ud83d\0"]) show(thrown(() => Orders.fail(why)));
+                for (const name of ["half \ud83d", "\ude00 both \ud83d", "\ud83d\ude00\ud83d", "\ud83d\ud83d\u884c"])
+                    show(attempt(() => Orders.show({ name })));
                 show(thrown(() => Orders.show({ get name() { throw mine; } })));
                 show(thrown(() => Orders.same(new Proxy({}, { ownKeys() { throw mine; } }))));
                 show(thrown(() => Orders.lists([new Proxy([], { get() { throw mine; } })])));
@@ -3383,6 +3396,9 @@ pub(crate) mod tests {
                     show(attempt(() => Object.entries(Orders.same(names)).every(([key, n]) => key === `key${n}`)));
                     show(attempt(() => Orders.sum(names)));
                     show(attempt(() => Orders.show(inside(2))));
+                    // Names of lengths up to more than is kept, and not ASCII.
+                    const long = Object.fromEntries(Array.from({ length: 70 }, (_, n) => [(n % 9 ? "k" : "é").repeat(n), n]));
+                    show(attempt(() => Object.entries(Orders.same(long)).every(([key, n]) => key.length === n)));
                     show(attempt(() => Orders.show(new Proxy({}, { get: () => (Orders.sum(names), undefined) }))));
                 }
             "#;
@@ -3489,7 +3505,7 @@ pub(crate) mod tests {
             // SAFETY: an entry of this process.
             let prebuilt = unsafe { registry(entry) }.unwrap();
             let source = shown(set());
-            assert_eq!(source.len(), 64, "{source:#?}");
+            assert_eq!(source.len(), 71, "{source:#?}");
             assert_eq!(source[0], r#""Some(\"book\") Some(42.0)""#);
             assert_eq!(source[12], "\"half \u{fffd}\"");
             assert_eq!(source[16], r#""[3, 4]""#);
