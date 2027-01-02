@@ -1001,7 +1001,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   back with the anchor. Where the anchor is out of view from the start, it stands at the edge that is behind, as what put
   it there (a button, a command) may not have scrolled. `ElementRef::__anchor_moves_on` says that the anchor stands for
   something else now, which is such a start. So it does once something in it is given the focus (a field that a button
-  outside opens in it), until the anchor was in view again: Android focuses a field only when it shows.
+  outside opens in it), until the anchor was in view again: Android focuses a field only when it shows. It also stays
+  there while an overlay that opened from it shows, which would be left alone beside nothing.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
   anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
   popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root

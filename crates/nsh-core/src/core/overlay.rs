@@ -4341,7 +4341,8 @@ impl<M: TextEngine> Core<M> {
     /// Whether overlay `key`, just placed, hides with its anchor
     /// (`OverlayProp::AnchorInView`): not once a field in it has the keyboard,
     /// which it would lose, or something in it is to take the focus, which a
-    /// hidden view cannot.
+    /// hidden view cannot; nor while an overlay in it shows, which would be
+    /// left without what it stands beside.
     fn hides_with_anchor(&self, key: Key) -> bool {
         let Some(state) = self.overlay(key).filter(|state| state.anchor_out.get()) else {
             return false;
@@ -4351,7 +4352,8 @@ impl<M: TextEngine> Core<M> {
         if used {
             state.sight.set(Sight::Used);
         }
-        !used
+        let mut shown = self.overlay_state.shown_overlays.iter();
+        !used && !shown.any(|&other| other != key && inside(other))
     }
 
     /// Places the shown overlays with an anchor again, at the end of the

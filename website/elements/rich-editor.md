@@ -231,7 +231,8 @@ row.
 `bubbleMenu` is Tiptap's bubble menu: the app's content shown next to the selection, above it by default
 (`bubbleMenuPlacement`, flipping to the other side where there is no room) at `bubbleMenuOffset` points (8), in an
 overlay that follows the text as it scrolls. While only a part of the selection is in view, it stays beside that part;
-once all of it is scrolled out of view, it is hidden. The app passes it while it wants it shown, from the session's state:
+once all of it is scrolled out of view, it is hidden, unless a field in it has the focus or a popup it opened is still
+open. The app passes it while it wants it shown, from the session's state:
 
 ```tsx
 const revision = signal(editor.revision);

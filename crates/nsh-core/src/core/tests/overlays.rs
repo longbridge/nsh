@@ -2515,6 +2515,20 @@ fn an_overlay_goes_by_what_shows_of_its_anchor_and_hides_with_it() {
         popup_after_scroll(&mut c, 2, 0.0, 400.0);
         assert!(hidden(&c), "{name}");
     }
+
+    // Nor while an overlay that opened from it shows.
+    let mut c = page(OverlayAnchor::Node(6), 0.0);
+    add(&mut c, 96, Tag::Overlay, 92, &[]);
+    add(&mut c, 97, Tag::View, 96, &[("height", Number(10.0))]);
+    let beside = crate::OverlayProp::Anchor(OverlayAnchor::Node(92));
+    apply(&mut c, vec![overlay_prop(96, beside)]);
+    c.commit();
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 400.0), (20.0, 100.0));
+    assert!(!hidden(&c));
+    let (parent, child) = (92, 96);
+    apply(&mut c, vec![Op::Remove { parent, child }]);
+    c.commit();
+    assert!(hidden(&c));
 }
 
 /// A view (4) that sticks to the top of the page (2) has the clipping view (5)
