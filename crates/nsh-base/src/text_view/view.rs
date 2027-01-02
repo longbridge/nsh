@@ -1268,6 +1268,8 @@ struct Cx {
     /// Set when the formula typesetter finished loading (`formula.rs`).
     math_loaded: Option<Signal<bool>>,
     typed: TextViewParts,
+    /// The app gives no part a class or a style.
+    unstyled: bool,
     /// Whether the caret is placed in this run.
     caret_placed: Rc<std::cell::Cell<bool>>,
     /// How many lists the blocks being made are in (a copy keeps the depth
@@ -1305,9 +1307,14 @@ impl Cx {
         math_loaded: Option<Signal<bool>>,
         rows: Rows,
     ) -> Self {
+        let (classes, styles) = (props.classes.get(), props.styles.get());
+        let typed = use_context::<TextViewParts>().unwrap_or_default();
         Self {
-            classes: props.classes.get(),
-            styles: props.styles.get(),
+            unstyled: typed.is_empty()
+                && classes == TextViewClasses::default()
+                && styles == TextViewStyles::default(),
+            classes,
+            styles,
             selectable: props.selectable.get(),
             matches: Matches::Body,
             code_scroll_indicator: props.code_block_scrollbar,
@@ -1323,7 +1330,7 @@ impl Cx {
             render_image: props.render_image,
             plugins,
             math_loaded,
-            typed: use_context::<TextViewParts>().unwrap_or_default(),
+            typed,
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
@@ -1947,6 +1954,15 @@ impl Cx {
         let caret_line = (empty && tail && self.caret.is_some())
             .then(|| self.caret_after(self.chrome(text("\u{200b}")), true));
         let holds_line = empty && caret_line.is_none();
+        // The indent its marker is in as a child of the row. There no view
+        // has anything outside its bounds, which is an area to keep and to
+        // tell the platform for each view around it. In a view that the app
+        // styles, and while the indent still changes, the marker is a child of
+        // the content, which it follows to wherever that is.
+        let in_row = match indent {
+            ListIndent::Static(indent) if self.unstyled && !holds_line => Some(indent),
+            _ => None,
+        };
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -2015,16 +2031,22 @@ impl Cx {
                 self.parts(pressable(marker, press), &parts).into_element()
             }
             None => {
-                let marker = if ordered {
-                    let number = text(format!("{}.", start as usize + i));
-                    let indent = list_indent(ordered, start, i + 1);
-                    Marker::Number
-                        .on(number)
-                        .when(indent > MARKER_BOX, |t| t.w(px(indent)))
-                } else {
-                    Marker::Bullet.on(text(bullet(depth)))
+                let marker = match ordered {
+                    true => text(format!("{}.", start as usize + i)),
+                    false => text(bullet(depth)),
                 };
-                let marker = marker.when(holds_line, |t| t.relative().self_end());
+                let marker = match in_row {
+                    Some(indent) => Marker::InRow
+                        .on(marker)
+                        .when(indent != LIST_INDENT, |t| t.me(px(-indent))),
+                    None => {
+                        let indent = list_indent(ordered, start, i + 1);
+                        Marker::InContent
+                            .on(marker)
+                            .when(indent > MARKER_BOX, |t| t.w(px(indent)))
+                            .when(holds_line, |t| t.relative().self_end())
+                    }
+                };
                 self.part(marker, Part::ListMarker).into_element()
             }
         };
@@ -2074,10 +2096,10 @@ impl Cx {
                     }
                 }
             });
-        // Before the content when a box, inside it (placed over the
-        // indent) when a bullet or a number.
+        // Before the content when a box or in the row, else inside it, placed
+        // over the indent.
         // In a terminal the marker is text before the content, always.
-        let (before, inside) = if task || terminal {
+        let (before, inside) = if task || terminal || in_row.is_some() {
             (Some(marker), None)
         } else {
             (None, Some(marker))
@@ -2891,17 +2913,15 @@ impl Cx {
                 cache.borrow_mut().update(items, r.last)
             })
         });
-        let indent = computed(move || {
-            row.with(|r| match &*r.block {
-                Block::List {
-                    ordered,
-                    start,
-                    items,
-                    ..
-                } => list_indent(*ordered, *start, items.len()),
-                _ => LIST_INDENT,
-            })
-        });
+        let indent = match ordered {
+            true => ListIndent::Reactive(computed(move || {
+                row.with(|r| match &*r.block {
+                    Block::List { start, items, .. } => list_indent(true, *start, items.len()),
+                    _ => LIST_INDENT,
+                })
+            })),
+            false => ListIndent::Static(LIST_INDENT),
+        };
         let key = row.with_untracked(|r| r.index.to_string());
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2921,7 +2941,7 @@ impl Cx {
                             (ordered, start, loose),
                             &r.item,
                             r.index,
-                            (depth, 0, ListIndent::Reactive(indent)),
+                            (depth, 0, indent),
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
@@ -4028,8 +4048,10 @@ fn blank_in_terminal(block: &Block) -> bool {
 /// What is before an item of a list, outside a terminal.
 #[derive(Clone, Copy)]
 enum Marker {
-    Bullet,
-    Number,
+    /// A bullet or a number, a child of the row.
+    InRow,
+    /// The same, a child of the content, out of its bounds.
+    InContent,
     Unchecked,
     Checked,
 }
@@ -4040,7 +4062,7 @@ impl Marker {
     fn on<E: Element>(self, mut el: E) -> E {
         nsh_core::pooled_thread_local! {
             static STYLES: [StyleRefinement; 4] =
-                [Marker::Bullet, Marker::Number, Marker::Unchecked, Marker::Checked]
+                [Marker::InRow, Marker::InContent, Marker::Unchecked, Marker::Checked]
                     .map(Marker::style);
         }
         *el.style() = STYLES.with(|styles| styles[self as usize].clone());
@@ -4055,21 +4077,22 @@ impl Marker {
             // into the indent and the content stays in line, on the right in
             // a right-to-left layout. Kept out of text selection and pointer
             // hit-testing so drags across the indent or past an item's end
-            // never capture the marker. A bullet always fits in the indent:
-            // its box is no wider, so it stays inside the row, and the views
-            // around have no area outside their bounds to tell the platform.
-            Self::Bullet | Self::Number => style
-                .absolute()
-                .top(px(0.0))
-                .end(relative(1.0))
-                .w(px(match self {
-                    Self::Bullet => LIST_INDENT,
-                    _ => MARKER_BOX,
-                }))
-                .pe(px(MARKER_GAP))
-                .text_end()
-                .pointer_events(PointerEvents::None)
-                .text_color(move || theme().muted_foreground),
+            // never capture the marker.
+            Self::InRow | Self::InContent => {
+                let style = style
+                    .absolute()
+                    .top(px(0.0))
+                    .end(relative(1.0))
+                    .pe(px(MARKER_GAP))
+                    .text_end()
+                    .pointer_events(PointerEvents::None)
+                    .text_color(move || theme().muted_foreground);
+                match self {
+                    // Its end against the row's start, and the indent on.
+                    Self::InRow => style.me(px(-LIST_INDENT)),
+                    _ => style.w(px(MARKER_BOX)),
+                }
+            }
             // A box centered on the first line.
             Self::Unchecked | Self::Checked => {
                 let style = style
@@ -4119,7 +4142,7 @@ const LIST_INDENT: f32 = BODY_SIZE * 1.4;
 const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
 /// Gap between a list marker and its item's content.
 const MARKER_GAP: f32 = 6.0;
-/// Minimum width of the box a number is right-aligned in before content.
+/// Minimum width of the box a list marker is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
 
 #[derive(Clone, Copy)]

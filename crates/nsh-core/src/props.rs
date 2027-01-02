@@ -362,34 +362,12 @@ pub struct Accessibility {
     /// `accessibilityOrientation`: the axis a slider, a splitter, a tab list
     /// or a toolbar runs along (ARIA's `aria-orientation`); `None` has none.
     pub orientation: Option<crate::geometry::Axis>,
-    /// Of an item ([`AccessibilityRole::ListItem`]), its place among the
-    /// items of its list, from 1; of a list, how many items it has. Worked
-    /// out by the core, and 0 where there is nothing to say: an item in no
-    /// list, or in a virtualized one, whose views are not all of its rows,
-    /// and any on the web, where the browser counts.
-    pub list_place: u32,
 }
 
 impl Accessibility {
     /// True if nothing is set.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
-    }
-
-    /// The place of an item in its list, from 1, and how many items the list
-    /// has, as ARIA's `aria-posinset` and `aria-setsize`; `None` when there is
-    /// nothing to say. `around` has the role and the
-    /// [`list_place`](Self::list_place) of each view around the item, the
-    /// nearest first.
-    pub fn set_position(
-        &self,
-        mut around: impl Iterator<Item = (AccessibilityRole, u32)>,
-    ) -> Option<(u32, u32)> {
-        if self.role != AccessibilityRole::ListItem || self.list_place == 0 {
-            return None;
-        }
-        let (_, items) = around.find(|(role, _)| *role == AccessibilityRole::List)?;
-        Some((self.list_place, items))
     }
 
     /// What a platform with one place for everything read after the name
@@ -567,6 +545,13 @@ pub struct ViewProps {
     /// (`accessibilityState`). Set by the core.
     #[doc(hidden)]
     pub disabled: bool,
+    /// Of an item ([`AccessibilityRole::ListItem`]), its place among the
+    /// items of its list, from 1; of a list, how many items it has. 0 where
+    /// there is nothing to say: an item in no list, or in a virtualized one,
+    /// whose views are not all of its rows, and any on the web, where the
+    /// browser counts. Set by the core.
+    #[doc(hidden)]
+    pub list_place: u32,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.
@@ -707,6 +692,23 @@ pub struct ScrollEdgeElement {
 }
 
 impl ViewProps {
+    /// The place of an item in its list, from 1, and how many items the list
+    /// has, as ARIA's `aria-posinset` and `aria-setsize`; `None` when there is
+    /// nothing to say. `around` has the role and the
+    /// [`list_place`](Self::list_place) of each view around the item, the
+    /// nearest first.
+    #[doc(hidden)]
+    pub fn place_in_list(
+        &self,
+        mut around: impl Iterator<Item = (AccessibilityRole, u32)>,
+    ) -> Option<(u32, u32)> {
+        if self.accessibility.role != AccessibilityRole::ListItem || self.list_place == 0 {
+            return None;
+        }
+        let (_, items) = around.find(|(role, _)| *role == AccessibilityRole::List)?;
+        Some((self.list_place, items))
+    }
+
     /// Whether a view with these props is a stop of the keyboard focus
     /// (Tab and Shift+Tab reach it; it hears `onFocus` / `onBlur` and takes
     /// the `focus:` styles), given whether it `takes_presses` (listens for

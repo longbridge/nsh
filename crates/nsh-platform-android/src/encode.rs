@@ -1829,7 +1829,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // description of its own beside the label).
     e.opt_string(a.help_text(None).as_deref());
     e.int(role_index(a.role));
-    e.int(a.list_place as i32);
+    e.int(p.list_place as i32);
     let s = a.state;
     let mut flags = 0;
     if s.disabled {

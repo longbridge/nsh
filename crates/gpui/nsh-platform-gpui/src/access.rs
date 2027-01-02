@@ -536,8 +536,8 @@ fn describe(
     if let Some(level) = a.level {
         node.set_level(level as usize);
     }
-    if a.list_place > 0 {
-        let place = a.list_place as usize;
+    if s.props.list_place > 0 {
+        let place = s.props.list_place as usize;
         match role {
             Role::List => node.set_size_of_set(place),
             Role::ListItem => node.set_position_in_set(place - 1),

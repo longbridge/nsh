@@ -37,7 +37,7 @@ fn roles(c: &mut Core<FakeEngine>, views: &[(NodeId, NodeId, Role)]) {
 fn place(c: &Core<FakeEngine>, id: NodeId) -> u32 {
     let node = &c.nodes[c.key(id).unwrap() as usize];
     let props = node.props.as_ref();
-    props.map_or(0, |p| p.accessibility.list_place)
+    props.map_or(0, |p| p.list_place)
 }
 
 fn places<const N: usize>(c: &Core<FakeEngine>, ids: [NodeId; N]) -> [u32; N] {
@@ -256,7 +256,7 @@ fn place_of(c: &Core<FakeEngine>, test_id: &str) -> Option<u32> {
     c.nodes.iter().find_map(|(_, node)| {
         let props = node.props.as_ref()?;
         let named = props.test_id.as_deref() == Some(test_id);
-        named.then_some(props.accessibility.list_place)
+        named.then_some(props.list_place)
     })
 }
 

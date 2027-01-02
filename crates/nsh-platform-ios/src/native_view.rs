@@ -764,7 +764,7 @@ define_class!(
         /// WebKit answers for a web page's `<li>`.
         #[unsafe(method(accessibilityRowRange))]
         fn accessibility_row_range(&self) -> NSRange {
-            self.list_place().unwrap_or(NSRange::new(NSNotFound as usize, 0))
+            self.place_in_list().unwrap_or(NSRange::new(NSNotFound as usize, 0))
         }
 
         #[unsafe(method(accessibilityElementsHidden))]
@@ -1186,14 +1186,14 @@ impl NshView {
         ) && crate::sight::cut_off(self)
     }
 
-    fn list_place(&self) -> Option<NSRange> {
+    fn place_in_list(&self) -> Option<NSRange> {
         let around = std::iter::successors(self.superview(), |v| v.superview());
         let around = around.filter_map(|v| {
             let props = v.downcast_ref::<NshView>()?.ivars().props.borrow();
-            Some((props.accessibility.role, props.accessibility.list_place))
+            Some((props.accessibility.role, props.list_place))
         });
         let props = self.ivars().props.borrow();
-        let (place, items) = props.accessibility.set_position(around)?;
+        let (place, items) = props.place_in_list(around)?;
         Some(NSRange::new(place as usize - 1, items as usize))
     }
 

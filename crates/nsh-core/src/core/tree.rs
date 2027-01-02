@@ -349,6 +349,7 @@ impl<M: TextEngine> Core<M> {
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
+        self.set_overflow(old_key, None);
         let _ = self.nodes.remove(old_key as usize);
         self.tab_beside.released(old_key, old_id);
         self.slots.remove(old_id as usize);
@@ -1320,6 +1321,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
+        self.set_overflow(key, None);
         let mut node = self.nodes.remove(key as usize);
         self.tab_beside.released(key, id);
         // Its children, orphaned below, keep what it kept.

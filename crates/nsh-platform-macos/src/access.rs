@@ -923,18 +923,7 @@ fn write_pending(view: &NshView) {
             .is_none_or(|a| a.pending && a.spec.is_none());
     let (spec, was) = if needs_lazy_text {
         let s = &mut *s;
-        let a = &s.props().accessibility;
-        let pressable = is_pressable(s.events);
-        let text = s.text.as_ref().map(|t| spoken(&t.text));
-        let mut spec = spec_for(a, s.kind, pressable, text.as_deref(), s.style().hidden);
-        if let Some(control) = s.props().window_control
-            && !spec.hidden
-        {
-            spec.role = window_button(control);
-        }
-        if text_spans::separate_text(s) {
-            spec.role = Ax::Generic;
-        }
+        let spec = own_spec(s);
         let text_arc = s.text.as_ref().map(|t| t.text.clone());
         let access = s.access_mut();
         access.text = text_arc;
@@ -1500,20 +1489,7 @@ fn update(view: &NshView) {
         {
             return;
         }
-        let pressable = is_pressable(s.events);
-        // Hidden runs are not read.
-        let text = s.text.as_ref().map(|t| spoken(&t.text));
-        let mut spec = spec_for(a, s.kind, pressable, text.as_deref(), s.style().hidden);
-        if let Some(control) = s.props().window_control
-            && !spec.hidden
-        {
-            spec.role = window_button(control);
-        }
-        if text_spans::separate_text(s) {
-            // Inline links and plain stretches are separate elements in
-            // document order. Reading the complete parent duplicates them.
-            spec.role = Ax::Generic;
-        }
+        let spec = own_spec(s);
         if s.access().and_then(|acc| acc.spec.as_deref()) == Some(&spec) {
             return;
         }
@@ -1740,21 +1716,21 @@ pub(crate) fn invalid(s: &ViewState) -> bool {
         .is_some_and(|spec| spec.invalid && spec.role != Ax::Generic && !spec.hidden)
 }
 
-/// The names of the attributes [`set_position`] answers: WebKit's and
+/// The names of the attributes [`place_in_list`] answers: WebKit's and
 /// Chromium's for ARIA's `aria-posinset` and `aria-setsize`, which VoiceOver
 /// reads ("2 of 5"). Without them it counts the views in the list, and a
 /// scroll view makes only those near its viewport.
 pub(crate) const SET_ATTRIBUTES: [&str; 2] = ["AXARIAPosInSet", "AXARIASetSize"];
 
 /// The place of the item `view` in its list, from 1, and how many items the
-/// list has ([`Accessibility::list_place`]).
-pub(crate) fn set_position(view: &NshView) -> Option<(u32, u32)> {
+/// list has ([`nsh_core::ViewProps::list_place`]).
+pub(crate) fn place_in_list(view: &NshView) -> Option<(u32, u32)> {
     let around = std::iter::successors(view.parent_view(), |v| v.parent_view());
     let s = view.try_state()?;
-    s.props().accessibility.set_position(around.map_while(|v| {
+    s.props().place_in_list(around.map_while(|v| {
         let s = v.try_state()?;
-        let a = &s.props().accessibility;
-        Some((a.role, a.list_place))
+        let props = s.props();
+        Some((props.accessibility.role, props.list_place))
     }))
 }
 
@@ -2073,17 +2049,44 @@ fn ax_role(role: Ax) -> (Option<Retained<NSString>>, Option<Retained<NSString>>)
     }
 }
 
-/// What to give AppKit for a view of `kind` with accessibility `a`;
-/// `invisible` for `visibility: hidden`, which hides the subtree as
-/// `accessibilityElementsHidden` does: what is not drawn is not read either.
+/// What to give AppKit for the view of `s`.
+fn own_spec(s: &ViewState) -> Spec {
+    let props = s.props();
+    let a = &props.accessibility;
+    let pressable = is_pressable(s.events);
+    let role = match (a.role, props.list_place) {
+        // In no list, an item is the view it is without the role.
+        (Role::ListItem, 0) => role_for(Role::None, a, s.kind, pressable),
+        (Role::List, 1..) => Ax::ContentList,
+        (role, _) => role_for(role, a, s.kind, pressable),
+    };
+    // Hidden runs are not read.
+    let text = s.text.as_ref().map(|t| spoken(&t.text));
+    let mut spec = spec_for(a, role, s.kind, text.as_deref(), s.style().hidden);
+    if let Some(control) = props.window_control
+        && !spec.hidden
+    {
+        spec.role = window_button(control);
+    }
+    if text_spans::separate_text(s) {
+        // Inline links and plain stretches are separate elements in
+        // document order. Reading the complete parent duplicates them.
+        spec.role = Ax::Generic;
+    }
+    spec
+}
+
+/// What to give AppKit for a view of `kind` with accessibility `a` that is
+/// the element `role`; `invisible` for `visibility: hidden`, which hides the
+/// subtree as `accessibilityElementsHidden` does: what is not drawn is not
+/// read either.
 fn spec_for(
     a: &Accessibility,
+    role: Ax,
     kind: ViewKind,
-    pressable: bool,
     text: Option<&str>,
     invisible: bool,
 ) -> Spec {
-    let role = role_for(a, kind, pressable);
     let label = a.label.as_deref().or(text).map(str::to_owned);
     let checkable = matches!(
         role,
@@ -2157,9 +2160,9 @@ fn window_button(control: nsh_core::desktop::WindowControl) -> Ax {
     }
 }
 
-/// The element a view of `kind` is, with press handlers or not.
-fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
-    let role = base_role(a, kind, pressable);
+/// The element a view of `kind` with `role` is, with press handlers or not.
+fn role_for(role: Role, a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
+    let role = base_role(role, a, kind, pressable);
     // A button with a pressed state is a toggle button, as browsers make
     // ARIA's `aria-pressed`.
     if role == Ax::Button && a.state.pressed.is_some() {
@@ -2170,12 +2173,7 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
 }
 
 /// [`role_for`], whatever the pressed state.
-fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
-    let role = match a.role {
-        // In no list, an item is the view it is without the role.
-        Role::ListItem if a.list_place == 0 => Role::None,
-        role => role,
-    };
+fn base_role(role: Role, a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
     match role {
         Role::None => match kind {
             ViewKind::Text => Ax::Text,
@@ -2223,7 +2221,6 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         // AppKit has no role for an item, which is a group in WebKit too.
         Role::ListItem if kind == ViewKind::Text || a.accessible == Some(true) => Ax::Text,
         Role::ListItem => Ax::Group,
-        Role::List if a.list_place > 0 => Ax::ContentList,
         // A listbox is a list, as WebKit and Chromium map ARIA's `listbox`.
         Role::List | Role::Listbox => Ax::List,
         Role::Option => Ax::Option,
@@ -2313,6 +2310,20 @@ mod tests {
     use nsh_core::{AccessibilityState, AccessibilityValue};
 
     use super::*;
+
+    fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
+        super::role_for(a.role, a, kind, pressable)
+    }
+
+    fn spec_for(
+        a: &Accessibility,
+        kind: ViewKind,
+        pressable: bool,
+        text: Option<&str>,
+        invisible: bool,
+    ) -> Spec {
+        super::spec_for(a, role_for(a, kind, pressable), kind, text, invisible)
+    }
 
     fn with_role(role: Role) -> Accessibility {
         Accessibility {

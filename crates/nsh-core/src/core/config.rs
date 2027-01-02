@@ -98,6 +98,7 @@ impl<M: TextEngine> Core<M> {
             tab_beside: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
+            overflows: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
             hit_columns: std::cell::RefCell::new(measure::HitColumns::default()),
             pace: pace::Pace::default(),

@@ -589,14 +589,13 @@ pub(crate) fn name_of(view: &NshView) -> Option<String> {
 }
 
 /// The place of the item `view` in its list, from 1, and how many items the
-/// list has ([`Accessibility::list_place`]).
-pub(crate) fn set_position(view: &NshView) -> Option<(u32, u32)> {
+/// list has ([`nsh_core::ViewProps::list_place`]).
+pub(crate) fn place_in_list(view: &NshView) -> Option<(u32, u32)> {
     let around = std::iter::successors(view.parent_view(), |v| v.parent_view());
     let s = view.try_state()?;
-    s.props.accessibility.set_position(around.map_while(|v| {
+    s.props.place_in_list(around.map_while(|v| {
         let s = v.try_state()?;
-        let a = &s.props.accessibility;
-        Some((a.role, a.list_place))
+        Some((s.props.accessibility.role, s.props.list_place))
     }))
 }
 

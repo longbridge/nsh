@@ -1664,8 +1664,8 @@ impl<M: TextEngine> Core<M> {
             node.created = false;
             node.culled = true;
             node.emitted = None;
-            node.set_rare(None, |r| &mut r.overflow);
             let (id, layout, text) = (node.id, node.layout, node.kind == Kind::Text);
+            self.set_overflow(k, None);
             self.mount.push(MountItem::Delete { id });
             if text
                 && let Some(layout) = layout

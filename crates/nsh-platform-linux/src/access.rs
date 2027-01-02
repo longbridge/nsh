@@ -262,7 +262,7 @@ struct Spec {
     /// A heading's level, a tree item's depth (`accessibilityLevel`).
     level: Option<u32>,
     /// An item's place in its list, or how many items a list has; 0 none
-    /// ([`Accessibility::list_place`]).
+    /// ([`nsh_core::ViewProps::list_place`]).
     list_place: u32,
     /// Orientation of a tab list, toolbar, slider or splitter (`aria-orientation`).
     orientation: Option<nsh_core::geometry::Axis>,
@@ -1185,7 +1185,8 @@ fn update(view: &NshView) -> bool {
         let pressable = has_press_role(s.events) || s.props.window_control.is_some();
         // Hidden runs are not read.
         let text = s.text.as_ref().map(|t| t.text.visible_text());
-        let spec = spec_for(a, s.kind, pressable, text.as_deref(), s.style.hidden);
+        let mut spec = spec_for(a, s.kind, pressable, text.as_deref(), s.style.hidden);
+        spec.list_place = s.props.list_place;
         if s.access.spec.as_deref() == Some(&spec) {
             return false;
         }
@@ -1553,7 +1554,7 @@ fn spec_for(
             _ => a.state.checked,
         },
         level: a.level,
-        list_place: a.list_place,
+        list_place: 0,
         orientation: a.orientation,
         expanded: a.state.expanded,
         flags: (u8::from(a.state.disabled) * FLAG_DISABLED)

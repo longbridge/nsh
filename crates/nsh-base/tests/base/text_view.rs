@@ -1893,7 +1893,7 @@ mod streaming {
         let (short, short_work, short_images) = run_steps_measured_with_caret(snapshots(60), true);
         let (long, long_work, long_images) = run_steps_measured_with_caret(snapshots(200), true);
         // An item added is told its place, and its list the number of items.
-        assert_eq!(short, vec![2, 2, 2, 28, 31]);
+        assert_eq!(short, vec![2, 2, 2, 26, 29]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
@@ -3020,22 +3020,22 @@ where
         .items
         .iter()
         .filter_map(|item| match item {
-            nsh_core::MountItem::ViewProps { id, props } => Some((*id, &props.accessibility)),
+            nsh_core::MountItem::ViewProps { id, props } => Some((*id, props)),
             _ => None,
         })
-        .filter(|(_, a)| {
+        .filter(|(_, props)| {
             matches!(
-                a.role,
+                props.accessibility.role,
                 AccessibilityRole::List | AccessibilityRole::ListItem
             )
         })
-        .map(|(id, a)| {
-            let what = match a.accessible {
+        .map(|(id, props)| {
+            let what = match props.accessibility.accessible {
                 _ if texts.contains(&id) => "text",
                 Some(true) => "whole",
                 _ => "view",
             };
-            (a.role, a.list_place, what)
+            (props.accessibility.role, props.list_place, what)
         })
         .collect();
     // Lists first.
@@ -4686,10 +4686,15 @@ fn ordered_list_indent_expands_for_multi_digit_markers() {
         "4-digit indent: {thousand_x}"
     );
 
+    let marker_1 = bounds(&mut app, "text:1.");
     let marker_1000 = bounds(&mut app, "text:1000.");
+    assert_eq!(
+        marker_1000.size.height, marker_1.size.height,
+        "a 4-digit marker does not wrap"
+    );
     assert!(
-        marker_1000.size.width.0 >= 52.0,
-        "4-digit marker box widens to avoid wrapping: {marker_1000:?}"
+        (marker_1000.right().0 - origin_x - thousand_x).abs() <= 0.5,
+        "a marker ends where its item starts: {marker_1000:?}"
     );
 }
 

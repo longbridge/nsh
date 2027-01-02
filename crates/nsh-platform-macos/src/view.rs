@@ -2570,7 +2570,7 @@ define_class!(
 
         // `AXInvalid` beside AppKit's attributes while the content is
         // invalid ([`crate::access::invalid`]), and the place of an item in
-        // its list ([`crate::access::set_position`]): NSAccessibility has no
+        // its list ([`crate::access::place_in_list`]): NSAccessibility has no
         // property for them, so they are answered here, as WebKit does. A
         // scroll area's `AXContents` has one, but every view would have it.
         #[unsafe(method_id(accessibilityAttributeNames))]
@@ -2583,7 +2583,7 @@ define_class!(
                     unsafe { msg_send![super(self), accessibilityAttributeNames] };
                 let invalid =
                     self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
-                let set = crate::access::set_position(&NshView(self.retain()));
+                let set = crate::access::place_in_list(&NshView(self.retain()));
                 let area = crate::access::scroll_bar::axis(&NshView(self.retain())).is_some();
                 let more: Vec<_> = invalid
                     .then_some(crate::access::INVALID_ATTRIBUTE)
@@ -2607,7 +2607,7 @@ define_class!(
                 crate::access::settle(&NshView(self.retain()));
                 let name = attribute.to_string();
                 if let Some(i) = crate::access::SET_ATTRIBUTES.iter().position(|a| *a == name) {
-                    let (place, items) = crate::access::set_position(&NshView(self.retain()))?;
+                    let (place, items) = crate::access::place_in_list(&NshView(self.retain()))?;
                     let n = [place, items][i];
                     Some(Retained::into_super(Retained::into_super(Retained::into_super(
                         NSNumber::new_u32(n),

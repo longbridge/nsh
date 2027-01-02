@@ -57,7 +57,8 @@ colored with the theme's tokens; the app restyles each part over it.
   Search matches in inline code or a keycap split the text inside its span, keeping the `code` or `keyboard` style.
 - **Each block is made with primitives** (`Cx::block`): a paragraph or heading is one `text` whose children are spans
   (`Inline` → nested texts, inline images, slots; plain text it starts with is the text's own),
-  lists are rows of a marker text and a column, code blocks a column
+  lists are rows of a marker text and a column (a bullet or a number is in the column in a view with classes or styles
+  of its parts, which may move the column, and in a numbered list being written), code blocks a column
   with floating actions and a horizontal `scroll`, tables one grid in a horizontal `scroll` (below), disclosures a
   pressable summary and an `If`. With `selectable`, every content text carries `userSelect: "text"` (`.select_text()`)
   and the root is a selectable view (`Element::selectable`), so one selection runs across the blocks, and inside a

@@ -5,7 +5,7 @@
 //! do not count, and an item right in another item has no list. The platforms
 //! cannot count: a scroll view makes the native views near its viewport only.
 //! So the core does, and gives an item its place and a list how many items it
-//! has ([`crate::Accessibility::list_place`]), but for the web, where the
+//! has ([`crate::ViewProps::list_place`]), but for the web, where the
 //! browser counts. An item added at the end goes on from the one before it,
 //! however long the list, also where each is in a view of its own.
 //!
@@ -233,16 +233,16 @@ impl<M: TextEngine> Core<M> {
     /// The place of the item `key`; 0 for what is no item.
     fn item_place(&self, key: Key) -> u32 {
         match self.nodes[key as usize].props.as_deref() {
-            Some(p) if p.accessibility.role == Role::ListItem => p.accessibility.list_place,
+            Some(p) if p.accessibility.role == Role::ListItem => p.list_place,
             _ => 0,
         }
     }
 
     fn set_list_place(&mut self, key: Key, place: u32) {
         if let Some(props) = self.nodes[key as usize].props.as_mut()
-            && props.accessibility.list_place != place
+            && props.list_place != place
         {
-            props.accessibility.list_place = place;
+            props.list_place = place;
             self.mark(key, dirty::VIEW_PROPS);
         }
     }

@@ -47,7 +47,7 @@ use windows::{
 };
 
 use super::{
-    Control, Exposed, Part, is_selected, part, set_position, table,
+    Control, Exposed, Part, is_selected, part, place_in_list, table,
     text_spans::{SpanId, SpanPart},
     toggled_as,
 };
@@ -1591,10 +1591,10 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 count_var(view.state().props.accessibility.level)
             }
             UIA_PositionInSetPropertyId if control == Control::Item => {
-                count_var(set_position(view).map(|(place, _)| place))
+                count_var(place_in_list(view).map(|(place, _)| place))
             }
             UIA_SizeOfSetPropertyId if control == Control::Item => {
-                count_var(set_position(view).map(|(_, items)| items))
+                count_var(place_in_list(view).map(|(_, items)| items))
             }
             UIA_LandmarkTypePropertyId => match control {
                 Control::Navigation => Var::i32(UIA_NavigationLandmarkTypeId.0),

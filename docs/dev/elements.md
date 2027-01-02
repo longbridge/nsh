@@ -635,9 +635,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth, a list item's, in place of the depth that
   a screen reader takes from the lists around it); `accessibilityOrientation`
   (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it).
-  An item (`listitem`) has its place and a `list` its number of items in `Accessibility::list_place`, which the core
-  counts (`core/list_places.rs`): the native views cannot be counted, as a scroll view makes those near its viewport only. macOS gives a counted list WebKit's `AXContentList`
-  subrole, without which VoiceOver passes over it, and an item `AXGroup` (static text when it is one element) with
+  An item (`listitem`) has its place and a `list` its number of items in `ViewProps::list_place`, which the core
+  counts (`core/list_places.rs`): the native views cannot be counted, as a scroll view makes those near its viewport
+  only. macOS gives a counted list WebKit's `AXContentList` subrole, without which VoiceOver passes over it, and an item `AXGroup` (static text when it is one element) with
   WebKit's `AXARIAPosInSet` and `AXARIASetSize`; iOS an item that is one element `accessibilityRowRange`, as WebKit
   answers for an `<li>`; Android `CollectionInfo` and `CollectionItemInfo`; Windows the `ListItem` control type without
   the SelectionItem pattern, `PositionInSet` and `SizeOfSet`; Linux GTK's `PosInSet` and `SetSize` relations, which GTK
