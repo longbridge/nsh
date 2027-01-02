@@ -674,9 +674,6 @@ struct Answers {
     /// Their events went to JS: they run in the next commit, by when JS has
     /// handled them and its ops are applied.
     due: Vec<AfterAnswer>,
-    /// Whether JS was asked for views since those due went to it
-    /// ([`super::answer_brings_views`]).
-    views: bool,
 }
 
 /// A closure of [`super::after_answer`] or [`super::after_render`] and the
@@ -973,34 +970,13 @@ impl Executor {
         self.answers.borrow_mut().waiting.push(answer);
     }
 
-    /// The events emitted so far, `events`, go to JS: what waited for them
-    /// is due.
-    pub(crate) fn hand_answers(&self, events: &[super::JsEvent]) {
-        use super::JsEvent::{Children, Render, Rows};
+    /// The events emitted so far go to JS: what waited for them is due.
+    pub(crate) fn hand_answers(&self) {
         let mut answers = self.answers.borrow_mut();
-        let Answers {
-            waiting,
-            due,
-            views,
-        } = &mut *answers;
-        // Events can go to JS several times before a commit: what was asked for
-        // with any of them is still to come for the closures due.
-        *views &= !due.is_empty();
-        due.append(waiting);
-        if !due.is_empty() {
-            *views |= events.iter().any(|event| {
-                matches!(
-                    event,
-                    Render { .. } | Rows(_) | Children { wanted: true, .. }
-                )
-            });
+        let Answers { waiting, due } = &mut *answers;
+        if !waiting.is_empty() {
+            due.append(waiting);
         }
-    }
-
-    /// Whether JS was asked for views with the events of the closures
-    /// running ([`super::answer_brings_views`]).
-    pub(crate) fn answer_brings_views(&self) -> bool {
-        self.answers.borrow().views
     }
 
     /// Whether closures wait for the next commit to run.
@@ -1329,34 +1305,6 @@ mod tests {
     };
 
     use super::*;
-
-    /// Events go to JS more than once before the commit that runs the
-    /// closures due: views asked for with any of them are still to come.
-    #[test]
-    fn closures_due_know_of_views_asked_for_with_other_events() {
-        use super::super::{JsEvent, Owner};
-        let executor = Executor::default();
-        let wait = || {
-            executor.after_answer(AfterAnswer {
-                owner: Owner::detached(),
-                f: Box::new(|| {}),
-            })
-        };
-        let rows = [JsEvent::Rows(vec![1])];
-        for asked in [0, 1] {
-            wait();
-            for turn in [0, 1] {
-                executor.hand_answers(if turn == asked { &rows } else { &[] });
-                wait();
-            }
-            assert!(executor.answer_brings_views(), "{asked}");
-            executor.take_due_answers();
-            // Laid out by now.
-            executor.hand_answers(&[]);
-            assert!(!executor.answer_brings_views(), "{asked}");
-            executor.take_due_answers();
-        }
-    }
 
     #[test]
     fn lazy_runtime_initializes_only_when_first_needed() {

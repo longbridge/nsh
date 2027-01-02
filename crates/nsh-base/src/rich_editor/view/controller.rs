@@ -18,7 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
-    element::{KeyBindingHandle, answer_brings_views},
+    element::KeyBindingHandle,
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -767,6 +767,9 @@ struct ScrollWait {
     position_scroll: Option<PositionScroll>,
     /// Editable node-view slots whose async origin measurement is in flight.
     measuring_slots: u32,
+    /// The app's views rendered by the time the request last looked at the
+    /// layout ([`EditorSession::views_rendered`]).
+    views: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -796,6 +799,7 @@ impl Default for ScrollWait {
             unlaid_since: None,
             position_scroll: None,
             measuring_slots: 0,
+            views: 0,
         }
     }
 }
@@ -5845,6 +5849,7 @@ impl Rv {
     fn schedule_scroll(&self, fresh_request: bool) {
         let mut wait = self.scroll_wait.get();
         let target = if fresh_request {
+            wait.views = self.session.views_rendered();
             wait.epoch = wait.epoch.wrapping_add(1).max(1);
             wait.epoch
         } else {
@@ -5868,7 +5873,10 @@ impl Rv {
                 }
                 // An app's node view is rendered after the commit that places
                 // it, and moves what is below it as it is laid out.
-                if answer_brings_views() {
+                let views = rv.session.views_rendered();
+                if wait.views != views {
+                    wait.views = views;
+                    rv.scroll_wait.set(wait);
                     rv.schedule_scroll(false);
                 } else {
                     rv.apply_scroll(false);

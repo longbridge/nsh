@@ -349,6 +349,7 @@ struct Shared {
     composing: AtomicBool,
     focused: AtomicBool,
     editable: AtomicBool,
+    views_rendered: AtomicU64,
 }
 
 /// This thread is applying a transaction to the session while it lives:
@@ -403,6 +404,7 @@ impl EditorSession {
             composing: AtomicBool::new(false),
             focused: AtomicBool::new(false),
             editable: AtomicBool::new(true),
+            views_rendered: AtomicU64::new(0),
         }))
     }
 
@@ -1084,6 +1086,16 @@ impl EditorSession {
 
     pub(crate) fn set_composing(&self, composing: bool) {
         self.0.composing.store(composing, Ordering::Relaxed);
+    }
+
+    /// How many times an app's JS was given a node view or a view decoration
+    /// to render. The commit after that lays out what it made.
+    pub(crate) fn views_rendered(&self) -> u64 {
+        self.0.views_rendered.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn view_rendered(&self) {
+        self.0.views_rendered.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Registers a view's handler of requests.

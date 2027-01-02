@@ -345,6 +345,7 @@ impl JsValue for NodeViewValue {
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.shared.session.view_rendered();
         Instance::new(RichNodeViewProps {
             node: self.node.clone(),
             selected: self.selected,
@@ -374,6 +375,7 @@ impl JsValue for DecorationViewValue {
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.session.view_rendered();
         Instance::new(RichDecorationViewProps {
             shared: self.0.clone(),
         })
