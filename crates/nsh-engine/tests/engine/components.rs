@@ -1211,6 +1211,63 @@ fn slots_children_and_events() {
     );
 }
 
+const SLOT_IN_ANOTHER: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { TitledCard } from "test/ui";
+
+const shown = signal(true);
+
+mount(() => (
+  <View onPress={() => shown.set(!shown())}>
+    <TitledCard title={<Text>Plain</Text>} />
+    <TitledCard title={<If when={shown()}><Text>Dynamic</Text></If>} />
+  </View>
+));
+"#;
+
+/// What a TSX app fills a slot with is shown where the component puts the
+/// slot straight among another component's children, and comes back there
+/// after the app empties the slot.
+#[test]
+fn a_slot_is_shown_among_the_children_of_another_component() {
+    let (engine, rx) = start(SLOT_IN_ANOTHER);
+    let mut parents = std::collections::HashMap::new();
+    let mut ids = std::collections::HashMap::new();
+    let mut button = None;
+    for dynamic in [true, false, true] {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a batch");
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    parents.insert(*child, *parent);
+                }
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    parents.remove(id);
+                }
+                MountItem::Text { id, text, .. } => {
+                    ids.insert(text.text.to_string(), *id);
+                }
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                    button = Some(*id);
+                }
+                _ => {}
+            }
+        }
+        let shown = |wanted: &str| {
+            let mut at = ids.get(wanted).copied();
+            while let Some(id) = at.filter(|&id| id != ROOT_ID) {
+                at = parents.get(&id).copied();
+            }
+            at == Some(ROOT_ID)
+        };
+        assert!(shown("Line") && shown("Plain"), "{ids:?} {parents:?}");
+        assert_eq!(shown("Dynamic"), dynamic);
+        let button = button.expect("a pressable view");
+        engine
+            .control()
+            .dispatch_event(button, EventKind::Press, EventPayload::None);
+    }
+}
+
 const SLOT_LAYOUT: &str = r#"import { mount, Text, View } from "nsh";
 import { Field } from "test/ui";
 

@@ -587,7 +587,7 @@ impl<M: TextEngine> Core<M> {
                 Part::Slot => {
                     let (slot, version) = (last.id, last.filled_placement);
                     let now = self.components.slot_placements.get(&slot);
-                    return (now != Some(&version)).then_some(region);
+                    return (now.map(|now| now.version) != Some(version)).then_some(region);
                 }
                 // (A node is what goes before it.)
                 _ => return None,
@@ -1241,7 +1241,10 @@ impl<M: TextEngine> Core<M> {
 
     /// The node of `inst`'s slots that has this version of its placement.
     fn slot_placed(&self, version: u32, inst: &Instance) -> Option<NodeId> {
-        let placed = |id| self.components.slot_placements.get(&id) == Some(&version);
+        let placed = |id| {
+            let now = self.components.slot_placements.get(&id);
+            now.is_some_and(|now| now.version == version)
+        };
         let slot = inst.slots.iter().find(|&&(_, id)| placed(id));
         slot.map(|&(_, id)| id)
     }
