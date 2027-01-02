@@ -254,8 +254,7 @@ fn LabeledRows(props: LabeledProps) -> impl IntoElement {
         |&i| i,
         move |i, _| {
             if i.get_untracked() == 0 {
-                let label = label.clone();
-                when(|| true, move || label.clone().place(|s| s)).into_element()
+                when(|| true, move || label.place(|s| s)).into_element()
             } else {
                 view().test_id("next").into_element()
             }
@@ -274,19 +273,15 @@ fn FillsRowSlot() -> impl IntoElement {
 #[test]
 fn many_views_in_a_slot_come_and_go() {
     let mut wrong = Wrong::default();
-    let roots: [(&str, fn() -> Root, &str); 2] = [
-        (
-            "slot",
-            || Root::new::<FillsSlot>(|| ()),
-            "previous page-0 page-1 ",
-        ),
-        ("slot in a row", || Root::new::<FillsRowSlot>(|| ()), ""),
+    let roots = [
+        ("slot", Root::of::<FillsSlot>(), "previous page-0 page-1 "),
+        ("slot in a row", Root::of::<FillsRowSlot>(), ""),
     ];
     for (name, root, before) in roots {
         for passed in [Passed::Dynamic, Passed::Each] {
             PASSED.with(|s| s.set(passed));
             let mut c = core();
-            c.mount_root(&root());
+            c.mount_root(&root);
             let _ = c.commit();
             let all: Vec<u32> = (0..60).collect();
             let without = |gone: &[u32]| -> Vec<u32> {
