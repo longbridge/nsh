@@ -148,6 +148,7 @@ impl App {
             if !s.bound_props.is_empty() {
                 s.bound_props.retain(|(id, _), _| !released.contains(id));
             }
+            s.kept = s.kept.min(s.tags.len());
             s.forget.take()
         };
         out.extend(released.iter().map(|&id| Op::Release { id }));
@@ -387,7 +388,11 @@ impl App {
 
     /// Collects garbage now.
     pub fn collect_garbage(&mut self) {
-        self.shared.borrow_mut().removed = 0;
+        {
+            let mut s = self.shared.borrow_mut();
+            s.removed = 0;
+            s.kept = s.tags.len();
+        }
         self.vm.collect_gc();
     }
 
@@ -401,8 +406,17 @@ impl App {
         }
         {
             let mut s = self.shared.borrow_mut();
-            if s.removed >= MANY_REMOVED.max(s.tags.len() / 4) {
+            if s.kept == 0 {
+                s.kept = s.tags.len();
+            }
+            // (Each counts once, whatever is in it: a page that took the place
+            // of another shows in how many elements there are.)
+            let more = s.tags.len().saturating_sub(s.kept);
+            if s.removed >= MANY_REMOVED.max(s.tags.len() / 4)
+                || s.removed > 0 && more >= MANY_REMOVED.max(s.kept / 2)
+            {
                 s.removed = 0;
+                s.kept = s.tags.len();
                 self.vm.collect_soon();
             }
         }
