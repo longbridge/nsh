@@ -55,6 +55,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.invalidate_parent_column(key);
             self.font_sized_changed(key);
+        } else if inline && let Some(layout) = node.layout {
+            // Laid out by what it was in, if at all.
+            self.layout.set_fitted(layout, Fitted::NEVER);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
@@ -87,7 +90,19 @@ impl<M: TextEngine> Core<M> {
             }
             return created;
         }
-        let has_attachments = self.attachment_blocks.contains(&key);
+        // Only a text built with views in it can be among them.
+        let has_attachments = node.kind == Kind::Text
+            && !self.attachment_blocks.is_empty()
+            && (!node.rare().attached.is_empty()
+                || matches!(
+                    node.layout.and_then(|l| self.layout.get_node_context(l)),
+                    Some(LeafContext::Text(cx)) if !cx.text.attachments.is_empty()
+                ))
+            && self.attachment_blocks.contains(&key);
+        debug_assert!(
+            has_attachments || node.kind != Kind::Text || !self.attachment_blocks.contains(&key),
+            "listed, but built without a view"
+        );
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,

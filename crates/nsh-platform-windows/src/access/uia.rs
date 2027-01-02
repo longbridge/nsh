@@ -1841,7 +1841,7 @@ impl IValueProvider_Impl for Element_Impl {
 }
 
 fn small_change(min: f64, max: f64) -> f64 {
-    (max - min) / 20.0
+    (max - min) / super::RANGE_STEPS
 }
 
 impl IRangeValueProvider_Impl for Element_Impl {
@@ -3516,6 +3516,103 @@ mod tests {
             thumb.state_mut().props.accessibility.actions.clear();
             assert!(range.IsReadOnly().unwrap().as_bool());
             assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+        }
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn a_splitter_without_a_maximum_reports_its_size_and_accepts_steps() {
+        use nsh_core::{
+            AccessibilityActionDef, AccessibilityRole, AccessibilityValue, EventPayload, MountItem,
+            PayloadValue,
+        };
+
+        let surface = Surface::new(Default::default());
+        for item in [
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        let handle = surface.view(2).unwrap();
+        {
+            let mut s = handle.state_mut();
+            let a = &mut s.props.accessibility;
+            a.accessible = Some(true);
+            a.role = AccessibilityRole::Splitter;
+            a.actions = ["increment", "decrement"]
+                .map(|name| AccessibilityActionDef {
+                    name: name.into(),
+                    label: None,
+                })
+                .into();
+            s.events.set(EventKind::AccessibilityAction, true);
+        }
+        let set_size = |now, max| {
+            handle.state_mut().props.accessibility.value = Some(AccessibilityValue {
+                min: Some(100.0),
+                max,
+                now: Some(now),
+                ..Default::default()
+            });
+        };
+        set_size(200.0, None);
+        let provider = simple(surface.key(), Some(&handle));
+        surface.record_events();
+        // SAFETY: The provider belongs to this live surface.
+        unsafe {
+            let range: IRangeValueProvider = provider
+                .GetPatternProvider(UIA_RangeValuePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(range.Minimum().unwrap(), 100.0);
+            assert_eq!(range.SmallChange().unwrap(), 10.0);
+            for now in [200.0, 290.0, 1000.0] {
+                set_size(now, None);
+                let now = f64::from(now);
+                assert_eq!(range.Value().unwrap(), now);
+                let step = range.SmallChange().unwrap();
+                assert!(step >= 10.0 && now + step <= range.Maximum().unwrap());
+                assert_eq!(
+                    range.SetValue(now - 2.0 * step).unwrap_err().code(),
+                    HRESULT(UIA_E_INVALIDOPERATION as i32)
+                );
+                assert!(surface.take_events().is_empty());
+                for (value, name) in [(now + step, "increment"), (now - step, "decrement")] {
+                    range.SetValue(value).unwrap();
+                    let event =
+                        EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]);
+                    assert_eq!(
+                        surface.take_events(),
+                        [(2, EventKind::AccessibilityAction, event)]
+                    );
+                }
+            }
+            set_size(100.0, None);
+            assert!(range.Maximum().unwrap() > range.Minimum().unwrap());
+            assert_eq!(range.SetValue(90.0).unwrap_err().code(), E_INVALIDARG);
+            set_size(200.0, Some(180.0));
+            assert_eq!(range.Maximum().unwrap(), 180.0);
+            assert_eq!(range.Value().unwrap(), 180.0);
+            assert_eq!(range.SetValue(190.0).unwrap_err().code(), E_INVALIDARG);
+            set_size(200.0, None);
+            handle
+                .state_mut()
+                .props
+                .accessibility
+                .value
+                .as_mut()
+                .unwrap()
+                .min = Some(f32::NEG_INFINITY);
+            assert_eq!(range.Maximum().unwrap(), 100.0);
         }
         assert!(surface.take_events().is_empty());
     }

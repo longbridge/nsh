@@ -85,6 +85,11 @@ away from all scroll edges needs no new scan while the pointer and views stay pu
 and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
 tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
 and both hits and positions use the layout box.
+The source may leave the tree and be released meanwhile: the drag keeps the value and goes on. When a JS element is
+released is up to its engine's collector, so nothing an app sees may follow from it: what ends a drag, and who hears a
+leave, goes by what is in the tree (`Core::in_tree`). So a backend whose pressed view is removed ends what the press
+does to the views that go (the press itself, a pan, a scroll, a pinch), but goes on reporting its touches until the
+release; only when the window or dialog they began in goes does it cancel them.
 While a drag goes on, the core binds Escape in its window with every combination of modifiers, over the app's,
 the views' and the overlays' bindings.
 
@@ -693,6 +698,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
   to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
+  For a splitter with no explicit maximum, the Windows provider reserves at least one more
+  `SmallChange` above the current size. Each of the 20 intervals spans at least 10 points,
+  the step of a dock or panel handle. The component enforces the space available at the time of the action.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay

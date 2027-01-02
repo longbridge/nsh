@@ -14,7 +14,7 @@ use super::{
     structure::{self, TypeAfter},
 };
 use crate::rich_editor::model::{
-    Attrs, ContentMatch, Fragment, Mark, MarkType, Node, NodeRange, NodeType, Slice,
+    Attrs, ContentMatch, Fragment, Mark, MarkType, Node, NodeRange, NodeType, ResolvedPos, Slice,
 };
 
 /// Which marks [`Transform::remove_mark`] and
@@ -217,6 +217,17 @@ impl Transform {
         slice: Slice,
     ) -> Result<&mut Self, StepError> {
         self.atomic(|tr| replace::replace_range(tr, from, to, &slice))
+    }
+
+    /// [`Transform::replace_range`] between two positions resolved in the
+    /// current document, with a slice that is not empty.
+    pub(crate) fn replace_between(
+        &mut self,
+        from: &ResolvedPos,
+        to: &ResolvedPos,
+        slice: Slice,
+    ) -> Result<&mut Self, StepError> {
+        self.atomic(|tr| replace::replace_range_between(tr, from, to, &slice))
     }
 
     /// Replaces a range with a node, moving an empty range out of parents
