@@ -266,6 +266,7 @@ impl DocFormat for MarkdownFormat {
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
             empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
         reader.document(&parts).or_else(|_| {
             // The schema may have no room for one, as a document that is
@@ -507,6 +508,8 @@ struct Reader<'a> {
     /// Whether blank lines beyond the one between two blocks read as the
     /// empty paragraphs the writer leaves them for.
     empty_paragraphs: bool,
+    /// The one they all are, built once per parse when there is one.
+    empty_paragraph: OnceCell<Node>,
 }
 
 /// How deep blocks and inline content are read: deeper content is its text.
@@ -589,7 +592,8 @@ impl Reader<'_> {
         make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
         out: &mut Vec<Node>,
     ) -> Result<(), FormatError> {
-        if content.is_empty() {
+        // Almost always, and then nothing needs to be copied.
+        if content.iter().all(Node::is_inline) {
             out.push(make(content)?);
             return Ok(());
         }
@@ -638,7 +642,14 @@ impl Reader<'_> {
     ) -> Result<(), FormatError> {
         let count = line.saturating_sub(due) / 2;
         if count > 0 && self.empty_paragraphs {
-            out.resize(out.len() + count, self.paragraph(Vec::new())?);
+            let empty = match self.empty_paragraph.get() {
+                Some(empty) => empty,
+                None => {
+                    let empty = self.paragraph(Vec::new())?;
+                    self.empty_paragraph.get_or_init(|| empty)
+                }
+            };
+            out.resize(out.len() + count, empty.clone());
         }
         Ok(())
     }
@@ -962,8 +973,12 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::ThematicBreak(_) => {
-                if self.has_node(&n.horizontal_rule) {
-                    out.push(self.node(&n.horizontal_rule, Attrs::new(), Vec::new())?);
+                if let Some(ty) = self.schema.node_type(&n.horizontal_rule) {
+                    let rule = ty
+                        .create(None, Fragment::empty(), Vec::new())
+                        .and_then(|rule| ty.check_attrs(rule.attrs()).map(|()| rule))
+                        .map_err(|e| FormatError::Schema(e.to_string()))?;
+                    out.push(rule);
                 }
             }
             mdast::Node::List(l) => {
@@ -1179,7 +1194,8 @@ impl Reader<'_> {
     fn inline(&self, node: &mdast::Node, marks: &[Mark], out: &mut Vec<Node>) {
         let n = self.names;
         match node {
-            mdast::Node::Text(t) => out.extend(self.text(&t.value, marks.to_vec())),
+            mdast::Node::Text(t) if t.value.is_empty() => {}
+            mdast::Node::Text(t) => out.push(self.schema.text(&t.value, marks.to_vec())),
             mdast::Node::Html(h) => out.extend(self.text(&h.value, marks.to_vec())),
             mdast::Node::InlineCode(c) => {
                 let marks = self.with_mark(marks, &n.code, Attrs::new());
@@ -1701,7 +1717,8 @@ impl Writer<'_> {
     }
 
     fn block_nodes(&self, nodes: &[Node]) -> String {
-        let mut parts = Vec::new();
+        let single = nodes.len() == 1;
+        let mut parts = Vec::with_capacity(if single { 0 } else { nodes.len() });
         // Blank lines can separate items of one loose list, those of empty
         // paragraphs as well. Only a change of marker separates lists of
         // the same type with no other text between them. A bullet list and a
@@ -1717,6 +1734,9 @@ impl Writer<'_> {
                 !other && alike
             });
             let part = self.block(node, other);
+            if single {
+                return part;
+            }
             if !part.is_empty() {
                 last = Some((node, other));
             } else if node.is_leaf() {
@@ -1775,7 +1795,7 @@ impl Writer<'_> {
                 title.push_str(if level == 1 { "\n===" } else { "\n---" });
                 title
             } else {
-                format!("{} {title}", "#".repeat(level as usize))
+                [&"######"[..level as usize], " ", &title].concat()
             }
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
@@ -1788,7 +1808,7 @@ impl Writer<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let lang = code_language(lang);
-            format!("{fence}{lang}\n{text}\n{fence}")
+            [&*fence, &lang, "\n", &text, "\n", &fence].concat()
         } else if name == n.horizontal_rule {
             "---".into()
         } else if name == n.bullet_list || name == n.ordered_list || name == n.task_list {
@@ -1908,7 +1928,7 @@ impl Writer<'_> {
         // A list whose items are one block each is tight; otherwise loose,
         // so items' paragraphs read back as such either way.
         let tight = (0..node.child_count()).all(|i| node.child(i).child_count() <= 1);
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(node.child_count());
         for i in 0..node.child_count() {
             let child = node.child(i);
             let marker = if ordered {
@@ -1948,6 +1968,8 @@ impl Writer<'_> {
             } else {
                 self.blocks(child)
             };
+            // Exact for an item of two paragraphs.
+            item.reserve(marker.len() + body.len() + indent.len());
             for line in body.split('\n') {
                 if item.is_empty() {
                     item.push_str(&marker);
@@ -2559,16 +2581,16 @@ fn escape_label_url(out: &mut String, start: usize) {
 }
 
 fn prefix_lines(text: &str, prefix: &str, empty: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                empty.to_string()
-            } else {
-                format!("{prefix}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut out = String::with_capacity(text.len() + lines * prefix.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(if line.is_empty() { empty } else { prefix });
+        out.push_str(line);
+    }
+    out
 }
 
 fn longest_run(text: &str, c: char) -> usize {
@@ -3421,6 +3443,7 @@ mod tests {
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
             empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
         let blocks = reader.blocks(&[task_mdast]).unwrap();
         let doc = schema
@@ -5532,6 +5555,7 @@ mod part_tests {
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
             empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
         reader.document(parts).unwrap()
     }
