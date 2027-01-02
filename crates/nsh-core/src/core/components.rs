@@ -10615,6 +10615,13 @@ impl<M: TextEngine> Core<M> {
                 if matches!(command, Command::Focus | Command::ScrollToIndex { .. }) {
                     self.note_reached(id);
                 }
+                if matches!(command, Command::FocusInPlace)
+                    && self
+                        .key(id)
+                        .is_ok_and(|key| self.refuses_pointer_focus(key))
+                {
+                    return;
+                }
                 let _ = self.apply_op(Op::Command { id, command });
             }
             Action::SetProp(id, prop) => {
