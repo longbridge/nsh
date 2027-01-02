@@ -24,9 +24,9 @@ use objc2::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSNumber,
-    NSObject, NSObjectProtocol, NSOperationQueue, NSSet, NSSystemTimeZoneDidChangeNotification,
-    NSTimeZone, NSValue,
+    NSArray, NSBundle, NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter,
+    NSNumber, NSObject, NSObjectProtocol, NSOperationQueue, NSSet,
+    NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSValue,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
@@ -979,6 +979,9 @@ impl RootView {
                     (false, Lifecycle::Inactive)
                 }
             };
+            if !of_scene {
+                EXTENSION_STATE.set(state);
+            }
             let scene = view.scene();
             let ours = match (&scene, note.object()) {
                 (Some(scene), Some(object)) if of_scene => {
@@ -2213,14 +2216,37 @@ fn time_zone() -> nsh_engine::TimeZone {
         .unwrap_or_default()
 }
 
+thread_local! {
+    /// The state of an app extension as UIApplication's notifications, which
+    /// UIKit posts there too, said last; the background before the first, as
+    /// `applicationState` has it until the host shows the extension.
+    static EXTENSION_STATE: Cell<Lifecycle> = const { Cell::new(Lifecycle::Background) };
+}
+
 /// The app's state as UIApplication reports it now, before its
-/// notifications say more.
+/// notifications say more. In an app extension, which may not use
+/// `sharedApplication`, as they said last ([`EXTENSION_STATE`]).
 pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+    if in_app_extension() {
+        return EXTENSION_STATE.get();
+    }
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,
         _ => Lifecycle::Inactive,
     }
+}
+
+/// Whether the process is an app extension (its main bundle an `.appex`),
+/// read once.
+fn in_app_extension() -> bool {
+    static EXTENSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXTENSION.get_or_init(|| {
+        NSBundle::mainBundle()
+            .bundlePath()
+            .to_string()
+            .ends_with(".appex")
+    })
 }
 
 /// The iOS version (`UIDevice.systemVersion`, the iOS version Catalyst

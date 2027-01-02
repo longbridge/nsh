@@ -817,7 +817,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `window.windowScene`, its `activationState` read when the view moves to a window), UIApplication's
   (`didBecomeActive` / `willResignActive` / `didEnterBackground` / `willEnterForeground`) while it is in no window
   with a scene, by the notification: the scene and `applicationState` still say active during `willDeactivate` /
-  `willResignActive`; Android from `NshView`'s activity: resumed is `active`, paused or started again
+  `willResignActive`. An app extension (`.appex`) may not use `sharedApplication`: its window has a scene as well
+  (`_UIHostedWindowScene`), and while a surface is in none the state is what UIApplication's notifications, which UIKit
+  posts there too, said last, `background` before the first; Android from `NshView`'s activity: resumed is `active`, paused or started again
   `inactive`, stopped `background`, through one `ActivityLifecycleCallbacks` per application, registered by the first
   view attached and kept, which remembers each activity's last state: a view attached again starts from it). The change reaches JS through the engine's thread, and iOS may suspend the
   process seconds after `didEnterBackground` (Android's `onStop` is looser): `background` is for pausing work, and
