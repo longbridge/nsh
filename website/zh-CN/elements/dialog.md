@@ -258,6 +258,8 @@ dialog()
 
 内容按 sheet 所停的高度排版。其他平台忽略 detents，dialog 保持它在那里的形式；需要在所有平台上都按档位停靠的底部 sheet，请用 [`Sheet`](./sheet.md)。
 
+在 iOS 26 及以上，系统用 Liquid Glass 绘制 sheet：半屏时能透出后面的页面，全高时不透明。需要实色的 sheet 时，给 dialog 或铺满它的视图设置背景（`class="flex-1 bg-white"`）。`NavStack` 的页面有自己的背景，会盖住玻璃。
+
 ## 带背景层的对话框
 
 默认 `fullScreen` 形式的 dialog 显示应用绘制的内容：这里是一层变暗的背景和居中的卡片。按下背景层即关闭：
@@ -382,7 +384,7 @@ when(open, move || {
 
 ## 平台说明
 
-- iOS 和 Mac Catalyst：`presentation` 决定形式。`fullScreen` 以透明背景覆盖整个屏幕；`pageSheet` 和 `formSheet` 是带系统背景的系统 sheet，下滑时跟随手指（`closeOnSwipe`）。sheet 停在它的 `detents` 上，设了 `grabber` 时带系统抓手；自定义高度需要 iOS 16，iOS 15 上取 medium 和 large 中较近的一档。
+- iOS 和 Mac Catalyst：`presentation` 决定形式。`fullScreen` 以透明背景覆盖整个屏幕；`pageSheet` 和 `formSheet` 是带系统背景的系统 sheet（iOS 26 及以上是 Liquid Glass，应用的 `Info.plist` 设了 `UIDesignRequiresCompatibility` 时除外；更早的系统和 Catalyst 的 Mac idiom 是实色），下滑时跟随手指（`closeOnSwipe`）。sheet 停在它的 `detents` 上，设了 `grabber` 时带系统抓手；自定义高度需要 iOS 16，iOS 15 上取 medium 和 large 中较近的一档。
 - Android：dialog 铺满窗口，显示应用的弹出层和背景层。返回键首先交给最上层的 dialog，然后才是导航栈和 `BackHandler` 监听器。dialog 里打开着菜单或弹出框时，先关掉它们。
 - 桌面平台（macOS、Windows、Linux、GPUI）和 Web：dialog 是覆盖整个窗口的透明层，显示应用的弹出层和背景层。Escape 是一次关闭尝试。
 - `detents`、`detent`、`defaultDetent`、`grabber`、`largestUndimmedDetent` 和 `onDetentChange` 属于 iOS：Android、桌面平台和 Web 没有系统 sheet，会忽略它们（请用 [`Sheet`](./sheet.md)）。

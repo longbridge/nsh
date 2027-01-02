@@ -285,6 +285,10 @@ does not follow stays where the user left it.
 The content is laid out at the height the sheet rests at. Elsewhere the detents are ignored and the dialog keeps its
 form there; for a bottom sheet that rests at detents on every platform, use [`Sheet`](./sheet.md).
 
+On iOS 26 and later the system draws the sheet in Liquid Glass: at half height the page shows through it, and at full
+height it is opaque. For a solid sheet, give the dialog or a view that fills it a background (`class="flex-1 bg-white"`).
+The pages of a `NavStack` have a background of their own, which covers the glass.
+
 ## A dialog with a backdrop
 
 A dialog with the default `fullScreen` presentation shows what the app draws: here a dimmed backdrop and a card centered
@@ -415,9 +419,10 @@ None.
 ## Platform notes
 
 - iOS and Mac Catalyst: `presentation` picks the form. `fullScreen` presents over the full screen with a clear
-  background; `pageSheet` and `formSheet` are system sheets with the system background, which follow the finger when
-  swiped down (`closeOnSwipe`). A sheet rests at its `detents`, with the system's grabber when `grabber` is set;
-  custom heights need iOS 16, and iOS 15 takes the nearer of medium and large.
+  background; `pageSheet` and `formSheet` are system sheets with the system background (Liquid Glass on iOS 26 and
+  later, unless the app's `Info.plist` sets `UIDesignRequiresCompatibility`; a solid color before, and in Catalyst's Mac
+  idiom), which follow the finger when swiped down (`closeOnSwipe`). A sheet rests at its `detents`, with the system's
+  grabber when `grabber` is set; custom heights need iOS 16, and iOS 15 takes the nearer of medium and large.
 - Android: the dialog fills the window and shows the app's popup and backdrop. The back button goes to the topmost
   dialog first, before stacks and `BackHandler` listeners. A menu or popover open in the dialog closes before it.
 - Desktops (macOS, Windows, Linux, GPUI) and the web: the dialog is a transparent layer over the whole window that

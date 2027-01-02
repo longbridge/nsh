@@ -9,7 +9,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    sync::OnceLock,
 };
 
 use dispatch2::{
@@ -23,9 +22,7 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{
-    NSArray, NSBundle, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString, ns_string,
-};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIColor,
     UIControlState, UIEdgeInsets, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder,
@@ -442,7 +439,7 @@ const CLASSIC_UNTITLED_IMAGE_DROP: f64 = 14.0 / 3.0;
 /// of the bar's size (and so of its size class) does again.
 fn place_images(bar: &NshTabBar, items: &[Retained<UITabBarItem>]) {
     let stacked_classic = bar.ivars().labels_hidden.get()
-        && classic_bar()
+        && !crate::visual::has_glass_design()
         // SAFETY: a plain getter on the main thread.
         && unsafe { bar.traitCollection().horizontalSizeClass() }
             == UIUserInterfaceSizeClass::Compact;
@@ -462,19 +459,6 @@ fn place_images(bar: &NshTabBar, items: &[Retained<UITabBarItem>]) {
             item.setImageInsets(insets);
         }
     }
-}
-
-/// Whether UIKit draws its classic tab bar: before iOS 26, or on iOS 26 for
-/// an app whose `Info.plist` sets `UIDesignRequiresCompatibility`.
-fn classic_bar() -> bool {
-    static CLASSIC: OnceLock<bool> = OnceLock::new();
-    *CLASSIC.get_or_init(|| {
-        !crate::visual::has_glass()
-            || NSBundle::mainBundle()
-                .objectForInfoDictionaryKey(ns_string!("UIDesignRequiresCompatibility"))
-                .and_then(|value| value.downcast::<NSNumber>().ok())
-                .is_some_and(|value| value.boolValue())
-    })
 }
 
 struct DelegateIvars {

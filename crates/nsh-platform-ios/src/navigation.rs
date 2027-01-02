@@ -1173,6 +1173,21 @@ struct MadeDetent {
     resolved: SheetDetent,
 }
 
+/// The color of a sheet's own view: nothing where UIKit draws the sheet in
+/// glass, which a color would cover at half height (at full height UIKit
+/// makes it opaque itself). Elsewhere UIKit draws nothing behind that view
+/// and what is behind the sheet would show, so it has the system's
+/// background (before iOS 26, and the sheets of the Mac idiom).
+fn sheet_color(mtm: MainThreadMarker) -> Retained<UIColor> {
+    let glass = crate::visual::has_glass_design()
+        && objc2_ui_kit::UIDevice::currentDevice(mtm).userInterfaceIdiom()
+            != objc2_ui_kit::UIUserInterfaceIdiom::Mac;
+    match glass {
+        true => UIColor::clearColor(),
+        false => UIColor::systemBackgroundColor(),
+    }
+}
+
 /// The UIKit detents of `detents`: UIKit's medium and large, and a custom
 /// detent of the height asked for (iOS 16 and later; before, the nearer
 /// of medium and large). A detent that comes out the same as an earlier
@@ -4271,10 +4286,9 @@ impl ModalHost {
         controller.setModalTransitionStyle(transition_style(c.animation));
         controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
-            let color = if sheet {
-                UIColor::systemBackgroundColor()
-            } else {
-                UIColor::clearColor()
+            let color = match sheet {
+                true => sheet_color(from.mtm()),
+                false => UIColor::clearColor(),
             };
             view.setBackgroundColor(Some(&color));
         }
