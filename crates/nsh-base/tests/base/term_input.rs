@@ -10,7 +10,11 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{TerminalEmulator, TerminalEmulatorFactory, VtEmulator, terminal};
+use nsh_base::{
+    Terminal, TerminalApi, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
+    TerminalEmulatorFactory, TerminalEvent, TerminalLine, TerminalRun, TerminalSize, TerminalStyle,
+    VtEmulator, terminal,
+};
 use nsh_core::{
     EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind, element::measure_text,
     prelude::*,
@@ -485,4 +489,291 @@ fn an_emptying_refused_while_composing_repeats_no_letter() {
     sink.change(&mut app, "x");
     sink.change(&mut app, "xy");
     assert_sent(&mut app, &["ls", "\r", "你", "\r", "x", "y"]);
+}
+
+/// Bound terminal keys must neither send VT bytes nor clear the hidden input
+/// while an input method is composing, and must resume once composition ends.
+#[test]
+fn bound_keys_do_not_fire_during_composition_and_resume_after() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    app.type_text("label:Shell", "").unwrap();
+    sink.change(&mut app, "a");
+    assert_sent(&mut app, &["a"]);
+    sink.compose(&mut app, true, "ni");
+    app.wait_for("text:ni").unwrap();
+    for key in [
+        "enter",
+        "left",
+        "up",
+        "escape",
+        "tab",
+        "backspace",
+        "ctrl+c",
+    ] {
+        app.press_key(key).unwrap();
+    }
+    assert_sent(&mut app, &["a"]);
+    sink.change(&mut app, "a你");
+    sink.compose(&mut app, false, "");
+    assert_sent(&mut app, &["a", "你"]);
+    // Deleting back to empty still reaches the program, confirming Enter
+    // mid-composition did not queue a `clear_input()` emptying for `"a"`.
+    sink.change(&mut app, "a");
+    sink.change(&mut app, "");
+    assert_sent(&mut app, &["a", "你", "\u{7f}", "\u{7f}"]);
+    // Bound keys resume once composition ends.
+    app.press_key("left").unwrap();
+    app.press_key("enter").unwrap();
+    assert_sent(&mut app, &["a", "你", "\u{7f}", "\u{7f}", "\x1b[D", "\r"]);
+}
+
+/// Losing focus mid-composition without a closing composition event clears
+/// the preview and resets composing state so refocus restores key bindings.
+#[test]
+fn blur_during_composition_clears_preview_and_restores_key_bindings_on_refocus() {
+    #[component]
+    fn BlurHarness() -> impl IntoElement {
+        let field = component_ref::<Terminal>();
+        let api = move || field.api::<TerminalApi>().unwrap();
+        let area = element_ref();
+        let other = element_ref();
+        let focused = signal(false);
+        area.on_focus_in(move || focused.set(true));
+        area.on_focus_out(move || focused.set(false));
+        let sent = signal(Vec::<String>::new());
+        provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
+            let mut vt = VtEmulator::new(size, scrollback);
+            vt.feed(b"$ abc");
+            Box::new(vt)
+        }));
+        view()
+            .child(
+                view()
+                    .element_ref(&area)
+                    .w(px(400.0))
+                    .h(px(18.0 * 5.0))
+                    .child(
+                        terminal()
+                            .component_ref(&field)
+                            .font_family("monospace")
+                            .accessibility_label("Shell")
+                            .flex_1()
+                            .on_data(move |data: &SharedString| {
+                                sent.update(|s| s.push(data.to_string()));
+                            }),
+                    ),
+            )
+            .child(
+                view()
+                    .test_id("other")
+                    .size(px(20.0))
+                    .element_ref(&other)
+                    .focusable(true)
+                    .on_press(move || other.focus()),
+            )
+            .child(
+                view()
+                    .test_id("refocus")
+                    .size(px(20.0))
+                    .on_press(move || api().focus()),
+            )
+            .child(text(move || {
+                if focused.get() {
+                    "focused"
+                } else {
+                    "unfocused"
+                }
+            }))
+            .child(text(move || format!("Sent {:?}", sent.get())))
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<BlurHarness>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:$ abc").unwrap();
+    let mut sink = Sink::of(&app);
+    app.type_text("label:Shell", "").unwrap();
+    app.wait_for("text:focused").unwrap();
+    sink.change(&mut app, "a");
+    assert_sent(&mut app, &["a"]);
+    sink.compose(&mut app, true, "ni hao");
+    sink.change(&mut app, "ani hao");
+    app.wait_for("text:ni hao").unwrap();
+    // Move focus away without a closing CompositionChange(false).
+    app.press("id:other").unwrap();
+    app.wait_for("text:unfocused").unwrap();
+    app.wait_for_gone("text:ni hao", Duration::from_secs(2))
+        .unwrap();
+    assert_sent(&mut app, &["a"]);
+    // Refocusing restores bound keys, and a stale closing event emits nothing.
+    app.press("id:refocus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    sink.compose(&mut app, false, "");
+    app.press_key("left").unwrap();
+    app.press_key("enter").unwrap();
+    assert_sent(&mut app, &["a", "\x1b[D", "\r"]);
+}
+
+/// An empty `compositionstart` still scrolls back to the bottom when scrolled
+/// up so the input method opens its candidate window in view.
+#[test]
+fn empty_composition_start_scrolls_to_bottom_when_scrolled_up() {
+    #[component]
+    fn ScrollHarness() -> impl IntoElement {
+        let field = component_ref::<Terminal>();
+        let api = move || field.api::<TerminalApi>().unwrap();
+        let sized = signal(false);
+        view()
+            .child(
+                view().test_id("box").w(px(400.0)).h(px(90.0)).child(
+                    terminal()
+                        .component_ref(&field)
+                        .font_family("monospace")
+                        .accessibility_label("Shell")
+                        .on_resize(move |_: &TerminalEvent| sized.set(true))
+                        .flex_1(),
+                ),
+            )
+            .child(view().test_id("seed").size(px(20.0)).on_press(move || {
+                api().write((0..30).map(|i| format!("line{i}\r\n")).collect());
+            }))
+            .child(text(move || {
+                if sized.get() {
+                    "Ready sized"
+                } else {
+                    "Ready pending"
+                }
+            }))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<ScrollHarness>());
+    config.viewport = Size::new(px(400.0), px(400.0));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready sized").unwrap();
+    app.press("id:seed").unwrap();
+    let visible = |row: &'static str| {
+        move |screen: &nsh_testing::Screen| {
+            screen
+                .layout(row)
+                .unwrap()
+                .is_some_and(|layout| (0.0..90.0).contains(&layout.bounds.origin.y.0))
+        }
+    };
+    app.wait_until("at bottom", Duration::from_secs(5), visible("text:line29"))
+        .unwrap();
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up",
+        Duration::from_secs(5),
+        visible("text:line20"),
+    )
+    .unwrap();
+    assert!(!visible("text:line29")(app.screen()));
+    let sink = Sink::of(&app);
+    sink.compose(&mut app, true, "");
+    app.wait_until(
+        "empty compositionstart jumps to bottom",
+        Duration::from_secs(5),
+        visible("text:line29"),
+    )
+    .unwrap();
+    sink.compose(&mut app, false, "");
+}
+
+/// A pending-wrap cursor (`col == cols`) clamps the 1pt hidden input inside
+/// `rows_frame` rather than placing it past the right edge.
+#[test]
+fn pending_wrap_cursor_clamps_sink_inside_rows_frame() {
+    struct PendingWrapScreen {
+        size: TerminalSize,
+        cursor: TerminalCursor,
+    }
+
+    impl TerminalEmulator for PendingWrapScreen {
+        fn feed(&mut self, _: &[u8]) {}
+        fn resize(&mut self, _: TerminalSize) {}
+        fn screen_size(&self) -> Option<TerminalSize> {
+            Some(self.size)
+        }
+        fn line_count(&self) -> usize {
+            self.size.rows as usize
+        }
+        fn line(&self, index: usize) -> TerminalLine {
+            if index == 0 {
+                TerminalLine::new(vec![TerminalRun::new(
+                    "0123456789",
+                    TerminalStyle::default(),
+                )])
+            } else {
+                TerminalLine::default()
+            }
+        }
+        fn cursor(&self) -> Option<TerminalCursor> {
+            Some(self.cursor)
+        }
+        fn take_events(&mut self) -> Vec<TerminalEmulatorEvent> {
+            Vec::new()
+        }
+    }
+
+    #[component]
+    fn ClampHarness() -> impl IntoElement {
+        let cell = measure_text("13px monospace", "0000000000") / 10.0;
+        let width = px((cell.0 * 10.0).floor());
+        let mut cursor = TerminalCursor::default();
+        cursor.col = 10;
+        cursor.row = 5;
+        provide_context(TerminalEmulatorFactory::new(move |_, _| {
+            Box::new(PendingWrapScreen {
+                size: TerminalSize::new(10, 5),
+                cursor,
+            })
+        }));
+        view()
+            .w(width)
+            .h(px(18.0 * 5.0))
+            .child(terminal().font_family("monospace").flex_1())
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ClampHarness>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:0123456789").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    let nodes = app.screen().layout_nodes();
+    let rows = nodes
+        .iter()
+        .find(|n| n.kind == ViewKind::Scroll)
+        .expect("rows scroll container")
+        .bounds;
+    let input = nodes
+        .iter()
+        .find(|n| n.kind == ViewKind::Input)
+        .expect("the hidden input")
+        .bounds;
+    let max_x = rows.origin.x + rows.size.width - px(1.0);
+    let max_y = rows.origin.y + rows.size.height - px(18.0);
+    assert!(
+        (input.origin.x.0 - max_x.0).abs() < 0.5,
+        "pending-wrap input {input:?} must clamp to right edge {max_x:?} of rows_frame {rows:?}"
+    );
+    assert!(
+        (input.origin.y.0 - max_y.0).abs() < 0.5,
+        "out-of-range row input {input:?} must clamp to bottom row {max_y:?} of rows_frame {rows:?}"
+    );
+    assert!(
+        input.origin.x >= rows.origin.x
+            && input.origin.x + input.size.width <= rows.origin.x + rows.size.width,
+        "input {input:?} must stay horizontally inside rows_frame {rows:?}"
+    );
+    assert!(
+        input.origin.y >= rows.origin.y
+            && input.origin.y + input.size.height <= rows.origin.y + rows.size.height,
+        "input {input:?} must stay vertically inside rows_frame {rows:?}"
+    );
 }

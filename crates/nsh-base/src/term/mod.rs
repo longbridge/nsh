@@ -181,6 +181,8 @@ struct Term {
     pending_focus: Rc<Cell<bool>>,
     sink_ready: Rc<Cell<bool>>,
     focused: Signal<bool>,
+    /// Whether an input method is composing in the hidden input.
+    composing: Signal<bool>,
     input_rev: Signal<u64>,
     /// What an input method is composing in the hidden input (empty
     /// before it shows any text), `None` when nothing is: drawn at the
@@ -418,6 +420,14 @@ impl SinkText {
             None => String::new(),
         }
     }
+
+    /// Discards any in-progress composition state when the hidden input loses
+    /// focus without a closing composition event.
+    fn reset_composition(&mut self) {
+        self.composing = false;
+        self.pending = None;
+        self.composed_from = 0;
+    }
 }
 
 impl Term {
@@ -571,10 +581,14 @@ impl Term {
     /// or ended: drawn at the cursor, hidden while it lasts; its end sends
     /// what it committed.
     fn sink_composed(&self, c: &Composition, live: bool) {
+        let active = c.composing && !self.read_only.get_untracked();
+        if self.composing.get_untracked() != active {
+            self.composing.set(active);
+        }
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
-            .set((c.composing && !live).then(|| c.text.clone()));
-        if !self.read_only.get_untracked() && c.composing && !c.text.is_empty() {
+            .set((active && !live).then(|| c.text.clone()));
+        if active {
             self.scroll_to_end();
         }
         let typed = {
@@ -619,7 +633,7 @@ impl Term {
     fn bind_keys(&self) {
         let term = self.clone();
         effect(move || {
-            if term.read_only.get() || !term.focused.get() {
+            if term.read_only.get() || !term.focused.get() || term.composing.get() {
                 return;
             }
             let table = keys::shared_bindings(apple_keys());
@@ -635,6 +649,9 @@ impl Term {
                     ..Default::default()
                 },
                 move |pressed| {
+                    if term.sink_text.borrow().composing {
+                        return;
+                    }
                     let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
                         return;
                     };
@@ -751,6 +768,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         pending_focus: Rc::default(),
         sink_ready: Rc::default(),
         focused: signal(false),
+        composing: signal(false),
         input_rev: signal(0),
         composition: signal(None),
         rows_frame: signal(Bounds::default()),
@@ -770,6 +788,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                 term.blur();
                 untracked(|| {
                     term.focused.set(false);
+                    term.composing.set(false);
                     term.composition.set(None);
                 });
                 *term.sink_text.borrow_mut() = SinkText::default();
@@ -1332,7 +1351,8 @@ fn sink(
     );
     // The cursor's cell in the terminal's points: the rows end at the
     // bottom of their frame (the list follows the end), what is left of a
-    // row's height above them.
+    // row's height above them. Clamped to the frame so a pending-wrap cursor
+    // (`col == cols`) keeps the 1pt sink inside `rows_frame`.
     let place = {
         let term = term.clone();
         computed(move || {
@@ -1343,9 +1363,11 @@ fn sink(
             let lh = lh.get();
             let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
+            let max_x = (frame.origin.x + frame.size.width - px(1.0)).max(frame.origin.x);
+            let max_y = (frame.origin.y + frame.size.height - lh).max(frame.origin.y);
             point(
-                frame.origin.x + cell_width.get() * at.col as f32,
-                frame.origin.y + above + lh * at.row as f32,
+                (frame.origin.x + cell_width.get() * at.col as f32).clamp(frame.origin.x, max_x),
+                (frame.origin.y + above + lh * at.row as f32).clamp(frame.origin.y, max_y),
             )
         })
     };
@@ -1402,6 +1424,9 @@ fn sink(
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
+            if submit.sink_text.borrow().composing {
+                return;
+            }
             submit.typed("\r");
             submit.clear_input();
         })
@@ -1410,7 +1435,16 @@ fn sink(
             focus.sink_text.borrow_mut().doubt();
             focus.focused.set(true);
         })
-        .on_blur(move || blur.focused.set(false))
+        .on_blur(move || {
+            blur.focused.set(false);
+            if blur.composing.get_untracked() {
+                blur.composing.set(false);
+            }
+            if untracked(|| blur.composition.with(Option::is_some)) {
+                blur.composition.set(None);
+            }
+            blur.sink_text.borrow_mut().reset_composition();
+        })
 }
 
 #[cfg(test)]
@@ -1971,6 +2005,21 @@ mod tests {
             Compose(false),
         ];
         assert_eq!(sent_live(&events), ["a", "你"]);
+    }
+
+    #[test]
+    fn reset_composition_clears_pending_state_without_dropping_sent_text() {
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ab"), "ab");
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("abni"), "");
+        sink.reset_composition();
+        assert!(!sink.composing);
+        assert_eq!(sink.pending, None);
+        assert_eq!(sink.composed_from, 0);
+        // A late closing event sends nothing, and edits keep diffing from `sent`.
+        assert_eq!(sink.composed(false), "");
+        assert_eq!(sink.changed("a"), "\u{7f}");
     }
 
     #[test]
