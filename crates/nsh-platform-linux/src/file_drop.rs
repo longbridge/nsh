@@ -700,16 +700,23 @@ fn attach_text_to(surface: &Rc<Surface>, root: &NshView) {
                 (Some(surface), Some(view)) => deliver_text(&surface, &view, text, html, x, y),
                 _ => false,
             };
-            drop.finish(if taken {
-                action
-            } else {
-                gdk::DragAction::empty()
-            });
+            drop.finish(text_outcome(taken, action));
         });
         true
     });
     root.add_controller(controller.clone());
     controllers.push((root.downgrade(), controller));
+}
+
+/// The action a drop of text ends with. Never Move, which has the source
+/// delete its text: the view may have put none of it in, as a read-only
+/// editor does. No action tells the source to keep it.
+fn text_outcome(taken: bool, action: gdk::DragAction) -> gdk::DragAction {
+    if taken && action == gdk::DragAction::COPY {
+        action
+    } else {
+        gdk::DragAction::empty()
+    }
 }
 
 /// Puts `root`'s text controller before its file controller. GTK asks the one
@@ -1612,6 +1619,18 @@ mod tests {
         assert_eq!(action(true, A::MOVE), A::MOVE);
         assert_eq!(action(true, A::LINK), A::empty());
         assert_eq!(action(false, A::COPY | A::MOVE), A::empty());
+    }
+
+    #[test]
+    fn a_drop_of_text_never_ends_with_move() {
+        use gdk::DragAction as A;
+        let end = |taken, offered| text_outcome(taken, action(true, offered));
+        assert_eq!(end(true, A::COPY), A::COPY);
+        assert_eq!(end(true, A::COPY | A::MOVE), A::COPY);
+        // The compositor chose Move, or the source offers nothing else.
+        assert_eq!(end(true, A::MOVE), A::empty());
+        assert_eq!(end(false, A::MOVE), A::empty());
+        assert_eq!(end(false, A::COPY), A::empty());
     }
 
     #[test]

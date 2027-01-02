@@ -1435,18 +1435,24 @@ fn holds_text(surface: &Surface) -> bool {
         return text;
     }
     let data = drop.data.borrow().clone();
-    let text =
-        data.is_some_and(|data| offers_text(&data, drop.offered.get(), &drop.payload.borrow()));
+    // Asking calls into the source's process, and COM can run a call to this
+    // window meanwhile: nothing stays borrowed.
+    let files = holds_files(drop.offered.get(), &drop.payload.borrow());
+    let text = !files && data.is_some_and(|data| offers_text(&data));
     drop.text.set(Some(text));
     text
 }
 
-/// Whether the drag can be taken as text, asked with `QueryGetData` only. A
-/// drag of files is none, whatever else it offers; a link or a picture
-/// beside the text goes to a view that takes those, where there is one.
-fn offers_text(data: &IDataObject, offered: bool, payload: &Offered) -> bool {
-    let files = offered && (payload.is_empty() || !payload.uris.is_empty());
-    !files && text_formats().into_iter().any(|cf| has_medium(data, cf))
+/// Whether the drag is one of files, which is never text, whatever else it
+/// offers. A link or a picture beside the text goes to a view that takes
+/// those, where there is one.
+fn holds_files(offered: bool, payload: &Offered) -> bool {
+    offered && (payload.is_empty() || !payload.uris.is_empty())
+}
+
+/// Whether the source offers text, asked with `QueryGetData` only.
+fn offers_text(data: &IDataObject) -> bool {
+    text_formats().into_iter().any(|cf| has_medium(data, cf))
 }
 
 /// The formats text comes in: Unicode, the system's code page, HTML.

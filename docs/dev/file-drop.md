@@ -187,8 +187,10 @@ not deliver it yet.
   looked at. Another app wrote the data: GTK and Win32 read each format up
   to `MAX_PICKED_FILE_BYTES`, leave out one past it, and replace what does not
   decode.
-- **The operation is Copy**, as for files: the source keeps its text. GTK
-  answers Move only where the compositor has already chosen it. A selection
+- **The operation is Copy**, as for files: the source keeps its text. Where a
+  Wayland compositor has already chosen Move, GTK takes the text and ends the
+  drop with no action, so the source deletes nothing, also when the view put
+  none of it in. A selection
   dragged within `RichEditor` is a pointer drag of its own, not a system
   drag, and still moves.
 
