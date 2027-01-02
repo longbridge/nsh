@@ -2437,7 +2437,10 @@ mod tests {
             let size = engine.measure(&prepared, None);
             let layout = engine.layout(&prepared, size);
             let content = Bounds::new(Point::new(Points(20.0), Points(20.0)), size);
-            let view = Size::new(size.width + Points(40.0), size.height + Points(40.0));
+            let view = Size::new(
+                Points(size.width.0.ceil() + 40.0),
+                Points(size.height.0.ceil() + 40.0),
+            );
             let batch = MountBatch {
                 items: vec![
                     MountItem::Frame {
@@ -2471,6 +2474,37 @@ mod tests {
                 assert_near(&raster.surface, place, &expected, slack);
             }
         }
+    }
+
+    /// [`super::super::paint`] with one shadow for the whole text, by Core
+    /// Graphics: it casts one for each line otherwise, twice as strong where
+    /// the ink of two lines overlaps.
+    fn paint_as_one(
+        cx: &CGContext,
+        text: &AttributedText,
+        laid: &super::super::CoreTextLayout,
+        content: Bounds<Points>,
+        base: objc2_core_foundation::CGAffineTransform,
+    ) {
+        let c = Some(cx);
+        let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
+        if text.has_backgrounds() {
+            super::super::draw_backgrounds(cx, text, laid, content, false);
+        }
+        let shadow = text.shadow.unwrap();
+        CGContext::set_shadow_with_color(
+            c,
+            CGSize::new(
+                base.a * shadow.offset_x.0 as CGFloat,
+                base.d * shadow.offset_y.0 as CGFloat,
+            ),
+            base.a * shadow.radius.0 as CGFloat,
+            Some(&super::super::cg_color(shadow.color)),
+        );
+        // SAFETY: no auxiliary info.
+        unsafe { CGContext::begin_transparency_layer(c, None) };
+        super::super::paint_in(cx, text, laid, content, None, None, None, all);
+        CGContext::end_transparency_layer(c);
     }
 
     /// Accents above a line shorter than its font and a leaning letter pass
@@ -2522,7 +2556,6 @@ mod tests {
                 let size = engine.measure(&prepared, None);
                 let layout = engine.layout(&prepared, size);
                 let content = Bounds::new(Point::default(), size);
-                let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
                 let plain = CGSize::new(
                     size.width.0.ceil() as CGFloat,
                     size.height.0.ceil() as CGFloat,
@@ -2548,13 +2581,10 @@ mod tests {
                     true,
                     Box::new(move |cx, base| {
                         let laid = shown.downcast::<super::super::CoreTextLayout>().unwrap();
-                        super::super::paint(cx, &text, laid, content, None, None, base);
+                        paint_as_one(cx, &text, laid, content, base);
                     }),
                 );
-                // Core Graphics casts a shadow for each line, the second's on
-                // the first's glyphs.
-                assert_near(&raster.surface, (0, 0, w, h), &expected, 20);
-                assert!(!laid.lines.is_empty());
+                assert_near(&raster.surface, (0, 0, w, h), &expected, 8);
             }
         }
     }
