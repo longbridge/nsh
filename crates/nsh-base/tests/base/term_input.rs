@@ -32,6 +32,8 @@ static CELL: AtomicU32 = AtomicU32::new(0);
 struct HarnessProps {
     /// What the program wrote before the terminal was laid out.
     output: String,
+    /// `send_composing`.
+    live: bool,
 }
 
 /// A terminal 400 wide and five rows of 18 high, whose emulator has
@@ -54,6 +56,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 terminal()
                     .font_family("monospace")
                     .accessibility_label("Shell")
+                    .send_composing(props.live)
                     .flex_1()
                     .on_data(move |data: &SharedString| {
                         sent.update(|s| s.push(data.to_string()));
@@ -64,12 +67,17 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
 }
 
 fn start(output: &str) -> Headless {
+    start_with(output, false)
+}
+
+fn start_with(output: &str, live: bool) -> Headless {
     let output = output.to_owned();
     let config = EngineConfig {
         viewport: Size::new(px(400.0), px(400.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
             HarnessProps {
                 output: output.clone(),
+                live,
             }
         }))
     };
@@ -557,10 +565,29 @@ fn bound_keys_do_not_fire_during_composition_and_resume_after() {
     assert_sent(&mut app, &["a", "你", "\u{7f}", "\u{7f}", "\x1b[D", "\r"]);
 }
 
-/// Losing focus mid-composition without a closing composition event clears
-/// the preview and resets composing state so refocus restores key bindings.
+/// With `send_composing` the program has each letter of the word a phone's
+/// keyboard still composes: a key goes after them, as it does without one.
 #[test]
-fn blur_during_composition_clears_preview_and_restores_key_bindings_on_refocus() {
+fn keys_reach_the_program_while_it_gets_the_composition_live() {
+    let mut app = start_with("$ abc", true);
+    let mut sink = Sink::of(&app);
+    app.type_text("label:Shell", "").unwrap();
+    for word in ["c", "cd"] {
+        sink.compose(&mut app, true, word);
+        sink.change(&mut app, word);
+    }
+    assert_sent(&mut app, &["c", "d"]);
+    for key in ["tab", "up", "ctrl+c"] {
+        app.press_key(key).unwrap();
+    }
+    assert_sent(&mut app, &["c", "d", "\t", "\x1b[A", "\u{3}"]);
+}
+
+/// Losing focus mid-composition before its end is reported (a browser whose
+/// tab goes to the back) sends what was composed, once, clears the preview
+/// and leaves the keys working on refocus.
+#[test]
+fn blur_during_composition_sends_it_and_restores_key_bindings_on_refocus() {
     #[component]
     fn BlurHarness() -> impl IntoElement {
         let field = component_ref::<Terminal>();
@@ -636,14 +663,14 @@ fn blur_during_composition_clears_preview_and_restores_key_bindings_on_refocus()
     app.wait_for("text:unfocused").unwrap();
     app.wait_for_gone("text:ni hao", Duration::from_secs(2))
         .unwrap();
-    assert_sent(&mut app, &["a"]);
+    assert_sent(&mut app, &["a", "ni hao"]);
     // Refocusing restores bound keys, and a stale closing event emits nothing.
     app.press("id:refocus").unwrap();
     app.wait_for("text:focused").unwrap();
     sink.compose(&mut app, false, "");
     app.press_key("left").unwrap();
     app.press_key("enter").unwrap();
-    assert_sent(&mut app, &["a", "\x1b[D", "\r"]);
+    assert_sent(&mut app, &["a", "ni hao", "\x1b[D", "\r"]);
 }
 
 /// An empty `compositionstart` still scrolls back to the bottom when scrolled

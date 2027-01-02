@@ -419,12 +419,11 @@ impl SinkText {
         }
     }
 
-    /// Discards any in-progress composition state when the hidden input loses
-    /// focus without a closing composition event.
-    fn reset_composition(&mut self) {
-        self.composing = false;
-        self.pending = None;
-        self.composed_from = 0;
+    /// Whether an input method composes what the program has not got: a key
+    /// then is the input method's. Live, the program has each letter already,
+    /// and a key goes after them.
+    fn withholds(&self) -> bool {
+        self.composing && !self.live
     }
 }
 
@@ -644,7 +643,7 @@ impl Term {
                     ..Default::default()
                 },
                 move |pressed| {
-                    if term.sink_text.borrow().composing {
+                    if term.sink_text.borrow().withholds() {
                         return;
                     }
                     let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
@@ -1417,7 +1416,7 @@ fn sink(
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
-            if submit.sink_text.borrow().composing {
+            if submit.sink_text.borrow().withholds() {
                 return;
             }
             submit.typed("\r");
@@ -1433,7 +1432,13 @@ fn sink(
             if untracked(|| blur.composition.with(Option::is_some)) {
                 blur.composition.set(None);
             }
-            blur.sink_text.borrow_mut().reset_composition();
+            // The composition ends here if its end was not reported. A browser
+            // whose tab goes to the back reports that end after the blur, and
+            // no change with it: what was composed is sent now.
+            let typed = blur.sink_text.borrow_mut().composed(false);
+            if !typed.is_empty() {
+                blur.typed(&typed);
+            }
         })
 }
 
@@ -1998,18 +2003,16 @@ mod tests {
     }
 
     #[test]
-    fn reset_composition_clears_pending_state_without_dropping_sent_text() {
+    fn an_end_the_platform_reports_twice_sends_what_was_composed_once() {
         let mut sink = SinkText::default();
         assert_eq!(sink.changed("ab"), "ab");
         assert_eq!(sink.composed(true), "");
         assert_eq!(sink.changed("abni"), "");
-        sink.reset_composition();
+        // The blur ends it, then the platform's own end comes.
+        assert_eq!(sink.composed(false), "ni");
         assert!(!sink.composing);
-        assert_eq!(sink.pending, None);
-        assert_eq!(sink.composed_from, 0);
-        // A late closing event sends nothing, and edits keep diffing from `sent`.
         assert_eq!(sink.composed(false), "");
-        assert_eq!(sink.changed("a"), "\u{7f}");
+        assert_eq!(sink.changed("a"), "\u{7f}\u{7f}\u{7f}");
     }
 
     #[test]
