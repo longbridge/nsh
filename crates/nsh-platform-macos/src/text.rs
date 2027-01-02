@@ -59,6 +59,7 @@ use objc2_core_text::{
 use objc2_quartz_core::CAShapeLayer;
 
 mod ascii;
+mod blur;
 mod raster;
 
 #[cfg(test)]
@@ -3316,6 +3317,7 @@ pub(crate) fn draw(
         layer
     };
     let content = drawn.content;
+    let base = Some(base);
     paint_in(cx, &drawn.text, text, content, selected, color, base, plain);
 }
 
@@ -3674,12 +3676,17 @@ fn paint(
     color: Option<Color>,
     base: CGAffineTransform,
 ) {
-    let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
+    let (base, all) = (
+        Some(base),
+        CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    );
     paint_in(cx, attributed, text, content, selected, color, base, all);
 }
 
 /// [`paint`], in a layer that is `plain` large without the text's shadow:
-/// only the shadow shows past it.
+/// only the shadow shows past it. Without `base`, the glyphs alone: what is
+/// under them (the span backgrounds and the shadow) goes there later
+/// ([`raster`]).
 #[allow(clippy::too_many_arguments)]
 fn paint_in(
     cx: &CGContext,
@@ -3688,20 +3695,20 @@ fn paint_in(
     content: nsh_core::Bounds<nsh_core::Points>,
     selected: Option<(u32, u32)>,
     color: Option<Color>,
-    base: CGAffineTransform,
+    base: Option<CGAffineTransform>,
     plain: CGSize,
 ) {
     let c = Some(cx);
     CGContext::save_g_state(c);
     let clip = attributed
         .shadow
-        .and_then(|_| glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain));
+        .and_then(|_| clip_of(content, text, plain));
     if let Some(clip) = clip {
         CGContext::save_g_state(c);
         CGContext::clip_to_rect(c, clip);
     }
-    if attributed.has_backgrounds() {
-        draw_backgrounds(cx, attributed, text, content);
+    if base.is_some() && attributed.has_backgrounds() {
+        draw_backgrounds(cx, attributed, text, content, false);
     }
     if let Some(range) = selected {
         CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
@@ -3734,7 +3741,8 @@ fn paint_in(
         (content.origin.y.0 + content.size.height.0) as CGFloat,
     );
     CGContext::scale_ctm(c, 1.0, -1.0);
-    if let Some(shadow) = attributed.shadow {
+    let shadow = attributed.shadow.zip(base);
+    if let Some((shadow, base)) = shadow {
         // `base` scales and flips, never turns.
         CGContext::set_shadow_with_color(
             c,
@@ -3751,7 +3759,7 @@ fn paint_in(
     // color where it drew, so its antialiasing stays; the layer casts the
     // shadow. So does one around clipped glyphs, which the clip inside it
     // leaves whole.
-    let layered = color.is_some() || clip.is_some();
+    let layered = color.is_some() || (clip.is_some() && shadow.is_some());
     if layered {
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
@@ -3783,22 +3791,39 @@ fn paint_in(
     CGContext::restore_g_state(c);
 }
 
+/// Where the glyphs of a text with a shadow may show in a layer that is
+/// `plain` large without it ([`glyph_clip`]).
+fn clip_of(
+    content: nsh_core::Bounds<nsh_core::Points>,
+    text: &CoreTextLayout,
+    plain: CGSize,
+) -> Option<CGRect> {
+    glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain)
+}
+
 /// Fills the span backgrounds of `layout` (view coordinates, y down),
 /// behind the selection and the glyphs: per line, its runs (CoreText
 /// splits them where a background starts or ends) joined by
 /// [`nsh_core::BackgroundBox::join`], as tall as their fonts.
+/// Lines shorter than their font overlap, the later one on top: painted under
+/// what is there, they go `last_first`.
 fn draw_backgrounds(
     cx: &CGContext,
     text: &AttributedText,
     layout: &CoreTextLayout,
     content: nsh_core::Bounds<nsh_core::Points>,
+    last_first: bool,
 ) {
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
     // The color the context fills with, once a box has set it. It holds from
     // line to line: nothing else in here sets one, or restores the context.
     let mut filled = None;
-    let lines = layout.lines.iter().map(|line| (&*line.line, line.origin));
+    let count = layout.lines.len();
+    let lines = (0..count).map(|i| {
+        let line = &layout.lines[if last_first { count - 1 - i } else { i }];
+        (&*line.line, line.origin)
+    });
     background_boxes(text, lines, |y, b| {
         let rect = CGRect::new(
             CGPoint::new(
