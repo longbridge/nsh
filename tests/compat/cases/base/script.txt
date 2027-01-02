@@ -2398,8 +2398,11 @@ frame parent:parent:text:Up 0 0 30 15
 frame parent:parent:text:Down 0 15 30 15
 style parent:parent:parent:text:Up backgroundColor #0000ffff
 event label:Amount onFocus
+# Typed past `max`: `onChange` reports the value held to it, the text stays
+# as typed until the field is left.
 type label:Amount 0
-expect Amount 40
+expect Amount 10
+prop label:Amount accessibilityValue max=10 now=40 text=40
 event label:Amount onBlur
 expect Amount 10
 prop label:Amount value 10

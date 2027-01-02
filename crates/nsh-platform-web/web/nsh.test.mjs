@@ -5655,6 +5655,70 @@ test("a page's or a dialog's shader deletes its pictures' textures when its chan
   assert.deepEqual(overlay._shader.textures, [null, null, null, null]);
 });
 
+test("stopping the player tears down active screen and nav shaders and cancels their timers", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player, el } = shaderPlayer();
+  const deleted = [];
+  let removedCanvas = false;
+  let observerDisconnected = 0;
+  let stillDropped = false;
+  player._shaderGl = { deleteTexture: (tex) => deleted.push(tex) };
+  player.dropStillPictures = () => { stillDropped = true; };
+
+  withCanvases(() => player.op_sh(["sh", 2, shaderLayer(3)]));
+  assert.equal(player.screenShader, el);
+  assert.ok(player.root.classList.contains("nsh-fx"));
+  el._shader.textures = ["screen-tex", null, null, null];
+  el._shaderCanvas = { remove: () => { removedCanvas = true; } };
+  el._shaderObserver = { disconnect: () => { observerDisconnected++; } };
+  el._contentObserver = { disconnect: () => { observerDisconnected++; } };
+  el._contentMark = () => {};
+  const removedListeners = [];
+  player.root.removeEventListener = (type, fn, capture) => removedListeners.push([type, fn, capture]);
+  player.stillPicturesTimer = setTimeout(() => player.dropStillPictures(), 500);
+  player.shaderFrameQueued = true;
+
+  let navDoneCalled = false;
+  let navRemoved = false;
+  const navRunning = { done: () => { navDoneCalled = true; } };
+  const navOverlay = {
+    parentNode: player.root,
+    remove: () => { navRemoved = true; },
+    _shader: {
+      nav: true,
+      running: navRunning,
+      textures: [null, null, "nav-from", "nav-to"],
+      timer: 0,
+    },
+  };
+  navOverlay._shader.timer = setTimeout(() => {
+    if (navOverlay._shader?.running === navRunning) player.endTransition(navOverlay);
+  }, 400);
+  player.root._navOverlay = navOverlay;
+  player.shaderViews.add(navOverlay);
+
+  player.stop();
+
+  assert.equal(player.shaderViews.size, 0);
+  assert.equal(player.screenShader, null);
+  assert.ok(!player.root.classList.contains("nsh-fx"));
+  assert.equal(removedCanvas, true);
+  assert.equal(observerDisconnected, 2);
+  assert.equal(el._shader, null);
+  assert.equal(el._contentMark, null);
+  assert.equal(removedListeners.length, 2);
+  assert.equal(navRemoved, true);
+  assert.equal(navOverlay._shader, null);
+  assert.equal(player.root._navOverlay, null);
+  assert.equal(player.shaderFrameQueued, false);
+  assert.equal(player.stillPicturesTimer, null);
+  assert.deepEqual(deleted, ["screen-tex", "nav-from", "nav-to"]);
+
+  t.mock.timers.tick(1000);
+  assert.equal(navDoneCalled, false, "cancelled nav shader timer does not fire after stop");
+  assert.equal(stillDropped, false, "cancelled still-pictures timer does not fire after stop");
+});
+
 test("a transition deletes its from and to textures when it ends, and keeps its others", () => {
   const { player, el } = shaderPlayer();
   const deleted = [];
@@ -5817,6 +5881,58 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
     assert.deepEqual(names(), ["onShow"]);
     timers();
     assert.deepEqual(names(), ["onShow", "onDismiss"]);
+  });
+});
+
+test("re-presenting a leaving dialog cancels its pending dismiss timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // Dismiss, then present again before the 350ms dismiss timer fires.
+    player.dismiss(dialog);
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.equal(removed, 0, "stale dismiss timer does not remove the re-presented dialog");
+    assert.deepEqual(names(), ["onShow", "onShow"], "stale dismiss timer does not emit onDismiss");
+  });
+});
+
+test("a second dismissal after re-presenting does not finish early on the first timer", () => {
+  presenting(({ player, dialog, frame, timers, names }) => {
+    let removed = 0;
+    dialog.remove = () => { removed++; };
+    player.present(dialog);
+    frame();
+    frame();
+    timers();
+    assert.deepEqual(names(), ["onShow"]);
+
+    // First dismissal (e.g. hideHosted with reported = true) schedules a timer.
+    player.dismiss(dialog, true);
+    const firstDismissTimer = dialog._dismissTimer;
+    assert.ok(firstDismissTimer, "first dismiss scheduled a timer");
+
+    // Host returns and re-presents the modal, cancelling the first dismiss timer.
+    player.present(dialog);
+    assert.equal(dialog._dismissTimer, 0, "re-presenting cleared the first dismiss timer");
+    frame();
+    frame();
+
+    // Dismiss again: only the new timer runs, removing once and emitting one onDismiss.
+    player.dismiss(dialog);
+    assert.ok(dialog._dismissTimer && dialog._dismissTimer !== firstDismissTimer);
+    assert.equal(removed, 0);
+    timers();
+    assert.equal(removed, 1);
+    assert.deepEqual(names(), ["onShow", "onShow", "onDismiss"]);
   });
 });
 

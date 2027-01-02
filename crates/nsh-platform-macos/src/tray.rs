@@ -43,7 +43,12 @@ use objc2_foundation::{
     NSCopying, NSMutableAttributedString, NSObjectProtocol, NSRange, NSSize, NSString,
 };
 
-use crate::{chrome, image::Load, surface::Surface, window_state};
+use crate::{
+    chrome::{self, MenuShown},
+    image::Load,
+    surface::Surface,
+    window_state,
+};
 
 /// The side of the square the icon is fitted in, in points: the menu bar's
 /// icon size (`NSStatusBar`'s thickness leaves 3 points around it).
@@ -59,11 +64,15 @@ struct Item {
     /// The button's target (it does not retain it).
     target: Retained<TrayTarget>,
     menu: Option<Retained<NSMenu>>,
+    /// What the menu shows, which a next one may only change.
+    menu_shown: Option<MenuShown>,
     /// The loads of the menu's icons, given up with it.
     menu_icons: Vec<Load>,
     /// The icon shown, or loading.
     icon: Option<Option<ImageSource>>,
     icon_load: Option<Load>,
+    /// The title shown, and its side.
+    title: Option<(Vec<TrayTitleRun>, TrayTitlePlacement)>,
     click: u32,
     menu_open: u32,
     /// Survives updates from this app, but not removal or a change of owner.
@@ -134,8 +143,6 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
         return;
     };
     let mtm = surface.mtm;
-    let mut loads = Vec::new();
-    let menu = (!tray.menu.is_empty()).then(|| chrome::menu(surface, "", &tray.menu, &mut loads));
     let mut item = ITEM.with(|i| i.borrow_mut().take()).unwrap_or_else(|| {
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -152,9 +159,11 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
             // SAFETY: NSObject's initializer.
             target: unsafe { msg_send![super(TrayTarget::alloc(mtm).set_ivars(())), init] },
             menu: None,
+            menu_shown: None,
             menu_icons: Vec::new(),
             icon: None,
             icon_load: None,
+            title: None,
             click: 0,
             menu_open: 0,
             opening: None,
@@ -164,10 +173,18 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
     if item.owner != surface.key() || tray.menu.is_empty() {
         item.opening = None;
     }
+    // The items of another app's menu report to that app.
+    let updated = item.owner == surface.key()
+        && !tray.menu.is_empty()
+        && item
+            .menu_shown
+            .as_mut()
+            .is_some_and(|shown| shown.update(surface, &tray.menu));
     item.owner = surface.key();
     item.menu_items = tray.menu.clone();
-    replace_menu(&mut item, menu);
-    item.menu_icons = loads;
+    if !updated {
+        make_menu(surface, &mut item);
+    }
     item.click = tray.click;
     item.menu_open = tray.menu_open;
     item.context = (tray.menu_open != 0 && item.menu.is_some()).then(|| {
@@ -193,7 +210,11 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
             button.setAction(clicks.then_some(sel!(trayClicked:)));
         }
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
-        set_title(&button, &tray.title, tray.title_placement);
+        let title = (tray.title.clone(), tray.title_placement);
+        if item.title.as_ref() != Some(&title) {
+            set_title(&button, &title.0, title.1);
+            item.title = Some(title);
+        }
     }
     attach_menu(&item, mtm);
     if item.icon.as_ref() != Some(&tray.icon) {
@@ -208,14 +229,21 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
 pub(crate) fn relabel(surface: &Surface) {
     let Some(mut item) = ITEM.take() else { return };
     if item.owner == surface.key() {
-        let mut loads = Vec::new();
-        let menu = (!item.menu_items.is_empty())
-            .then(|| chrome::menu(surface, "", &item.menu_items, &mut loads));
-        replace_menu(&mut item, menu);
-        item.menu_icons = loads;
+        make_menu(surface, &mut item);
         attach_menu(&item, surface.mtm);
     }
     ITEM.set(Some(item));
+}
+
+/// Makes the item's menu from its `menu_items`.
+fn make_menu(surface: &Surface, item: &mut Item) {
+    let mut loads = Vec::new();
+    let (menu, shown) = (!item.menu_items.is_empty())
+        .then(|| chrome::menu_shown(surface, "", &item.menu_items, &mut loads))
+        .unzip();
+    replace_menu(item, menu);
+    item.menu_shown = shown;
+    item.menu_icons = loads;
 }
 
 /// Gives the item `menu`. A menu the item has takes the new one's items in

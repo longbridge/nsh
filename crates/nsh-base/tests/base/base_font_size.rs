@@ -44,7 +44,13 @@ fn Page() -> impl IntoElement {
                 .border_1()
                 .rounded(px(6.0)),
         )
-        .child(text_view().markdown("Body\n\n| Head |\n| --- |\n| Cell |\n\n```\ncode\n```\n"))
+        .child(
+            text_view()
+                .markdown("Body\n\n| Head |\n| --- |\n| Cell |\n\n```\ncode\n```\n")
+                .code_block_actions(vec![
+                    nsh_base::TextViewCodeAction::new("run").with_label("Run"),
+                ]),
+        )
         .child(
             view()
                 .w(px(300.0))
@@ -89,6 +95,12 @@ fn text_follows_a_change_and_points_code_and_the_window_stay() {
     let fonts =
         |app: &Headless| ["Body", "Head", "Cell", "code", "source"].map(|text| size(app, text));
     let [body, head, cell, code, source] = fonts(&app);
+    // The button around a code block's action, whose style is shared.
+    let action = |app: &Headless| {
+        let layout = app.screen().layout("label:Run").unwrap().unwrap();
+        layout.bounds.size.height
+    };
+    assert_eq!(action(&app), px(24.0));
     for press in ["id:larger", "id:other"] {
         app.press(press).unwrap();
         app.wait_for("text:/ rem 20$/").unwrap();
@@ -97,6 +109,7 @@ fn text_follows_a_change_and_points_code_and_the_window_stay() {
         let shown = fonts(&app);
         assert_eq!(shown[..3], grown, "{press}");
         assert_eq!(shown[3..], [code, source], "{press}");
+        assert_eq!(action(&app), px(30.0), "{press}");
     }
 }
 

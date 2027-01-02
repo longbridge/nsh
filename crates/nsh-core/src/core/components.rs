@@ -12454,7 +12454,9 @@ fn diff_indexed_live(
             .iter()
             .map(|&(i, _)| (i, (i64::from(i) + delta) as u32))
             .collect();
-        return Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)));
+        return Some(Rc::new(ListDiff::from_sparse(
+            old_count, new_count, pairs, 0,
+        )));
     }
 
     // General path: probe a local window around the live cells' span (plus the
@@ -12506,7 +12508,8 @@ fn diff_indexed_live(
             }
         }
     }
-    let mut pairs = Vec::with_capacity(live.len());
+    let looked_for = live.len();
+    let mut pairs = Vec::with_capacity(looked_for);
     for (old_i, old_k) in live {
         if let Some(positions) = new_by_key.get_mut(&old_k)
             && let Some(new_j) = positions.pop_front()
@@ -12514,7 +12517,10 @@ fn diff_indexed_live(
             pairs.push((old_i, new_j));
         }
     }
-    Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)))
+    let unfound = (looked_for - pairs.len()) as u32;
+    Some(Rc::new(ListDiff::from_sparse(
+        old_count, new_count, pairs, unfound,
+    )))
 }
 
 /// Moves the live cells of a view's list as its rows moved (`diff`, now

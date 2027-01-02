@@ -737,6 +737,25 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, what is above the app's activity**: in the launch mode `singleTask` the system closes it whenever
+  something starts the activity, also the app's icon: a sign-in page or a file picker was gone when the user came
+  back. So `AppActivity` and `DevActivity` are `singleTop`, and `OpenActivity`, which is `singleTask` and has no window,
+  takes links, shares and files for them. It hands each on in the extras of the icon's intent (`AppTask.handOn`): a
+  task keeps the intent it started with, and the system only brings the task back, with what is above the app, when
+  that intent comes again. So the icon brings the app back however it was started, and a link arrives each time it is
+  opened. `relinquishTaskIdentity` leaves the task's identity to the app's activity, and `resumeWhilePausing` starts
+  the app without waiting for the sender's activity to pause. The system shows no splash screen for an activity
+  without a window, so a link that starts the app shows none. A press in the system's shade, on a notification or the
+  media controls, closes what is above the app too (`Notifications.launch`). Where the system makes a second activity
+  of the app all the same, for an SDK's intent above such a page or a link that names the activity, that one hands on
+  what it was opened with and finishes (`AppTask.leavesToFirst`). An activity made again for a configuration change
+  never does, as it runs the app. `OpenActivity` finishes in `onResume`, not in `onCreate`: a second link that comes
+  while the process starts goes to the same activity (`onNewIntent`), and the system drops it for a finished one.
+  Up to Android 10 the activities have no task affinity (`nsh_task_affinity`, a string by version), so that no other
+  app's page opens in the app's task; `OpenActivity` then runs in a task of its own. From Android 11 an affinity is the
+  app's own, and they keep the default one: without it each link took about 25 ms more, and a page that an SDK starts
+  for a new task was gone when the user came back by the icon.
+  `tests/recents/run.py` checks this on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or

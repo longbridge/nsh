@@ -1472,7 +1472,8 @@ states are the item's (`selected` for screen readers and `selected:`, every day 
 `disabled`; the real focus; `project_data` for `data-range-start` / `-end` / `-middle`, `data-range-preview-start`
 / `-end` / `-middle`, `data-today`, `data-outside`): a day's content is rendered under its month and date, so the
 keys, the mouse, a pick and the focus render nothing, a turn renders the days it brings once each, and with several
-months those still shown keep theirs (their holders move to the cells that now show them). The preview reaches to
+months those still shown keep theirs (their holders move to the cells that now show them). Today follows the clock
+(`Grid::follow_today`): a new day renders the two days it changes and turns nothing. The preview reaches to
 `Grid::reach`, the enabled day the mouse moved over last (a day's `onMouseMove`, so a cell whose date changed under
 a still mouse is read again on the next move) or the keyboard's `cursor` once it moves, whichever came last. It stays
 when the mouse leaves the days, as React Aria's highlighted range does: a desktop date picker opens with the keyboard
