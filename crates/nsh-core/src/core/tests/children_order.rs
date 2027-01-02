@@ -3235,6 +3235,164 @@ fn a_region_keeps_its_place_as_the_slot_after_it_goes() {
     );
 }
 
+/// The row after the slot of a [`LinesInLazyRows`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowAfter {
+    One,
+    Two,
+    Region,
+}
+
+thread_local! {
+    static ROW_AFTER: Cell<RowAfter> = const { Cell::new(RowAfter::One) };
+}
+
+/// Forty rows in a scroll view: lines ([`LINES`]) in row 30, the slot in row 31
+/// (or with the lines, at [`LinesAt::View`]), and a [`RowAfter`] after it, the
+/// first of those that wait as placeholders. After the rows, the slot again
+/// while [`GATE`] is open. Shown once [`SHOWN`] is set.
+#[component]
+fn LinesInLazyRows(props: LabeledProps) -> impl IntoElement {
+    let at = LINES_AT.with(Cell::get);
+    let row_after = ROW_AFTER.with(Cell::get);
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let shown = signal(false);
+    SHOWN.with(|s| s.set(Some(shown)));
+    let count = signal(1);
+    LINES.with(|s| s.set(Some(count)));
+    let lines = move || {
+        dynamic(move || {
+            (0..count.get())
+                .map(|i| view().test_id(&format!("line-{i}")).into_element())
+                .collect::<Vec<_>>()
+        })
+        .into_element()
+    };
+    let label = props.label;
+    let slot = move || {
+        let slot = label.get_untracked().expect("a slot");
+        slot.element().into_element()
+    };
+    let after = |i: &str| view().test_id(&format!("after{i}")).h(px(20.0));
+    let rows = move || {
+        each(
+            || (0..40).collect::<Vec<u32>>(),
+            |&i| i,
+            move |i, _| {
+                let row = match (i.get_untracked(), at) {
+                    (30, LinesAt::View) => view().h(px(20.0)).into_element(),
+                    (30, LinesAt::Rows) => lines(),
+                    (30, _) => when(|| true, lines).into_element(),
+                    (31, LinesAt::View) => {
+                        when(|| true, move || vec![lines(), slot()]).into_element()
+                    }
+                    (31, LinesAt::RegionsInRows) => when(|| true, slot).into_element(),
+                    (31, _) => slot(),
+                    (32, _) => match row_after {
+                        RowAfter::One => after("").into_element(),
+                        RowAfter::Two => {
+                            return vec![after("-0").into_element(), after("-1").into_element()];
+                        }
+                        RowAfter::Region => when(|| true, move || after("")).into_element(),
+                    },
+                    _ => view().h(px(20.0)).into_element(),
+                };
+                vec![row]
+            },
+        )
+    };
+    let content = move || {
+        let content = view().child(rows()).child(when(move || gate.get(), slot));
+        scroll().test_id("scroll").h(px(100.0)).child(content)
+    };
+    view().child(when(move || shown.get(), content))
+}
+
+/// Fills the slot of a [`LinesInLazyRows`] with pages.
+#[component]
+fn FillsLinesInLazyRows(_props: GroupProps) -> impl IntoElement {
+    view().child(LinesInLazyRows::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A region before a row whose slot is gone puts what comes later before the
+/// row that takes the place of the placeholder after them.
+#[test]
+fn a_region_before_a_slot_that_left_follows_the_placeholder_after_it() {
+    let set_lines = |n| LINES.with(Cell::get).unwrap().set(n);
+    let mut wrong = Vec::new();
+    let ways = [(true, false), (true, true), (false, false), (false, true)];
+    for at in [
+        LinesAt::View,
+        LinesAt::Rows,
+        LinesAt::RegionsInRows,
+        LinesAt::Regions,
+    ] {
+        for row_after in [RowAfter::One, RowAfter::Two, RowAfter::Region] {
+            for (by_js, moved) in ways {
+                LINES_AT.with(|s| s.set(at));
+                ROW_AFTER.with(|s| s.set(row_after));
+                let mut c = if by_js {
+                    let mut c = create_js::<LinesInLazyRows>(&[]);
+                    js_fills_slot(&mut c);
+                    c
+                } else {
+                    mount_js::<FillsLinesInLazyRows>(&[])
+                };
+                write(&mut c, || SHOWN.with(Cell::get).unwrap().set(true));
+                let after = match row_after {
+                    RowAfter::Two => "after-0 after-1",
+                    _ => "after",
+                };
+                let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+                    let mut got = within(c, 2);
+                    got.retain(|id| id != "scroll");
+                    let got = got.join(" ");
+                    let moved = moved && step != "filled";
+                    let expected = format!("{expected}{}", if moved { " page-0" } else { "" });
+                    if got != expected {
+                        wrong.push(format!(
+                            "{at:?}, {row_after:?} after, by_js {by_js}, moved {moved}: {step}\n  \
+                         got      {got}\n  expected {expected}"
+                        ));
+                    }
+                };
+                check(&c, "filled", "line-0 page-0");
+                if moved {
+                    write(&mut c, || GATE.with(Cell::get).unwrap().set(true));
+                } else if by_js {
+                    apply(&mut c, vec![js_removes(4)]);
+                    let _ = c.commit();
+                } else {
+                    write(&mut c, || set_pages(0));
+                }
+                // The lines go before the placeholder now.
+                write(&mut c, || set_lines(2));
+                check(&c, "emptied", "line-0 line-1");
+                let scroll = c.nodes.iter().find_map(|(_, node)| {
+                    let id = node.props.as_deref()?.test_id.as_deref()?;
+                    (id == "scroll").then_some(node.id)
+                });
+                let end = point(Points::ZERO, Points(560.0));
+                c.set_scroll_offset(scroll.expect("the scroll view"), end, 0);
+                while c.commit().is_some() {}
+                check(&c, "the row made", &format!("line-0 line-1 {after}"));
+                write(&mut c, || set_lines(3));
+                check(&c, "a line", &format!("line-0 line-1 line-2 {after}"));
+                write(&mut c, || set_lines(0));
+                write(&mut c, || set_lines(1));
+                check(&c, "a new line", &format!("line-0 {after}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Rows by [`KIDS`], the first with lines ([`LINES`]) last in it: after rows by
 /// [`INNER`], with the slot the row after it, or else before the slot.
 #[component]

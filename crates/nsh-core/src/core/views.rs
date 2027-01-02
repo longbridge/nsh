@@ -1252,18 +1252,23 @@ impl<M: TextEngine> Core<M> {
     fn after_left(&self, mut anchor: Anchor, host: NodeId) -> Option<Anchor> {
         let inst = self.components.instances.get(&host)?;
         let mut after = None;
-        while match anchor {
+        while self.is_left_slot(anchor, inst) {
+            anchor = self.after_left_slot(anchor, host, inst);
+            after = Some(anchor);
+        }
+        after
+    }
+
+    /// Whether `anchor`, in the view of `inst`, is a slot that left its element.
+    fn is_left_slot(&self, anchor: Anchor, inst: &Instance) -> bool {
+        match anchor {
             Anchor::Slot(version) => self.slot_placed(version, inst).is_none(),
             Anchor::Filled(version) => {
                 let mut fills = inst.fills.iter();
                 !fills.any(|f| f.placement_version == version && f.at != Placement::None)
             }
             _ => false,
-        } {
-            anchor = self.after_left_slot(anchor, host, inst);
-            after = Some(anchor);
         }
-        after
     }
 
     /// Region `region` keeps what its anchor is now ([`Self::after_left`]).
@@ -2115,8 +2120,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Updates any preceding sibling region, `Children` placement, or `Filled`
     /// slot in `children[..slot]` whose anchor pointed to `Anchor::Node(old_id)`
-    /// to `new_anchor`. Stops at the first concrete node or region (O(1) when
-    /// `children[slot - 1]` is a normal row node).
+    /// or to a slot that left to `new_anchor`. Stops at the first concrete node
+    /// or region (O(1) when `children[slot - 1]` is a normal row node).
     fn update_preceding_anchors(
         &mut self,
         children: &[Expanded],
@@ -2126,13 +2131,22 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) {
-        for e in children[..slot].iter().rev() {
+        for (i, e) in children[..slot].iter().enumerate().rev() {
             match e.part {
                 Part::Region(prev_region) => {
-                    let prev = self.components.regions.get(&prev_region);
-                    if prev.is_some_and(|prev| prev.anchor == Anchor::Node(old_id))
-                        && let Some(region) = self.set_region_anchor(prev_region, new_anchor, inst)
-                    {
+                    let Some(prev) = self.components.regions.get(&prev_region) else {
+                        break;
+                    };
+                    let after = if prev.anchor == Anchor::Node(old_id) {
+                        new_anchor
+                    } else if self.is_left_slot(prev.anchor, inst) {
+                        // (What is last in it may go before the node by now:
+                        // [`Self::keep_region_anchor`].)
+                        self.anchor_after(&children[i + 1..slot], host, inst, new_anchor)
+                    } else {
+                        break;
+                    };
+                    if let Some(region) = self.set_region_anchor(prev_region, after, inst) {
                         self.follow_anchor(region, host, inst);
                     }
                     break;
@@ -2167,6 +2181,7 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 Part::Fill(_) | Part::Tooltip => {}
+                Part::Slot if self.slot_left(e) => {}
                 _ if e.id != 0 => break,
                 _ => {}
             }
