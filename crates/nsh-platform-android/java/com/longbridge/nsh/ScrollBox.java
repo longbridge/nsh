@@ -1690,6 +1690,7 @@ final class ScrollBox extends FrameLayout implements Node {
     private void fellShort(int x, int y) {
         if (shortBatch != mounter.batch) {
             shortBatch = mounter.batch;
+            mounter.missed.add(this);
             shortX = shortY = 0;
         }
         shortX += x;
@@ -1697,8 +1698,9 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
-     * How far short of what this batch's {@code scrollByPx} asked the view is, after one that said so. A list's rows are
-     * led by what it asked, to stay where they show: {@link Mounter} takes this back from where they start to slide.
+     * How far short of what this batch's {@code scrollByPx} asked the view is, when it is in {@link Mounter#missed}. A
+     * list's rows are led by what it asked, to stay where they show: {@link Mounter} takes this back from where they
+     * start to slide.
      */
     int shortX() {
         return shortX;
@@ -1708,14 +1710,13 @@ final class ScrollBox extends FrameLayout implements Node {
         return shortY;
     }
 
-    /** Scrolls by so much, and says whether the view may be short of that now, or was before. */
-    boolean scrollByPx(float dx, float dy) {
+    void scrollByPx(float dx, float dy) {
         applied++;
         int ix = carry.stepX(dx), iy = carry.stepY(dy);
         if (rescaling) {
             rescaledX += ix;
             rescaledY += iy;
-            return false;
+            return;
         }
         boolean owed = owedX != 0 || owedY != 0;
         if (!owed) owedToCommand = false;
@@ -1734,7 +1735,6 @@ final class ScrollBox extends FrameLayout implements Node {
             ((ZScroll) scroller).shiftGlide(scroller.getScrollX() - fromX, scroller.getScrollY() - fromY);
         }
         if (owed) fellShort(ix - (scroller.getScrollX() - fromX), iy - (scroller.getScrollY() - fromY));
-        return owed;
     }
 
     /**

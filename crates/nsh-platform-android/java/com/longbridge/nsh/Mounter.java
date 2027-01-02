@@ -737,8 +737,8 @@ final class Mounter {
 
     /** Counts the batches ({@link Box.Frame#led}). */
     int batch;
-    /** The scroll views that could not go as far as this batch asked ({@link ScrollBox#shortY}). */
-    private final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
+    /** The scroll views that went less far than this batch asked, or farther ({@link ScrollBox#shortY}). */
+    final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
     /** The rows led in this batch that are yet to be placed ({@link #placeLed}). */
     private final java.util.ArrayList<View> led = new java.util.ArrayList<>();
 
@@ -776,6 +776,7 @@ final class Mounter {
 
     void apply(byte[] bytes, Object[] objects, long seq) {
         batch++;
+        missed.clear();  // Some may have paid what they owed since the last one.
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
             int op = b.getInt();
@@ -996,10 +997,7 @@ final class Mounter {
                 case SCROLL_BY: {
                     View v = views.get(b.getInt());
                     float dx = b.getFloat(), dy = b.getFloat();
-                    if (v instanceof ScrollBox) {
-                        ScrollBox box = (ScrollBox) v;
-                        if (box.scrollByPx(dx * density, dy * density) && !missed.contains(box)) missed.add(box);
-                    }
+                    if (v instanceof ScrollBox) ((ScrollBox) v).scrollByPx(dx * density, dy * density);
                     break;
                 }
                 case REFRESHING: {
@@ -1223,7 +1221,6 @@ final class Mounter {
             layoutAnimation = null;
             frameContentId = -1;
         }
-        missed.clear();
         created.clear();
         placed.clear();
         carried.clear();

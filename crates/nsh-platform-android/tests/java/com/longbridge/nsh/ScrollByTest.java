@@ -140,7 +140,7 @@ public final class ScrollByTest {
         String mounter = bytecode("Mounter");
         String apply = method(mounter, "apply(byte[], java.lang.Object[], long);");
         check("Mounter.apply passes unrounded floats to ScrollBox.scrollByPx",
-                apply.contains("ScrollBox.scrollByPx:(FF)"));
+                apply.contains("ScrollBox.scrollByPx:(FF)V"));
 
         String scrollBox = bytecode("ScrollBox");
         String scrollBy = method(scrollBox, "scrollByPx(float, float);");
