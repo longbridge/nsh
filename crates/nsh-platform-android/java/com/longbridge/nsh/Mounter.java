@@ -2076,7 +2076,7 @@ final class Mounter {
             Box.place(root);
             return;
         }
-        if (headerItems.contains(id)) {
+        if (!headerItems.isEmpty() && headerItems.contains(id)) {
             // A header item: the toolbar (or the row of a leading item and its title) places it at its size.
             headerSizes.put(id, new int[] {px(w), px(h)});
             if (v.getParent() instanceof android.widget.Toolbar || v.getParent() instanceof StackBox.ScreenBox.HeaderRow) {
@@ -2093,7 +2093,7 @@ final class Mounter {
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
         // A view of this batch appears in its place, unless the core put it where its move starts.
-        boolean fresh = created.contains(id);
+        boolean fresh = !created.isEmpty() && created.contains(id);
         if (fresh && t == null) placed.add(id);
         boolean moves = t != null && (!fresh || placed.contains(id)) && (f.right > f.left || f.bottom > f.top);
         int[] to = {px(x), px(y), px(x + w), px(y + h)};
