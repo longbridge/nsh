@@ -3813,6 +3813,375 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
 }
 
 #[test]
+fn merged_class_lists_are_both_lists_sorted_together() {
+    // What `merged` was: `over`'s rules added to a copy of `self`, then a
+    // stable sort.
+    fn sorted(base: &ClassList, over: &ClassList) -> ClassList {
+        let mut list = base.clone();
+        for rule in &over.rules {
+            list.add(rule.clone());
+        }
+        list.deps |= over.deps;
+        list.groups.extend(over.groups.iter().cloned());
+        for name in &over.containers {
+            if !list.containers.contains(name) {
+                list.containers.push(name.clone());
+            }
+        }
+        list.unknown.extend(over.unknown.iter().cloned());
+        list.tracked |= over.tracked;
+        list.rules.sort_by(|a, b| order(a).cmp(&order(b)));
+        list
+    }
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", 4.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let strings = [
+        "",
+        "p-2",
+        "p-4 p-2 hover:p-1",
+        "group hover:bg-red-500 dark:text-white !w-4 w-2 shadow-md ring-2",
+        "group/item group-hover:opacity-50 group-hover/item:h-2 group-active/item:h-3",
+        "data-[open]:h-2 group-data-[open]/item:w-3 aria-expanded:bg-blue-500 disabled:opacity-40",
+        "@container/side @md:p-3 md:p-5 placeholder:text-zinc-400 first:mt-0 dark:hover:bg-black",
+        "no-such-class w-(--width) rounded-lg !rounded-none translate-x-2 rotate-3 scale-110",
+        "focus-within:ring-1 active:scale-95 hover:!bg-red-100 dark:!bg-red-900",
+    ];
+    let mut lists: Vec<_> = strings.iter().map(|s| tailwind.get(s).0).collect();
+    // A Rust element's list, with a style prop's rules.
+    let mut rules: Vec<Rule> = tailwind
+        .get("h-2 hover:w-2 dark:bg-red-500")
+        .0
+        .rules
+        .clone();
+    let given: Vec<Rule> = tailwind
+        .get("h-4 hover:w-4 group-hover:p-2")
+        .0
+        .rules
+        .clone();
+    rules.extend(given.into_iter().map(|mut rule| {
+        rule.given = true;
+        rule
+    }));
+    lists.push(std::rc::Rc::new(ClassList::from_rules(
+        rules,
+        vec!["".into()],
+    )));
+    // And merged ones, merged again.
+    let (a, b) = (lists[3].clone(), lists[9].clone());
+    lists.push(std::rc::Rc::new(b.merged(&a)));
+    for base in &lists {
+        for over in &lists {
+            assert_eq!(base.merged(over), sorted(base, over), "{base:?}\n{over:?}");
+        }
+    }
+}
+
+#[test]
+fn merged_lists_keep_each_ones_order_at_an_equal_place() {
+    let theme = Theme::default();
+    let opacity = |list: &ClassList| applied(&theme, list, false).view.opacity;
+    // A Rust element's own rule (`given`: of a style prop) of an opacity.
+    let own = |given: bool, o: f32| {
+        let set = Decl::Set(crate::StyleKey::Opacity, PropertyValue::Number(o.into()));
+        let rule = Rule::with(0, None, false, given, Rank::default(), vec![set]);
+        ClassList::from_rules(vec![rule], vec![])
+    };
+    let class = |s: &str| parse(&theme, s);
+    // Of the classes of one rank, the one written later wins.
+    assert_eq!(
+        opacity(&own(false, 0.9).merged(&class("opacity-50 opacity-25"))),
+        0.25
+    );
+    assert_eq!(
+        opacity(&own(false, 0.9).merged(&class("opacity-25 opacity-50"))),
+        0.5
+    );
+    // The element's own go under its classes, a style prop's over them.
+    assert_eq!(opacity(&own(false, 0.9).merged(&class("opacity-50"))), 0.5);
+    assert_eq!(
+        opacity(&own(true, 0.9).merged(&class("opacity-25 opacity-50"))),
+        0.9
+    );
+    // `!` ones over every plain one, the later of them winning.
+    assert_eq!(
+        opacity(&own(true, 0.9).merged(&class("!opacity-10 opacity-50"))),
+        0.1
+    );
+    assert_eq!(
+        opacity(&own(false, 0.9).merged(&class("!opacity-20 opacity-50 !opacity-10"))),
+        0.1
+    );
+    // One more variant wins over a style prop's plain one, hovered.
+    let hovered = |list: &ClassList| {
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: state::HOVERED,
+            position: 0,
+            group: &group,
+        };
+        let mut style = Style::default();
+        list.apply(&cx, &theme, &mut style, &mut ClassProps::default(), |_| {});
+        style.view.opacity
+    };
+    let list = own(true, 0.9).merged(&class("opacity-50 hover:opacity-25"));
+    assert_eq!((opacity(&list), hovered(&list)), (0.9, 0.25));
+    let list = class("hover:opacity-25").merged(&own(true, 0.9));
+    assert_eq!((opacity(&list), hovered(&list)), (0.9, 0.25));
+    // The app's classes, then a host's: the host's win at an equal place,
+    // under the style prop's still.
+    let user = class("opacity-50").merged(&class("opacity-25"));
+    assert_eq!(opacity(&own(false, 0.9).merged(&user)), 0.25);
+    assert_eq!(opacity(&own(true, 0.9).merged(&user)), 0.9);
+    let user = class("opacity-25").merged(&class("opacity-50"));
+    assert_eq!(opacity(&own(false, 0.9).merged(&user)), 0.5);
+}
+
+/// Every variant the parser knows, in its forms, and `!`.
+const PREFIXES: &[&str] = &[
+    "",
+    "!",
+    "hover:",
+    "hover:!",
+    "active:",
+    "focus:",
+    "focus-visible:",
+    "focus-within:",
+    "disabled:",
+    "enabled:",
+    "selected:",
+    "checked:",
+    "indeterminate:",
+    "aria-expanded:",
+    "aria-pressed:",
+    "aria-busy:",
+    "aria-checked:",
+    "aria-invalid:",
+    "aria-selected:",
+    "data-[open]:",
+    "data-open:",
+    "group-hover:",
+    "group-active/item:",
+    "group-focus-within:",
+    "group-data-[open]:",
+    "group-data-open/item:",
+    "group-aria-expanded:",
+    "first:",
+    "last:",
+    "odd:",
+    "even:",
+    "only:",
+    "placeholder:",
+    "selection:",
+    "dark:",
+    "dark:hover:",
+    "sm:",
+    "md:",
+    "2xl:",
+    "max-sm:",
+    "max-md:",
+    "min-[600px]:",
+    "max-[600px]:",
+    "@sm:",
+    "@max-md:",
+    "@[480px]:",
+    "@md/side:",
+    "portrait:",
+    "landscape:",
+    "ios:",
+    "android:",
+    "web:",
+    "terminal:",
+    "pointer-fine:",
+    "pointer-coarse:",
+    "rtl:",
+    "ltr:",
+    "motion-safe:",
+    "motion-reduce:",
+];
+
+/// Every utility the parser knows, as far as the names in its source and
+/// a spread of values reach: each name alone, and with each value (and
+/// negated), kept when it parses.
+fn utilities(theme: &Theme) -> Vec<String> {
+    const VALUES: &[&str] = &[
+        "0",
+        "1",
+        "2",
+        "4",
+        "12",
+        "px",
+        "0.5",
+        "1/2",
+        "full",
+        "auto",
+        "none",
+        "sm",
+        "md",
+        "lg",
+        "xl",
+        "2xl",
+        "red-500",
+        "red-500/50",
+        "white",
+        "current",
+        "transparent",
+        "inherit",
+        "[3px]",
+        "[#123456]",
+        "[50%]",
+        "[2]",
+        "[0.5]",
+        "(--width)",
+        "normal",
+        "center",
+        "start",
+        "end",
+        "between",
+        "x-2",
+        "y-2",
+        "t-2",
+        "r-2",
+        "b-2",
+        "l-2",
+        "s-2",
+        "e-2",
+        "tl-2",
+        "br-lg",
+        "ss-2",
+        "screen",
+        "min",
+        "max",
+        "fit",
+        "45",
+        "90",
+        "50",
+        "100",
+        "110",
+        "300",
+        "700",
+        "bold",
+        "tight",
+        "wide",
+        "relaxed",
+        "clip",
+        "ellipsis",
+        "dashed",
+        "solid",
+        "inset",
+        "offset-2",
+        "to-r",
+        "to-br",
+        "linear",
+        "in-out",
+        "spin",
+        "span-2",
+        "3",
+        "6",
+        "10",
+        "col",
+        "row",
+        "wrap",
+        "dense",
+        "contain",
+        "cover",
+        "visible",
+        "hidden",
+        "scroll",
+        "pointer",
+        "text",
+        "all",
+        "colors",
+        "opacity",
+        "transform",
+        "shadow",
+        "underline",
+        "through",
+        "nowrap",
+        "pretty",
+        "balance",
+        "reverse",
+        "x",
+        "y",
+        "[1fr_2fr]",
+        "[url(a.png)]",
+    ];
+    let source = include_str!("utilities.rs");
+    // Every piece between two quotes: code between literals has spaces or
+    // punctuation, and what else passes is not a utility.
+    let names: std::collections::BTreeSet<&str> = source
+        .split('"')
+        .filter(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .collect();
+    let mut out = std::collections::BTreeSet::new();
+    for name in names {
+        let stem = name.trim_end_matches('-');
+        let mut candidates = vec![stem.to_string()];
+        candidates.extend(VALUES.iter().map(|v| format!("{stem}-{v}")));
+        for c in candidates {
+            for c in [c.clone(), format!("-{c}")] {
+                if utilities::parse(theme, &c).is_some() {
+                    out.insert(c);
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+#[test]
+fn a_rule_applies_always_exactly_when_its_condition_is_the_default() {
+    let theme = Theme::default();
+    let all = utilities(&theme);
+    assert!(all.len() > 3000, "{}", all.len());
+    let mut seen = [0usize; 2];
+    for utility in &all {
+        for prefix in PREFIXES {
+            let class = format!("{prefix}{utility}");
+            for rule in &parse(&theme, &class).rules {
+                assert_eq!(rule.always, rule.cond == Condition::default(), "{class}");
+                seen[usize::from(rule.always)] += 1;
+            }
+        }
+    }
+    // A Rust element's own rules, and a style prop's.
+    let decls = || {
+        vec![Decl::Set(
+            crate::StyleKey::Opacity,
+            PropertyValue::Number(0.5.into()),
+        )]
+    };
+    let rules = [
+        Rule::with(0, None, false, false, Rank::default(), decls()),
+        Rule::with(0, None, false, true, Rank::default(), decls()),
+        Rule::with(state::HOVERED, None, false, true, Rank::default(), decls()),
+        Rule::with(
+            0,
+            Some(("", state::HOVERED)),
+            false,
+            false,
+            Rank::default(),
+            decls(),
+        ),
+        Rule::with(0, None, true, true, Rank::default(), decls()),
+        Rule::state_style(state::PRESSED, Rank::default(), vec![]),
+    ];
+    for rule in ClassList::from_rules(rules.to_vec(), vec![]).rules {
+        assert_eq!(rule.always, rule.cond == Condition::default(), "{rule:?}");
+        seen[usize::from(rule.always)] += 1;
+    }
+    assert!(seen[0] > 150_000 && seen[1] > 7000, "{seen:?}");
+}
+
+#[test]
 fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
     let mut tokens = crate::element::Tokens::default();
     tokens.set_number("width", -1.0);

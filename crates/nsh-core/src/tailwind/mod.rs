@@ -269,6 +269,23 @@ pub(crate) struct Condition {
     not_states: u16,
     /// A group name and its required states.
     group: Option<(Box<str>, u16)>,
+    /// Required [`position`] bits (all of them).
+    position: u8,
+    /// Applies to an input's placeholder.
+    placeholder: bool,
+    /// Applies to the selection (and caret) of an input or selectable text.
+    selection: bool,
+    /// What few rules require, apart and shared: every rule is copied into
+    /// each list merged from its own (a component's styles and the app's
+    /// classes) and dropped with it. This way copying or dropping the
+    /// others looks at one field for these, and copying these allocates
+    /// nothing.
+    rare: Option<Rc<RareCondition>>,
+}
+
+/// The parts of a [`Condition`] few rules have.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RareCondition {
     /// `data-*` attributes the node must have (`data-<name>:`), by name.
     data: Vec<Box<str>>,
     /// The `@container` queried (`@md/sidebar:`; `""`: the nearest), and
@@ -279,12 +296,32 @@ pub(crate) struct Condition {
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Required [`position`] bits (all of them).
-    position: u8,
-    /// Applies to an input's placeholder.
-    placeholder: bool,
-    /// Applies to the selection (and caret) of an input or selectable text.
-    selection: bool,
+}
+
+impl RareCondition {
+    /// `group`: the group [`Condition::group`] names.
+    fn matches(&self, group: Option<&str>, data: Data<'_>) -> bool {
+        if !self.data.iter().all(|d| (data.data)(None, d)) {
+            return false;
+        }
+        if let Some(name) = group
+            && !self.group_data.iter().all(|d| (data.data)(Some(name), d))
+        {
+            return false;
+        }
+        if let Some(name) = &self.container {
+            // As CSS: without such a container the query does not match.
+            let Some(w) = (data.container)(name) else {
+                return false;
+            };
+            if self.container_min.is_some_and(|m| w < m)
+                || self.container_max.is_some_and(|m| w >= m)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Condition {
@@ -310,27 +347,20 @@ impl Condition {
         if cx.position & self.position != self.position {
             return false;
         }
-        if !self.data.iter().all(|d| (data.data)(None, d)) {
-            return false;
-        }
         if let Some((name, states)) = &self.group
-            && ((cx.group)(name) & states != *states
-                || !self.group_data.iter().all(|d| (data.data)(Some(name), d)))
+            && (cx.group)(name) & states != *states
         {
             return false;
         }
-        if let Some(name) = &self.container {
-            // As CSS: without such a container the query does not match.
-            let Some(w) = (data.container)(name) else {
-                return false;
-            };
-            if self.container_min.is_some_and(|m| w < m)
-                || self.container_max.is_some_and(|m| w >= m)
-            {
-                return false;
-            }
-        }
-        true
+        let group = self.group.as_ref().map(|(name, _)| &**name);
+        self.rare
+            .as_deref()
+            .is_none_or(|rare| rare.matches(group, data))
+    }
+
+    /// [`Self::rare`], made if it is not.
+    fn rare_mut(&mut self) -> &mut RareCondition {
+        Rc::make_mut(self.rare.get_or_insert_default())
     }
 
     /// Applies to a pseudo-element (`placeholder:`, `selection:`): only
@@ -361,6 +391,8 @@ impl Condition {
                 .is_some_and(|(_, states)| states & state::INTERACTION != 0)
     }
 
+    /// What it reads ([`deps`]). Every part of it shows here but a
+    /// pseudo-element's: [`Rule::always`] is told from it.
     fn deps(&self) -> u16 {
         let mut d = 0;
         if self.dark.is_some() {
@@ -390,11 +422,13 @@ impl Condition {
         if self.group.is_some() {
             d |= deps::GROUP;
         }
-        if !self.data.is_empty() {
-            d |= deps::DATA;
-        }
-        if self.container.is_some() {
-            d |= deps::CONTAINER;
+        if let Some(rare) = &self.rare {
+            if !rare.data.is_empty() {
+                d |= deps::DATA;
+            }
+            if rare.container.is_some() {
+                d |= deps::CONTAINER;
+            }
         }
         if self.position != 0 {
             d |= deps::POSITION;
@@ -413,6 +447,23 @@ pub(crate) struct Rule {
     important: bool,
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
+    /// Of a style prop's typed styles (`trackStyle`, Rust's): after the
+    /// rules of the same rank without it, so over them and under every
+    /// rule of one more variant.
+    pub(crate) given: bool,
+    /// [`Self::cond`] is the default one: the rule applies whatever the
+    /// node, and not to a pseudo-element. Most utilities have no variant;
+    /// applying their rules reads nothing of the node. Set as the rule
+    /// joins a list ([`ClassList::add`]).
+    always: bool,
+}
+
+impl Rule {
+    /// Applies to the node in `cx` (not to a pseudo-element).
+    #[inline]
+    fn applies(&self, cx: &Context<'_>, data: Data<'_>) -> bool {
+        self.always || !self.cond.pseudo() && self.cond.matches(cx, data)
+    }
 }
 
 /// One variant's place in Tailwind's variant order (Tailwind sorts the
@@ -561,6 +612,8 @@ impl Rule {
             rank: rank.into(),
             important: false,
             theme: false,
+            given: false,
+            always: false,
         }
     }
 
@@ -591,17 +644,20 @@ impl Rule {
     }
 
     /// [`Rule::new`], also requiring the nearest ancestor group `group`
-    /// (`""`: unnamed) in its states, and dark appearance when `dark`.
+    /// (`""`: unnamed) in its states, and dark appearance when `dark`;
+    /// `given`: of a style prop ([`Rule::given`]).
     pub(crate) fn with(
         states: u16,
         group: Option<(&str, u16)>,
         dark: bool,
+        given: bool,
         rank: Rank,
         decls: Vec<Decl>,
     ) -> Self {
         let mut rule = Self::new(states, rank, decls);
         rule.cond.group = group.map(|(name, states)| (name.into(), states));
         rule.cond.dark = dark.then_some(true);
+        rule.given = given;
         rule
     }
 }
@@ -760,6 +816,17 @@ fn normalized(mut rule: Rule) -> Rule {
 }
 
 impl ClassList {
+    /// How many rules it has.
+    #[cfg(test)]
+    pub(crate) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// The rules of a style prop's declarations ([`Rule::given`]), in order.
+    pub(crate) fn given_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(|r| r.given)
+    }
+
     /// [`deps`] bits.
     #[inline]
     pub fn deps(&self) -> u16 {
@@ -882,7 +949,7 @@ impl ClassList {
         }
         if self.flags & rule_flags::DEFAULTS != 0 {
             for rule in &self.rules {
-                if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+                if !rule.applies(cx, data) {
                     continue;
                 }
                 for decl in rule.decls.iter() {
@@ -904,7 +971,7 @@ impl ClassList {
         let mut state_background = false;
         let mut state_image = false;
         for rule in &self.rules {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+            if !rule.applies(cx, data) {
                 continue;
             }
             important |= rule.important;
@@ -964,12 +1031,8 @@ impl ClassList {
                 p.touched = 0;
                 p.transform_parts = 0;
             }
-            for rule in self
-                .rules
-                .iter()
-                .filter(|r| r.important && !r.cond.pseudo())
-            {
-                if rule.cond.matches(cx, data) {
+            for rule in self.rules.iter().filter(|r| r.important) {
+                if rule.applies(cx, data) {
                     for decl in rule.decls.iter() {
                         decl.apply(&given, rule.important, style, props, parts.as_mut());
                     }
@@ -1014,7 +1077,7 @@ impl ClassList {
     fn text_colors(&self, cx: &Context<'_>, data: Data<'_>) -> [Option<Color>; 2] {
         let mut out = [None; 2];
         for rule in &self.rules {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+            if !rule.applies(cx, data) {
                 continue;
             }
             for decl in rule.decls.iter() {
@@ -1037,29 +1100,20 @@ impl ClassList {
             list.tracked |= state::PRESSED | state::HOVERED | state::FOCUS_WITHIN;
             list.groups = groups;
         }
-        list.rules
-            .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
+        list.rules.sort_by(|a, b| order(a).cmp(&order(b)));
         list
     }
 
     fn add(&mut self, rule: Rule) {
-        let rule = normalized(rule);
-        self.deps |= rule.cond.deps();
+        let mut rule = normalized(rule);
+        // What a condition reads is what it has: none, and not of a
+        // pseudo-element, it is the default one.
+        let deps = rule.cond.deps();
+        rule.always = deps == 0 && !rule.cond.pseudo();
+        debug_assert_eq!(rule.always, rule.cond == Condition::default(), "{rule:?}");
+        self.deps |= deps;
         self.positions |= rule.cond.position;
-        if let Some((name, states)) = &rule.cond.group {
-            let data = !rule.cond.group_data.is_empty();
-            match self.group_reads.iter_mut().find(|r| r.name == *name) {
-                Some(read) => {
-                    read.states |= states;
-                    read.data |= data;
-                }
-                None => self.group_reads.push(GroupRead {
-                    name: name.clone(),
-                    states: *states,
-                    data,
-                }),
-            }
-        }
+        self.read_group(&rule);
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
             self.tracked |= state::FOCUS_WITHIN;
@@ -1092,23 +1146,74 @@ impl ClassList {
     /// `self`, then `over`: at equal rank `over`'s rules win (the app's
     /// classes on a Rust component).
     pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
-        let mut list = self.clone();
-        for rule in &over.rules {
-            list.add(rule.clone());
+        // Every list is in order as it is made (`from_rules`, `parse`,
+        // this): one pass puts the two together, each rule copied once,
+        // `self`'s first at an equal place as a stable sort keeps them.
+        debug_assert!(self.rules.is_sorted_by(|a, b| order(a) <= order(b)));
+        debug_assert!(over.rules.is_sorted_by(|a, b| order(a) <= order(b)));
+        let mut rules = Vec::with_capacity(self.rules.len() + over.rules.len());
+        let (mut a, mut b) = (self.rules.as_slice(), over.rules.as_slice());
+        while let (Some(x), Some(y)) = (a.first(), b.first()) {
+            if order(y) < order(x) {
+                rules.push(y.clone());
+                b = &b[1..];
+            } else {
+                rules.push(x.clone());
+                a = &a[1..];
+            }
         }
-        list.deps |= over.deps;
-        list.groups.extend(over.groups.iter().cloned());
+        rules.extend(a.iter().chain(b).cloned());
+        let mut list = ClassList {
+            rules,
+            // `over`'s rules were added to it: what they depend on, track
+            // and hold is in its own.
+            deps: self.deps | over.deps,
+            tracked: self.tracked | over.tracked,
+            flags: self.flags | over.flags,
+            positions: self.positions | over.positions,
+            groups: self.groups.iter().chain(&over.groups).cloned().collect(),
+            group_reads: self.group_reads.clone(),
+            containers: self.containers.clone(),
+            unknown: self.unknown.iter().chain(&over.unknown).cloned().collect(),
+        };
+        for rule in &over.rules {
+            list.read_group(rule);
+        }
         for name in &over.containers {
             if !list.containers.contains(name) {
                 list.containers.push(name.clone());
             }
         }
-        list.unknown.extend(over.unknown.iter().cloned());
-        list.tracked |= over.tracked;
-        list.rules
-            .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
         list
     }
+
+    /// Notes what `rule` reads of its group ([`Self::group_reads`]).
+    fn read_group(&mut self, rule: &Rule) {
+        if let Some((name, states)) = &rule.cond.group {
+            let data = rule
+                .cond
+                .rare
+                .as_ref()
+                .is_some_and(|r| !r.group_data.is_empty());
+            match self.group_reads.iter_mut().find(|r| r.name == *name) {
+                Some(read) => {
+                    read.states |= states;
+                    read.data |= data;
+                }
+                None => self.group_reads.push(GroupRead {
+                    name: name.clone(),
+                    states: *states,
+                    data,
+                }),
+            }
+        }
+    }
+}
+
+/// Where a rule goes in its list: `!` ones last, then by rank, a style
+/// prop's after the rest of its rank ([`Rule::given`]).
+fn order(rule: &Rule) -> (bool, &Rank, bool) {
+    (rule.important, &rule.rank, rule.given)
 }
 
 /// The greatest number of parsed class tokens kept before the cache is cleared.
@@ -1270,8 +1375,7 @@ fn parse_tokens(classes: &str, mut parse_token: impl FnMut(&str) -> Option<Token
         }
     }
     // Stable: equal ranks keep the order of the string.
-    list.rules
-        .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
+    list.rules.sort_by(|a, b| order(a).cmp(&order(b)));
     list
 }
 
@@ -1409,6 +1513,8 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         // `rounded-md` with a `radius-md` token: one rule, since numbers
         // are the same in both appearances, that follows the tokens.
         theme: utilities::reads_token(theme, utility),
+        given: false,
+        always: false,
     }))
 }
 
@@ -1468,6 +1574,8 @@ fn themed(
         rank: rank.clone(),
         important,
         theme: true,
+        given: false,
+        always: false,
     };
     // `dark:bg-primary` only needs the dark values.
     if dark_only {
@@ -1658,8 +1766,9 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
         v => {
             // `data-range-start`: Tailwind 4's boolean form, `[data-range-start]`.
             if let Some(name) = v.strip_prefix("data-").filter(|n| data_name(n)) {
-                if !cond.data.iter().any(|d| **d == *name) {
-                    cond.data.push(name.into());
+                let rare = cond.rare_mut();
+                if !rare.data.iter().any(|d| **d == *name) {
+                    rare.data.push(name.into());
                 }
                 return Some(Key::data(name));
             }
@@ -1674,8 +1783,9 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     if *entry.0 != *name {
                         return None;
                     }
-                    if !cond.group_data.iter().any(|d| **d == *data) {
-                        cond.group_data.push(data.into());
+                    let rare = cond.rare_mut();
+                    if !rare.group_data.iter().any(|d| **d == *data) {
+                        rare.group_data.push(data.into());
                     }
                     let mut group = Rank::default();
                     group.add_group(&Key::data(data), name);
@@ -1788,7 +1898,7 @@ fn container_variant(theme: &Theme, query: &str, cond: &mut Condition) -> Option
         return None;
     }
     // One container per rule: `@md/a:@max-lg/b:` cannot hold at once.
-    match &cond.container {
+    match cond.rare.as_deref().and_then(|r| r.container.as_ref()) {
         Some(n) if **n != *name => return None,
         _ => {}
     }
@@ -1803,7 +1913,8 @@ fn container_variant(theme: &Theme, query: &str, cond: &mut Condition) -> Option
     let (width, unit, value) =
         width_query(theme, size, |n| theme.containers.get(n).map(|w| (*w, true)))?;
     let thousandths = (f64::from(value) * 1000.0).round() as i64;
-    cond.container = Some(name.into());
+    let rare = cond.rare_mut();
+    rare.container = Some(name.into());
     let key = |order, value| Key {
         order,
         unit: unit as u8,
@@ -1811,10 +1922,10 @@ fn container_variant(theme: &Theme, query: &str, cond: &mut Condition) -> Option
         name: (!name.is_empty()).then(|| name.into()),
     };
     Some(if max {
-        cond.container_max = Some(cond.container_max.map_or(width, |w| w.min(width)));
+        rare.container_max = Some(rare.container_max.map_or(width, |w| w.min(width)));
         key(rank::CONTAINER_MAX, -thousandths)
     } else {
-        cond.container_min = Some(cond.container_min.map_or(width, |w| w.max(width)));
+        rare.container_min = Some(rare.container_min.map_or(width, |w| w.max(width)));
         key(rank::CONTAINER_MIN, thousandths)
     })
 }

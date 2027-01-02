@@ -503,6 +503,8 @@ design and its reasons: `reactive-components.md`.
   to its own in the state's variant, as `.selected(|s| ..)` would (theme colors follow the appearance natively, bound
   parts their signals; a bound `Style` adds them as a bound part when it has typed styles as the element is made, so a
   style prop left unset or set from JS costs nothing more), and a page's `.header_style(..)` as `header_style_with`'s.
+  Typed styles given with `.inline_style(..)` win over the element's own and over its plain classes (`app_class`), as
+  JS's declarations do; a class for a state or the appearance (`hover:`, `dark:`) stays over them.
 - **What a view gives a nested component's element** (`chip()`) goes on the component's root, after
   the root's own, as its styles do: an inline style (`.inline_style(..)`), animated values (`.bind_opacity(&v)`,
   `.bind_translate_y(&v)`), insets (bound ones are a binding, applied again when they change), on a rooted

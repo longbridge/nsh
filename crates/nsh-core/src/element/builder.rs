@@ -1181,9 +1181,11 @@ pub trait Element: IntoElement + Sized {
     }
 
     /// An inline style the app passed (a prop of type `Style`, React
-    /// Native's names), over the element's styles.
+    /// Native's names), over the element's styles and its classes
+    /// ([`Self::app_class`]). Of a style a Rust app made with the typed
+    /// styles, a class for a state (`hover:`, `dark:`) stays over it.
     fn inline_style(mut self, style: impl IntoReactive<Style>) -> Self {
-        Style::apply(self.node(), style, Variant::default(), |a, patch| {
+        Style::apply(self.node(), style, Variant::GIVEN, |a, patch| {
             a.inline = patch
         });
         self
@@ -1197,7 +1199,7 @@ pub trait Element: IntoElement + Sized {
         Style::apply_bound(
             self.node(),
             Rc::new(style),
-            Variant::default(),
+            Variant::GIVEN,
             true,
             |a, patch| a.inline = patch,
         );
@@ -1407,8 +1409,9 @@ pub trait Element: IntoElement + Sized {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Style(
     pub(crate) Option<std::rc::Rc<crate::StylePatch>>,
-    /// The typed styles it was made of (Rust's), applied as the element's
-    /// own are.
+    /// The typed styles it was made of (Rust's), applied with the element's
+    /// own: over its plain classes as an inline style, in the state's
+    /// variant as a state's.
     pub(crate) StyleRefinement,
 );
 
@@ -1565,8 +1568,9 @@ impl Style {
         if typed {
             // Resolved here: the bound parts of what it adds would not run
             // in this resolution.
-            node.style
-                .bind(move |s| s.extend_as(variant, f().1.resolved()));
+            node.style.bind_as(variant, move |s| {
+                s.extend_resolving(variant, f().1.resolved())
+            });
         }
     }
 }

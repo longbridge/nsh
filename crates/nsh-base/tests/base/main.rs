@@ -47,6 +47,7 @@ mod menu_typeahead;
 mod number_input;
 mod otp_input;
 mod pagination;
+mod part_styles;
 mod plot;
 mod plot_moves;
 mod popups;
