@@ -481,6 +481,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * outer box's to take.
      */
     boolean contentWrapper;
+
+    /** Whether it may take a touch itself: not a wrapper ({@link #contentWrapper}), nor a box-none box. */
+    private boolean takesTouches() {
+        return !contentWrapper && pointerEvents != 2;
+    }
+
     private Path clipPath;
 
     private Path clipPath() {
@@ -2814,8 +2820,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (contentWrapper) return false;
-        if (pointerEvents == 2) return false;
+        if (!takesTouches()) return false;
         boolean pressable = pressable(), pannable = pannable(), twoFinger = twoFinger();
         if (!pressable && !pannable && !twoFinger) {
             // A pan gate keeps the touches that go down on it, as UIKit's hit test gives them to it: left untaken, the
@@ -2988,8 +2993,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 target = null;
                 if (taps) return;
                 for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
-                    // A box-none box takes no touch itself.
-                    if (!(p instanceof Box) || ((Box) p).pointerEvents == 2) continue;
+                    if (!(p instanceof Box) || !((Box) p).takesTouches()) continue;
                     int id = ((Box) p).id;
                     if (holds ? mounter.handlesPress(id) : mounter.handlesTap(id)) {
                         target = (Box) p;

@@ -12,7 +12,7 @@ for (const id of ["plain", "inert"]) {
   });
 }
 
-for (const id of ["own", "both"]) {
+for (const id of ["own", "card", "both"]) {
   test(`a hold on a view that listens to long presses is its own (${id})`, async () => {
     const app = await open("./LinkedText.tsx");
     await app.longPress(`id:${id}`);
@@ -23,7 +23,7 @@ for (const id of ["own", "both"]) {
   });
 }
 
-for (const id of ["own", "inert"]) {
+for (const id of ["own", "card", "inert"]) {
   test(`a tap on a view that takes none opens the link (${id})`, async () => {
     const app = await open("./LinkedText.tsx");
     await app.press(`id:${id}`);
