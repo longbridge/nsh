@@ -2174,6 +2174,7 @@ fn frame(surface: &Rc<Surface>) {
     }
     // Before anything is borrowed, as AppKit calls views back.
     draw_editors(surface);
+    display_new_panels(surface);
     let Ok(mounter) = surface.mounter.try_borrow() else {
         return;
     };
@@ -2222,6 +2223,45 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Displays the overlays' panels ([`crate::popup`]) whose layers do not hold
+/// a reader due its backdrop yet. AppKit puts a new view's layer in its
+/// window's as it displays the window, and a panel that just opened can get
+/// its first pass before that: its picture would be empty, and stay so.
+fn display_new_panels(surface: &Surface) {
+    if !crate::popup::any_open() {
+        return;
+    }
+    let due = |view: &&NshView| {
+        let state = view.state();
+        state.shader.as_ref().is_some_and(|s| s.backdrop_stale)
+    };
+    // AppKit calls views back.
+    let due: Vec<NshView> = (surface.shaders.views.borrow().iter())
+        .filter(due)
+        .cloned()
+        .collect();
+    for view in due {
+        if let Some(window) = view.ns().window()
+            && let Some(host) = crate::popup::host_in(&window)
+            && !(host.layer()).is_some_and(|root| holds(&root, &view))
+        {
+            window.displayIfNeeded();
+        }
+    }
+}
+
+/// Whether `view`'s layer is in `root`'s tree.
+fn holds(root: &CALayer, view: &NshView) -> bool {
+    let mut at = view.ns().layer();
+    while let Some(layer) = at {
+        if same(&layer, root) {
+            return true;
+        }
+        at = layer.superlayer();
+    }
+    false
 }
 
 /// Whether screen shader `view` is due a picture of a root whose new
