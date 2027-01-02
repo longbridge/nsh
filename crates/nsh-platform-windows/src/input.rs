@@ -328,6 +328,8 @@ impl Key {
 pub(crate) struct Input {
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// The pace of a mouse drag's moves ([`paced_move`]).
+    move_pace: MovePace,
     /// The mouse buttons held as of the last mouse message
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
@@ -729,6 +731,9 @@ pub(crate) fn reset(surface: &Surface) {
     let input = &surface.input;
     crate::chrome::reset_hover(surface);
     input.pointers.borrow_mut().clear();
+    input.move_pace.held.take();
+    input.move_pace.sent.set(None);
+    input.move_pace.asked.set(false);
     input.mouse_buttons.set(0);
     input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
@@ -3269,6 +3274,11 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
     }
     if p.reporting {
         report(surface, TouchPhase::Move, &p, activated);
+        if p.mode == Mode::Idle {
+            // What the drag becomes is open: JS hears of each move at once,
+            // to take the gesture before a native drag starts (see below).
+            flush_move(surface);
+        }
     }
     if p.mode == Mode::TwoFinger {
         put(surface, p);
@@ -3370,6 +3380,8 @@ fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancel
 /// The pointer lifted (or was cancelled): ends what it did.
 fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     if let Some(item) = p.item.take() {
+        // What the item tells the app comes after the moves before it.
+        flush_move(surface);
         let kind = if cancelled {
             PointerKind::Cancel
         } else {
@@ -3428,7 +3440,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
 /// Sends the touches of the reporting pointers, `changed` being the one
 /// that `phase` is about (it is not in the list while it is handled), and
 /// the view whose pan activation fired with it.
-fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Option<NodeId>) {
+fn report(surface: &Rc<Surface>, phase: TouchPhase, changed: &Pointer, activated: Option<NodeId>) {
     let points = {
         let pointers = surface.input.pointers.borrow();
         pointers
@@ -3505,11 +3517,158 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
         modifiers: changed.modifiers.core(),
         activated,
     };
+    // A test hears of each move, and may have stopped the clock.
+    if changed.key == Key::Mouse && phase == TouchPhase::Move && !surface.testing() {
+        paced_move(surface, event);
+        return;
+    }
     surface.event(
         ROOT_ID,
         EventKind::Touch,
         EventPayload::Touch(Box::new(event)),
     );
+}
+
+/// The moves of a mouse drag on their way to the engine ([`paced_move`]),
+/// with times of [`Surface::clock`].
+#[derive(Default)]
+pub(crate) struct MovePace {
+    /// The window the drag is in, by its root.
+    root: Cell<NodeId>,
+    /// The moves that wait, merged.
+    held: RefCell<Option<Box<TouchEvent>>>,
+    /// When the last three moves came, the oldest first.
+    came: Cell<[f64; 3]>,
+    /// When the last one went to the engine, until its batch comes.
+    sent: Cell<Option<f64>>,
+    /// How long the last batch took.
+    turn: Cell<f64>,
+    /// When the swap chain last had room for a frame, or one was drawn.
+    room: Cell<f64>,
+    /// The swap chain says when it has room for a frame ([`room_came`]).
+    asked: Cell<bool>,
+}
+
+/// Sends a mouse drag's move to the engine, or merges it with the next
+/// ([`TouchEvent::merge_move`]): Windows sends a move for each report of the
+/// mouse (up to 1000 a second and more) while the thread keeps up, where
+/// AppKit and GTK merge them, and each costs the engine a layout that the
+/// next replaces before it is shown.
+///
+/// Only a move that the next ones replace for sure waits: one of a mouse that
+/// reports more than four times a frame, in the first part of the frame. In
+/// its last quarter, and before that for as long as the engine takes, one
+/// goes as soon as the engine is done with the last, so the next frame shows
+/// as late a one as it can. What waits
+/// goes with them, when the swap chain has room for a frame
+/// ([`room_came`]), or before the next event that is not a move
+/// ([`Surface::event`]).
+fn paced_move(surface: &Rc<Surface>, event: TouchEvent) {
+    let pace = &surface.input.move_pace;
+    let activates = event.activated.is_some();
+    pace.root.set(surface.input_root().id());
+    {
+        let mut held = pace.held.borrow_mut();
+        match &mut *held {
+            Some(held) => held.merge_move(event),
+            None => *held = Some(Box::new(event)),
+        }
+    }
+    let frame = crate::fps::refresh_period().as_secs_f64();
+    let now = surface.clock();
+    // Of several moves: those of a slow mouse come close together too, after
+    // the thread was busy.
+    let [third, second, last] = pace.came.get();
+    pace.came.set([second, last, now]);
+    let sparse = now - third >= frame * 0.75;
+    let soon = now >= pace.room.get() + frame * 0.75 - pace.turn.get();
+    // No longer than that: a move that changes nothing has no batch.
+    let busy = pace.sent.get().is_some_and(|at| now - at < frame / 4.0);
+    if activates || sparse || (soon && !busy) || frame_room(surface) {
+        flush_move(surface);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A frame is on its way to the display, for a test without a window.
+    static HELD_ROOM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the next frame of the drag's window can be drawn now. If not,
+/// [`room_came`] is called once it can.
+fn frame_room(surface: &Surface) -> bool {
+    let pace = &surface.input.move_pace;
+    #[cfg(test)]
+    if HELD_ROOM.get() {
+        pace.asked.set(true);
+        return false;
+    }
+    let ready = |swap: &RefCell<Option<crate::gfx::SwapChain>>| {
+        swap.try_borrow()
+            .is_ok_and(|swap| swap.as_ref().is_none_or(|swap| swap.has_room()))
+    };
+    let room = match pace.root.get() {
+        ROOT_ID => ready(&surface.swap),
+        root => crate::app_window::with_swap(surface, root, ready).unwrap_or(true),
+    };
+    if !room {
+        pace.asked.set(true);
+    }
+    room
+}
+
+/// The swap chain of window `root` has room for a frame (`WM_NSH_PAINT`):
+/// the moves that wait go. True when that was all it was asked for, and no
+/// frame is `pending`.
+pub(crate) fn room_came(surface: &Surface, root: NodeId, pending: bool) -> bool {
+    let pace = &surface.input.move_pace;
+    if pace.root.get() != root || !pace.asked.replace(false) {
+        return false;
+    }
+    pace.room.set(surface.clock());
+    flush_move(surface);
+    !pending
+}
+
+/// What the engine sent was applied: the first since a move went is taken
+/// for its own.
+pub(crate) fn batch_came(surface: &Surface) {
+    let pace = &surface.input.move_pace;
+    if let Some(sent) = pace.sent.take() {
+        pace.turn.set(surface.clock() - sent);
+    }
+}
+
+/// Window `root` drew a frame: the next can be drawn a frame after this one
+/// had room.
+pub(crate) fn frame_drawn(surface: &Surface, root: NodeId) {
+    let pace = &surface.input.move_pace;
+    let frame = crate::fps::refresh_period().as_secs_f64();
+    let now = surface.clock();
+    if pace.root.get() != root {
+        return;
+    }
+    if now - pace.room.get() >= frame / 2.0 {
+        pace.room.set(now);
+    }
+    // A frame of a resize takes the wait for room that moves were left to.
+    let waits = pace.held.borrow().is_some();
+    if waits && frame_room(surface) {
+        flush_move(surface);
+    }
+}
+
+/// Sends the moves [`paced_move`] holds.
+pub(crate) fn flush_move(surface: &Surface) {
+    let pace = &surface.input.move_pace;
+    let Some(event) = pace.held.take() else {
+        return;
+    };
+    if pace.sent.get().is_none() {
+        pace.sent.set(Some(surface.clock()));
+    }
+    surface.event(ROOT_ID, EventKind::Touch, EventPayload::Touch(event));
 }
 
 /// Runs `f` on pointer `key` after `ms` unless its press `generation` ended.
@@ -8715,6 +8874,148 @@ mod tests {
             assert_eq!((ev.tilt_x, ev.tilt_y), (0.0, 0.0));
         }
         reset(&surface);
+    }
+
+    /// A mouse that reports many times a frame costs the engine a layout only
+    /// for the moves near the frame's end, which it may show.
+    #[test]
+    fn a_mouse_drag_merges_the_moves_no_frame_shows() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        let target = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 400.0, 200.0),
+        );
+        target.state_mut().events.set(EventKind::Touch, true);
+        surface.record_events();
+        let mouse = |kind, x: f32| {
+            let event = PointerEvent {
+                kind,
+                x,
+                y: 50.0,
+                button: 0,
+                buttons: u8::from(kind != PointerKind::Up),
+                pointer: 0,
+                touch: false,
+                pen: false,
+                time: f64::from(x) / 1000.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            };
+            pointer(&surface, event);
+        };
+        // The touches sent since the last call: the phase, where, and the
+        // moves merged into it.
+        let sent = || {
+            let touch = |(_, _, payload)| match payload {
+                EventPayload::Touch(t) => {
+                    let point = &t.points[0];
+                    let merged: Vec<_> = point.coalesced.iter().map(|s| s.page.x.0).collect();
+                    Some((t.phase, point.page.x.0, merged))
+                }
+                _ => None,
+            };
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(touch)
+                .collect::<Vec<_>>()
+        };
+        use TouchPhase::{End, Move, Start};
+
+        mouse(PointerKind::Down, 10.0);
+        mouse(PointerKind::Move, 12.0);
+        mouse(PointerKind::Move, 14.0);
+        mouse(PointerKind::Move, 20.0);
+        assert_eq!(
+            sent(),
+            [
+                (Start, 10.0, vec![]),
+                (Move, 12.0, vec![]),
+                (Move, 14.0, vec![]),
+                (Move, 20.0, vec![]),
+            ],
+            "each until the drag's kind is known"
+        );
+        // A frame just had room, and the clock runs on: a slow machine must
+        // not reach the frame's end.
+        let pace = &surface.input.move_pace;
+        let early = || {
+            pace.room.set(surface.clock() + 60.0);
+            pace.came.set([surface.clock() + 60.0; 3]);
+            pace.turn.set(0.0);
+        };
+        let drag = |x| {
+            early();
+            mouse(PointerKind::Move, x);
+        };
+        HELD_ROOM.set(true);
+        drag(21.0);
+        drag(22.0);
+        assert_eq!(sent(), [], "the next replace them");
+        assert!(pace.asked.get());
+        assert!(room_came(&surface, ROOT_ID, false));
+        assert!(!room_came(&surface, ROOT_ID, false), "asked once");
+        assert_eq!(sent(), [(Move, 22.0, vec![21.0])]);
+        drag(22.5);
+        assert!(!room_came(&surface, ROOT_ID, true), "the frame is drawn");
+        assert_eq!(sent(), [(Move, 22.5, vec![])]);
+
+        // A frame that took the wait for room leaves another.
+        drag(22.75);
+        pace.asked.set(false);
+        frame_drawn(&surface, ROOT_ID);
+        assert!(pace.asked.get());
+        HELD_ROOM.set(false);
+        frame_drawn(&surface, ROOT_ID);
+        HELD_ROOM.set(true);
+        assert_eq!(sent(), [(Move, 22.75, vec![])]);
+
+        // At the end of the frame each goes, with what waited.
+        drag(23.0);
+        pace.came.set([surface.clock() + 60.0; 3]);
+        pace.room.set(surface.clock() - 1.0);
+        pace.sent.set(Some(surface.clock() + 60.0));
+        mouse(PointerKind::Move, 23.5);
+        assert_eq!(sent(), [], "the engine is at the last one");
+        pace.came.set([surface.clock() + 60.0; 3]);
+        pace.sent.set(None);
+        mouse(PointerKind::Move, 24.0);
+        assert_eq!(sent(), [(Move, 24.0, vec![23.0, 23.5])]);
+        // Earlier while the engine is slow.
+        pace.sent.set(Some(surface.clock() - 70.0));
+        batch_came(&surface);
+        assert!(pace.turn.get() >= 70.0);
+        let turn = pace.turn.get();
+        early();
+        pace.turn.set(turn);
+        mouse(PointerKind::Move, 24.5);
+        assert_eq!(sent(), [(Move, 24.5, vec![])]);
+        // And each of a mouse that reports a few times a frame.
+        early();
+        pace.came.set([surface.clock() - 1.0; 3]);
+        mouse(PointerKind::Move, 24.75);
+        assert_eq!(sent(), [(Move, 24.75, vec![])]);
+        // And while nothing is on its way to the display.
+        HELD_ROOM.set(false);
+        drag(25.0);
+        assert_eq!(sent(), [(Move, 25.0, vec![])]);
+        HELD_ROOM.set(true);
+
+        // What comes after the moves is told after them.
+        drag(27.0);
+        surface.event(2, EventKind::Layout, EventPayload::None);
+        surface.control(|_| ());
+        assert_eq!(sent(), [], "what a batch laid out sends none early");
+        surface.event(2, EventKind::Press, EventPayload::None);
+        assert_eq!(sent(), [(Move, 27.0, vec![])], "before what the user does");
+        drag(28.0);
+        early();
+        mouse(PointerKind::Up, 28.0);
+        assert_eq!(sent(), [(Move, 28.0, vec![]), (End, 28.0, vec![])]);
+        HELD_ROOM.set(false);
     }
 
     #[test]

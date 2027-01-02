@@ -488,7 +488,10 @@ impl Native for WindowsNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        self.drag_to(from, to, options, true)
+        self.drag_to(from, to, options, true)?;
+        // The drag is where it is held: its last move waits for no frame.
+        self.in_target(|s| crate::input::flush_move(s));
+        Ok(())
     }
 
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {

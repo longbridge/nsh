@@ -1308,6 +1308,20 @@ impl Surface {
         ) {
             self.chrome.context_area.take();
         }
+        // The moves of a drag that wait for the frame go before what the user
+        // does next. A view the pointer passes over, and what a batch laid
+        // out, are told at once: they come with each move, and would send
+        // the next one early.
+        if !matches!(
+            kind,
+            EventKind::MouseEnter
+                | EventKind::MouseLeave
+                | EventKind::MouseMove
+                | EventKind::Layout
+                | EventKind::TextLayout
+        ) {
+            crate::input::flush_move(self);
+        }
         #[cfg(test)]
         if let Some(log) = self.recorded_events.borrow_mut().as_mut() {
             log.push((id, kind, payload));
@@ -1882,6 +1896,11 @@ impl Surface {
         }
     }
 
+    /// Whether the main window waits to be drawn.
+    pub(crate) fn paint_pending(&self) -> bool {
+        self.invalid.get()
+    }
+
     /// Draws the window (`WM_PAINT`).
     pub(crate) fn paint(self: &Rc<Self>) {
         if self.painting.get() {
@@ -1917,6 +1936,7 @@ impl Surface {
         }
         match result {
             crate::render::FrameResult::Done => {
+                crate::input::frame_drawn(self, ROOT_ID);
                 cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
                 if self.repaint.replace(false) && crate::window::is_paintable(hwnd) {
                     // What changed while the frame was drawn (a text field's text
@@ -2393,6 +2413,7 @@ impl Surface {
         }
         if applied {
             self.write_animations();
+            crate::input::batch_came(self);
         }
         self.ensure_ticking();
         if let (Some(started), Some(fps)) = (started, self.fps()) {

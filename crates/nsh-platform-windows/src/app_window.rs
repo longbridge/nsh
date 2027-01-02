@@ -169,6 +169,17 @@ fn get(surface: &Surface, id: NodeId) -> Option<Rc<AppWindow>> {
         .cloned()
 }
 
+/// `f` with the swap chain of the window showing dialog root `id`; none
+/// without one.
+pub(crate) fn with_swap<R>(
+    surface: &Surface,
+    id: NodeId,
+    f: impl FnOnce(&RefCell<Option<crate::gfx::SwapChain>>) -> R,
+) -> Option<R> {
+    let windows = surface.windows.try_borrow().ok()?;
+    windows.iter().find(|w| w.id == id).map(|w| f(&w.swap))
+}
+
 /// Whether dialog root `id` is shown in a window of its own.
 pub(crate) fn is_window(surface: &Surface, id: NodeId) -> bool {
     surface.windows.borrow().iter().any(|w| w.id == id)
@@ -1420,6 +1431,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     }
     match result {
         crate::render::FrameResult::Done => {
+            crate::input::frame_drawn(surface, window.id);
             crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
         }
         crate::render::FrameResult::Deferred => {
@@ -1696,6 +1708,14 @@ pub(crate) fn handle(
             }
             // SAFETY: as above.
             let _ = unsafe { EndPaint(hwnd, &ps) };
+            Some(Some(LRESULT(0)))
+        }
+        // Room for a drag's next move, as in a surface's own window.
+        crate::window::WM_NSH_PAINT
+            if window
+                .as_ref()
+                .is_some_and(|w| crate::input::room_came(surface, id, w.invalid.get())) =>
+        {
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_PAINT => {

@@ -500,6 +500,20 @@ impl Latency {
         false
     }
 
+    /// Whether `WM_NSH_PAINT` is on its way ([`Latency::defer`]).
+    fn waits(&self) -> bool {
+        self.wake.armed.load(Ordering::Acquire)
+    }
+
+    /// As [`Latency::ready`], but leaves the token to a wait that is under
+    /// way: a deferred frame is drawn only by that wait's `WM_NSH_PAINT`.
+    fn has_room(&self) -> bool {
+        if self.waits() {
+            return self.wake.holding.load(Ordering::Acquire);
+        }
+        self.ready()
+    }
+
     /// Waits until a frame may be drawn (takes a token), at most `timeout`.
     /// A wait [`Latency::defer`] registered is cancelled first: it would take
     /// the token in this one's place and hand it over only through
@@ -778,6 +792,14 @@ impl SwapChain {
         }
     }
 
+    /// As [`SwapChain::ready`], for one who will not draw.
+    pub(crate) fn has_room(&self) -> bool {
+        // A wait that fires between the two leaves the token behind it.
+        self.latency.has_room()
+            || (!self.latency.waits() && !self.latency.defer())
+            || self.latency.wake.holding.load(Ordering::Acquire)
+    }
+
     /// Whether a resized window's frame can be presented: waits for the
     /// frame in flight to be shown, at most [`RESIZE_FRAME_WAIT`], since a
     /// frame queued past it would show every later one that much late. A
@@ -837,6 +859,29 @@ mod tests {
     use nsh_core::image::{MemoryCache, budget};
 
     use super::*;
+
+    /// Asking for room takes no token from a frame that waits for it.
+    #[test]
+    fn room_leaves_the_token_to_a_deferred_frame() {
+        let latency = Latency {
+            // SAFETY: a plain call; the handle is closed by `Drop`.
+            handle: unsafe {
+                windows::Win32::System::Threading::CreateSemaphoreW(None, 1, 1, None)
+            }
+            .unwrap(),
+            wake: Arc::new(Wake {
+                holding: AtomicBool::new(false),
+                armed: AtomicBool::new(true),
+                hwnd: 0,
+            }),
+            wait: Cell::new(HANDLE::default()),
+        };
+        assert!(!latency.has_room(), "the frame that waits gets it");
+        // The wait fired.
+        latency.wake.armed.store(false, Ordering::Release);
+        assert!(latency.has_room(), "the token was left");
+        assert!(latency.has_room(), "and is held until a frame is presented");
+    }
 
     struct BudgetClearGuard(Option<RwLockWriteGuard<'static, ()>>);
 
