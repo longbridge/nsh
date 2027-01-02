@@ -412,7 +412,7 @@ impl Builder {
         ui_sets: &[nsh_core::element::Registry],
         cache: Option<PathBuf>,
     ) -> Self {
-        let mut path = path.replace('\\', "/");
+        let mut path = resolve::unprefixed(&path.replace('\\', "/")).into_owned();
         // (A module given as text only, `app.tsx`: the modules of its
         // extensions need a directory.)
         if !path.contains('/') {

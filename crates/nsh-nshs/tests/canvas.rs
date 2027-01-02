@@ -164,3 +164,62 @@ fn draws_once_laid_out() {
         "{shown:?}"
     );
 }
+
+/// A chart's data is often `any`: the canvas converts it, as the web's does.
+#[test]
+fn converts_any_values() {
+    let source = r#"import { Canvas, type CanvasRenderingContext2D, mount, Path2D } from "nsh";
+const data: any = JSON.parse('{"count":5,"x":"1.5","path":"M0 0 L10 0"}');
+function draw(cx: CanvasRenderingContext2D): void {
+  cx.fillText(data.count, data.x, 10);
+  cx.fillRect(data.x, 0, data.count, data.x);
+  cx.lineWidth = data.x;
+  const gradient = cx.createLinearGradient(0, 0, data.x, 0);
+  gradient.addColorStop(data.zero ?? "0", "red");
+  cx.fillStyle = gradient;
+  const path = new Path2D(data.path);
+  path.lineTo(data.x, 2);
+  cx.fill(path);
+  if (cx.isPointInPath(path, data.x, 1)) cx.save();
+  if (cx.measureText(data.count).width > 0) cx.save();
+}
+mount(() => <Canvas draw={draw} />);
+"#;
+    let path = format!("{}/tests/fixtures/any.tsx", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+    let mut app = nsh_nshs::App::start_with(&path, source, &[], &Environment::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    app.set_text_measurers(
+        Box::new(|_, text| nsh_core::Points(text.chars().count() as f32 * 6.0)),
+        Box::new(|_, _| (nsh_core::Points(9.0), nsh_core::Points(3.0))),
+    );
+    let canvas = listened(&take(&mut app), EventKind::Layout)[0];
+    let frame = Bounds {
+        origin: point(nsh_core::Points(0.0), nsh_core::Points(0.0)),
+        size: size(nsh_core::Points(100.0), nsh_core::Points(50.0)),
+    };
+    app.dispatch_event(canvas, EventKind::Layout, &EventPayload::Layout(frame));
+    let ops = take(&mut app);
+    let drawing = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Draw { drawing, .. } => Some(drawing.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no drawing: {ops:#?}"));
+    let d = &drawing.ops;
+    assert!(
+        d.iter()
+            .any(|op| matches!(op, CanvasOp::FillText { text, .. } if &**text == "5")),
+        "{d:#?}"
+    );
+    assert!(
+        d.iter()
+            .any(|op| matches!(op, CanvasOp::LineWidth(w) if format!("{w:?}").contains("1.5"))),
+        "{d:#?}"
+    );
+    assert!(
+        d.iter()
+            .any(|op| matches!(op, CanvasOp::Fill(Some(p), _) if p.len() == 3)),
+        "{d:#?}"
+    );
+}

@@ -619,7 +619,7 @@ pub(crate) fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view:
 
 /// Closes `popup`, of overlay `view` in `root` where these are still there.
 fn close(surface: &Surface, popup: &Rc<Popup>, view: Option<&NshView>, root: Option<&NshView>) {
-    OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
+    let _ = OPEN.try_with(|o| o.borrow_mut().retain(|p| !Rc::ptr_eq(p, popup)));
     popup.popover.popdown();
     popup.popover.unparent();
     // One that left its view keeps what was measured until it opens again;
@@ -632,7 +632,9 @@ fn close(surface: &Surface, popup: &Rc<Popup>, view: Option<&NshView>, root: Opt
     if let Some(root) = root {
         root.queue_draw();
     }
-    let any = OPEN.with_borrow(|o| o.iter().any(|p| p.surface == surface.key()));
+    let any = OPEN
+        .try_with(|o| o.borrow().iter().any(|p| p.surface == surface.key()))
+        .unwrap_or(false);
     if !any {
         for (window, handler) in surface.popups.watched.take() {
             if let Some(window) = window.upgrade() {
@@ -1254,11 +1256,12 @@ pub(crate) fn on_popup_of(root: &NshView, event: &gdk::Event) -> bool {
     let Some(target) = event.surface() else {
         return false;
     };
-    OPEN.with_borrow(|o| {
-        o.iter().any(|p| {
+    OPEN.try_with(|o| {
+        o.borrow().iter().any(|p| {
             p.popover.surface().as_ref() == Some(&target) && p.root.upgrade().as_ref() == Some(root)
         })
     })
+    .unwrap_or(false)
 }
 
 /// Whether any popup is open on this thread: the root views' drawing

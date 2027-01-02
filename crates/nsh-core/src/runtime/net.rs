@@ -167,7 +167,10 @@ mod native {
     };
 
     use super::{Socket, TIMEOUT};
-    use crate::element::{Held, JsError, io_code};
+    use crate::{
+        element::{Held, JsError, io_code},
+        runtime::tcp,
+    };
 
     /// An error with Node's properties: `code` (from `error` when it has
     /// one, else `fallback`) and `syscall`, keeping `message`.
@@ -234,33 +237,24 @@ mod native {
                     "getaddrinfo",
                 ))
             })?;
-        let mut last_error = None;
-        let mut connected = None;
-        for address in addresses {
-            match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(address)).await {
-                Ok(Ok(stream)) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Ok(Err(error)) => last_error = Some(error),
-                Err(_) => {
-                    return Err(with_address(timed_out(
-                        format!("connecting to {operation} timed out"),
-                        "connect",
-                    )));
-                }
-            }
-        }
-        let stream = connected.ok_or_else(|| {
-            let message = format!(
-                "connecting to {operation} failed: {}",
-                last_error
-                    .as_ref()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "host resolved to no addresses".into())
-            );
-            with_address(failed(message, last_error.as_ref(), "ENOTFOUND", "connect"))
-        })?;
+        let stream = tokio::time::timeout_at(deadline, tcp::connect(addresses))
+            .await
+            .map_err(|_| {
+                with_address(timed_out(
+                    format!("connecting to {operation} timed out"),
+                    "connect",
+                ))
+            })?
+            .map_err(|last_error| {
+                let message = format!(
+                    "connecting to {operation} failed: {}",
+                    last_error
+                        .as_ref()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "host resolved to no addresses".into())
+                );
+                with_address(failed(message, last_error.as_ref(), "ENOTFOUND", "connect"))
+            })?;
         let standard = stream.into_std()?;
         let closer = standard.try_clone()?;
         let (read, write) = tokio::net::TcpStream::from_std(standard)?.into_split();

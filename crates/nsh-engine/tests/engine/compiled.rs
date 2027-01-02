@@ -859,6 +859,79 @@ fn children_beside_a_branch_leave_their_siblings() {
     assert!(remade.is_empty(), "{remade:#?}");
 }
 
+const TYPE_ARGUMENTS: &str = r#"
+import { List, mount, signal, Text, View } from "nsh";
+
+interface Item<T extends string> {
+  value: T;
+  label: string;
+}
+interface ChoiceProps<T extends string> {
+  items: Item<T>[];
+  value: T;
+  onChange: (value: T) => void;
+  hitSlop?: number;
+}
+function Choice<T extends string>(props: ChoiceProps<T>) {
+  return (
+    <Text onPress={() => props.onChange(props.items[1].value)}>
+      {`${props.value}: ${props.items.map((item) => item.label).join()}`}
+    </Text>
+  );
+}
+
+const mode = signal<"a" | "b">("a");
+const label = signal("A");
+const more = { hitSlop: 2 };
+mount(() => (
+  <View role="button" aria-expanded={mode() === "b"}>
+    <Choice<"a" | "b">
+      value={mode()}
+      onChange={(v) => mode.set(v)}
+      items={[
+        { value: "a", label: label() },
+        { value: "b", label: "B" },
+      ]}
+    />
+    <Choice<"a" | "b">
+      {...more}
+      value={mode()}
+      onChange={(v) => mode.set(v)}
+      items={[
+        { value: "a", label: label() },
+        { value: "b", label: "C" },
+      ]}
+    />
+    <List<Item<"a" | "b">> each={[{ value: "b", label: label() }]} style={{ height: 100 }}>
+      {(item) => <Text onPress={() => mode.set(item().value)}>{`row ${item().label}`}</Text>}
+    </List>
+  </View>
+));
+"#;
+
+/// A component gets the type arguments written on its element, where an
+/// array reading a signal would not give them, and an attribute with a
+/// hyphen may change, though no prop has its name.
+#[test]
+fn type_arguments_and_changing_attributes_with_a_hyphen() {
+    let (engine, rx) = start_app(TYPE_ARGUMENTS);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    for shown in ["a: A,B", "a: A,C"] {
+        assert!(text_id(&first, shown).is_some(), "{:?}", texts(&first));
+    }
+    if text_id(&first, "row A").is_none() {
+        next(&rx, |b| text_id(b, "row A").is_some());
+    }
+    let choice = text_id(&first, "a: A,B").expect("the first choice");
+    engine
+        .control()
+        .dispatch_event(choice, EventKind::Press, EventPayload::None);
+    let batch = next(&rx, |b| text_id(b, "b: A,B").is_some());
+    assert!(text_id(&batch, "b: A,C").is_some(), "{:?}", texts(&batch));
+}
+
 const IF_ELSE_EXPRESSION: &str = r#"
 import { mount, signal, Text, View } from "nsh";
 
@@ -2968,4 +3041,202 @@ fn a_computed_whose_first_run_threw_is_followed() {
         }
     }
     panic!("the text does not follow it: {shown:?}");
+}
+
+const COMPUTED_THAT_THROWS: &str = r#"
+import { cleanup, computed, effect, linkedSignal, mount, signal, Text, View } from "nsh";
+
+const source = signal(0);
+const log = signal<string[]>([]);
+
+function Part() {
+  const lines: string[] = [];
+  // It throws for a variable, which the graph does not know of.
+  let missing = true;
+  let runs = 0;
+  const value = computed(() => {
+    runs++;
+    if (missing) throw new Error("nothing to show yet");
+    return "shown";
+  });
+  const threw = value();
+  const before = runs;
+  value();
+  lines.push(`${threw} runs again ${runs === before + 1}`);
+  missing = false;
+  lines.push(`then ${value()}`);
+  const after = runs;
+  value();
+  lines.push(`once ${runs === after}`);
+
+  // One that had a value keeps it, and runs again all the same.
+  let wrong = false;
+  const later = computed(() => {
+    if (wrong) throw new Error("wrong for a while");
+    return `value ${source()}`;
+  });
+  // (A memo it reads through which a write changes nothing.)
+  const sign = computed(() => source() >= 0);
+  const through = computed(() => {
+    const s = sign();
+    if (wrong) throw new Error("wrong for a while");
+    return `sign ${s}`;
+  });
+  source.set(1);
+  lines.push(later(), through());
+  wrong = true;
+  source.set(-1);
+  lines.push(`kept ${later()} ${through()}`);
+  source.set(-2);
+  wrong = false;
+  lines.push(later(), through());
+
+  // One that a write of its own marks before it throws.
+  const own = signal(0);
+  const positive = computed(() => own() >= 0);
+  let bad = true;
+  const marked = computed(() => {
+    positive();
+    if (!bad) return "marked";
+    own.update((n) => n + 1);
+    throw new Error("after a write");
+  });
+  bad = false;
+  lines.push(`${marked()}`);
+
+  // What it made before it threw goes at once.
+  const gone: string[] = [];
+  computed(() => {
+    computed(() => {
+      cleanup(() => gone.push("cleaned"));
+      return 0;
+    });
+    effect(() => log.update((l) => [...l, "an effect of a run that threw"]));
+    throw new Error("after making an effect");
+  });
+  lines.push(gone.join());
+  effect(() => log.update((l) => [...l, ...lines, "end"]));
+  return <View />;
+}
+
+function Linked() {
+  // The app sets one whose first run threw, and its source throws again.
+  const step = signal(0);
+  const linked = linkedSignal(() => {
+    if (step() < 2) throw new Error("not yet");
+    return `step ${step()}`;
+  });
+  effect(() => {
+    const text = `linked ${linked()}`;
+    log.update((l) => [...l, text]);
+  });
+  const next = () => {
+    if (step() === 0) {
+      try {
+        linked.set("set");
+      } catch {
+        // (On QuickJS setting one without a value throws.)
+      }
+    }
+    step.update((n) => n + 1);
+  };
+  return <View testID="next" onPress={next} />;
+}
+
+function Setting() {
+  // Setting one brings it up to date first: a value set after its source
+  // changed stays, and one that threw runs again.
+  const from = signal(1);
+  const value = linkedSignal(() => from());
+  let ready = false;
+  const late = linkedSignal(() => {
+    if (!ready) throw new Error("not ready");
+    return from();
+  });
+  const other = linkedSignal(() => {
+    if (!ready) throw new Error("not ready");
+    return from();
+  });
+  const set = () => {
+    const seen: number[] = [];
+    from.set(2);
+    value.set(9);
+    seen.push(value());
+    from.set(3);
+    seen.push(value());
+    from.set(4);
+    value.update((v) => v + 1);
+    seen.push(value());
+    ready = true;
+    late.update((v) => v + 1);
+    other.set(9);
+    seen.push(late(), other());
+    from.set(6);
+    seen.push(late(), other());
+    log.update((l) => [...l, `set ${seen.join()}`]);
+  };
+  return <View testID="set" onPress={set} />;
+}
+
+const open = signal(false);
+mount(() => (
+  <View>
+    <View testID="open" onPress={() => open.set(true)} />
+    <If when={open()}>
+      <Part />
+      <Linked />
+      <Setting />
+    </If>
+    <Text>{"log " + log().join("|")}</Text>
+  </View>
+));
+"#;
+
+/// A `computed` whose last run threw runs again each time the app reads it
+/// until it gives a value, what it made before it threw goes at once, and a
+/// `linkedSignal` set meanwhile goes on telling what reads it. Setting one
+/// brings it up to date first.
+#[test]
+fn a_computed_that_threw_runs_again_when_read() {
+    let (engine, rx) = start_app(COMPUTED_THAT_THROWS);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut ids = std::collections::HashMap::new();
+    let mut last = String::new();
+    // The batches until the log ends with `end`.
+    let mut until = |end: &str| {
+        while let Ok(batch) = rx.recv_deadline(deadline) {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item
+                    && let Some(name) = props.test_id.as_deref()
+                {
+                    ids.insert(name.to_owned(), *id);
+                }
+            }
+            if let Some(log) = texts(&batch).into_iter().rfind(|t| t.starts_with("log ")) {
+                last = log;
+            }
+            if last.ends_with(end) {
+                return (ids.clone(), last.clone());
+            }
+        }
+        panic!("the log never ended with {end:?}: {last:?}");
+    };
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+    };
+    let (ids, _) = until("log ");
+    press(ids["open"]);
+    let (ids, log) = until("linked undefined");
+    assert_eq!(
+        log,
+        "log undefined runs again true|then shown|once true|value 1|sign true|\
+         kept value 1 sign true|value -2|sign false|marked|cleaned|end|linked undefined"
+    );
+    press(ids["next"]);
+    press(ids["next"]);
+    until("linked step 2");
+    press(ids["set"]);
+    until("set 9,3,5,5,9,6,6");
 }

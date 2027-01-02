@@ -67,6 +67,11 @@ function App() {
       links.run(setTextSelection(2));
       return `${linked} ${links.getText()} ${links.isActive("link")}`;
     });
+    step("Empty paragraph Markdown", () => {
+      links.setContent("One\n\n\n\nTwo", "markdown");
+      links.setContent(links.getMarkdown(), "markdown");
+      return `${(links.getJSON() as { content: unknown[] }).content.length}`;
+    });
 
     const counted = createRichEditor({ content: "Hello world", plugins: [characterCount({ limit: 12, mode: "textSize", autoTrim: true })] });
     step("Count", () => `${counted.characters()} ${counted.words()} ${counted.characterLimit} ${counted.characters("nodeSize")}`);

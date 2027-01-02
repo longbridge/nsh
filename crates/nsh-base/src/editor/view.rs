@@ -14,7 +14,7 @@
 //! move the text, its backgrounds and the blocks together in the frame they
 //! scroll.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use nsh_core::{
     element::{ContextMenuEvent, Cursor, EventKind, EventPayload, Style},
@@ -217,9 +217,10 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
     let top = ed.rows_top;
     when(shown, move || {
         let height = height.clone();
-        let row_ed = ed.clone();
-        let paint_ed = ed.clone();
-        let press_ed = ed.clone();
+        // One for the closures of every row, as in `rows`.
+        let row_ed = Rc::new(ed.clone());
+        let paint_ed = row_ed.clone();
+        let press_ed = row_ed.clone();
         // What shows, over the markers that take the pointer.
         let painted = view()
             .absolute()
@@ -291,7 +292,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
 
 /// The decorations' marks in the strip of display row `slot`'s gutter.
 fn gutter_marks(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
@@ -323,7 +324,7 @@ fn gutter_marks(
                 GutterPlace::Top => el.top(px(-1.0)).h(px(2.0)),
                 GutterPlace::Bottom => el.bottom(px(-1.0)).h(px(2.0)),
             };
-            decoration_mark(el, ed.clone(), mark.item, |d| {
+            decoration_mark(el, Ed::clone(&ed), mark.item, |d| {
                 d.gutter
                     .as_ref()
                     .map(|g| (g.class.clone(), g.style.clone()))
@@ -475,7 +476,7 @@ fn row_box(ed: &Ed, row: usize) -> (Points, Points) {
 /// What takes the pointer for the fold marker of the display row in
 /// `slot`, when it has one: a clear box over the painted marker.
 fn fold_hit(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
     number_width: impl Fn() -> Points + Clone + 'static,
@@ -536,7 +537,7 @@ fn fold_hit(
 
 /// The gutter of the display row in `slot`.
 fn gutter_row(
-    ed: Ed,
+    ed: Rc<Ed>,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
     numbers: LineNumbers,
@@ -548,7 +549,6 @@ fn gutter_row(
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
-            ed.sel_rev.get();
             ed.marks_rev.get();
             let row = slot.get().1;
             ed.st.borrow().gutter_row(row)
@@ -584,7 +584,14 @@ fn gutter_row(
                 // The row's number changes with each edit above it: the
                 // text follows it, the element is made again only for
                 // another part.
-                let active = computed(move || info.get().active);
+                let active = {
+                    let ed = ed.clone();
+                    computed(move || {
+                        ed.text_rev.get();
+                        ed.sel_rev.get();
+                        ed.st.borrow().row_is_active(slot.get().1)
+                    })
+                };
                 dynamic(move || {
                     let active = active.get();
                     let el = text(number)
@@ -704,33 +711,55 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     computed(move || {
         ed.text_rev.get();
         let rows = ed.visible_rows();
-        let count = ed.st.borrow().display.row_count();
+        let st = ed.st.borrow();
+        let count = st.display.row_count();
+        // A row asks the platform where its text is or not for as long as
+        // its slot is there: odd slots do. One that no longer has to goes on
+        // asking: typing would make its views again with every other key.
+        let placing = st.display.places(rows.clone());
+        let places =
+            |row: usize| usize::from(placing.get(row - rows.start).copied().unwrap_or(false));
         let mut last = last.borrow_mut();
-        let mut free: Vec<(usize, usize)> = Vec::new();
-        let mut kept = std::collections::HashMap::with_capacity(last.len());
+        let mut free: [Vec<(usize, usize)>; 2] = Default::default();
+        // The slot of each of `rows` that had one.
+        let mut kept = vec![None; rows.len()];
         for &(slot, row) in last.iter() {
-            if rows.contains(&row) {
-                kept.insert(row, slot);
+            if rows.contains(&row) && slot % 2 >= places(row) {
+                kept[row - rows.start] = Some(slot);
             } else {
-                free.push((slot, row));
+                free[slot % 2].push((slot, row));
             }
         }
         // Freed slots in order, the lowest taken first.
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        let mut next = last.iter().map(|s| s.0 + 1).max().unwrap_or(0);
+        for free in &mut free {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        let mut next = last.iter().map(|s| s.0 / 2 + 1).max().unwrap_or(0);
         let mut slots: Vec<(usize, usize)> = rows
+            .clone()
             .map(|row| {
-                let slot = kept.get(&row).copied().or_else(|| free.pop().map(|f| f.0));
-                let slot = slot.unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
+                let slot = kept[row - rows.start].unwrap_or_else(|| {
+                    let places = places(row);
+                    free[places].pop().map_or_else(
+                        || {
+                            next += 1;
+                            (next - 1) * 2 + places
+                        },
+                        |f| f.0,
+                    )
                 });
                 (slot, row)
             })
             .collect();
-        // Spare slots: their rows, while the text still has them.
-        slots.extend(free.into_iter().filter(|&(_, row)| row < count));
+        // Spare slots: their rows, while the text still has them. Not a row
+        // in view that changed to the other kind of slot, which would show
+        // twice, nor more of them than before, as both kinds have some.
+        let room = last.len().saturating_sub(slots.len());
+        let spare = free.into_iter().flatten();
+        let spare = spare.filter(|&(_, row)| row < count && !rows.contains(&row));
+        slots.extend(spare.take(room));
         slots.sort_unstable();
+        st.display.set_slots(&slots);
         last.clone_from(&slots);
         slots
     })
@@ -856,9 +885,8 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                 return None;
             }
             let rows = ed.visible_rows();
-            let st = ed.st.borrow();
-            st.display.measure_rows(rows);
-            Some(st.content_size().width)
+            ed.st.borrow().display.measure_rows(rows);
+            Some(ed.make_rows_width())
         }
     };
     let height = {
@@ -1032,7 +1060,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         .child(match_rects(ed.clone()))
         .child(selection_rects(ed.clone()))
         .child(bracket_rects(ed.clone()))
-        .child(rows(ed.clone()))
+        .child(row_texts(ed.clone()))
         .child(whitespace_marks(ed.clone()))
         .child(diagnostic_marks(ed.clone()))
         .child(super::definition::link_marks(ed.clone()))
@@ -1190,6 +1218,7 @@ fn match_rects(ed: Ed) -> impl IntoElement {
         ed.marks_rev.get();
         ed.current_match_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let rects = ed.st.borrow().match_rects(rows);
@@ -1217,6 +1246,7 @@ fn selection_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let rects = ed.st.borrow().selection_rects(rows);
@@ -1239,6 +1269,7 @@ fn bracket_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         if !ed.focused.get() {
             return Vec::new();
@@ -1260,9 +1291,39 @@ fn bracket_rects(ed: Ed) -> impl IntoElement {
     })
 }
 
+/// The texts of the rows in view. Where lines wrap, what a row draws past
+/// its room is cut off: it is not to make the text scroll sideways.
+fn row_texts(ed: Ed) -> AnyElement {
+    if !ed.props.soft_wrap.get_untracked() {
+        return rows(ed).into_element();
+    }
+    // A glyph can hang out of its room a little.
+    let (left, right) = (px(4.0), px(1.0));
+    view()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(-left)
+        .right(-right)
+        .overflow_hidden()
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(left)
+                .right(right)
+                .child(rows(ed)),
+        )
+        .into_element()
+}
+
 /// The rows of text in view.
 fn rows(ed: Ed) -> impl IntoElement {
     let list = visible_rows(ed.clone());
+    // One for the closures of every row: each row in view has several, and an
+    // `Ed` is large.
+    let ed = Rc::new(ed);
     each(
         list,
         |slot: &(usize, usize)| slot.0,
@@ -1271,7 +1332,7 @@ fn rows(ed: Ed) -> impl IntoElement {
 }
 
 /// The display row in `slot`.
-fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
+fn row_view(ed: Rc<Ed>, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
     let props = ed.props;
     let row = move || slot.get().1;
     // What an input method composes in this row: only the row it shows in
@@ -1369,32 +1430,61 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
         }
     });
     let span_ed = ed.clone();
+    let mut row_text = text("");
+    let own = slot.get_untracked().0;
+    if own % 2 == 1 {
+        row_text = row_text.on_text_layout(move |geometry: &nsh_core::TextGeometry| {
+            ed.place_row(own, slot.get_untracked().1, geometry.clone());
+        });
+    }
     line.child(
-        text("")
+        row_text
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
             // A row is one line: a text the platform draws a little wider
-            // than measured is cut where the content ends, never wrapped
-            // over the next row.
-            .number_of_lines(1u32)
-            .text_overflow(nsh_core::EllipsizeMode::Clip)
-            // Only a folded row's text takes presses (its placeholder
-            // unfolds): over the hit tree, any other row's glyphs would keep
-            // presses and drags on them from the rows' box below.
-            .pointer_events(move || {
-                if content.with(|c| c.folded) {
-                    PointerEvents::Auto
-                } else {
-                    PointerEvents::None
-                }
+            // than measured goes on past the content's end. Wrapped and cut
+            // to one line, it would lose its last word.
+            .whitespace_nowrap()
+            .pointer_events(PointerEvents::None)
+            // One binding for what few rows have: each row in view pays for
+            // every binding it has.
+            .inline_style(move || {
+                content.with(|c| {
+                    let mut style = Style::default();
+                    // Only a folded row's text takes presses (its placeholder
+                    // unfolds): over the hit tree, any other row's glyphs would
+                    // keep presses and drags on them from the rows' box below.
+                    if c.folded {
+                        style = style.with(
+                            nsh_core::StyleKey::PointerEvents,
+                            nsh_core::PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
+                        );
+                    }
+                    // What follows a line break the buffer keeps inside a line
+                    // (U+2028) would be drawn over the next row: it is cut off.
+                    if c.spans.iter().any(|s| super::display::breaks_row(&s.text)) {
+                        style = style
+                            .with(
+                                nsh_core::StyleKey::NumberOfLines,
+                                nsh_core::PropertyValue::NumberOfLines(Some(1)),
+                            )
+                            .with(
+                                nsh_core::StyleKey::TextOverflow,
+                                nsh_core::PropertyValue::TextOverflow(Some(
+                                    nsh_core::EllipsizeMode::Clip,
+                                )),
+                            );
+                    }
+                    style
+                })
             })
-            .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
+            .child(dynamic(move || spans(&span_ed, slot, content.get()))),
     )
 }
 
 /// The spans of the content of the row in `slot`.
-fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<AnyElement> {
+fn spans(ed: &Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<AnyElement> {
     let props = ed.props;
     let mut out: Vec<AnyElement> = Vec::with_capacity(content.spans.len() + 1);
     {
@@ -1402,7 +1492,7 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
         for span in content.spans {
             if let Some(label) = span.label {
                 if let Some(d) = st.decoration_items.get(label.item) {
-                    out.push(label_box(&ed, label, d, span.font, span.text).into_element());
+                    out.push(label_box(ed, label, d, span.font, span.text).into_element());
                 }
                 continue;
             }
@@ -1642,14 +1732,17 @@ fn placeholder(ed: Ed) -> impl IntoElement {
     })
 }
 
-/// The carets in view, blinking while the editor has the focus.
+/// The carets in view, blinking while the editor has the focus. A caret that
+/// moves keeps its view: one moves with every key, and again once the
+/// platform has laid out its row ([`Ed::place_row`]).
 fn carets(ed: Ed) -> impl IntoElement {
     let props = ed.props;
     let blink = ed.blink;
     let focused = ed.focused;
-    dynamic(move || {
+    let points = move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         // A terminal's caret is the terminal's cursor, at the sink the
         // editor keeps at the caret (`nsh-platform-tui`'s
         // `Keyboard::cursor`): a 2-point bar has no Cells.
@@ -1657,21 +1750,24 @@ fn carets(ed: Ed) -> impl IntoElement {
             return Vec::new();
         }
         let rows = ed.visible_rows();
-        let (points, composing) = {
-            let st = ed.st.borrow();
-            (st.caret_points(rows), st.composition.is_some())
-        };
-        if composing {
+        let st = ed.st.borrow();
+        if st.composition.is_some() {
             return Vec::new();
         }
-        points
-            .into_iter()
-            .map(|(p, height)| {
-                part(
-                    rect(Bounds::new(
-                        Point::new(p.x - px(CARET_WIDTH / 2.0), p.y),
-                        Size::new(px(CARET_WIDTH), height),
-                    ))
+        st.caret_points(rows).into_iter().enumerate().collect()
+    };
+    each(
+        points,
+        |caret: &(usize, (Point<Points>, Points))| caret.0,
+        move |caret, _| {
+            part(
+                view()
+                    .absolute()
+                    .left(move || Length::from(caret.get().1.0.x - px(CARET_WIDTH / 2.0)))
+                    .top(move || Length::from(caret.get().1.0.y))
+                    .w(px(CARET_WIDTH))
+                    .h(move || Length::from(caret.get().1.1))
+                    .pointer_events(PointerEvents::None)
                     .bg(move || theme().foreground)
                     .opacity(move || {
                         if focused.get() && blink.get() {
@@ -1680,12 +1776,11 @@ fn carets(ed: Ed) -> impl IntoElement {
                             0.0
                         }
                     }),
-                    props,
-                    EditorPart::Caret,
-                )
-            })
-            .collect::<Vec<_>>()
-    })
+                props,
+                EditorPart::Caret,
+            )
+        },
+    )
 }
 
 /// The native input that takes typed text and input methods, kept at the
@@ -1715,6 +1810,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         scrolling.hold(held, move || {
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             let (caret, height) = {
                 let st = ed.st.borrow();
                 st.caret_box(st.primary_head())
@@ -1758,6 +1854,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         computed(move || {
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             let rows = accessible_rows.get();
             let origin = sink_origin.get();
             let st = ed.st.borrow();
@@ -1929,6 +2026,7 @@ fn whitespace_marks(ed: Ed) -> impl IntoElement {
             return Vec::new();
         }
         ed.text_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let marks = ed.st.borrow().whitespace_marks(rows);

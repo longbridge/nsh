@@ -71,6 +71,7 @@ public final class TouchRoutingRegression extends Instrumentation {
                 tap(AUTO, false, center[0], center[1] - host.covers[i].getHeight());
                 expect("a press just above the " + kinds[i] + " goes to the backdrop", "backdrop");
             }
+            pullToRefresh(dp);
             if (android.os.Build.VERSION.SDK_INT >= 33) glass(dp);
             interceptReset(dp);
             panAfterChild(dp, false);
@@ -84,6 +85,32 @@ public final class TouchRoutingRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** Past the threshold, only a release keeps room for the app's refresh indicator. */
+    private void pullToRefresh(float dp) throws Exception {
+        ScrollBox list = host.list;
+        onMain(() -> {
+            list.events = 1L << Native.REFRESH;
+            list.setRefresh(true, 24);
+        });
+        for (int end : new int[] {MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP}) {
+            onMain(() -> {
+                long down = SystemClock.uptimeMillis();
+                send(list, down, 0, MotionEvent.ACTION_DOWN, 150 * dp, 10 * dp);
+                // The inner scroll view gives up the drag at its top before the pull can start.
+                for (int i = 1; i <= 8; i++) send(list, down, 16 * i, MotionEvent.ACTION_MOVE, 150 * dp, (10 + i * 15) * dp);
+                require(list.scroller().getTranslationY() > 24 * dp, "the pull crossed the refresh threshold");
+                send(list, down, 144, end, 150 * dp, 130 * dp);
+            });
+            await(() -> list.scroller().getTranslationY() == (end == MotionEvent.ACTION_UP ? 24 * dp : 0));
+        }
+        onMain(() -> list.setRefreshing(false));
+        await(() -> list.scroller().getTranslationY() == 0);
+        onMain(() -> {
+            list.events = 0;
+            list.setRefresh(false, 0);
+        });
     }
 
     /** Interactive glass without a handler: held by a touch on it, which goes where it goes without the glass. */

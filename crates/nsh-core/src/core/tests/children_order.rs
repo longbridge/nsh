@@ -14,6 +14,7 @@ use crate::{
 thread_local! {
     static PAGES: Cell<Option<Signal<u32>>> = const { Cell::new(None) };
     static KIDS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+    static PASSES: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
     static PASSED: Cell<Passed> = const { Cell::new(Passed::Element) };
 }
 
@@ -243,6 +244,355 @@ fn a_region_stays_before_the_children_rust_passes() {
 #[test]
 fn a_region_stays_before_what_rust_fills_a_slot_with() {
     stays_before_what_rust_passes(Root::of::<FillsSlot>);
+}
+
+/// A slot in a region of its first row, with a row after it.
+#[component]
+fn LabeledRows(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    view().test_id("row").child(each(
+        || [0u32, 1],
+        |&i| i,
+        move |i, _| {
+            if i.get_untracked() == 0 {
+                when(|| true, move || label.place(|s| s)).into_element()
+            } else {
+                view().test_id("next").into_element()
+            }
+        },
+    ))
+}
+
+/// Fills the slot of a [`LabeledRows`].
+#[component]
+fn FillsRowSlot() -> impl IntoElement {
+    view().child(LabeledRows::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// Many views in a slot: those that go are only marked in the row's children
+/// until they are compacted, and the rest of the fill is placed before that.
+#[test]
+fn many_views_in_a_slot_come_and_go() {
+    let mut wrong = Wrong::default();
+    let roots = [
+        ("slot", Root::of::<FillsSlot>(), "previous page-0 page-1 "),
+        ("slot in a row", Root::of::<FillsRowSlot>(), ""),
+        (
+            "slot passed on",
+            Root::of::<FillsSlotPassedOn>(),
+            "previous page-0 page-1 ",
+        ),
+    ];
+    for (name, root, before) in roots {
+        for passed in [Passed::Dynamic, Passed::Each] {
+            PASSED.with(|s| s.set(passed));
+            let mut c = core();
+            c.mount_root(&root);
+            let _ = c.commit();
+            let all: Vec<u32> = (0..60).collect();
+            let without = |gone: &[u32]| -> Vec<u32> {
+                all.iter().copied().filter(|i| !gone.contains(i)).collect()
+            };
+            let steps = [
+                ("all in", all.clone()),
+                ("the last out", without(&[59])),
+                ("the last back", all.clone()),
+                ("the first and one amid out", without(&[0, 30])),
+                ("both back", all.clone()),
+                ("the first out, a new one last", {
+                    let mut kids = without(&[0]);
+                    kids.push(60);
+                    kids
+                }),
+                ("half out", (0..30).collect()),
+                ("all out", Vec::new()),
+                ("all back", all.clone()),
+            ];
+            for (step, kids) in steps {
+                write(&mut c, || set_kids(&kids));
+                let shown: String = kids.iter().map(|i| format!("kid-{i} ")).collect();
+                wrong.check(
+                    &c,
+                    format!("{name}, {passed:?}: {step}"),
+                    &format!("{before}{shown}next"),
+                );
+            }
+        }
+    }
+    wrong.finish();
+}
+
+/// Passes its slot on to a [`LabeledPager`], while [`PASSES`].
+#[component]
+fn PassesSlot(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    let passes = signal(true);
+    PASSES.with(|s| s.set(Some(passes)));
+    view().child(LabeledPager::element(LabeledProps::default()).fill(
+        "label",
+        when(move || passes.get(), move || label.place(|s| s)),
+    ))
+}
+
+/// Fills a slot that is passed on.
+#[component]
+fn FillsSlotPassedOn() -> impl IntoElement {
+    view().child(PassesSlot::element(LabeledProps::default()).fill("label", kids()))
+}
+
+#[test]
+fn a_region_stays_before_a_slot_passed_on() {
+    stays_before_what_rust_passes(Root::of::<FillsSlotPassedOn>);
+}
+
+/// What fills a slot passed on leaves with the region that passes it on.
+#[test]
+fn a_slot_passed_on_leaves_and_comes_back() {
+    let mut wrong = Wrong::default();
+    for passed in [Passed::Dynamic, Passed::Each] {
+        PASSED.with(|s| s.set(passed));
+        let mut c = core();
+        c.mount_root(&Root::of::<FillsSlotPassedOn>());
+        let _ = c.commit();
+        let pass = |on: bool| PASSES.with(Cell::get).unwrap().set(on);
+        let mut check = |c: &Core<FakeEngine>, step: &str, kids: &str| {
+            let expected = format!("previous page-0 page-1 {kids}next");
+            wrong.check(c, format!("{passed:?}: {step}"), &expected);
+        };
+        write(&mut c, || set_kids(&[0, 1]));
+        check(&c, "one more", "kid-0 kid-1 ");
+        write(&mut c, || pass(false));
+        check(&c, "not passed on", "");
+        write(&mut c, || set_kids(&[1, 2]));
+        check(&c, "changed meanwhile", "");
+        write(&mut c, || pass(true));
+        check(&c, "passed on again", "kid-1 kid-2 ");
+        write(&mut c, || set_kids(&[2]));
+        check(&c, "one out", "kid-2 ");
+    }
+    wrong.finish();
+}
+
+/// The slot, then the children.
+#[component]
+fn SlotAndChildren(props: PanelProps) -> impl IntoElement {
+    let label = props.label;
+    view()
+        .test_id("row")
+        .child(when(|| true, move || label.place(|s| s)))
+        .child(view().test_id("next"))
+        .child(props.children)
+}
+
+/// Passes its slot on to a [`SlotAndChildren`]: as its slot while [`PASSES`],
+/// and as its child while [`GATE`] is open, which then has it.
+#[component]
+fn PassesSlotTwice(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    let passes = signal(true);
+    PASSES.with(|s| s.set(Some(passes)));
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    view().child(
+        SlotAndChildren::element(PanelProps::default())
+            .fill(
+                "label",
+                when(move || passes.get(), move || label.place(|s| s)),
+            )
+            .child(when(move || gate.get(), move || label.place(|s| s))),
+    )
+}
+
+#[component]
+fn FillsSlotPassedTwice() -> impl IntoElement {
+    view().child(PassesSlotTwice::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// Passed on to one component as its slot and as its child, what fills a slot
+/// joins the children again each time it is a child again.
+#[test]
+fn a_slot_passed_on_as_a_child_too_comes_back() {
+    let mut wrong = Wrong::default();
+    for passed in [Passed::Dynamic, Passed::Each] {
+        PASSED.with(|s| s.set(passed));
+        let mut c = core();
+        c.mount_root(&Root::of::<FillsSlotPassedTwice>());
+        let _ = c.commit();
+        let gate = |on: bool| GATE.with(Cell::get).unwrap().set(on);
+        let pass = |on: bool| PASSES.with(Cell::get).unwrap().set(on);
+        let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+            wrong.check(c, format!("{passed:?}: {step}"), expected);
+        };
+        check(&c, "its slot", "kid-0 next");
+        for round in 0..3 {
+            write(&mut c, || gate(true));
+            check(&c, &format!("a child, {round}"), "next kid-0");
+            write(&mut c, || gate(false));
+        }
+        write(&mut c, || pass(false));
+        write(&mut c, || gate(true));
+        check(&c, "a child alone", "next kid-0");
+        write(&mut c, || set_kids(&[0, 1]));
+        check(&c, "one more", "next kid-0 kid-1");
+        write(&mut c, || gate(false));
+        check(&c, "nowhere", "next");
+        write(&mut c, || pass(true));
+        check(&c, "its slot again", "kid-0 kid-1 next");
+        write(&mut c, || set_kids(&[1]));
+        check(&c, "one out", "kid-1 next");
+    }
+    wrong.finish();
+}
+
+#[component]
+fn SlotAlone(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    view().child(when(|| true, move || label.place(|s| s)))
+}
+
+/// Passes its slot on to a [`SlotAlone`] while [`GATE`] is open, and to a
+/// [`LabeledPager`] as the first of its rows while [`PASSES`], with [`LINES`]
+/// rows after it.
+#[component]
+fn PassesSlotToTwo(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let (passes, lines) = (signal(true), signal(1));
+    PASSES.with(|s| s.set(Some(passes)));
+    LINES.with(|s| s.set(Some(lines)));
+    let rows = each(
+        move || (u32::from(!passes.get())..lines.get() + 1).collect::<Vec<_>>(),
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => label.place(|s| s).into_element(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    view()
+        .child(SlotAlone::element(LabeledProps::default()).fill(
+            "label",
+            when(move || gate.get(), move || label.place(|s| s)),
+        ))
+        .child(LabeledPager::element(LabeledProps::default()).fill("label", rows))
+}
+
+#[component]
+fn FillsSlotPassedToTwo() -> impl IntoElement {
+    view().child(PassesSlotToTwo::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// What fills a slot passed on to two components shows in neither once both
+/// let go of it, whichever had it last.
+#[test]
+fn a_slot_passed_on_to_two_leaves_both() {
+    PASSED.with(|s| s.set(Passed::Dynamic));
+    let mut wrong = Wrong::default();
+    let mut c = core();
+    c.mount_root(&Root::of::<FillsSlotPassedToTwo>());
+    let _ = c.commit();
+    let gate = |on: bool| GATE.with(Cell::get).unwrap().set(on);
+    wrong.check(
+        &c,
+        "a row".into(),
+        "previous page-0 page-1 kid-0 row-1 next",
+    );
+    write(&mut c, || gate(true));
+    wrong.check(
+        &c,
+        "the other's".into(),
+        "previous page-0 page-1 row-1 next",
+    );
+    // The rows change while the slot's own stays, and then it goes.
+    write(&mut c, || LINES.with(Cell::get).unwrap().set(2));
+    write(&mut c, || PASSES.with(Cell::get).unwrap().set(false));
+    write(&mut c, || gate(false));
+    let rows = "previous page-0 page-1 row-1 row-2 next";
+    wrong.check(&c, "neither's".into(), rows);
+    wrong.finish();
+}
+
+/// Fills the slot of a [`LabeledPager`] with a region it makes while [`PASSES`].
+#[component]
+fn FillsLater() -> impl IntoElement {
+    let on = signal(false);
+    PASSES.with(|s| s.set(Some(on)));
+    let kids = signal(vec![0u32]);
+    KIDS.with(|s| s.set(Some(kids)));
+    let rows = move || each(kids, |&i| i, |i, _| kid(i.get_untracked())).into_element();
+    view().child(LabeledPager::element(LabeledProps::default()).fill(
+        "label",
+        dynamic(move || on.get().then(rows).into_iter().collect::<Vec<_>>()),
+    ))
+}
+
+/// A region made later in the region that fills a slot fills it too.
+#[test]
+fn a_region_made_in_a_slot_stays_in_it() {
+    let mut wrong = Wrong::default();
+    let mut c = core();
+    c.mount_root(&Root::of::<FillsLater>());
+    let _ = c.commit();
+    let pass = |on: bool| PASSES.with(Cell::get).unwrap().set(on);
+    let mut check = |c: &Core<FakeEngine>, step: &str, kids: &str| {
+        let expected = format!("previous page-0 page-1 {kids}next");
+        wrong.check(c, step.to_string(), &expected);
+    };
+    check(&c, "mounted", "");
+    write(&mut c, || pass(true));
+    check(&c, "made", "kid-0 ");
+    write(&mut c, || set_kids(&[0, 1]));
+    check(&c, "one more", "kid-0 kid-1 ");
+    write(&mut c, || set_kids(&[2, 1]));
+    check(&c, "one replaced", "kid-2 kid-1 ");
+    write(&mut c, || pass(false));
+    check(&c, "gone", "");
+    wrong.finish();
+}
+
+/// Fills the slot of a [`LabeledPager`] with rows that each are a region.
+#[component]
+fn FillsRows() -> impl IntoElement {
+    let kids = signal(Vec::new());
+    KIDS.with(|s| s.set(Some(kids)));
+    view().child(LabeledPager::element(LabeledProps::default()).fill(
+        "label",
+        each(
+            kids,
+            |&i| i,
+            |i, _| when(|| true, move || kid(i.get_untracked())),
+        ),
+    ))
+}
+
+/// The views looked at to place the rows of a slot grow with the rows, not
+/// with their square: the slot is placed once for the rows that came.
+#[test]
+fn rows_of_regions_in_a_slot_are_placed_together() {
+    let work = |rows: u32| {
+        let mut c = core();
+        c.mount_root(&Root::of::<FillsRows>());
+        let _ = c.commit();
+        let mut work = Vec::new();
+        // All in, one in the middle out, and back.
+        let all: Vec<u32> = (0..rows).collect();
+        let most: Vec<u32> = (0..rows).filter(|&i| i != rows / 2).collect();
+        for kids in [&all, &most, &all] {
+            c.components.placing_work.set(0);
+            write(&mut c, || set_kids(kids));
+            work.push(c.components.placing_work.get());
+            let shown: String = kids.iter().map(|i| format!("kid-{i} ")).collect();
+            assert_eq!(row(&c), format!("previous page-0 page-1 {shown}next"));
+        }
+        work
+    };
+    let (few, many) = (work(100), work(400));
+    for (few, many) in few.into_iter().zip(many) {
+        assert!(
+            many <= 5 * few.max(100),
+            "{few} for 100 rows, {many} for 400"
+        );
+    }
 }
 
 /// JS's component `name` on node 2, with `children`.
@@ -2875,6 +3225,164 @@ fn a_region_keeps_its_place_as_the_slot_after_it_goes() {
             write(&mut c, || set_lines(0));
             write(&mut c, || set_lines(1));
             check(&c, "a new line", "line-0 row-2 tail page-0");
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The row after the slot of a [`LinesInLazyRows`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowAfter {
+    One,
+    Two,
+    Region,
+}
+
+thread_local! {
+    static ROW_AFTER: Cell<RowAfter> = const { Cell::new(RowAfter::One) };
+}
+
+/// Forty rows in a scroll view: lines ([`LINES`]) in row 30, the slot in row 31
+/// (or with the lines, at [`LinesAt::View`]), and a [`RowAfter`] after it, the
+/// first of those that wait as placeholders. After the rows, the slot again
+/// while [`GATE`] is open. Shown once [`SHOWN`] is set.
+#[component]
+fn LinesInLazyRows(props: LabeledProps) -> impl IntoElement {
+    let at = LINES_AT.with(Cell::get);
+    let row_after = ROW_AFTER.with(Cell::get);
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let shown = signal(false);
+    SHOWN.with(|s| s.set(Some(shown)));
+    let count = signal(1);
+    LINES.with(|s| s.set(Some(count)));
+    let lines = move || {
+        dynamic(move || {
+            (0..count.get())
+                .map(|i| view().test_id(&format!("line-{i}")).into_element())
+                .collect::<Vec<_>>()
+        })
+        .into_element()
+    };
+    let label = props.label;
+    let slot = move || {
+        let slot = label.get_untracked().expect("a slot");
+        slot.element().into_element()
+    };
+    let after = |i: &str| view().test_id(&format!("after{i}")).h(px(20.0));
+    let rows = move || {
+        each(
+            || (0..40).collect::<Vec<u32>>(),
+            |&i| i,
+            move |i, _| {
+                let row = match (i.get_untracked(), at) {
+                    (30, LinesAt::View) => view().h(px(20.0)).into_element(),
+                    (30, LinesAt::Rows) => lines(),
+                    (30, _) => when(|| true, lines).into_element(),
+                    (31, LinesAt::View) => {
+                        when(|| true, move || vec![lines(), slot()]).into_element()
+                    }
+                    (31, LinesAt::RegionsInRows) => when(|| true, slot).into_element(),
+                    (31, _) => slot(),
+                    (32, _) => match row_after {
+                        RowAfter::One => after("").into_element(),
+                        RowAfter::Two => {
+                            return vec![after("-0").into_element(), after("-1").into_element()];
+                        }
+                        RowAfter::Region => when(|| true, move || after("")).into_element(),
+                    },
+                    _ => view().h(px(20.0)).into_element(),
+                };
+                vec![row]
+            },
+        )
+    };
+    let content = move || {
+        let content = view().child(rows()).child(when(move || gate.get(), slot));
+        scroll().test_id("scroll").h(px(100.0)).child(content)
+    };
+    view().child(when(move || shown.get(), content))
+}
+
+/// Fills the slot of a [`LinesInLazyRows`] with pages.
+#[component]
+fn FillsLinesInLazyRows(_props: GroupProps) -> impl IntoElement {
+    view().child(LinesInLazyRows::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A region before a row whose slot is gone puts what comes later before the
+/// row that takes the place of the placeholder after them.
+#[test]
+fn a_region_before_a_slot_that_left_follows_the_placeholder_after_it() {
+    let set_lines = |n| LINES.with(Cell::get).unwrap().set(n);
+    let mut wrong = Vec::new();
+    let ways = [(true, false), (true, true), (false, false), (false, true)];
+    for at in [
+        LinesAt::View,
+        LinesAt::Rows,
+        LinesAt::RegionsInRows,
+        LinesAt::Regions,
+    ] {
+        for row_after in [RowAfter::One, RowAfter::Two, RowAfter::Region] {
+            for (by_js, moved) in ways {
+                LINES_AT.with(|s| s.set(at));
+                ROW_AFTER.with(|s| s.set(row_after));
+                let mut c = if by_js {
+                    let mut c = create_js::<LinesInLazyRows>(&[]);
+                    js_fills_slot(&mut c);
+                    c
+                } else {
+                    mount_js::<FillsLinesInLazyRows>(&[])
+                };
+                write(&mut c, || SHOWN.with(Cell::get).unwrap().set(true));
+                let after = match row_after {
+                    RowAfter::Two => "after-0 after-1",
+                    _ => "after",
+                };
+                let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+                    let mut got = within(c, 2);
+                    got.retain(|id| id != "scroll");
+                    let got = got.join(" ");
+                    let moved = moved && step != "filled";
+                    let expected = format!("{expected}{}", if moved { " page-0" } else { "" });
+                    if got != expected {
+                        wrong.push(format!(
+                            "{at:?}, {row_after:?} after, by_js {by_js}, moved {moved}: {step}\n  \
+                         got      {got}\n  expected {expected}"
+                        ));
+                    }
+                };
+                check(&c, "filled", "line-0 page-0");
+                if moved {
+                    write(&mut c, || GATE.with(Cell::get).unwrap().set(true));
+                } else if by_js {
+                    apply(&mut c, vec![js_removes(4)]);
+                    let _ = c.commit();
+                } else {
+                    write(&mut c, || set_pages(0));
+                }
+                // The lines go before the placeholder now.
+                write(&mut c, || set_lines(2));
+                check(&c, "emptied", "line-0 line-1");
+                let scroll = c.nodes.iter().find_map(|(_, node)| {
+                    let id = node.props.as_deref()?.test_id.as_deref()?;
+                    (id == "scroll").then_some(node.id)
+                });
+                let end = point(Points::ZERO, Points(560.0));
+                c.set_scroll_offset(scroll.expect("the scroll view"), end, 0);
+                while c.commit().is_some() {}
+                check(&c, "the row made", &format!("line-0 line-1 {after}"));
+                write(&mut c, || set_lines(3));
+                check(&c, "a line", &format!("line-0 line-1 line-2 {after}"));
+                write(&mut c, || set_lines(0));
+                write(&mut c, || set_lines(1));
+                check(&c, "a new line", &format!("line-0 {after}"));
+            }
         }
     }
     assert!(

@@ -499,6 +499,7 @@ pub(super) fn commit_text<M: TextEngine>(
 ) {
     cx.laid_out = Some(LaidText {
         content,
+        fitted_height: Points(f32::NAN),
         width,
         layout: layout.clone(),
         text: text.clone(),

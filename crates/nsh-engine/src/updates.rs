@@ -226,8 +226,8 @@ impl Launch {
     }
 
     /// The directories `asset:/` URLs are looked up in, in order: the
-    /// app's [`Launch::assets`], then each extension's (which hold only
-    /// `ext/<id>/…`), then, under a package, the shipped ones: a package
+    /// app's [`Launch::assets`], then each extension's (looked in for its
+    /// `ext/<id>/…` alone), then, under a package, the shipped ones: a package
     /// has the files its code imports, not the programs `nsh.json` `assets`
     /// lists, which stay the installed app's. A single one when the shipped
     /// bundle runs and no extension has assets.
@@ -3852,7 +3852,21 @@ mod tests {
         assert!(updates.join(EXTENSIONS).join(EXT).join(CURRENT).exists());
         assert!(launched.extensions()[1].trial.is_none());
         assert!(launched.extensions()[0].trial.is_some());
-        assert_eq!(launched.asset_dirs().len(), 4);
+        let dirs = launched.asset_dirs();
+        assert_eq!(dirs.len(), 4);
+        // An extension's directory is known by its place: it answers its
+        // own names, and no other file in it stands in for the app's.
+        let assets = launched.extensions()[1].assets.clone().unwrap();
+        let own = format!("ext/{EXT}/icon.png");
+        put(&assets, "tool", b"beside");
+        put(&resources.join("assets"), "tool", b"shipped");
+        put(&assets, &own, b"icon");
+        let base = nsh_core::image::AssetBase::Directories(dirs);
+        assert_eq!(
+            base.file("tool"),
+            Some(resources.join("assets").join("tool"))
+        );
+        assert_eq!(base.file(&own), Some(assets.join(&own)));
         // Healthy together: the app's package and the extension.
         launched.bundle.trial.as_ref().unwrap().healthy();
         assert!(updates.join(CURRENT).exists() && other_dir.join(CURRENT).exists());
