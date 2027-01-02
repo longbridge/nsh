@@ -750,6 +750,10 @@ Things that were found the hard way. Read the section of the area you change bef
   what it was opened with and finishes (`AppTask.leavesToFirst`). An activity made again for a configuration change
   never does, as it runs the app. `OpenActivity` finishes in `onResume`, not in `onCreate`: a second link that comes
   while the process starts goes to the same activity (`onNewIntent`), and the system drops it for a finished one.
+  Up to Android 10 the activities have no task affinity (`nsh_task_affinity`, a string by version), so that no other
+  app's page opens in the app's task; `OpenActivity` then runs in a task of its own. From Android 11 an affinity is the
+  app's own, and they keep the default one: without it each link took about 25 ms more, and a page that an SDK starts
+  for a new task was gone when the user came back by the icon.
   `tests/recents/run.py` checks this on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,

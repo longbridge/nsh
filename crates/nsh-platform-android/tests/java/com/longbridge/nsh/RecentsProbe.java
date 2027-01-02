@@ -37,6 +37,16 @@ public final class RecentsProbe extends Application implements Application.Activ
     /** Another app's page that opens above the app's activity, such as a sign-in. */
     public static final class Page extends Activity {}
 
+    /** Opens {@link Page} from the app's activity, as the app does: in its task. */
+    public static final class Above extends Activity {
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            Activity app = ((RecentsProbe) getApplication()).app;
+            app.startActivity(new Intent(app, Page.class));
+            finish();
+        }
+    }
+
     /** Finishes the app's activity and opens its task again, as the user does from Recents. */
     public static final class Again extends Activity {
         @Override protected void onCreate(Bundle state) {
@@ -105,7 +115,7 @@ public final class RecentsProbe extends Application implements Application.Activ
     }
 
     @Override public void onActivityResumed(Activity activity) {
-        if (activity instanceof OpenActivity) return; // It shows nothing.
+        if (activity instanceof OpenActivity || activity instanceof Above) return; // They show nothing.
         int presses;
         try {
             Field field = Notifications.class.getDeclaredField("presses");

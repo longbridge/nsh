@@ -786,6 +786,21 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The task affinity the manifest names.
+    let mut files = Vec::new();
+    for (dir, xml) in task_affinity_resources(apk.package) {
+        let dir = work.join("res").join(dir);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_task_affinity.xml");
+        fs::write(&path, xml)?;
+        files.push(path);
+    }
+    flat.extend(compile_resources(
+        sdk,
+        &files,
+        &work.join("compiled-task-affinity"),
+    )?);
+
     // The data extraction rules the manifest names when backups are off.
     if data_extraction_rules(apk) {
         let dir = work.join("res").join("xml");
@@ -1112,6 +1127,22 @@ fn label_resources(label: &str, localized: &BTreeMap<String, String>) -> Vec<(St
         files.push((format!("values-{}", locale_qualifier(language)), file(name)));
     }
     files
+}
+
+/// The task affinity of the app's activities, by directory under `res/`:
+/// none up to Android 10, where the system opens an activity of any app in
+/// the task with its affinity. From Android 11 (API 30) an affinity is the
+/// app's own, and the activities have the default one, the package: links
+/// then open in the app's task, and so does an SDK's page that is started
+/// for a new task.
+fn task_affinity_resources(package: &str) -> [(&'static str, String); 2] {
+    [("values", ""), ("values-v30", package)].map(|(dir, affinity)| {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"nsh_task_affinity\" translatable=\"false\">{affinity}</string>\n</resources>\n"
+        );
+        (dir, xml)
+    })
 }
 
 /// The qualifier of a `values-` directory for a language as Xcode names it
@@ -1529,6 +1560,7 @@ fn manifest_xml(
             the task its identity. -->
         <activity android:name="com.longbridge.nsh.OpenActivity" android:exported="true"
             android:launchMode="singleTask"
+            android:taskAffinity="@string/nsh_task_affinity"
             android:parentActivityName="{activity}"
             android:relinquishTaskIdentity="true"
             android:resumeWhilePausing="true"
@@ -1586,9 +1618,11 @@ fn manifest_xml(
             android:exported="false"
             android:grantUriPermissions="true" />{updater_provider}
         <!-- `singleTask` would close another app's page above it, a sign-in
-            or a file picker, when the user comes back by the app's icon. -->
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
         <activity android:name="{activity}" android:exported="true"
-            android:launchMode="singleTop"{screen_orientation}
+            android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
@@ -3484,7 +3518,17 @@ mod tests {
         for (name, mode) in [("AppActivity", "singleTop"), ("OpenActivity", "singleTask")] {
             let mode = format!(r#"android:launchMode="{mode}""#);
             assert!(activity_of(&manifest, name).contains(&mode), "{manifest}");
+            let affinity = r#"android:taskAffinity="@string/nsh_task_affinity""#;
+            assert!(
+                activity_of(&manifest, name).contains(affinity),
+                "{manifest}"
+            );
         }
+        // None up to Android 10, the package from Android 11.
+        let [(all, none), (from_11, package)] = super::task_affinity_resources("com.example.app");
+        assert_eq!((all, from_11), ("values", "values-v30"));
+        assert!(none.contains("></string>"), "{none}");
+        assert!(package.contains(">com.example.app</string>"), "{package}");
         let parent = r#"android:parentActivityName="com.longbridge.nsh.AppActivity""#;
         assert!(
             activity_of(&manifest, "OpenActivity").contains(parent),
@@ -3988,9 +4032,11 @@ mod tests {
             android:exported="false"
             android:grantUriPermissions="true" />
         <!-- `singleTask` would close another app's page above it, a sign-in
-            or a file picker, when the user comes back by the app's icon. -->
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
             android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>

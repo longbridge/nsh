@@ -36,13 +36,21 @@ run(jdk("javac"), "--release", "17", "-encoding", "UTF-8", "-cp", os.pathsep.joi
 key = OUT / "debug.jks"
 if not key.exists():
     run(jdk("keytool"), "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey", "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650")
+# The task affinity by version, as `nsh package` writes it (`task_affinity_resources` in crates/nsh-cli/src/android.rs).
+resources = []
+for values, affinity in [("values", ""), ("values-v30", "com.longbridge.nsh.recentschecks")]:
+    (OUT / values).mkdir(exist_ok=True)
+    xml = OUT / values / "nsh_task_affinity.xml"
+    xml.write_text(f'<resources><string name="nsh_task_affinity">{affinity}</string></resources>')
+    run(TOOLS / "aapt2", "compile", xml, "-o", OUT)
+    resources.append(OUT / f"{values}_nsh_task_affinity.arsc.flat")
 for name, manifest in [("test", "AndroidManifest.xml"), ("sender", "SenderManifest.xml")]:
     dex = OUT / name
     dex.mkdir(exist_ok=True)
     # The app does not have the sender's class `Strange`.
     classes = [path for path in (OUT / "classes").rglob("*.class") if name == "sender" or not path.name.startswith("Strange")]
     run(TOOLS / "d8", "--min-api", "26", "--lib", android_jar, "--output", dex, RUNTIME / "classes.jar", *classes)
-    run(TOOLS / "aapt2", "link", "-I", android_jar, "--manifest", Path(__file__).with_name(manifest), "-o", OUT / "unsigned.apk")
+    run(TOOLS / "aapt2", "link", "-I", android_jar, *resources, "--manifest", Path(__file__).with_name(manifest), "-o", OUT / "unsigned.apk")
     with zipfile.ZipFile(OUT / "unsigned.apk", "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as apk:
         apk.write(dex / "classes.dex", "classes.dex")
         for library in (RUNTIME / "lib").glob("*/libnsh.so") if name == "test" else []:
@@ -55,6 +63,7 @@ if os.environ.get("ANDROID_SERIAL"):
 PACKAGE, SENDER = "com.longbridge.nsh.recentschecks", "com.longbridge.nsh.recentssender"
 NEW_TASK, SINGLE_TOP, CLEAR_TOP = 0x10000000, 0x20000000, 0x04000000
 NEW_DOCUMENT, MULTIPLE_TASK = 0x00080000, 0x08000000
+ICON = NEW_TASK | 0x00200000  # `RESET_TASK_IF_NEEDED`, as the launcher asks.
 SHEET = NEW_DOCUMENT | MULTIPLE_TASK  # The system's share sheet adds these.
 
 
@@ -146,7 +155,7 @@ def check(name, result, count, want, restored=False):
 
 def below_a_page(name, activity):
     """Checks that the icon shows the page above the app again."""
-    start("RecentsProbe$Page")
+    start("RecentsProbe$Above")
     home()
     result = start(activity)
     check(f"{name} and below a page, opened by its icon", result, "shown", "Page")
@@ -205,10 +214,13 @@ try:
         for browser, flags in {"Firefox": NEW_TASK, "Chrome": NEW_TASK | CLEAR_TOP}.items():
             shell("am", "force-stop", PACKAGE)
             start(opener, LINK, flags)
-            start("RecentsProbe$Page")
+            start("RecentsProbe$Above")
             home()
             name = f"{activity} started by a link and below a page, opened by the same link as {browser} does"
-            result = start(opener, LINK, flags)
+            start(opener, LINK, flags)
+            # On Android 11 the page may show for a moment first.
+            line = wait(name, lambda: re.search(rf"{activity} .*links=(\d+) .*apps=(\d+)", said()))
+            result = {"shown": activity, "links": int(line.group(1)), "apps": int(line.group(2))}, False
             check(name, result, "shown", activity)
             check(name, result, "links", 2)
             check(name, result, "apps", 1)
@@ -234,7 +246,7 @@ try:
                 shell("am", "force-stop", PACKAGE)
                 if below:
                     start(activity)
-                    start("RecentsProbe$Page")
+                    start("RecentsProbe$Above")
                 result = opens()
                 name = f"{activity} {'below a page, opened' if below else 'started'} by {what}"
                 check(name, result, "shown", activity)
@@ -262,7 +274,19 @@ try:
             print(f"{'PASS' if counts[-1] == '1' else 'FAIL'} {name}: {counts[-1]} links, expected 1")
             if counts[-1] != "1":
                 failed.append(name)
-        # Up to Android 10 the system opens the app in such a task, also when asked for a new one.
+        # Another app's page does not open in the app's task, nor the app in that app's.
+        for below in [False, True]:
+            for package in [PACKAGE, SENDER]:
+                shell("am", "force-stop", package)
+            if below:
+                start(activity)
+            shell("am", "start", "-W", "-f", hex(NEW_TASK), "-n", f"'{SENDER}/com.longbridge.nsh.RecentsProbe$Page'")
+            home()
+            name = f"{activity} {'open' if below else 'closed'}, another app's page of its affinity open, opened by its icon"
+            shell("am", "start", *LAUNCH, "-f", hex(ICON), "-n", f"'{PACKAGE}/com.longbridge.nsh.{activity}'")
+            time.sleep(2)
+            shown = re.search(r"ResumedActivity.*?\{\S+ \S+ (\S+)", shell("dumpsys", "activity", "activities")).group(1)
+            check(name, ({"shown": shown}, False), "shown", f"{PACKAGE}/com.longbridge.nsh.{activity}")
         shell("am", "force-stop", PACKAGE)
         shell("am", "force-stop", SENDER)
         shell("am", "start", "-W", "-f", hex(NEW_TASK), "-n", f"'{SENDER}/com.longbridge.nsh.RecentsProbe$Page'")
@@ -282,7 +306,7 @@ try:
                     shell("am", "force-stop", PACKAGE)
                     if below:
                         start(activity)
-                        start("RecentsProbe$Page")
+                        start("RecentsProbe$Above")
                     result = send(opener, PICTURE, 0, *more)
                     name = f"{activity} {'below a page, opened' if below else 'started'} by {what}"
                     check(name, result, "shown", activity)
@@ -297,7 +321,7 @@ try:
                     shell("am", "force-stop", PACKAGE)
                     if below:
                         start(activity)
-                        start("RecentsProbe$Page")
+                        start("RecentsProbe$Above")
                     send(opener, PICTURE, 0, *more)
                     name = f"the app{' below a page' if below else ''} reads {what}"
                     wait(name, lambda: "nsh-recents: link" in said())
