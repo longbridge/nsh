@@ -4609,6 +4609,7 @@ dependencies = [
  "nsh-extra",
  "nsh-i18n",
  "nsh-intl",
+ "nsh-js",
  "nshs",
  "post-editor-native",
  "rust-exports-native",
@@ -4933,9 +4934,9 @@ dependencies = [
 
 [[package]]
 name = "nshs"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf536f0429e5ee40314c3fa622553a6d7dc4c58bcadb07645b6dc65cad878456"
+checksum = "76b5986d7de8286e678d8249aa27cf32d95f40d3eb5441f9e48f58bd83a21f13"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4966,6 +4967,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "encoding_rs",
  "flate2",
+ "foldhash 0.2.0",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
@@ -4975,6 +4977,7 @@ dependencies = [
  "libc",
  "libloading",
  "md-5 0.10.6",
+ "memchr",
  "memmap2",
  "nshs-macros",
  "ocb3",
@@ -5020,9 +5023,9 @@ dependencies = [
 
 [[package]]
 name = "nshs-macros"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bc7378295a04bdac538a232d42ee43910b9e383ca3edb6f84992dcf730102ed"
+checksum = "9d787188dc7f5fc666de2a6278f4d3ba70f36ddc666861e71f0f70423f916c19"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9413,9 +9416,9 @@ dependencies = [
 
 [[package]]
 name = "two-face"
-version = "0.4.5"
+version = "0.5.3+bat-0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39e51b6e60e545cfdae5a4639ff423818f52372211a8d9a3e892b4b0761f76b2"
+checksum = "8476eba391d01c32d3ef40325aa305a890d797aa57d906d14ac632479ceb22b5"
 dependencies = [
  "serde",
  "serde_derive",
@@ -10003,6 +10006,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -10023,6 +10027,15 @@ name = "wgpu-core-deps-emscripten"
 version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
 dependencies = [
  "wgpu-hal",
 ]

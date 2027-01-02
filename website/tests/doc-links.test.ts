@@ -21,6 +21,8 @@ const links: [string, string, string, { page?: string; base?: string }?][] = [
   ['a link to a page is below the base', '../elements/list.md', '/releases/1.0/elements/list', { base }],
   ['a root link is below the base', '/playground', '/releases/1.0/playground', { base }],
   ['a root link below the base already is kept', '/releases/1.0/playground', '/releases/1.0/playground', { base }],
+  ['the base itself is kept with its fragment', '/releases/1.0#intro', '/releases/1.0#intro', { base }],
+  ['a similar path is still below the base', '/releases/1.01', '/releases/1.0/releases/1.01', { base }],
   ['a file outside the site is on GitHub', '../../docs/dev/architecture.md', 'https://github.com/longbridge/nsh/blob/main/docs/dev/architecture.md'],
   ['another site is kept', 'https://example.com/docs', 'https://example.com/docs'],
   ['a link within the page is kept', '#props', '#props'],
@@ -39,4 +41,11 @@ test('root URLs in raw HTML are below the base', () => {
     '<img src="/releases/1.0/diagrams/x.svg"><img src="//example.com/x.svg">',
   );
   expect(rewrite({ type: 'html', value }).value).toBe(value);
+});
+
+test('raw HTML gets the base exactly once with either quote style', () => {
+  const value = `<a href='/playground'><img src="/releases/1.0/diagrams/x.svg"></a>`;
+  const expected = `<a href='/releases/1.0/playground'><img src="/releases/1.0/diagrams/x.svg"></a>`;
+  expect(rewrite({ type: 'html', value }, { base }).value).toBe(expected);
+  expect(rewrite({ type: 'html', value: expected }, { base }).value).toBe(expected);
 });

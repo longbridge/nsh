@@ -1833,8 +1833,11 @@ fn ios_asset_catalog(dir: &Path) -> Option<PathBuf> {
 /// that names it (`"entry"`, `nsh_bundler::app_dir::config_dir_of`);
 /// relative paths become absolute, from its directory.
 pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
-    let config_dir = nsh_bundler::app_dir::config_dir_of(entry);
-    let dir = config_dir.as_path();
+    read_config_in(&nsh_bundler::app_dir::config_dir_of(entry))
+}
+
+/// [`read_config`] of the `nsh.json` in `dir`: the defaults without one.
+pub(crate) fn read_config_in(dir: &Path) -> anyhow::Result<AppConfig> {
     let path = dir.join("nsh.json");
     let text = match nsh_bundler::app_dir::read_optional(&path) {
         Ok(Some(text)) => text,
@@ -2377,9 +2380,14 @@ pub(crate) fn web_host_module(entry: &Path, host: &Path) -> anyhow::Result<PathB
 /// The app's display name and id: from the config, else the name of its
 /// directory (`nsh.json`'s, else the entry's) and `com.example.<name>`.
 pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) {
+    name_and_id_in(&nsh_bundler::app_dir::config_dir_of(entry), config)
+}
+
+/// [`name_and_id`] of the app whose `nsh.json` (or the lack of one) is in
+/// `dir`: that directory's name when `config` gives neither.
+pub(crate) fn name_and_id_in(dir: &Path, config: &AppConfig) -> (String, String) {
     let name = config.name.clone().unwrap_or_else(|| {
-        nsh_bundler::app_dir::config_dir_of(entry)
-            .file_name()
+        dir.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "App".to_owned())
     });
@@ -2438,6 +2446,22 @@ pub(crate) fn app_id(entry: &Path) -> anyhow::Result<String> {
     let entry = dunce::canonicalize(entry)?;
     let config = read_config_or_default_on_parse_error(&entry)?;
     Ok(name_and_id(&entry, &config).1)
+}
+
+/// The directory of the `nsh.json` a bundle of `entry` is built with: the
+/// app's directory (`nsh_bundler::app_dir::app_dir_of`), whose `nsh.json`
+/// gives the bundle the id `appInfo()` reports and the capabilities it
+/// declares, also when `entry` is another module of the app's than the one
+/// its `"entry"` names. Without an `nsh.json` there, the entry's directory
+/// ([`read_config`]'s, which then has none either) still names the app
+/// ([`name_and_id`]).
+pub(crate) fn bundle_config_dir(entry: &Path) -> PathBuf {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    if app.join(nsh_bundler::app_dir::CONFIG).exists() {
+        app
+    } else {
+        nsh_bundler::app_dir::config_dir_of(entry)
+    }
 }
 
 /// [`name_and_id`] for a release (`nsh package`, `nsh publish`): the id

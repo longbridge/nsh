@@ -107,6 +107,12 @@ function App() {
       re.run(replaceAll());
       return `${found} ${text(re)}`;
     });
+    step("Marks", () => {
+      const rich = make("Read **more**");
+      rich.run(setSearchState({ search: "Read (more)", regexp: true, replace: "[$&] $1" }));
+      rich.run(replaceAll());
+      return rich.getHTML();
+    });
     step("LineEnds", () => {
       const re = make("a\n\nb");
       re.run(setSearchState({ search: "$", regexp: true, replace: "!" }));

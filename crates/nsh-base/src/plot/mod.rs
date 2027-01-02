@@ -301,8 +301,9 @@ pub struct PlotProps {
     pub cross_line_style: Prop<Style>,
     /// The Tailwind classes of the hover's dots (`TooltipState::dots`): one
     /// view per `Line` and `Area`, centered on its point at the row under
-    /// the pointer (its size, color and border the app's). A mark's
-    /// `hoverDotClass` replaces it for that mark's dot.
+    /// the pointer (its size, color and border the app's), none at a row of
+    /// the plot's it has no value in. A mark's `hoverDotClass` replaces it
+    /// for that mark's dot.
     pub dot_class: Prop<Option<SharedString>>,
     /// The style of the hover's dots, over `dotClass`; a mark's
     /// `hoverDotStyle` replaces it for that mark's dot.
@@ -1209,6 +1210,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     });
 
     let place = TooltipPlace::new(props.tooltip_placement, props.tooltip_offset);
+    // The marks whose dot is hidden: they have no value at the hovered row.
+    let hidden = stored(Vec::<u64>::new());
     // `pointer_x`: a radial mark found the row, and the parts follow the
     // pointer rather than the row (`gpui-base`'s pie puts the cross line at
     // the cursor, and `gpui-component`'s pie tooltip follows it). `keys`:
@@ -1275,12 +1278,23 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         // The dots of the series through the row (bars have none).
         if !across {
             marks.with_untracked(|all| {
-                for mark in all {
-                    if let Some(p) = mark.near(at) {
-                        to(mark.dot_x, p.x.0);
-                        to(mark.dot_y, p.y.0);
+                hidden.with(|hidden| {
+                    for mark in all {
+                        let Some(p) = mark.at(index, at) else {
+                            mark.hide_dot(hidden);
+                            continue;
+                        };
+                        // Hidden before, at a row without a value, the dot
+                        // takes the point at once rather than glide there.
+                        if mark.show_dot(hidden) {
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        } else {
+                            to(mark.dot_x, p.x.0);
+                            to(mark.dot_y, p.y.0);
+                        }
                     }
-                }
+                });
             });
         }
         if entering {
@@ -1302,6 +1316,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             for mark in all {
                 let _ = mark.points.try_get();
             }
+            // A mark that is gone takes its hidden dot with it.
+            hidden.with(|keys| keys.retain(|key| all.iter().any(|m| m.key == *key)));
         });
         let Some(index) = hovered.get_untracked() else {
             return;
@@ -1323,12 +1339,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         place.row_at(at);
         cross.x.set(at);
         marks.with_untracked(|all| {
-            for mark in all {
-                if let Some(p) = mark.near(at) {
-                    mark.dot_x.set(p.x.0);
-                    mark.dot_y.set(p.y.0);
+            hidden.with(|hidden| {
+                for mark in all {
+                    match mark.at(index, at) {
+                        Some(p) => {
+                            mark.show_dot(hidden);
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        }
+                        None => mark.hide_dot(hidden),
+                    }
                 }
-            }
+            });
         });
     });
     let interactive = props.interactive;
@@ -1386,7 +1408,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         match hover_axis.get_untracked() {
             Axis::X => {
                 let y = marks
-                    .with_untracked(|all| all.iter().find_map(|m| m.near(at)))
+                    .with_untracked(|all| all.iter().find_map(|m| m.at(i, at)))
                     .map_or(size.height.0 / 2.0, |p| p.y.0);
                 place.pointer_at(y);
             }

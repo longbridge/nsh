@@ -80,7 +80,10 @@
 //!   the panels it resizes
 //!   want their new sizes from then on (the one panel without a size, when
 //!   there is one, keeps none: it takes the rest, which is what the drag
-//!   gives it). Nothing reaches JS
+//!   gives it), and the others are held at the sizes they showed at, which
+//!   the layout may have stretched or shrunk from what they want: one that
+//!   was shrunk takes the room the group gains until it has its size again.
+//!   Nothing reaches JS
 //!   until the drag ends: then the group reports every visible panel's
 //!   size (`onResize({ sizes })`), and each panel whose size changed its own
 //!   (`onResize({ size })`), which the app passes back as `size` to keep (a
@@ -109,20 +112,20 @@
 //! handles keep their one-Cell steps.
 
 mod panel;
-mod resize_handle;
+pub(crate) mod resize_handle;
 mod state;
 
 use std::ops::Range;
 
 use nsh_core::geometry::{Axis, Points};
-/// Whether a group places handles: off for a dock area's splits that the
-/// user does not resize (`SplitView`'s columns).
-pub(crate) use panel::ShowHandles;
 pub use panel::{
     ResizablePanel, ResizablePanelElement, ResizablePanelEvent, ResizablePanelGroup,
     ResizablePanelGroupElement, ResizablePanelGroupEvent, ResizablePanelGroupProps,
     ResizablePanelProps, resizable_panel, resizable_panel_group,
 };
+/// Whether a group places handles: off for a dock area's splits that the
+/// user does not resize (`SplitView`'s columns).
+pub(crate) use panel::{ShowHandles, divider_keys, has_divider_keys, screen_reader_steps};
 /// The line a handle's band is centered on, 1 point: the indicator's
 /// default thickness, for the dock's edge handles too.
 pub(crate) use resize_handle::{HANDLE_SIZE, PointerOnly};

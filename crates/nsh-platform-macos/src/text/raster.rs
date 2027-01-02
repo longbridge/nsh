@@ -50,12 +50,14 @@ use nsh_core::{
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{
-    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, CGPoint, CGRect, CGSize,
+    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
-    kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGImageAlphaInfo,
+    CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
+use objc2_core_text::CTLineBoundsOptions;
 use objc2_io_surface::{
     IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
     kIOSurfaceBytesPerRow, kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat,
@@ -64,7 +66,10 @@ use objc2_io_surface::{
 use objc2_quartz_core::CALayer;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::CoreTextLayout;
+use super::{
+    CoreTextLayout,
+    blur::{self, Picture},
+};
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
@@ -94,6 +99,10 @@ pub(crate) struct Raster {
     /// The layer size (points) and density it was painted for.
     size: CGSize,
     scale: CGFloat,
+    /// That layer's top left in its view: not zero where a shadow passes it.
+    origin: [i16; 2],
+    /// Whether it misses some of a text with a shadow ([`super::cut`]).
+    cut: bool,
     /// What it shows: the item's text and layout, to tell it from another
     /// item of the same view in the batch.
     text: Arc<AttributedText>,
@@ -111,6 +120,11 @@ impl Raster {
     /// Whether it shows `text` laid out as `layout`.
     pub(super) fn shows(&self, text: &Arc<AttributedText>, layout: &TextLayout) -> bool {
         Arc::ptr_eq(&self.text, text) && Arc::ptr_eq(&self.layout.0, &layout.0)
+    }
+
+    /// Whether it misses some of its text, which has a shadow.
+    pub(super) fn cuts(&self) -> bool {
+        self.cut
     }
 }
 
@@ -309,6 +323,12 @@ struct Move {
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
     size: CGSize,
+    clips: bool,
+}
+
+/// A layer's origin as [`Raster::origin`]: whole points.
+fn origin_of(layer: CGRect) -> [i16; 2] {
+    [layer.origin.x as i16, layer.origin.y as i16]
 }
 
 /// Margin (in points) outside a clipping ancestor's viewport within which
@@ -383,6 +403,11 @@ impl State {
         false
     }
 
+    /// Whether node `id` clips.
+    fn clips(&self, id: NodeId) -> bool {
+        self.clips.get(&id).copied().unwrap_or(false)
+    }
+
     /// `id`'s text is no longer (or not only) where it was last painted.
     fn leave(&mut self, id: NodeId) {
         let Some(home) = self.homes.remove(&id) else {
@@ -431,6 +456,7 @@ impl State {
                     layout: home.layout.clone(),
                     content: home.content,
                     size: home.size,
+                    clips: self.clips(*id),
                 })
             })
             .collect();
@@ -716,7 +742,8 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             }
             // A text that clips keeps its underlines inside its box
             // (`view.rs` `desired_content_bounds`).
-            let below = if state.clips.get(&id).copied().unwrap_or(false) {
+            let clips = state.clips(id);
+            let below = if clips {
                 0.0
             } else {
                 super::underline_overflow(layout)
@@ -724,6 +751,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             Some(Job {
                 id,
                 created: created.contains(&id),
+                clips,
                 text: text.clone(),
                 layout: layout.clone(),
                 content: *content,
@@ -771,6 +799,7 @@ fn paint(
             layout: m.layout.clone(),
             content: m.content,
             size: m.size,
+            clips: m.clips,
         })
         .collect();
     let (more, alone) = Atlas::pack(moving, scale);
@@ -1227,11 +1256,14 @@ impl Target<'_> {
     /// The raster of its place in its atlas, painted or not yet.
     fn raster(&self, scale: CGFloat) -> Option<Raster> {
         let (atlas, place) = self.atlas?;
+        let layer = self.job.layer();
         Some(Raster {
             surface: atlas.surface.clone(),
             place: Some(place),
-            size: self.job.size,
+            size: layer.size,
             scale,
+            origin: origin_of(layer),
+            cut: self.job.cuts(),
             text: self.job.text.clone(),
             layout: self.job.layout.clone(),
         })
@@ -1288,7 +1320,19 @@ impl Target<'_> {
         // y down from the place's top, in points, as [`paint_at`]'s.
         CGContext::translate_ctm(c, x as CGFloat, top);
         CGContext::scale_ctm(c, scale, -scale);
-        super::paint(cx, &self.job.text, laid, self.job.content, None, None);
+        let row = surface.bytes_per_row();
+        // SAFETY: the atlas is locked for writing by `paint` until every
+        // thread is done, was cleared, and holds the place, which no other
+        // text has.
+        unsafe {
+            let first = surface.base_address().as_ptr().cast::<u8>();
+            let pixels = Picture {
+                base: first.add(y * row + x * 4),
+                row,
+                size: (w, h),
+            };
+            self.job.draw(cx, laid, scale, pixels);
+        }
         CGContext::restore_g_state(c);
         self.raster(scale)
     }
@@ -1302,11 +1346,33 @@ struct Job {
     text: Arc<AttributedText>,
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
-    /// Its view's size (points).
+    /// Its view's size (points), which its content layer has without the
+    /// text's shadow ([`Job::layer`]).
     size: CGSize,
+    /// Whether the view clips.
+    clips: bool,
 }
 
 impl Job {
+    /// Its content layer's bounds (points): past the view's top left, its
+    /// origin is negative. Not kept: few texts have a shadow, and every text
+    /// of a batch is moved about as it is packed.
+    fn layer(&self) -> CGRect {
+        super::drawn_box(
+            &self.text,
+            &self.layout,
+            self.content,
+            self.size,
+            self.clips,
+        )
+    }
+
+    /// Whether its picture misses some of a text with a shadow: it clips the
+    /// glyphs to the layer without the shadow ([`super::paint_in`]).
+    fn cuts(&self) -> bool {
+        self.text.shadow.is_some() && super::cut(self.content, self.size)
+    }
+
     /// The portion of the layer (from top-left, in points) that actually
     /// receives ink. Wide flex-stretched views with short left-aligned text
     /// pack only their tight ink box instead of empty trailing whitespace;
@@ -1327,15 +1393,16 @@ impl Job {
                 // Underlines can reach past the tight box.
                 (px, py.max(super::underline_overflow(&self.layout) + 2.0))
             };
-            let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
-                .min(self.size.width)
+            let CGRect { origin, size } = self.layer();
+            let w = (self.content.origin.x.0 as CGFloat - origin.x + tight.width + pad_x)
+                .min(size.width)
                 .max(1.0);
-            let h = (self.content.origin.y.0 as CGFloat + tight.height + pad_y)
-                .min(self.size.height)
+            let h = (self.content.origin.y.0 as CGFloat - origin.y + tight.height + pad_y)
+                .min(size.height)
                 .max(1.0);
             return Some(CGSize::new(w, h));
         }
-        Some(self.size)
+        Some(self.layer().size)
     }
 
     /// Its picture's size in pixels at `scale`, if it is painted off the
@@ -1347,6 +1414,217 @@ impl Job {
             return None;
         }
         Some((w as usize, h as usize))
+    }
+
+    /// The blurred shadow to cast from its glyphs once they are drawn, if it
+    /// has one ([`super::blur`]). As Core Graphics takes it: the radius up
+    /// to whole pixels, the offset to the nearest.
+    fn blurred(&self, scale: CGFloat) -> Option<blur::Shadow> {
+        let shadow = self.text.shadow?;
+        let radius = shadow.radius.0 as CGFloat * scale;
+        if radius.is_nan() || radius < 0.5 || shadow.color.is_transparent() {
+            return None;
+        }
+        // No farther than past any picture.
+        let far = 2.0 * MAX_SIDE as CGFloat;
+        let pixels = |v: f32| (v as CGFloat * scale).round().clamp(-far, far) as isize;
+        let [r, g, b, a] = shadow.color.0.to_be_bytes();
+        let premultiplied = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+        Some(blur::Shadow {
+            dx: pixels(shadow.offset_x.0),
+            dy: pixels(shadow.offset_y.0),
+            radius: radius.ceil().min(far) as usize,
+            color: [premultiplied(b), premultiplied(g), premultiplied(r), a],
+        })
+    }
+
+    /// Which sides (left, top, right, bottom) of its picture of `size` points
+    /// some of its ink may stand past without touching them: above and below
+    /// a line shorter than its font (an accent over its letter, an underline),
+    /// and any side where marks stack or a short line leans. Only the glyphs
+    /// of those last two are asked for their bounds, which costs half of what
+    /// drawing them does.
+    fn passes(&self, laid: &CoreTextLayout, size: CGSize) -> [bool; 4] {
+        let (from, origin) = (self.content.origin, self.layer().origin);
+        let x = from.x.0 as CGFloat - origin.x;
+        // The lines are y up from the bottom of their box.
+        let top = from.y.0 as CGFloat - origin.y;
+        let bottom = top + self.content.size.height.0 as CGFloat;
+        let rises = self.text.spans.iter().map(|s| super::glyph_rise(&s.style));
+        let rise = rises.fold(0.0, f32::max) as CGFloat;
+        // A view that does not clip mostly has room for it in its layer.
+        let short = |room: CGFloat| rise > 0.0 && (self.clips || rise > room);
+        let mut passes = [false, short(top), false, short(size.height - bottom)];
+        // Combining marks, and the scripts that have them.
+        let stacks = |c| {
+            matches!(
+                c,
+                '\u{300}'..='\u{36f}'
+                    | '\u{590}'..='\u{1fff}'
+                    | '\u{20d0}'..='\u{20ff}'
+                    | '\u{a800}'..='\u{abff}'
+                    | '\u{fb1d}'..='\u{feff}'
+                    | '\u{10a00}'..='\u{11fff}'
+            )
+        };
+        // A leaning letter of a short line may pass a corner alone.
+        let leans = rise > 0.0 && self.text.spans.iter().any(|s| s.style.italic);
+        if !leans && !self.text.text.chars().any(stacks) {
+            return passes;
+        }
+        for line in &laid.lines {
+            // SAFETY: a valid line.
+            let ink = unsafe {
+                let glyphs = CTLineBoundsOptions::UseGlyphPathBounds;
+                line.line.bounds_with_options(glyphs)
+            };
+            // No glyphs: none, or a null rectangle.
+            if !(ink.size.width > 0.0 && ink.size.height > 0.0) {
+                continue;
+            }
+            let left = x + line.origin.x + ink.origin.x;
+            let low = bottom - line.origin.y - ink.origin.y;
+            passes[0] |= left < 0.0;
+            passes[1] |= low - ink.size.height < 0.0;
+            passes[2] |= left + ink.size.width > size.width;
+            passes[3] |= low > size.height;
+        }
+        passes
+    }
+
+    /// How many pixels past each side of its picture (left, top, right,
+    /// bottom) ink may stand whose `shadow` falls into it: none past a side
+    /// nothing passes (`passed`), nor farther than a glyph is large.
+    fn room_past(&self, passed: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
+        if passed == [false; 4] {
+            return [0; 4];
+        }
+        let sizes = self.text.spans.iter().map(|s| s.style.font_size.0);
+        let glyph = (sizes.fold(0.0, f32::max) as CGFloat * scale).ceil();
+        let glyph = glyph.min(MAX_SIDE as CGFloat) as isize;
+        let (dx, dy, blur) = (shadow.dx, shadow.dy, shadow.radius as isize);
+        let reach = [blur + dx, blur + dy, blur - dx, blur - dy];
+        std::array::from_fn(|i| {
+            if passed[i] {
+                reach[i].clamp(0, glyph) as usize
+            } else {
+                0
+            }
+        })
+    }
+
+    /// Casts `shadow` into `pixels` from them and from strips around them, in
+    /// which its glyphs are drawn again: what stands `past` them.
+    ///
+    /// # Safety
+    ///
+    /// As [`Job::draw`]'s.
+    unsafe fn cast_from_past(
+        &self,
+        laid: &CoreTextLayout,
+        scale: CGFloat,
+        pixels: Picture,
+        shadow: blur::Shadow,
+        [left, top, right, bottom]: [usize; 4],
+    ) -> Option<()> {
+        let (w, h) = pixels.size;
+        let wide = left + w + right;
+        let strips = [
+            (0, 0, wide, top),
+            (0, top + h, wide, bottom),
+            (0, top, left, h),
+            (left + w, top, right, h),
+        ];
+        let origin = self.layer().origin;
+        let mut memory = Vec::new();
+        let mut source = vec![(pixels, left, top)];
+        for (x, y, w, h) in strips {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let mut glyphs = vec![0u8; w * h * 4];
+            let base = glyphs.as_mut_ptr();
+            // SAFETY: `h` rows of `w` pixels of its own.
+            unsafe {
+                paint_at(base.cast(), w * 4, (w, h), scale, |cx| {
+                    CGContext::translate_ctm(
+                        Some(cx),
+                        (left as CGFloat - x as CGFloat) / scale - origin.x,
+                        (top as CGFloat - y as CGFloat) / scale - origin.y,
+                    );
+                    let (text, content) = (&self.text, self.content);
+                    super::paint_in(cx, text, laid, content, None, None, None, self.size);
+                })?;
+            }
+            let (row, size) = (w * 4, (w, h));
+            source.push((Picture { base, row, size }, x, y));
+            memory.push(glyphs);
+        }
+        let shadow = blur::Shadow {
+            dx: shadow.dx - left as isize,
+            dy: shadow.dy - top as isize,
+            ..shadow
+        };
+        // SAFETY: as the caller's, and the strips' own memory, kept until
+        // here.
+        unsafe { blur::cast(blur::Source(&source), pixels, shadow) };
+        drop(memory);
+        Some(())
+    }
+
+    /// Draws it in `cx`, in points from its picture's top left, y down.
+    /// `pixels` are the picture's in the context's memory.
+    ///
+    /// # Safety
+    ///
+    /// `pixels` are empty, writable and this call's alone.
+    unsafe fn draw(&self, cx: &CGContext, laid: &CoreTextLayout, scale: CGFloat, pixels: Picture) {
+        let c = Some(cx);
+        let origin = self.layer().origin;
+        if origin != CGPoint::ZERO {
+            CGContext::translate_ctm(c, -origin.x, -origin.y);
+        }
+        let (text, content, plain) = (&self.text, self.content, self.size);
+        let Some(shadow) = self.blurred(scale) else {
+            let base = Some(pixel_space(scale));
+            super::paint_in(cx, text, laid, content, None, None, base, plain);
+            return;
+        };
+        super::paint_in(cx, text, laid, content, None, None, None, plain);
+        CGContext::flush(c);
+        let clip = super::clip_of(content, laid, plain);
+        // SAFETY: as the caller's; the context has drawn what it was given.
+        unsafe {
+            // Ink may pass the picture (an accent above a short line, a
+            // leaning letter) and its shadow fall into it. Clipped glyphs
+            // cast nothing from there.
+            let past = match clip {
+                None => {
+                    let (w, h) = pixels.size;
+                    let size = CGSize::new(w as CGFloat / scale, h as CGFloat / scale);
+                    let (inked, passes) = (pixels.inked_sides(), self.passes(laid, size));
+                    let passed = std::array::from_fn(|i| inked[i] || passes[i]);
+                    self.room_past(passed, shadow, scale)
+                }
+                Some(_) => [0; 4],
+            };
+            if past == [0; 4]
+                || self
+                    .cast_from_past(laid, scale, pixels, shadow, past)
+                    .is_none()
+            {
+                blur::cast(blur::Source(&[(pixels, 0, 0)]), pixels, shadow);
+            }
+        }
+        if text.has_backgrounds() {
+            CGContext::save_g_state(c);
+            CGContext::set_blend_mode(c, CGBlendMode::DestinationOver);
+            if let Some(clip) = clip {
+                CGContext::clip_to_rect(c, clip);
+            }
+            super::draw_backgrounds(cx, text, laid, content, true);
+            CGContext::restore_g_state(c);
+        }
     }
 
     /// Its picture at `scale`, or `None` when the main thread is to draw
@@ -1372,6 +1650,11 @@ impl Job {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
             }
+            let pixels = Picture {
+                base: surface.base_address().as_ptr().cast::<u8>(),
+                row: surface.bytes_per_row(),
+                size: (w, h),
+            };
             let painted = if let Some(ascii) = laid.ascii_fast() {
                 let row = surface.bytes_per_row();
                 let origin = surface.base_address().as_ptr().cast::<u8>();
@@ -1389,7 +1672,7 @@ impl Job {
                     Some(())
                 } else {
                     paint_into(&surface, (w, h), scale, |cx| {
-                        super::paint(cx, &self.text, laid, self.content, None, None);
+                        self.draw(cx, laid, scale, pixels);
                     })
                 }
             } else {
@@ -1409,17 +1692,20 @@ impl Job {
                     }
                 }
                 paint_into(&surface, (w, h), scale, |cx| {
-                    super::paint(cx, &self.text, laid, self.content, None, None);
+                    self.draw(cx, laid, scale, pixels);
                 })
             };
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;
         }
+        let layer = self.layer();
         Some(Raster {
             place: ((sw, sh) != (w, h)).then_some((0, 0, w, h)),
             surface,
-            size: self.size,
+            size: layer.size,
             scale,
+            origin: origin_of(layer),
+            cut: self.cuts(),
             text: self.text.clone(),
             layout: self.layout.clone(),
         })
@@ -1450,6 +1736,19 @@ unsafe fn paint_into(
             scale,
             paint,
         )
+    }
+}
+
+/// The transform from a picture's space (points, y down) at `scale` to the
+/// base space of the bitmap context it is painted in: its pixels, y up.
+pub(super) fn pixel_space(scale: CGFloat) -> CGAffineTransform {
+    CGAffineTransform {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: -scale,
+        tx: 0.0,
+        ty: 0.0,
     }
 }
 
@@ -1894,7 +2193,11 @@ pub(crate) fn trim_idle() {
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
 pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
-    if layer.bounds().size != raster.size || layer.contentsScale() != raster.scale {
+    let bounds = layer.bounds();
+    if bounds.size != raster.size
+        || origin_of(bounds) != raster.origin
+        || layer.contentsScale() != raster.scale
+    {
         return false;
     }
     let ptr = &*raster.surface as *const IOSurfaceRef as *mut objc2::runtime::AnyObject;
@@ -1956,7 +2259,7 @@ mod tests {
     use crate::test_appkit::lock as detached_views_lock;
 
     /// What the probe layer paints.
-    type Paint = Box<dyn Fn(&CGContext)>;
+    type Paint = Box<dyn Fn(&CGContext, objc2_core_foundation::CGAffineTransform)>;
 
     thread_local! {
         /// What the probe layer paints, and the pixels Core Animation's
@@ -2023,13 +2326,16 @@ mod tests {
                 let c = Some(cx);
                 CGContext::save_g_state(c);
                 // As the content layer's delegate: top down.
-                if !self.contentsAreFlipped() {
+                let mut base = super::pixel_space(1.0);
+                if self.contentsAreFlipped() {
+                    base.d = 1.0;
+                } else {
                     CGContext::translate_ctm(c, 0.0, self.bounds().size.height);
                     CGContext::scale_ctm(c, 1.0, -1.0);
                 }
                 PROBE.with(|p| {
                     if let Some(paint) = &p.borrow().0 {
-                        paint(cx);
+                        paint(cx, base);
                     }
                 });
                 CGContext::restore_g_state(c);
@@ -2042,16 +2348,20 @@ mod tests {
 
     /// What Core Animation draws in a content layer of `size` points at
     /// `scale` for `paint`: the reference a raster must match.
-    fn drawn_by_core_animation(
-        size: CGSize,
-        scale: CGFloat,
-        paint: Box<dyn Fn(&CGContext)>,
-    ) -> Pixels {
+    fn drawn_by_core_animation(size: CGSize, scale: CGFloat, paint: Paint) -> Pixels {
+        drawn_in_content_layer(size, scale, false, paint)
+    }
+
+    /// [`drawn_by_core_animation`], in a layer whose contents are `flipped`
+    /// as a view's are.
+    fn drawn_in_content_layer(size: CGSize, scale: CGFloat, flipped: bool, paint: Paint) -> Pixels {
         PROBE.with(|p| *p.borrow_mut() = (Some(paint), None));
         // SAFETY: `+new` of a CALayer subclass.
         let layer: Retained<Probe> = unsafe { msg_send![Probe::class(), new] };
         layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
         layer.setContentsScale(scale);
+        layer.setGeometryFlipped(flipped);
+        assert_eq!(layer.contentsAreFlipped(), flipped);
         layer.setDrawsAsynchronously(false);
         layer.setNeedsDisplay();
         layer.displayIfNeeded();
@@ -2152,13 +2462,227 @@ mod tests {
         let expected = drawn_by_core_animation(
             points,
             scale,
-            Box::new(move |cx| {
+            Box::new(move |cx, base| {
                 let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
-                super::super::paint(cx, &text, laid, content, None, None);
+                super::super::paint(cx, &text, laid, content, None, None, base);
             }),
         );
         assert_matches(&raster.surface, (0, 0, w, h), &expected);
         assert_clear_gaps(&raster.surface, &[(0, 0, w, h)]);
+    }
+
+    /// A text's shadow in a picture painted off the main thread falls as it
+    /// does where Core Animation draws the text, in a content layer with
+    /// flipped contents (a view's) or not: right and down by its offset, in
+    /// points at any scale, with the same blur.
+    #[test]
+    fn a_shadow_falls_as_core_animation_draws_it() {
+        let engine = CoreTextEngine::default();
+        let blurs = [0.0, 0.5, 1.0, 3.0, 8.0].into_iter();
+        let cases = blurs.flat_map(|r| [(r, 1.0, false), (r, 2.0, false), (r, 2.0, true)]);
+        for (radius, scale, boxed) in cases {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color(0xff00_00ff),
+                    offset_x: Points(3.0),
+                    offset_y: Points(5.0),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            text.push(
+                "Shadow",
+                ResolvedTextStyle {
+                    font_size: Points(15.0),
+                    line_height: Points(20.0),
+                    // Under the glyphs and under their shadow.
+                    background: boxed.then_some(nsh_core::TextBackground {
+                        color: Color(0x00ff_0080),
+                        radius: Points(3.0),
+                        node: 9,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let content = Bounds::new(Point::new(Points(20.0), Points(20.0)), size);
+            let view = Size::new(
+                Points(size.width.0.ceil() + 40.0),
+                Points(size.height.0.ceil() + 40.0),
+            );
+            let batch = MountBatch {
+                items: vec![
+                    MountItem::Frame {
+                        id: 2,
+                        frame: Bounds::new(Point::default(), view),
+                    },
+                    MountItem::Text {
+                        id: 2,
+                        text: text.clone(),
+                        layout: layout.clone(),
+                        content,
+                    },
+                ],
+            };
+            let mut rasters = prerender(&batch, scale, &mut State::default());
+            let raster = rasters.take(2, &text, &layout).expect("a raster");
+            let place = raster.place.expect("a tight raster place");
+            for flipped in [true, false] {
+                let (text, layout) = (text.clone(), layout.clone());
+                let expected = drawn_in_content_layer(
+                    CGSize::new(view.width.0 as CGFloat, view.height.0 as CGFloat),
+                    scale,
+                    flipped,
+                    Box::new(move |cx, base| {
+                        let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
+                        super::super::paint(cx, &text, laid, content, None, None, base);
+                    }),
+                );
+                // A blur of the glyphs' own pixels ([`super::super::blur`]).
+                let slack = if radius == 0.0 { 0 } else { 8 };
+                assert_near(&raster.surface, place, &expected, slack);
+            }
+        }
+    }
+
+    /// [`super::super::paint`] with one shadow for the whole text, by Core
+    /// Graphics: it casts one for each line otherwise, twice as strong where
+    /// the ink of two lines overlaps.
+    fn paint_as_one(
+        cx: &CGContext,
+        text: &AttributedText,
+        laid: &super::super::CoreTextLayout,
+        content: Bounds<Points>,
+        base: objc2_core_foundation::CGAffineTransform,
+    ) {
+        let c = Some(cx);
+        let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
+        if text.has_backgrounds() {
+            super::super::draw_backgrounds(cx, text, laid, content, false);
+        }
+        let shadow = text.shadow.unwrap();
+        CGContext::set_shadow_with_color(
+            c,
+            CGSize::new(
+                base.a * shadow.offset_x.0 as CGFloat,
+                base.d * shadow.offset_y.0 as CGFloat,
+            ),
+            base.a * shadow.radius.0 as CGFloat,
+            Some(&super::super::cg_color(shadow.color)),
+        );
+        // SAFETY: no auxiliary info.
+        unsafe { CGContext::begin_transparency_layer(c, None) };
+        super::super::paint_in(cx, text, laid, content, None, None, None, all);
+        CGContext::end_transparency_layer(c);
+    }
+
+    /// Accents above a line shorter than its font (cut or past a gap), a
+    /// leaning letter and a leaning tone mark past a gap pass the view of a
+    /// clipped text: their shadow falls into it as when Core Animation draws
+    /// it. Boxes of lines that overlap stack as it stacks them.
+    #[test]
+    fn a_blurred_shadow_has_what_passes_the_picture() {
+        let engine = CoreTextEngine::default();
+        let shadows = [
+            ((0.0, 8.0), 4.0),
+            ((6.0, 6.0), 1.0),
+            ((-4.0, -5.0), 3.0),
+            ((-9.0, 0.0), 2.0),
+            ((0.0, -8.0), 2.0),
+        ];
+        let cases = shadows.into_iter().flat_map(|(offset, radius)| {
+            let latin = ["\u{c9}\u{c2}gj\n", "\u{c5}\u{d1}qy"];
+            let thai = [
+                "\u{e01}\u{e35}\u{e49}\n",
+                "\u{e2a}\u{e33}\u{e01}\u{e35}\u{e49}",
+            ];
+            [
+                (22.0, latin),
+                (28.0, latin),
+                (32.0, ["HAM\n", "HAM"]),
+                (0.0, thai),
+            ]
+            .map(|(h, w)| (offset, radius, h, w))
+        });
+        for (offset, radius, line_height, lines) in cases {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color(0xff00_00ff),
+                    offset_x: Points(offset.0),
+                    offset_y: Points(offset.1),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            for (i, words) in lines.into_iter().enumerate() {
+                text.push(
+                    words,
+                    ResolvedTextStyle {
+                        font_size: Points(40.0),
+                        line_height: Points(line_height),
+                        italic: true,
+                        decoration: nsh_core::TextDecoration {
+                            underline: words.contains('H'),
+                            ..Default::default()
+                        },
+                        background: Some(nsh_core::TextBackground {
+                            color: [Color(0x00ff_00ff), Color(0x0000_ffff)][i],
+                            radius: Points(0.0),
+                            node: 9 + i as u32,
+                            top: Points(0.0),
+                            bottom: Points(0.0),
+                        }),
+                        ..ResolvedTextStyle::default()
+                    },
+                );
+            }
+            for boxed in [false, true] {
+                if !boxed {
+                    text.spans
+                        .iter_mut()
+                        .for_each(|s| s.style.background = None);
+                }
+                let text = Arc::new(text.clone());
+                let prepared = engine.prepare(&text);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let content = Bounds::new(Point::default(), size);
+                let plain = CGSize::new(
+                    size.width.0.ceil() as CGFloat,
+                    size.height.0.ceil() as CGFloat,
+                );
+                let job = super::Job {
+                    id: 2,
+                    created: true,
+                    text: text.clone(),
+                    layout: layout.clone(),
+                    content,
+                    size: plain,
+                    clips: true,
+                };
+                let raster = job.paint(2.0).expect("a raster");
+                let (_, _, w, h) =
+                    raster
+                        .place
+                        .unwrap_or((0, 0, raster.surface.width(), raster.surface.height()));
+                let (text, shown) = (text.clone(), layout.clone());
+                let expected = drawn_in_content_layer(
+                    plain,
+                    2.0,
+                    true,
+                    Box::new(move |cx, base| {
+                        let laid = shown.downcast::<super::super::CoreTextLayout>().unwrap();
+                        paint_as_one(cx, &text, laid, content, base);
+                    }),
+                );
+                assert_near(&raster.surface, (0, 0, w, h), &expected, 8);
+            }
+        }
     }
 
     /// A text alone in its batch whose view gets a few pixels wider every
@@ -2294,9 +2818,9 @@ mod tests {
             let expected = drawn_by_core_animation(
                 points,
                 scale,
-                Box::new(move |cx| {
+                Box::new(move |cx, base| {
                     let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
-                    super::super::paint(cx, &text, laid, content, None, None);
+                    super::super::paint(cx, &text, laid, content, None, None, base);
                 }),
             );
             assert_matches(&raster.surface, (x, y, w, h), &expected);
@@ -2450,7 +2974,12 @@ mod tests {
     /// view frame): coverage matches pixel-for-pixel inside `(w, h)`, colors
     /// within a step of rounding, and every pixel outside `(w, h)` in
     /// `expected` is transparent (confirming tight bounds never clip ink).
-    fn assert_matches(surface: &IOSurfaceRef, (x0, y0, w, h): Place, expected: &Pixels) {
+    fn assert_matches(surface: &IOSurfaceRef, place: Place, expected: &Pixels) {
+        assert_near(surface, place, expected, 0);
+    }
+
+    /// [`assert_matches`], with an alpha off by up to `slack`.
+    fn assert_near(surface: &IOSurfaceRef, (x0, y0, w, h): Place, expected: &Pixels, slack: u8) {
         assert!(
             w <= expected.w && h <= expected.h,
             "tight raster ({w}x{h}) exceeds view backing store ({}x{})",
@@ -2473,7 +3002,8 @@ mod tests {
                     let at = (y * expected.w + x) * 4;
                     let theirs = &expected.rgba[at..at + 4];
                     inked |= ours[3] != 0;
-                    assert_eq!(ours[3], theirs[3], "alpha at ({x}, {y})");
+                    let (a, b) = (ours[3], theirs[3]);
+                    assert!(a.abs_diff(b) <= slack, "alpha at ({x}, {y}): {a}, not {b}");
                     let diff = (0..3)
                         .map(|i| ours[i].abs_diff(theirs[i]))
                         .max()
@@ -2494,7 +3024,7 @@ mod tests {
             }
         }
         assert!(inked, "the text is painted");
-        assert!(worst <= 2, "colors differ by up to {worst}");
+        assert!(worst <= slack.max(2), "colors differ by up to {worst}");
     }
 
     /// A batch whose first shelf is narrower than its second: at 1× the
@@ -2702,9 +3232,9 @@ mod tests {
             let expected = drawn_by_core_animation(
                 CGSize::new(view.width.0 as CGFloat, view.height.0 as CGFloat),
                 scale,
-                Box::new(move |cx| {
+                Box::new(move |cx, base| {
                     let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
-                    super::super::paint(cx, &text, laid, content, None, None);
+                    super::super::paint(cx, &text, laid, content, None, None, base);
                 }),
             );
             assert_matches(&raster.surface, (x, y, w, h), &expected);

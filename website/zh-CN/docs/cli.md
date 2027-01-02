@@ -264,6 +264,7 @@ nsh build [ENTRY] [-o <OUT>] [--release] [--split]
 | `bundle.nshc` | 编译后的字节码 bundle：应用实际加载的就是它 |
 | `<Chunk>.js`、`<Chunk>.js.map`、`<Chunk>.nshc` | 使用 `--split` 时：每个 chunk、它的 source map 和字节码（`import("./Screen")` 对应 `Screen.js`） |
 | `capabilities.json` | `nsh.json` 中声明的 `capabilities`（未声明时删除） |
+| `app.json` | 宿主在 bundle 旁边读取的应用信息：`id`（决定数据存放在哪里），以及 `schemes`、`links`、`fileTypes`、`dataDir` 和 `logDir`。无论构建应用的哪个模块，这些都取自应用的 `nsh.json`，和 bundle 里 `appInfo()` 读的是同一个文件。`window` 和 `application` 只在入口就在 `nsh.json` 旁边、或是它的 `"entry"` 指定的文件时写入。 |
 | `assets/` | 所有被导入的图片和字体，保持相对于应用根目录的路径 |
 
 ## nsh package
@@ -278,7 +279,7 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|t
 
 | 参数 | 说明 |
 |---|---|
-| `--target <TARGET>` | 必填。`ios`：iOS 设备，签名的 `.ipa`（不带 `--sign` 时为未签名的 `.app`）。`ios-simulator`：ad hoc 签名的 `.app`。`android`：签名的 `.apk`。`macos`：签名的 `.app` 及其更新压缩包（不带 `--sign` 时为未签名的 `.app`；`--sign -` 为 ad hoc 签名）（[macOS](./macos.md#打包)）。`linux`：一个目录 `<Name>/`（可执行文件、`nsh/`、`.desktop` 文件）和 `<Name>.tar.gz`（[Linux](./linux.md#打包)）。`windows`：一个目录 `<Name>\`（`<Name>.exe`、`nsh\`）、`<Name>.zip`、Inno Setup 脚本 `<Name>.iss`，以及装有 Inno Setup 时生成的安装程序 `<Name>-setup.exe`（[Windows](./windows.md#打包)）。`web`：一个目录 `<Name>/`，即静态站点（`index.html` 和以内容命名的文件）（[Web](./web.md#发布应用)）。`tui`：当前机器的一个目录 `<Name>/`（终端可执行文件、`nsh/`）和 `<Name>.tar.gz`（[TUI](./tui.md#打包)）。其他名字为在 NSH 之外构建的同名平台打包（[外部 target](#外部-target)）。 |
+| `--target <TARGET>` | 必填。`ios`：iOS 设备，签名的 `.ipa`（不带 `--sign` 时为未签名的 `.app`）。`ios-simulator`：ad hoc 签名的 `.app`。`android`：签名的 `.apk`。`macos`：签名的 `.app` 及其更新压缩包（不带 `--sign` 时为未签名的 `.app`；`--sign -` 为 ad hoc 签名）（[macOS](./macos.md#打包)）。`linux`：一个目录 `<Name>/`（可执行文件、`nsh/`、`.desktop` 文件）和 `<Name>.tar.gz`（[Linux](./linux.md#打包)）。`windows`：一个目录 `<Name>\`（`<Name>.exe`、`nsh\`）、`<Name>.zip`、安装程序的脚本 `<Name>.iss`，以及装有 [NSH Setup](./packaging.md#nsh-setup) 或 Inno Setup 时生成的安装程序 `<Name>-setup.exe`（[Windows](./windows.md#打包)）。`web`：一个目录 `<Name>/`，即静态站点（`index.html` 和以内容命名的文件）（[Web](./web.md#发布应用)）。`tui`：当前机器的一个目录 `<Name>/`（终端可执行文件、`nsh/`）和 `<Name>.tar.gz`（[TUI](./tui.md#打包)）。其他名字为在 NSH 之外构建的同名平台打包（[外部 target](#外部-target)）。 |
 | `-o, --out <OUT>` | 输出目录（默认 `.nsh/out`，须为项目内的真实目录；要写到符号链接指向的位置，请在此指定）。NSH 不会写入输出目录之下的符号链接。 |
 | `--name <NAME>` | 显示名称。 |
 | `--id <ID>` | Bundle identifier，例如 `com.example.app`。 |

@@ -786,6 +786,21 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The task affinity the manifest names.
+    let mut files = Vec::new();
+    for (dir, xml) in task_affinity_resources(apk.package) {
+        let dir = work.join("res").join(dir);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_task_affinity.xml");
+        fs::write(&path, xml)?;
+        files.push(path);
+    }
+    flat.extend(compile_resources(
+        sdk,
+        &files,
+        &work.join("compiled-task-affinity"),
+    )?);
+
     // The data extraction rules the manifest names when backups are off.
     if data_extraction_rules(apk) {
         let dir = work.join("res").join("xml");
@@ -1112,6 +1127,22 @@ fn label_resources(label: &str, localized: &BTreeMap<String, String>) -> Vec<(St
         files.push((format!("values-{}", locale_qualifier(language)), file(name)));
     }
     files
+}
+
+/// The task affinity of the app's activities, by directory under `res/`:
+/// none up to Android 10, where the system opens an activity of any app in
+/// the task with its affinity. From Android 11 (API 30) an affinity is the
+/// app's own, and the activities have the default one, the package: links
+/// then open in the app's task, and so does an SDK's page that is started
+/// for a new task.
+fn task_affinity_resources(package: &str) -> [(&'static str, String); 2] {
+    [("values", ""), ("values-v30", package)].map(|(dir, affinity)| {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"nsh_task_affinity\" translatable=\"false\">{affinity}</string>\n</resources>\n"
+        );
+        (dir, xml)
+    })
 }
 
 /// The qualifier of a `values-` directory for a language as Xcode names it
@@ -1442,14 +1473,6 @@ fn manifest_xml(
         "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
-    // A link opens the running app (`onNewIntent`), not another activity in
-    // the caller's task.
-    let launch_mode =
-        if apk.schemes.is_empty() && apk.links.is_empty() && apk.share_mime_types.is_empty() {
-            ""
-        } else {
-            r#" android:launchMode="singleTask""#
-        };
     let screen_orientation = match apk.screen_orientation {
         Some(orientation) => format!(
             " android:screenOrientation=\"{}\"",
@@ -1526,6 +1549,26 @@ fn manifest_xml(
             })
             .collect()
     };
+    let filters = format!("{schemes}{links}{shares}");
+    let opened = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"
+        <!-- Takes the links, shares and files other apps open the app with,
+            in the app's task, and hands them to its parent. That one gives
+            the task its identity. -->
+        <activity android:name="com.longbridge.nsh.OpenActivity" android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="@string/nsh_task_affinity"
+            android:parentActivityName="{activity}"
+            android:relinquishTaskIdentity="true"
+            android:resumeWhilePausing="true"
+            android:theme="@android:style/Theme.NoDisplay">{filters}
+        </activity>"#,
+            activity = apk.activity
+        )
+    };
     // What `AppActivity` accepts of a share: the manifest's own list, as
     // the intent filters are not readable at run time.
     let share_meta = if apk.share_mime_types.is_empty() {
@@ -1574,14 +1617,19 @@ fn manifest_xml(
             android:authorities="{package}.files"
             android:exported="false"
             android:grantUriPermissions="true" />{updater_provider}
-        <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
+        <!-- `singleTask` would close another app's page above it, a sign-in
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
+        <activity android:name="{activity}" android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>{schemes}{links}{shares}
-        </activity>{components}
+            </intent-filter>
+        </activity>{opened}{components}
     </application>
 </manifest>
 "#,
@@ -3321,9 +3369,9 @@ mod tests {
             assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
-        // The running app gets the share (`onNewIntent`), and `AppActivity`
-        // checks it against the same list.
-        assert!(manifest.contains(r#"android:launchMode="singleTask""#));
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 3);
+        assert_eq!(filters_of(&manifest, "AppActivity"), 1);
+        // `AppActivity` checks what it is handed against the same list.
         assert!(manifest.contains(
             r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
@@ -3344,7 +3392,7 @@ mod tests {
             assert!(!filters.contains("action.VIEW"), "{none}");
             assert_eq!(none.matches("action.VIEW").count(), 1, "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
-            assert!(!none.contains("singleTask"), "{none}");
+            assert!(!none.contains("OpenActivity"), "{none}");
         }
     }
 
@@ -3435,11 +3483,57 @@ mod tests {
         // Every path of the other.
         assert!(filters[1].contains(r#"<data android:host="*.shop.example" />"#));
         assert!(!filters[1].contains("android:path"), "{}", filters[1]);
-        // A link opens the running app, as a scheme's does.
-        assert!(manifest.contains(r#"android:launchMode="singleTask""#));
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 2);
         let none = manifest_of(&apk(false, false));
         assert!(!none.contains("autoVerify"), "{none}");
-        assert!(!none.contains("singleTask"), "{none}");
+        assert!(!none.contains("OpenActivity"), "{none}");
+    }
+
+    /// The activity `name` of `manifest`.
+    fn activity_of<'a>(manifest: &'a str, name: &str) -> &'a str {
+        let name = format!(r#"<activity android:name="com.longbridge.nsh.{name}""#);
+        let activity = manifest.split(&name).nth(1).expect(manifest);
+        activity.split("</activity>").next().unwrap()
+    }
+
+    fn filters_of(manifest: &str, name: &str) -> usize {
+        activity_of(manifest, name)
+            .matches("</intent-filter>")
+            .count()
+    }
+
+    /// With the launch mode `singleTask` the system closes another app's
+    /// page above the app's activity when the user comes back by the icon.
+    /// An activity that only hands links and shares on has it (`AppTask` in
+    /// Java).
+    #[test]
+    fn links_and_shares_come_to_an_activity_of_their_own() {
+        let schemes = ["demo".to_owned()];
+        let manifest = manifest_of(&super::Apk {
+            schemes: &schemes,
+            ..apk(false, false)
+        });
+        assert_eq!(filters_of(&manifest, "AppActivity"), 1);
+        assert_eq!(filters_of(&manifest, "OpenActivity"), 1);
+        for (name, mode) in [("AppActivity", "singleTop"), ("OpenActivity", "singleTask")] {
+            let mode = format!(r#"android:launchMode="{mode}""#);
+            assert!(activity_of(&manifest, name).contains(&mode), "{manifest}");
+            let affinity = r#"android:taskAffinity="@string/nsh_task_affinity""#;
+            assert!(
+                activity_of(&manifest, name).contains(affinity),
+                "{manifest}"
+            );
+        }
+        // None up to Android 10, the package from Android 11.
+        let [(all, none), (from_11, package)] = super::task_affinity_resources("com.example.app");
+        assert_eq!((all, from_11), ("values", "values-v30"));
+        assert!(none.contains("></string>"), "{none}");
+        assert!(package.contains(">com.example.app</string>"), "{package}");
+        let parent = r#"android:parentActivityName="com.longbridge.nsh.AppActivity""#;
+        assert!(
+            activity_of(&manifest, "OpenActivity").contains(parent),
+            "{manifest}"
+        );
     }
 
     /// A runtime of one dex and one ABI and what `aapt2 link` writes, in a
@@ -3937,7 +4031,12 @@ mod tests {
             android:authorities="com.example.app.files"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- `singleTask` would close another app's page above it, a sign-in
+            or a file picker, when the user comes back by the app's icon.
+            By `taskAffinity` no other app's page opens in its task. -->
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="@string/nsh_task_affinity"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>
@@ -4212,19 +4311,6 @@ mod tests {
             let at = manifest.find(&attribute).expect(&manifest);
             assert!(activity < at && at < intent_filter, "{manifest}");
         }
-        // Combines cleanly with `android:launchMode` when schemes are also set.
-        let schemes = ["demo".to_owned()];
-        let manifest = manifest_of(&super::Apk {
-            schemes: &schemes,
-            screen_orientation: Some("sensorLandscape"),
-            ..apk(false, false)
-        });
-        assert!(
-            manifest.contains(
-                r#"android:launchMode="singleTask" android:screenOrientation="sensorLandscape""#
-            ),
-            "{manifest}"
-        );
     }
 
     #[test]

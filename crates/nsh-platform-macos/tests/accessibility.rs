@@ -16,6 +16,9 @@ mod display;
 #[path = "accessibility/editor.rs"]
 mod editor;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/expanded.rs"]
+mod expanded;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/heading_level.rs"]
 mod heading_level;
 #[cfg(target_os = "macos")]
@@ -53,6 +56,7 @@ mod test_window;
 fn main() {
     macos::run();
     heading_level::run();
+    expanded::run();
     table::run();
     input_confirm::run();
     actions::run();

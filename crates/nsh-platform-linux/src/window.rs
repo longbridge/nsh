@@ -297,9 +297,12 @@ pub(crate) fn activate_for_press(surface: &Rc<Surface>, id: NodeId) {
 /// and the one that was report the change after this turn, as GTK's
 /// `is-active` notifies after the window manager's answer.
 fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let old = BACKGROUND_KEY
-        .replace(Some(window.downgrade()))
-        .and_then(|w| w.upgrade());
+    let Ok(old) = BACKGROUND_KEY.try_with(|k| {
+        k.replace(Some(window.downgrade()))
+            .and_then(|w| w.upgrade())
+    }) else {
+        return;
+    };
     if old.as_ref() == Some(window) {
         return;
     }
@@ -319,13 +322,17 @@ fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
 /// In the background, `window` hid or goes: the main window becomes the
 /// one that would be active, if it shows.
 fn lost_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let key = BACKGROUND_KEY.with_borrow(|k| k.as_ref().and_then(|w| w.upgrade()));
+    let Ok(key) = BACKGROUND_KEY.try_with(|k| k.borrow().as_ref().and_then(|w| w.upgrade())) else {
+        return;
+    };
     if !in_background() || key.as_ref() != Some(window) {
         return;
     }
     match main_window(surface).filter(|main| main != window && main.is_visible()) {
         Some(main) => became_key(surface, &main),
-        None => BACKGROUND_KEY.set(None),
+        None => {
+            let _ = BACKGROUND_KEY.try_with(|k| *k.borrow_mut() = None);
+        }
     }
 }
 
@@ -1322,13 +1329,27 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     fullscreen_action(window);
     // The main window takes its windows with it.
     if let Some(main) = main_window(surface) {
-        let weak = window.downgrade();
-        main.connect_destroy(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.destroy();
-            }
-        });
+        destroy_with(&main, window);
     }
+}
+
+/// Destroys `window` when `main` is destroyed. The handler on `main` goes
+/// with the last reference to `window`: the main window outlives the windows
+/// the app opens and closes, and would keep one for each (#9862).
+fn destroy_with(main: &gtk::Window, window: &gtk::Window) {
+    let weak = window.downgrade();
+    let handler = main.connect_destroy(move |_| {
+        if let Some(window) = weak.upgrade() {
+            window.destroy();
+        }
+    });
+    let main = main.downgrade();
+    let handler = Cell::new(Some(handler));
+    window.connect_destroy(move |_| {
+        if let (Some(main), Some(handler)) = (main.upgrade(), handler.take()) {
+            main.disconnect(handler);
+        }
+    });
 }
 
 /// Whether window `id` closes on an unused Escape (`closeOnEscape`).
@@ -4278,6 +4299,64 @@ mod tests {
                 window.destroy();
             })
             .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
+
+    /// How many `destroy` handlers `window` has.
+    fn destroy_handlers(window: &gtk::Window) -> u32 {
+        use glib::{gobject_ffi as g, translate::IntoGlib};
+        let destroy = glib::subclass::SignalId::lookup("destroy", gtk::Widget::static_type())
+            .expect("GtkWidget has a destroy signal");
+        let [blocked, unblocked] = [
+            g::g_signal_handlers_block_matched,
+            g::g_signal_handlers_unblock_matched,
+        ]
+        .map(|matched| {
+            // SAFETY: a live object and a signal of its class; with the id
+            // alone in the mask, the other arguments are not read.
+            unsafe {
+                matched(
+                    window.as_ptr().cast(),
+                    g::G_SIGNAL_MATCH_ID,
+                    destroy.into_glib(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            }
+        });
+        assert_eq!(blocked, unblocked);
+        blocked
+    }
+
+    #[test]
+    fn a_closed_window_leaves_no_destroy_handler_on_the_main_window() {
+        crate::gtk_test::run(|| {
+            let main = gtk::Window::new();
+            let before = destroy_handlers(&main);
+            for _ in 0..3 {
+                let window = gtk::Window::new();
+                destroy_with(&main, &window);
+                assert_eq!(destroy_handlers(&main), before + 1);
+                window.destroy();
+                // GTK emits `destroy` as the last reference goes.
+                drop(window);
+                assert_eq!(destroy_handlers(&main), before);
+            }
+            // The windows still open go with the main one. Only GTK holds
+            // them here.
+            let destroyed = Rc::new(Cell::new(0));
+            for _ in 0..2 {
+                let window = gtk::Window::new();
+                destroy_with(&main, &window);
+                let destroyed = destroyed.clone();
+                window.connect_destroy(move |_| destroyed.set(destroyed.get() + 1));
+            }
+            main.destroy();
+            assert_eq!(destroyed.get(), 0);
+            drop(main);
+            assert_eq!(destroyed.get(), 2);
         });
     }
 

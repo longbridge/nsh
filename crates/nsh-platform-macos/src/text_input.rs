@@ -118,6 +118,10 @@ use crate::{
     view::{NshView, ns_rect},
 };
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The first configuration determines whether AppKit needs a field,
 /// a secure field or a text view. A command that needs the editor first
 /// gets the default field, just as an unconfigured input always has.
@@ -1003,8 +1007,11 @@ impl Ctx {
             // The scroll views around show the field, as on phones (an
             // offset still showing as a layer transform goes to the bounds
             // first: the caret and the input method's window follow
-            // AppKit's geometry from here on).
-            crate::scroll::reveal(&surface, &view);
+            // AppKit's geometry from here on), but for a focus that leaves
+            // them where they are (`Command::FocusInPlace`).
+            if !crate::input::focusing_in_place() {
+                crate::scroll::reveal(&surface, &view);
+            }
         }
         if focused {
             // `selectTextOnFocus`: a click selects once its `mouseDown:`
@@ -2443,7 +2450,7 @@ macro_rules! define_text_view {
                 #[unsafe(method(draggingEntered:))]
                 fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
                     $surface(self)
-                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender))
+                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender, || is_sink(self)))
                         // SAFETY: NSTextView's own method.
                         .unwrap_or_else(|| unsafe { msg_send![super(self), draggingEntered: sender] })
                 }
@@ -3249,11 +3256,16 @@ pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
-#[cfg(feature = "dev")]
-pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
-    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view.id()))
+pub(crate) fn focused_in(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
+    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view))
         .ok()
         .flatten()
+}
+
+/// [`focused_in`]'s node.
+#[cfg(feature = "dev")]
+pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
+    focused_in(window).map(|view| view.id())
 }
 
 /// A test's input method (`nsh test --target macos`): composes `text` in
@@ -3539,6 +3551,9 @@ fn allows(cx: Option<&Ctx>, selector: Sel) -> Option<bool> {
     } else if selector == sel!(setAccessibilityFocused:) {
         let (surface, view, _) = cx?.get()?;
         crate::navigation::is_behind_modal(&surface, view.ns()).then_some(false)
+    } else if selector == sel!(isAccessibilityExpanded) {
+        let (_, view, _) = cx?.get()?;
+        Some(crate::access::combobox_field(&view).is_some())
     } else {
         None
     }
@@ -4700,6 +4715,18 @@ impl InputState {
         }
     }
 
+    /// Keeps AppKit from offering a correction for an `editor` that goes
+    /// away. It checks what was typed a moment after the key, even in a view
+    /// that left its window, and the offer, which nobody sees there, takes
+    /// the next arrow key from whatever has the focus.
+    fn end_corrections(&self, editor: &Editor) {
+        if self.count.get() & EDITS != 0
+            && let Editor::Area { view, .. } = editor
+        {
+            view.setAutomaticSpellingCorrectionEnabled(false);
+        }
+    }
+
     fn remember_undo_manager(&self) {
         let editor = self.editor.borrow();
         let Editor::Area { view, .. } = &*editor else {
@@ -4824,7 +4851,11 @@ impl InputState {
 
     /// JS's text, unless the user typed since JS saw `count`.
     fn apply_value(&self, text: &str, count: u32) {
-        if count < self.count.get() || self.editor.borrow().text() == text {
+        if count & EDITS < self.count.get() & EDITS {
+            return;
+        }
+        self.count.set(count);
+        if self.editor.borrow().text() == text {
             return;
         }
         if self.untouched_focus.get() {
@@ -4953,7 +4984,7 @@ impl InputState {
         let untouched = newly_focused
             && self.focused.get()
             && !self.pressing.get()
-            && self.count.get() == 0
+            && self.count.get() & EDITS == 0
             && matches!(&*self.editor.borrow(), Editor::Line { field, secure: false }
                 if field.currentEditor().is_some_and(|editor| editor.string().length() == 0))
             && self.composition.borrow().is_none()
@@ -5434,6 +5465,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         let old = input.editor.borrow().clone();
         let text = old.text();
         input.clear_undo(&old);
+        input.end_corrections(&old);
         let focused = input.focused.get();
         if focused {
             input.cx.unfocus();
@@ -5591,7 +5623,8 @@ pub(crate) fn multiline(view: &NshView) -> bool {
         .is_some_and(|input| input.config.borrow().multiline)
 }
 
-/// Clears text undo records before a deleted input's editor can be released.
+/// Clears text undo records before a deleted input's editor can be released,
+/// and ends its spelling corrections.
 pub(crate) fn deleted(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;
@@ -5604,6 +5637,7 @@ pub(crate) fn deleted(view: &NshView) {
     if let Some(cell) = input.editor.current.get() {
         let editor = cell.borrow().clone();
         input.clear_undo(&editor);
+        input.end_corrections(&editor);
     }
 }
 
@@ -7279,7 +7313,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         return false;
     }
     *input.pending_value.borrow_mut() = None;
-    let stale = count < input.count.get();
+    let stale = count & EDITS < input.count.get() & EDITS;
     input.apply_value(text, count);
     stale
 }
@@ -7322,7 +7356,7 @@ pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
         return;
     };
     let editor = input.editor.borrow();
-    if input.count.get() == count
+    if input.count.get() & EDITS == count & EDITS
         && let Editor::Area { scroller, view, .. } = &*editor
         && view.frame().size.height > scroller.contentSize().height
         && editor.focused()
@@ -7740,15 +7774,14 @@ fn edited_in(root: &NshView) -> Option<Retained<NSTextView>> {
 /// composes nothing: what it shows does not depend on AppKit's geometry
 /// being current.
 fn is_idle_sink(text: &NSTextView) -> bool {
-    let Some(area) = text.downcast_ref::<TextArea>() else {
-        return false;
-    };
-    !text.hasMarkedText()
-        && area
-            .ivars()
-            .get()
-            .and_then(|cx| cx.input.upgrade())
-            .is_some_and(|input| input.config.borrow().caret_hidden)
+    is_sink(text) && !text.hasMarkedText()
+}
+
+/// [`is_idle_sink`], whether it composes or not.
+fn is_sink(text: &NSTextView) -> bool {
+    text.downcast_ref::<TextArea>()
+        .and_then(|area| area.ivars().get()?.input.upgrade())
+        .is_some_and(|input| input.config.borrow().caret_hidden)
 }
 
 /// Puts the scroll offsets around `area` into AppKit's geometry before an

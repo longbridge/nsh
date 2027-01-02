@@ -691,7 +691,7 @@ Application.on("openFiles", ({ paths }) => {
 | Web | 不声明；它的包不包含 `fileTypes` |
 
 Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
-每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
+每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会直接交给它。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 
@@ -1137,7 +1137,7 @@ const Menu: {
 | `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。在 iPad 上它是应用的主菜单：iPadOS 26 及以上显示为菜单栏，更早的版本在硬件键盘上按住 Command 时列出其中的快捷键。`null` 恢复平台默认菜单。 |
 | `setDockMenu(items)` | 设置 macOS 上应用 Dock 图标的菜单，显示在系统添加的条目（选项、显示所有窗口、隐藏、退出）上方，例如多窗口应用的「New Window」。条目与应用菜单相同，选中后在正在运行的应用里执行它的 `onSelect`。`null` 移除它。其他平台没有这种菜单，调用不起作用。Rust：`set_dock_menu(items)`。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
-| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用；在终端中只有 `"quit"` 和 `"close"` 有效，会结束应用；其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
+| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于获得焦点的窗口（在 Windows 和 Linux 上，其他应用在前台时，作用于最后获得焦点的那个窗口），`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用；在终端中只有 `"quit"` 和 `"close"` 有效，会结束应用；其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
 | `popup(items, at?)` | 显示右键菜单，左上角在 `at`（窗口坐标，单位为点：`onContextMenu` 的 `e.pagePosition`），省略时在指针处。菜单关闭时（无论是否选中了菜单项）返回的 Promise 会 resolve：打开它的按钮可以在此之前一直保持按下样式。 |
 
 在 Rust 中，`set_application_menu(items)` 接受 `Vec<MenuItem>`（`None` 恢复平台默认菜单），`popup_menu(items)`（在指针处）和 `popup_menu_at(items, at)` 返回一个 `Answer<()>`，菜单关闭时得到结果（可以不 await）。菜单项的处理函数在设置菜单的 owner 下运行，只在该 owner 存活期间有效。

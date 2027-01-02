@@ -110,6 +110,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(root) = self.nodes[key as usize].root.as_mut() {
                 root.held = !shown;
             }
+            self.mark_relations_dirty();
             self.dirty_overlay_watch();
             self.queue_overlays_in(key, true);
             self.note_restructured(parent);
@@ -131,6 +132,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(root) = self.nodes[key as usize].root.as_mut() {
             root.held = true;
         }
+        self.mark_relations_dirty();
         true
     }
 
@@ -428,7 +430,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The view `item` of the batch gives the keyboard focus to.
-    fn focused_by(&self, item: &MountItem) -> Option<Key> {
+    pub(super) fn focused_by(&self, item: &MountItem) -> Option<Key> {
         match item {
             MountItem::Command {
                 id,
@@ -494,13 +496,10 @@ impl<M: TextEngine> Core<M> {
     /// hidden or out of the tree does not: Android keeps the focus where it
     /// is until the view shows, and it may never.
     pub(super) fn shows_now(&self, mut key: Key) -> bool {
-        if self.out_of_window(key) {
-            return false;
-        }
         // A popup or a dialog is not in the view the app put it in, so
         // `visibility: hidden` there leaves it shown.
         let mut inside = true;
-        while key != NO_KEY {
+        loop {
             let node = &self.nodes[key as usize];
             if (inside && node.view_style.hidden)
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
@@ -508,14 +507,37 @@ impl<M: TextEngine> Core<M> {
                 return false;
             }
             inside &= !matches!(node.kind, Kind::Modal | Kind::Overlay);
+            if node.parent == NO_KEY {
+                return !self.out_of_window(key);
+            }
             key = node.parent;
         }
-        true
     }
 
     /// Whether `key` is an input that takes no focus, as it is disabled.
     pub(super) fn refuses_focus(&self, key: Key) -> bool {
         self.nodes[key as usize].kind == Kind::Input && self.input_disabled(key)
+    }
+
+    /// Whether the pointer gives view `key` no focus
+    /// (`Command::FocusInPlace`): it or a view around it is
+    /// `focusable={false}` (an editor's toolbar, whose presses leave the
+    /// editor the focus) or disabled, as the platforms ask of the view a
+    /// press is on. A popup or a dialog is not in the view the app put it in.
+    pub(super) fn refuses_pointer_focus(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0
+                || node.props.as_ref().and_then(|p| p.focusable) == Some(false)
+            {
+                return true;
+            }
+            if node.shows_apart() {
+                break;
+            }
+            key = node.parent;
+        }
+        false
     }
 
     /// Whether `key` or a view around it is disabled. A popup or a dialog

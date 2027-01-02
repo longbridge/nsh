@@ -319,6 +319,9 @@ pub(crate) struct RustApp {
     dir: PathBuf,
     /// The generated workspace (`<app>/.nsh/rust`).
     workspace: PathBuf,
+    /// The Cargo workspace whose lock `workspace` starts from
+    /// ([`seed_lock`]), found while it has no lock of this nsh's.
+    lock_root: Option<PathBuf>,
     /// Where nsh's crates come from.
     nsh: Nsh,
     /// The crates `nsh.json` `"rust"` lists, in its order, then its nshm

@@ -3,6 +3,7 @@ package com.longbridge.nsh;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -66,6 +67,21 @@ public final class ImageBytesTest {
         }
         check("one byte over the limit is too large",
                 refused(new ByteArrayInputStream(bytes), bytes.length - 1, 0).size == bytes.length);
+
+        // The last waiter cancels a read on a stream that ignores interrupts.
+        ByteArrayInputStream cancelled = new ByteArrayInputStream(bytes);
+        progress.clear();
+        try {
+            ImageBytes.read(cancelled, ImageBytes.MAX_BYTES, 0, read -> {
+                progress.add(read);
+                Thread.currentThread().interrupt();
+            });
+            throw new AssertionError("finished a cancelled read");
+        } catch (InterruptedIOException expected) {
+            check("no further read after cancellation", cancelled.available() == bytes.length - progress.get(0));
+        } finally {
+            Thread.interrupted();
+        }
 
         // An endless body is given up at the limit, not read on.
         Endless endless = new Endless();

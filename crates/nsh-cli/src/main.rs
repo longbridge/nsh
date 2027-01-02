@@ -58,6 +58,8 @@ mod test_android;
 mod test_attach;
 mod test_host;
 mod test_ios;
+#[cfg(all(test, unix))]
+mod test_program;
 mod test_web;
 mod ui;
 mod updater;

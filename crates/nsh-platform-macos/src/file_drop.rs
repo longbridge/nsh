@@ -12,8 +12,15 @@
 //! offer only the generic operation, not a copy, and a drop takes either.
 //! A browser link offered as `public.url` drops in `links` when that
 //! pasteboard item offers no file.
+//!
+//! A drag of text goes to the closest view that takes text drops
+//! ([`EventKind::TextDrop`]: a Rust component's, such as `RichEditor`'s), as
+//! the text and HTML a paste of the same pasteboard reads
+//! ([`crate::system::pasted_text`]). It is no move either: the source keeps
+//! its text, as between two containers on macOS. A drag with a file is no
+//! text, and a link is one only where no view takes it as a link.
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{Arc, Mutex},
@@ -22,24 +29,25 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    EventKind, EventPayload, FileContents, MouseEvent,
+    EventKind, EventPayload, FileContents, MouseEvent, TextDrop,
     geometry::{Point, Points, point},
     keymap::Modifiers,
     picker::{FilePickRequest, PickedFile, finish_files, read_picked_files},
     platform::web_link,
 };
 use objc2::{
-    ClassType, msg_send,
+    ClassType, Message, msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSDragOperation, NSDraggingInfo, NSFilePromiseReceiver, NSPasteboard, NSPasteboardItem, NSView,
+    NSDragOperation, NSDraggingInfo, NSFilePromiseReceiver, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSView,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSString, NSURL};
 
 use crate::{
-    input::{self, Mouse},
+    input::{self, DropTarget, Mouse},
     surface::Surface,
     system::{IMAGE_TYPES, prefer_file_url, to_png},
     view::NshView,
@@ -50,94 +58,149 @@ const WEB_URL: &str = "public.url";
 
 #[derive(Default)]
 pub(crate) struct State {
-    target: RefCell<Option<NshView>>,
+    target: RefCell<Option<DropTarget>>,
     metadata: RefCell<DragMetadata>,
     /// Where `target` last heard the drag is (`onFileDragOver`): AppKit
     /// repeats its updates while a drag rests.
     over: Cell<Option<MouseEvent>>,
     /// The queue promised files are read on, kept while they are written.
-    promise_queue: std::cell::OnceCell<Retained<NSOperationQueue>>,
+    promise_queue: OnceCell<Retained<NSOperationQueue>>,
     destinations: RefCell<Destinations>,
+}
+
+/// What a view takes of a drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Takes {
+    files: bool,
+    text: bool,
+}
+
+impl Takes {
+    const NOTHING: Self = Takes {
+        files: false,
+        text: false,
+    };
 }
 
 #[derive(Default)]
 struct Destinations {
     /// The views that take drops, by id (a table that follows the views
     /// alive, not every id made).
-    enabled: nsh_core::id_table::IdTable<()>,
+    views: nsh_core::id_table::IdTable<Takes>,
+    /// How many of them take files, and how many text.
+    files: usize,
+    text: usize,
 }
 impl Destinations {
-    fn set(&mut self, id: nsh_core::NodeId, enabled: bool) -> Option<bool> {
+    /// View `id` takes `takes` from now on: what the views took together
+    /// and take now, when that changed.
+    fn set(&mut self, id: nsh_core::NodeId, takes: Takes) -> Option<(Takes, Takes)> {
         let index = id as usize;
-        if self.enabled.contains(index) == enabled {
+        let was = self.views.get(index).copied().unwrap_or_default();
+        if was == takes {
             return None;
         }
-        let before = self.count() != 0;
-        if enabled {
-            self.enabled.insert(index, ());
+        let before = self.taken();
+        if takes == Takes::NOTHING {
+            self.views.remove(index);
         } else {
-            self.enabled.remove(index);
+            self.views.insert(index, takes);
         }
-        let after = self.count() != 0;
-        (before != after).then_some(after)
+        self.files = self.files + usize::from(takes.files) - usize::from(was.files);
+        self.text = self.text + usize::from(takes.text) - usize::from(was.text);
+        let after = self.taken();
+        (before != after).then_some((before, after))
     }
 
-    fn count(&self) -> usize {
-        self.enabled.len()
+    /// What the views take together.
+    fn taken(&self) -> Takes {
+        Takes {
+            files: self.files != 0,
+            text: self.text != 0,
+        }
     }
 }
 
 pub(crate) fn events_changed(surface: &Surface, view: &NshView) {
-    let enabled = view.state().events.contains(EventKind::FileDrop);
-    destination_changed(surface, view.id(), enabled);
+    let events = view.state().events;
+    let takes = Takes {
+        files: events.contains(EventKind::FileDrop),
+        text: events.contains(EventKind::TextDrop),
+    };
+    destination_changed(surface, view.id(), takes);
 }
 
 pub(crate) fn deleted(surface: &Surface, id: nsh_core::NodeId) {
-    destination_changed(surface, id, false);
+    destination_changed(surface, id, Takes::NOTHING);
 }
 
-fn destination_changed(surface: &Surface, id: nsh_core::NodeId, enabled: bool) {
-    let registration = surface.file_drop.destinations.borrow_mut().set(id, enabled);
-    match registration {
-        Some(true) => {
-            register(surface.root.ns());
-            for root in crate::window::roots(surface) {
-                register(root.ns());
-            }
+fn destination_changed(surface: &Surface, id: nsh_core::NodeId, takes: Takes) {
+    let changed = surface.file_drop.destinations.borrow_mut().set(id, takes);
+    if let Some((before, after)) = changed {
+        register_types(surface.root.ns(), before, after);
+        for root in crate::window::roots(surface) {
+            register_types(root.ns(), before, after);
         }
-        Some(false) => {
-            surface.root.ns().unregisterDraggedTypes();
-            for root in crate::window::roots(surface) {
-                root.ns().unregisterDraggedTypes();
-            }
-        }
-        None => {}
     }
-    if !enabled {
-        invalidate(surface, id);
-    }
+    invalidate(surface, id, takes);
 }
 
 pub(crate) fn reset(surface: &Surface) {
     clear(surface);
-    if surface.file_drop.destinations.borrow().count() > 0 {
+    if surface.file_drop.destinations.borrow().taken() != Takes::NOTHING {
         surface.root.ns().unregisterDraggedTypes();
     }
     *surface.file_drop.destinations.borrow_mut() = Destinations::default();
 }
 
-/// Whether a view of the surface takes file drops: a window's root view
-/// made later registers then ([`crate::window`]).
-pub(crate) fn accepting(surface: &Surface) -> bool {
-    surface.file_drop.destinations.borrow().count() > 0
+/// Registers `view`, a window's root view made now ([`crate::window`]), for
+/// the drags the surface's views take.
+pub(crate) fn register(surface: &Surface, view: &NSView) {
+    let taken = surface.file_drop.destinations.borrow().taken();
+    if taken != Takes::NOTHING {
+        register_types(view, Takes::NOTHING, taken);
+    }
 }
 
-pub(crate) fn register(view: &NSView) {
-    let mut kinds = vec![NSString::from_str(FILE_URL), NSString::from_str(WEB_URL)];
-    kinds.extend(IMAGE_TYPES.iter().map(|(_, kind)| NSString::from_str(kind)));
-    kinds.extend(NSFilePromiseReceiver::readableDraggedTypes().to_vec());
-    let kinds = kinds.iter().map(|k| &**k).collect::<Vec<_>>();
-    view.registerForDraggedTypes(&NSArray::from_slice(&kinds));
+/// Registers `view`, registered for the drags `before` says, for those
+/// `taken` says and no others. AppKit adds the types of a registration to
+/// those before it, so only one that loses some starts over.
+fn register_types(view: &NSView, before: Takes, taken: Takes) {
+    if (before.files && !taken.files) || (before.text && !taken.text) {
+        view.unregisterDraggedTypes();
+    }
+    let mut kinds = Vec::new();
+    if taken.files {
+        kinds.extend([NSString::from_str(FILE_URL), NSString::from_str(WEB_URL)]);
+        kinds.extend(IMAGE_TYPES.iter().map(|(_, kind)| NSString::from_str(kind)));
+        kinds.extend(NSFilePromiseReceiver::readableDraggedTypes().to_vec());
+    }
+    if taken.text {
+        kinds.push(text_type().retain());
+    }
+    if !kinds.is_empty() {
+        view.registerForDraggedTypes(&NSArray::from_retained_slice(&kinds));
+    }
+}
+
+/// Whether the drag of `board` drops as text where no view takes files or
+/// links: it offers text, and no file, one this app cannot read or a
+/// promised one included. A link then drops as its text, and cells of a
+/// spreadsheet beside their picture as theirs, as an `NSTextView` takes what
+/// it can read.
+fn is_text(board: &NSPasteboard) -> bool {
+    let offers = |kinds: &NSArray<NSString>| board.availableTypeFromArray(kinds).is_some();
+    offers(&NSArray::from_slice(&[text_type()]))
+        && !offers(&NSArray::from_retained_slice(&[NSString::from_str(
+            FILE_URL,
+        )]))
+        && !offers(&NSFilePromiseReceiver::readableDraggedTypes())
+}
+
+/// The type a drag of text offers, whatever richer ones it has too.
+fn text_type() -> &'static NSString {
+    // SAFETY: an immutable AppKit constant.
+    unsafe { NSPasteboardTypeString }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -198,9 +261,13 @@ impl DropAt {
 struct DragMetadata {
     urls: DropUrls,
     mime_types: Vec<String>,
+    /// Whether it drops as text where no view takes its files and links
+    /// ([`is_text`]), once that was asked.
+    text: OnceCell<bool>,
 }
 
 impl DragMetadata {
+    /// Whether it offers files or links.
     fn offered(&self) -> bool {
         !self.urls.uris.is_empty() || !self.urls.links.is_empty() || !self.mime_types.is_empty()
     }
@@ -216,10 +283,6 @@ impl DragMetadata {
             ))
         }
     }
-}
-
-fn offered(surface: &Surface) -> bool {
-    surface.file_drop.metadata.borrow().offered()
 }
 
 /// The operation a drop makes when the drag's source allows
@@ -240,21 +303,65 @@ fn operation(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
     drop_operation(sender.draggingSourceOperationMask())
 }
 
-/// Where `sender`'s drag is, in the coordinates of the root view under it.
-fn location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
-    let point = input::event_root(surface)
+/// Where `sender`'s drag is, in the coordinates of `root`, the root view
+/// under it.
+fn location(root: &NshView, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
+    let point = root
         .ns()
         .convertPoint_fromView(sender.draggingLocation(), None);
     (point.x as f32, point.y as f32)
 }
 
-/// Where the drag is when a drop there could be taken: it offers files or
-/// links, and an operation a drop makes.
-fn offered_at(
+/// A drag a drop could be taken of: it offers files, links or text, and an
+/// operation a drop makes.
+struct Offered {
+    /// The root view under it, and where it is in that.
+    root: NshView,
+    at: (f32, f32),
+    operation: NSDragOperation,
+    /// It has files or links.
+    files: bool,
+    /// A view takes text, and the drag is not known to have none.
+    text: bool,
+}
+
+fn offered(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<Offered> {
+    let takes_text = surface.file_drop.destinations.borrow().text != 0;
+    let (files, text) = {
+        let metadata = surface.file_drop.metadata.borrow();
+        let text = takes_text && metadata.text.get() != Some(&false);
+        (metadata.offered(), text)
+    };
+    if !files && !text {
+        return None;
+    }
+    let operation = operation(sender);
+    if operation.is_empty() {
+        return None;
+    }
+    let root = input::event_root(surface);
+    Some(Offered {
+        at: location(&root, sender),
+        root,
+        operation,
+        files,
+        text,
+    })
+}
+
+/// What takes `sender`'s drag where it is.
+fn target(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
-) -> Option<(f32, f32)> {
-    (offered(surface) && !operation(sender).is_empty()).then(|| location(surface, sender))
+    drag: &Offered,
+) -> Option<DropTarget> {
+    let text = drag.text.then_some(|| {
+        let metadata = surface.file_drop.metadata.borrow();
+        *metadata
+            .text
+            .get_or_init(|| is_text(&sender.draggingPasteboard()))
+    });
+    input::drop_target(&drag.root, drag.at, drag.files, text)
 }
 
 /// `onFileDragOver` of the drag's target, if it listens, with the drag at
@@ -264,6 +371,7 @@ fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
     let target = surface.file_drop.target.borrow();
     let Some(view) = target
         .as_ref()
+        .map(DropTarget::view)
         .filter(|view| view.state().events.contains(EventKind::FileDragOver))
     else {
         return;
@@ -278,18 +386,28 @@ fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
     }
 }
 
-fn set_target(surface: &Surface, target: Option<NshView>) {
+/// The drag is over `target` from now on. A view that takes its text hears
+/// where the drag is, if it listens to that, and then that it left, as a
+/// `RichEditor` shows where the text would go; not that files entered.
+fn set_target(surface: &Surface, target: Option<DropTarget>) {
     let mut current = surface.file_drop.target.borrow_mut();
-    if current.as_ref().map(NshView::id) == target.as_ref().map(NshView::id) {
+    let id = |target: &DropTarget| target.view().id();
+    let is = |target: &DropTarget| (id(target), matches!(target, DropTarget::Files(_)));
+    if current.as_ref().map(is) == target.as_ref().map(is) {
         return;
     }
-    surface.file_drop.over.set(None);
+    let over = surface.file_drop.over.take().is_some();
     if let Some(previous) = current.take()
-        && previous.state().events.contains(EventKind::FileDragLeave)
+        && previous
+            .view()
+            .state()
+            .events
+            .contains(EventKind::FileDragLeave)
+        && (over || matches!(previous, DropTarget::Files(_)))
     {
-        surface.event(previous.id(), EventKind::FileDragLeave, EventPayload::None);
+        surface.event(id(&previous), EventKind::FileDragLeave, EventPayload::None);
     }
-    if let Some(next) = &target
+    if let Some(DropTarget::Files(next)) = &target
         && next.state().events.contains(EventKind::FileDragEnter)
     {
         let payload = surface.file_drop.metadata.borrow().entered_payload();
@@ -303,23 +421,32 @@ pub(crate) fn clear(surface: &Surface) {
     set_target(surface, None);
 }
 
-pub(crate) fn invalidate(surface: &Surface, id: nsh_core::NodeId) {
-    let matches = surface
+/// Ends the drag's stay on view `id` if it does not take it any more.
+fn invalidate(surface: &Surface, id: nsh_core::NodeId, takes: Takes) {
+    let lost = surface
         .file_drop
         .target
         .borrow()
         .as_ref()
-        .is_some_and(|view| view.id() == id);
-    if matches {
+        .is_some_and(|target| match target {
+            DropTarget::Files(view) => view.id() == id && !takes.files,
+            DropTarget::Text(view) => view.id() == id && !takes.text,
+        });
+    if lost {
         set_target(surface, None);
     }
+}
+
+/// Reads what `sender`'s drag offers.
+fn read(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) {
+    *surface.file_drop.metadata.borrow_mut() = drag_offers(&sender.draggingPasteboard()).metadata();
 }
 
 pub(crate) fn begin(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    *surface.file_drop.metadata.borrow_mut() = drag_offers(&sender.draggingPasteboard()).metadata();
+    read(surface, sender);
     update(surface, sender)
 }
 
@@ -327,17 +454,18 @@ pub(crate) fn update(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    let at = offered_at(surface, sender);
-    let next = at.and_then(|(x, y)| input::file_drop_target(surface, x, y));
-    let operation = if next.is_some() {
-        operation(sender)
+    let Some(drag) = offered(surface, sender) else {
+        set_target(surface, None);
+        return NSDragOperation::None;
+    };
+    let target = target(surface, sender, &drag);
+    let operation = if target.is_some() {
+        drag.operation
     } else {
         NSDragOperation::None
     };
-    set_target(surface, next);
-    if let Some((x, y)) = at {
-        over(surface, x, y, Mouse::now);
-    }
+    set_target(surface, target);
+    over(surface, drag.at.0, drag.at.1, Mouse::now);
     operation
 }
 
@@ -346,7 +474,7 @@ pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingI
         clear(surface);
         return false;
     }
-    let (x, y) = location(surface, sender);
+    let (x, y) = location(&input::event_root(surface), sender);
     let modifiers = Mouse::now().modifiers;
     perform_board(surface, x, y, modifiers, &sender.draggingPasteboard())
 }
@@ -359,19 +487,28 @@ fn perform_board(
     board: &NSPasteboard,
 ) -> bool {
     let drag = drag_offers(board);
-    let Some(destination) = input::file_drop_target(surface, x, y) else {
-        clear(surface);
-        return false;
+    let target = input::drop_target(
+        &input::event_root(surface),
+        (x, y),
+        !drag.is_empty(),
+        Some(|| is_text(board)),
+    );
+    let destination = match target {
+        Some(DropTarget::Files(view)) => view,
+        Some(DropTarget::Text(view)) => {
+            clear(surface);
+            return drop_text(surface, &view, point(Points(x), Points(y)), board);
+        }
+        None => {
+            clear(surface);
+            return false;
+        }
     };
     let at = DropAt {
         position: point(Points(x), Points(y)),
         modifiers,
     };
     if drag.contents.is_empty() {
-        if drag.urls.uris.is_empty() && drag.urls.links.is_empty() {
-            clear(surface);
-            return false;
-        }
         drop_urls(surface, destination, at, drag.urls);
         return true;
     }
@@ -382,6 +519,28 @@ fn perform_board(
     } else {
         drop_promises(surface, destination.id(), at, receivers, pending)
     }
+}
+
+/// Drops the text of `board` on `destination`, at `position` in the
+/// window's coordinates, as a paste of the same pasteboard reads it: false
+/// when the source gives no text after all.
+fn drop_text(
+    surface: &Surface,
+    destination: &NshView,
+    position: Point<Points>,
+    board: &NSPasteboard,
+) -> bool {
+    let (text, html) = crate::system::pasted_text(board);
+    if text.is_empty() && html.is_empty() {
+        return false;
+    }
+    let drop = TextDrop::new(text, html, position);
+    surface.event(
+        destination.id(),
+        EventKind::TextDrop,
+        EventPayload::TextDrop(Box::new(drop)),
+    );
+    true
 }
 
 /// What one item of a drag drops as.
@@ -452,7 +611,18 @@ impl DragOffers {
         DragMetadata {
             urls: self.urls.clone(),
             mime_types: offered_types(&self.contents),
+            // A file is known to be no text.
+            text: if self.urls.uris.is_empty() {
+                OnceCell::new()
+            } else {
+                OnceCell::from(false)
+            },
         }
+    }
+
+    /// Whether it has no files and no links.
+    fn is_empty(&self) -> bool {
+        self.contents.is_empty() && self.urls.uris.is_empty() && self.urls.links.is_empty()
     }
 
     fn take_contents(
@@ -1053,10 +1223,10 @@ fn mime_type(identifier: &str) -> String {
 fn drop_urls(surface: &Surface, destination: NshView, at: DropAt, urls: DropUrls) {
     *surface.file_drop.metadata.borrow_mut() = DragMetadata {
         urls: urls.clone(),
-        mime_types: Vec::new(),
+        ..DragMetadata::default()
     };
     let id = destination.id();
-    set_target(surface, Some(destination));
+    set_target(surface, Some(DropTarget::Files(destination)));
     surface.event(id, EventKind::FileDrop, urls.drop_payload(at));
     clear(surface);
 }
@@ -1084,7 +1254,13 @@ pub(crate) fn drop_test_urls(
     at: Point<Points>,
     uris: Vec<String>,
 ) -> Result<bool, String> {
-    let Some(destination) = input::file_drop_target(surface, at.x.0, at.y.0) else {
+    let target = input::drop_target(
+        &input::event_root(surface),
+        (at.x.0, at.y.0),
+        true,
+        None::<fn() -> bool>,
+    );
+    let Some(DropTarget::Files(destination)) = target else {
         clear(surface);
         return Ok(false);
     };
@@ -1102,12 +1278,18 @@ pub(crate) fn drop_test_urls(
 /// carries. Files and links over an input inside a file drop target go
 /// to that target, as anywhere else in it (`Some`, with the operation a drop
 /// makes, a copy or the generic one); any other drag stays the text view's
-/// (`None`), text drags included.
+/// (`None`), text drags included. But an editor's keyboard sink (`sink`) is
+/// only where the editor types, and text over it is the editor's.
 pub(crate) fn text_entered(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
+    sink: impl FnOnce() -> bool,
 ) -> Option<NSDragOperation> {
-    Some(begin(surface, sender)).filter(|operation| !operation.is_empty())
+    read(surface, sender);
+    if surface.file_drop.destinations.borrow().text != 0 && !sink() {
+        surface.file_drop.metadata.borrow_mut().text = OnceCell::from(false);
+    }
+    Some(update(surface, sender)).filter(|operation| !operation.is_empty())
 }
 
 /// A drag moving over an input's text view: [`text_entered`].
@@ -1115,20 +1297,17 @@ pub(crate) fn text_updated(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<NSDragOperation> {
-    if !offered(surface) {
-        return None;
-    }
     Some(update(surface, sender)).filter(|operation| !operation.is_empty())
 }
 
 /// A drop on an input's text view: whether the target around it took the
-/// files or links (`Some`), or `None` for the text view to handle ([`text_entered`]).
+/// files, links or text (`Some`), or `None` for the text view to handle ([`text_entered`]).
 pub(crate) fn text_performed(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<bool> {
-    offered_at(surface, sender)
-        .and_then(|(x, y)| input::file_drop_target(surface, x, y))
+    offered(surface, sender)
+        .and_then(|drag| target(surface, sender, &drag))
         .map(|_| perform(surface, sender))
 }
 
@@ -1705,14 +1884,85 @@ mod tests {
 
     #[test]
     fn registration_lasts_until_the_final_destination_is_removed() {
+        let takes = |files, text| Takes { files, text };
+        let (files, nothing) = (takes(true, false), Takes::NOTHING);
         let mut destinations = Destinations::default();
-        assert_eq!(destinations.set(1, false), None);
-        assert_eq!(destinations.set(2, true), Some(true));
-        assert_eq!(destinations.set(5, true), None);
-        assert_eq!(destinations.set(2, false), None);
-        assert_eq!(destinations.set(2, false), None);
-        assert_eq!(destinations.set(5, false), Some(false));
-        assert_eq!(destinations.set(5, true), Some(true));
+        let mut set = |id, takes| destinations.set(id, takes).map(|(_, after)| after);
+        assert_eq!(set(1, nothing), None);
+        assert_eq!(set(2, files), Some(files));
+        assert_eq!(set(5, files), None);
+        assert_eq!(set(2, nothing), None);
+        assert_eq!(set(2, nothing), None);
+        assert_eq!(set(5, nothing), Some(nothing));
+        assert_eq!(set(5, files), Some(files));
+        // Text is registered for while a view takes it, files or not.
+        let (text, both) = (takes(false, true), takes(true, true));
+        assert_eq!(set(7, text), Some(both));
+        assert_eq!(set(8, both), None);
+        assert_eq!(set(5, nothing), None);
+        assert_eq!(set(8, text), Some(text));
+        assert_eq!(set(7, nothing), None);
+        assert_eq!(set(8, nothing), Some(nothing));
+    }
+
+    #[test]
+    fn only_the_types_the_views_take_are_registered() {
+        let _appkit = crate::test_appkit::lock();
+        let view = NSView::new(crate::test_appkit::marker());
+        let registered = || {
+            let kinds = view.registeredDraggedTypes();
+            let has = |kind: &str| kinds.containsObject(&NSString::from_str(kind));
+            (has(FILE_URL), has(WEB_URL), has("public.utf8-plain-text"))
+        };
+        let mut before = Takes::NOTHING;
+        for (files, text) in [
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+            (true, true),
+            (false, false),
+            (false, true),
+            (true, false),
+            (false, false),
+        ] {
+            let taken = Takes { files, text };
+            register_types(&view, before, taken);
+            assert_eq!(registered(), (files, files, text));
+            before = taken;
+        }
+        assert_eq!(view.registeredDraggedTypes().count(), 0);
+    }
+
+    #[test]
+    fn text_drops_as_text_unless_a_file_comes_with_it() {
+        let _appkit = crate::test_appkit::lock();
+        const TEXT: (&str, &[u8]) = ("public.utf8-plain-text", b"some text");
+        const HTML: (&str, &[u8]) = ("public.html", b"<b>some</b> text");
+        const LINK: (&str, &[u8]) = ("public.url", b"https://example.com/a");
+        const FILE: (&str, &[u8]) = ("public.file-url", b"file:///tmp/a.txt");
+        let text = |items: &[&[(&str, &[u8])]]| {
+            let board = board_of(items);
+            is_text(&board.0)
+        };
+        assert!(text(&[&[TEXT]]));
+        assert!(text(&[&[TEXT, HTML]]));
+        assert!(text(&[&[LINK, TEXT, HTML]]));
+        assert!(text(&[&[("public.png", b"picture"), TEXT]]));
+        assert!(!text(&[&[FILE, TEXT]]));
+        assert!(!text(&[&[TEXT], &[FILE]]));
+        // Nor one this app cannot read, whose picture drops in its place.
+        const GONE: (&str, &[u8]) = ("public.file-url", b"file:///nowhere/a.png");
+        const REMOTE: (&str, &[u8]) = ("public.file-url", b"file://server/a.png");
+        assert!(!text(&[&[GONE, ("public.png", b"picture"), TEXT]]));
+        assert!(!text(&[&[REMOTE, TEXT]]));
+        for kind in NSFilePromiseReceiver::readableDraggedTypes() {
+            assert!(!text(&[&[(&kind.to_string(), b"public.png"), TEXT]]));
+        }
+        // A picture's or a link's HTML alone is no selected text.
+        assert!(!text(&[&[HTML]]));
+        assert!(!text(&[&[LINK]]));
+        assert!(!text(&[]));
     }
 
     #[test]

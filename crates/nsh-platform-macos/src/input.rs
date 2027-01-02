@@ -1984,8 +1984,8 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
 }
 
 thread_local! {
-    /// A focus moving without scrolling its view into view
-    /// ([`focus_control_in_place`]), read by `becomeFirstResponder`.
+    /// A focus moving without scrolling its view into view ([`in_place`]),
+    /// read as the view or the field takes it.
     static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1996,9 +1996,17 @@ pub(crate) fn focus_control_in_place(surface: &Surface, view: &NshView) {
 }
 
 /// Whether the first responder moving now leaves the scroll views where
-/// they are ([`focus_control_in_place`]).
+/// they are ([`in_place`]).
 pub(crate) fn focusing_in_place() -> bool {
     IN_PLACE.get()
+}
+
+/// Runs `focus`, which moves the first responder, leaving the scroll views
+/// where they are (`Command::FocusInPlace`).
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
@@ -2208,6 +2216,7 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     if !takes_accessibility_press(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     if crate::access::perform_named(view, "activate") {
         return true;
     }
@@ -2258,6 +2267,7 @@ pub(crate) fn accessibility_span_press(
     let Some(events) = span_events(surface, view, node) else {
         return false;
     };
+    crate::popup::note_press(view.ns());
     activate(surface, node, events, "accessibility");
     true
 }
@@ -2281,6 +2291,7 @@ pub(crate) fn accessibility_show_menu(surface: &Surface, view: &NshView) -> bool
     if !takes_accessibility_show_menu(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     let rtl = surface.mounter.try_borrow().is_ok_and(|m| m.rtl);
     let (id, size) = {
         let s = view.state();
@@ -2842,6 +2853,17 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    chain(field)
+        .iter()
+        .find(|view| view.state().props().overlay_anchor.is_some())
+        .is_some_and(|popup| !views.contains(popup))
+}
+
 fn down(
     surface: &Rc<Surface>,
     x: f32,
@@ -2878,12 +2900,11 @@ fn down(
     // focus from a pointer, as AppKit's and Safari's do, so Return and
     // Space stay the app's shortcuts.
     //
-    // A press anywhere else in the window ends the editing of a field, as
-    // a click outside a field does on Windows and in browsers: a list's
-    // keys then reach the list, not the field. A press that starts a text
-    // selection keeps the field (Cmd+C copies the selection around a
-    // chat's composer), and so does a press in a `focusable={false}` view
-    // (a completion list, a format toolbar).
+    // A press on anything else (the page, a plain text, a control) leaves a
+    // field editing, as an `NSWindow` does. A press that starts a text
+    // selection keeps the field even in such a view (Cmd+C copies the
+    // selection around a chat's composer), and so does a press in a
+    // `focusable={false}` view (a completion list, a format toolbar).
     if hit.native.is_none()
         && let Some(window) = event_root(surface).ns().window()
     {
@@ -2898,14 +2919,18 @@ fn down(
                 let state = view.state();
                 state.kind == ViewKind::Input || state.props().focusable == Some(false)
             });
-        if leaves_field {
+        // A field in a popup, pressed beside it.
+        let beside = leaves_field
+            && crate::text_input::focused_in(&window)
+                .is_some_and(|field| beside_popup_of(&field, &views));
+        if leaves_field && (target.is_some() || beside) {
             // The window first: a focusable view under an editing field
             // would refuse it (`NshView::acceptsFirstResponder`).
             crate::popup::make_first_responder(&window, None);
         }
         if let Some(target) = target {
             crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
-        } else if leaves_field {
+        } else if beside {
             crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }
@@ -4712,6 +4737,7 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             surface.input.hosted_last.set(Some(MouseMark::of(raw)));
             let tracks_left = !e.modifierFlags().contains(NSEventModifierFlags::Control);
             surface.input.hosted_left_down.set(tracks_left);
+            crate::popup::note_press(root.ns());
             enter(surface, window_root);
             surface.measure(false, || event(surface, e));
         }
@@ -4785,6 +4811,7 @@ fn hosted_button(
             return;
         }
         input.hosted_buttons.set(others | bit);
+        crate::popup::note_press(root.ns());
         p
     } else {
         if input.hosted_buttons.replace(others) == others {
@@ -4876,6 +4903,7 @@ pub(crate) fn hosted_press_began(surface: &Rc<Surface>, view: &NshView, down: &N
     surface.input.hosted_last.set(Some(MouseMark::of(down)));
     let tracks_left = !down.modifierFlags().contains(NSEventModifierFlags::Control);
     surface.input.hosted_left_down.set(tracks_left);
+    crate::popup::note_press(view.ns());
     enter(surface, window_root);
     surface.measure(false, || event(surface, down));
 }
@@ -5730,18 +5758,53 @@ pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
     }
 }
 
-/// The closest file-drop listener under the pointer, within its modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&event_root(surface), x, y)?.view;
+/// What takes a drag let go somewhere.
+pub(crate) enum DropTarget {
+    Files(NshView),
+    Text(NshView),
+}
+
+impl DropTarget {
+    pub(crate) fn view(&self) -> &NshView {
+        match self {
+            DropTarget::Files(view) | DropTarget::Text(view) => view,
+        }
+    }
+}
+
+/// What takes a drag let go at `(x, y)` of `root` ([`event_root`]): the closest listener to file drops
+/// under the pointer, if it has `files` (or links), else the closest one to
+/// text drops, if it has `text` (`None` when it is known to have none),
+/// asked only where a view takes text. Both are within the modal under the
+/// pointer. None takes text on an input, whose text view takes what text it
+/// can itself.
+pub(crate) fn drop_target(
+    root: &NshView,
+    (x, y): (f32, f32),
+    files: bool,
+    text: Option<impl FnOnce() -> bool>,
+) -> Option<DropTarget> {
+    let mut view = pick(root, x, y)?.view;
+    let text = text.filter(|_| view.kind() != ViewKind::Input);
+    let mut takes_text = None;
     loop {
-        if view.state().events.contains(EventKind::FileDrop) {
-            return Some(view);
+        let events = view.state().events;
+        if files && events.contains(EventKind::FileDrop) {
+            return Some(DropTarget::Files(view));
+        }
+        if text.is_some() && takes_text.is_none() && events.contains(EventKind::TextDrop) {
+            takes_text = Some(view.clone());
         }
         if view.kind() == ViewKind::Modal || view.id() == ROOT_ID {
-            return None;
+            break;
         }
-        view = view.parent_view()?;
+        let Some(parent) = view.parent_view() else {
+            break;
+        };
+        view = parent;
     }
+    let (view, text) = (takes_text?, text?);
+    text().then_some(DropTarget::Text(view))
 }
 
 #[cfg(test)]

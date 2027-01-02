@@ -285,6 +285,24 @@ fn file_drop_classifies_web_links_and_drops_unacceptable_schemes() {
 }
 
 #[test]
+fn a_text_drop_carries_its_text_html_and_point() {
+    let value = json!({
+        "text": "hi",
+        "html": "<b>hi</b>",
+        "pagePosition": { "x": 15, "y": 25 },
+    });
+    let Some(EventPayload::TextDrop(drop)) = crate::event::payload(EventKind::TextDrop, value)
+    else {
+        panic!("a text drop");
+    };
+    assert_eq!(
+        (drop.text.as_str(), drop.html.as_str()),
+        ("hi", "<b>hi</b>")
+    );
+    assert_eq!(drop.page_position, point(px(15.0), px(25.0)));
+}
+
+#[test]
 fn file_drop_delivers_files_only_when_both_files_and_links_arrive() {
     let Some((EventKind::FileDrop, EventPayload::FileContents(read_file))) =
         crate::event::file_drop(
@@ -432,4 +450,18 @@ fn a_key_event_reports_altgraph_as_the_native_backends_do() {
     assert_eq!(&*plain.key, "q");
     assert_eq!(&*plain.code, "KeyQ");
     assert_eq!(plain.timestamp, 7.0);
+}
+
+#[test]
+fn an_edit_keeps_every_bit_of_its_count() {
+    // The first edit of the first value: no `f32` is this number.
+    for count in [(1 << 24) | 1, (0x7f << 24) | 0xff_ffff] {
+        for kind in [EventKind::ChangeText, EventKind::SubmitEditing] {
+            let sent = payload(kind, json!({ "text": "a", "count": count }));
+            let Some(EventPayload::Text { text, count: got }) = sent else {
+                panic!("{kind:?} carries a text: {sent:?}");
+            };
+            assert_eq!((text.as_str(), got), ("a", count));
+        }
+    }
 }
