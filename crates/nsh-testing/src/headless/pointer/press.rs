@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use nsh_core::{EventKind, EventPayload, geometry::point};
+use nsh_core::{EventKind, EventPayload};
 
 use super::{Finger, Headless};
 
@@ -18,10 +18,7 @@ impl Headless {
         // Where the drag starts, in the pressed view, with the keys held:
         // a press that selects or drags from there reads them.
         let node = press.node;
-        let at = self
-            .screen
-            .bounds_in_root(node)
-            .map(|b| point(finger.start.x - b.origin.x, finger.start.y - b.origin.y));
+        let at = self.screen.local_point(node, finger.start);
         let payload = self.press_payload(node, at);
         self.send(node, kind, payload);
     }
@@ -46,10 +43,7 @@ impl Headless {
         }
         press.long = true;
         let node = press.target(EventKind::LongPress);
-        let at = self
-            .screen
-            .bounds_in_root(node)
-            .map(|b| point(finger.start.x - b.origin.x, finger.start.y - b.origin.y));
+        let at = self.screen.local_point(node, finger.start);
         let payload = self.press_payload(node, at);
         self.send(node, EventKind::LongPress, payload);
     }
