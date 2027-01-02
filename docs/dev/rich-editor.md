@@ -519,7 +519,12 @@ outside the table's own one a band would keep a swipe from it. That scroll view 
 right and bottom borders are inside the table rather than half past its edge. Each is placed by its column's or row's
 grid lines, so nothing is measured: a band placed from where the grid is in the scroll view would be part of what that
 place follows from, and right to left each would move the other without end. They are made again only when the table's
-columns or rows change, and none is made while there are none to show (read only, not `resizable`, a phone). A border
+columns or rows change, and none is made while there are none to show (read only, not `resizable`, a phone). They are
+one more row of the table's `each` of its cells, after them (`cells`): a region of their own, waiting for `editable`,
+cost 100 small tables of a document that is only shown 1% more instructions and 1.3% more memory to open. That row is
+made with the list, also where the cells past the first 32 wait as placeholders (`each_with_eager`): a placeholder is
+in the grid's flow, so theirs would add a row under the table, and a wide table scrolled sideways would have no handles
+as the editor becomes editable. A border
 inside merged cells, which no cell ends at, has none. A table that a node view draws has no grid of ours, and its bands
 are over the content (`table_controls`). Also there, the current cell gets a column grip on the table's top border and
 a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip

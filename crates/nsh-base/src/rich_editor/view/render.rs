@@ -988,7 +988,7 @@ enum Kind {
 }
 
 /// A block: its node's part, and its content.
-fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
+pub(super) fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let first = item.get_untracked();
     let (id, parent) = (first.id, first.parent);
     let kind = match rv.node_view(first.node.ty().name()) {
@@ -1028,19 +1028,20 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     };
     let scroll_table =
         table_role(first.node.ty()) == Some(TableRole::Table) && rv.scrolls_table(&first.node);
-    let scroll_frame = scroll_table.then(|| {
-        signal((
+    let table_scroll = scroll_table.then(|| {
+        let frame = signal((
             Bounds::<Points>::default(),
             Bounds::<Points>::default(),
             px(0.),
-        ))
+        ));
+        (element_ref(), frame)
     });
     let wrapper = match slotted {
         Some((block_ref, _)) => view().element_ref(&block_ref),
         None => view(),
     };
     let wrapper = wrapper.on_layout(move |b: &Bounds<Points>| {
-        if let Some(frame) = scroll_frame {
+        if let Some((_, frame)) = table_scroll {
             frame.update(|parts| parts.1 = *b);
             update_scrolled_table(&layout_rv, id, parent, frame);
         } else {
@@ -1128,7 +1129,10 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         Kind::Container if terminal && dom_tag(&first.node) == Some("blockquote") => {
             Some(crate::terminal::quoted(blocks(rv.clone(), id)).into_element())
         }
-        Kind::Container => Some(blocks(rv.clone(), id).into_element()),
+        Kind::Container => Some(match table_scroll {
+            Some((scroll, _)) => table::cells(rv.clone(), item, scroll),
+            None => blocks(rv.clone(), id),
+        }),
         Kind::Details => Some(details_block(rv.clone(), item, id).into_element()),
     };
     // A task item is a row: its checkbox, then its content (Tiptap's
@@ -1155,11 +1159,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         return wrapper.child(holder(content)).into_element();
     }
     let block = wrapper.children(content);
-    if let Some(frame) = scroll_frame {
+    if let Some((handle, frame)) = table_scroll {
         let layout_rv = rv.clone();
         let geo = rv.geo.clone();
-        let handle = element_ref();
-        let block = block.children(table::handles(rv.clone(), id, item, handle));
         geo.borrow_mut().table_scroll_handles.insert(id, handle);
         cleanup(move || {
             let mut geo = geo.borrow_mut();

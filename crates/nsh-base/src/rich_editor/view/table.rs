@@ -15,7 +15,10 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use nsh_core::{element::layout_rtl, prelude::*};
+use nsh_core::{
+    element::{each_with_eager, layout_rtl},
+    prelude::*,
+};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
@@ -24,7 +27,7 @@ use super::{
     controller::{BlockItem, Rv, Tree},
     geometry::{DOC, Geometry, Hit},
     parts::Part,
-    render::part,
+    render::{block, part},
 };
 use crate::{
     rich_editor::{
@@ -161,8 +164,17 @@ fn options(table: &Node) -> (Points, bool, bool) {
         .get("cellMinWidth")
         .and_then(Value::as_f64)
         .unwrap_or(25.0) as f32;
-    let flag = |key: &str| extra.get(key).and_then(Value::as_bool).unwrap_or(true);
-    (px(min), flag("resizable"), flag("lastColumnResizable"))
+    (
+        px(min),
+        flag(table, "resizable"),
+        flag(table, "lastColumnResizable"),
+    )
+}
+
+/// An option of the table's, on unless it is set off.
+fn flag(table: &Node, key: &str) -> bool {
+    let value = table.ty().spec().extra.get(key);
+    value.and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// A length for a grid track (`120px`).
@@ -696,7 +708,7 @@ pub(crate) fn drop_line(rv: Rv) -> impl IntoElement {
 /// A table's current cell's grips, placed from its layout: they follow its
 /// frame, its cells' and the boxes around it ([`Rv::watch_table`]), not
 /// every block's. Also the resize handles of a table a node view draws,
-/// which has no grid of ours; the others' are in theirs ([`handles`]).
+/// which has no grid of ours; the others' are in theirs ([`cells`]).
 fn table_controls(
     rv: Rv,
     item: ReadSignal<TableItem>,
@@ -730,47 +742,72 @@ fn table_controls(
     })
 }
 
-/// Table `id`'s resize handles (desktops), in its grid: a wheel or a
-/// touchpad over one scrolls the table, as over a cell. The grid places
-/// them, so they are made again only when its columns and rows change, and
-/// none is made while there are none to show. `scroll` is its scroll view.
-pub(crate) fn handles(
-    rv: Rv,
-    id: u64,
-    item: ReadSignal<BlockItem>,
-    scroll: ElementRef,
-) -> Option<impl IntoElement> {
-    if !resizes(&item.get_untracked().node) {
-        return None;
-    }
-    let editable = rv.props.editable;
-    Some(when(
-        move || editable.get(),
-        move || {
-            let dragged = dragged(&rv, id);
-            let rtl = scroll.layout_rtl();
-            let data_rv = rv.clone();
-            let bands = computed(move || {
-                let node = item.get().node;
-                let (_, _, last_column) = options(&node);
-                let data =
-                    data_rv.table_data(&data_rv.tree.borrow(), &data_rv.st.borrow(), id, &node);
-                let rtl = rtl.get().unwrap_or_else(layout_rtl);
-                data.map_or_else(Vec::new, |data| {
-                    bands(&data.map, last_column, rtl, dragged.get())
-                })
-            });
-            let rv = rv.clone();
-            dynamic(move || {
-                bands.with(|bands| bands.iter().map(|b| b.in_grid(&rv)).collect::<Vec<_>>())
-            })
+/// Table `item`'s cells, and while the document can be edited one more row
+/// after them, the table's own item: its resize handles (desktops). In this
+/// list and not in a region of their own, they cost the tables of a document
+/// that is only shown one read of `editable`. `scroll` is the table's scroll
+/// view.
+pub(crate) fn cells(rv: Rv, item: ReadSignal<BlockItem>, scroll: ElementRef) -> AnyElement {
+    let first = item.get_untracked();
+    let (id, resizes) = (first.id, resizes(&first.node));
+    let list_rv = rv.clone();
+    let list = computed(move || {
+        list_rv.doc_rev.get();
+        let handles = resizes && list_rv.props.editable.get();
+        let tree = list_rv.tree.borrow();
+        let cells = tree.children.get(&id).map_or(&[][..], Vec::as_slice);
+        let mut list = Vec::with_capacity(cells.len() + usize::from(handles));
+        list.extend_from_slice(cells);
+        if handles {
+            list.push(item.get());
+        }
+        list
+    });
+    each_with_eager(
+        list,
+        |b: &BlockItem| b.id,
+        // A placeholder for the handles would be one more item of the grid,
+        // in a row of its own under the table's, and they would show only
+        // once that came into view.
+        is_table,
+        move |item, _| {
+            if item.with_untracked(|b| b.id == id) {
+                handles(rv.clone(), item, scroll)
+            } else {
+                block(rv.clone(), item)
+            }
         },
-    ))
+    )
+}
+
+/// Whether `item` is a table: in the list of a table's cells, the table.
+fn is_table(item: &BlockItem) -> bool {
+    table_role(item.node.ty()) == Some(TableRole::Table)
+}
+
+/// Table `item`'s resize handles, in its grid: a wheel or a touchpad over
+/// one scrolls the table, as over a cell. The grid places them, so they are
+/// made again only when its columns and rows change.
+fn handles(rv: Rv, item: ReadSignal<BlockItem>, scroll: ElementRef) -> AnyElement {
+    let id = item.get_untracked().id;
+    let dragged = dragged(&rv, id);
+    let rtl = scroll.layout_rtl();
+    let data_rv = rv.clone();
+    let bands = computed(move || {
+        let node = item.get().node;
+        let (_, _, last_column) = options(&node);
+        let data = data_rv.table_data(&data_rv.tree.borrow(), &data_rv.st.borrow(), id, &node);
+        let rtl = rtl.get().unwrap_or_else(layout_rtl);
+        data.map_or_else(Vec::new, |data| {
+            bands(&data.map, last_column, rtl, dragged.get())
+        })
+    });
+    dynamic(move || bands.with(|bands| bands.iter().map(|b| b.in_grid(&rv)).collect::<Vec<_>>()))
 }
 
 /// Whether `table`'s columns and rows resize here.
 fn resizes(table: &Node) -> bool {
-    options(table).1 && is_desktop()
+    is_desktop() && flag(table, "resizable")
 }
 
 /// The column (`Horizontal`) or row of table `id` being resized.

@@ -1598,6 +1598,11 @@ impl Culled {
         let half = session.state().doc().resolve(half).unwrap();
         tr.set_selection(Selection::near(&half, 1));
         session.dispatch(tr).unwrap();
+        Self::open(session, os, idiom)
+    }
+
+    /// The editor of `session`, as opened.
+    fn open(session: EditorSession, os: Os, idiom: Idiom) -> Self {
         CULLED.set(Some(session));
         let mut core =
             nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.0), px(600.0)));
@@ -1689,6 +1694,17 @@ impl Culled {
             .count()
     }
 
+    /// The columns' and the rows' resize bands.
+    fn resize_bands(&self) -> (usize, usize) {
+        let count = |band: fn(&Size<Points>) -> bool| {
+            self.frames.values().filter(|b| band(&b.size)).count()
+        };
+        (
+            count(|s| s.width == px(6.0) && s.height > px(6.0)),
+            count(|s| s.height == px(6.0) && s.width > px(6.0)),
+        )
+    }
+
     fn toggle_editable(&mut self) {
         let toggle = self.toggle.expect("the toggle");
         assert!(self.core.component_event(
@@ -1753,4 +1769,66 @@ fn a_table_past_the_first_ones_shows_its_grips() {
         app.toggle_editable();
         assert_eq!(app.column_grips(), 1, "{os:?}: the caret's table");
     }
+}
+
+/// A table has its handles only while the editor can be edited.
+#[test]
+fn a_tables_handles_come_and_go_with_editable() {
+    let session = session_with_content(json!([table(&[&["a", "b"], &["c", "d"], &["e", "f"]])]));
+    let mut app = Culled::open(session, Os::MacOs, Idiom::Desktop);
+    for _ in 0..2 {
+        assert_eq!(app.resize_bands(), (2, 3), "editable");
+        app.toggle_editable();
+        assert_eq!(app.resize_bands(), (0, 0), "read-only");
+        app.toggle_editable();
+    }
+}
+
+/// Of a table of more cells than are made at once (32), the rest wait until
+/// its view comes near them. Its handles do not: a wide one scrolled to its
+/// other end has them as the editor becomes editable.
+#[test]
+fn a_wide_table_scrolled_sideways_has_its_handles_once_editable() {
+    let mut table = sized_row(&[Some(300); 12]);
+    let row = table["content"][0].clone();
+    table["content"] = json!([row, row, row, row]);
+    let session = session_with_content(json!([table]));
+    let mut app = Culled::open(session, Os::MacOs, Idiom::Desktop);
+    app.toggle_editable();
+    let (editor, _) = app.content();
+    let scroll = *app.contents.keys().find(|id| **id != editor).unwrap();
+    let end = point(px(2800.0), px(0.0));
+    app.core.set_scroll_offset(scroll, end, u32::MAX);
+    app.core.component_event(
+        scroll,
+        nsh_core::EventKind::Scroll,
+        &nsh_core::EventPayload::Scroll(end),
+    );
+    app.settle();
+    let heights = app.contents.clone();
+    app.toggle_editable();
+    let (columns, rows) = app.resize_bands();
+    assert!(columns > 0, "the columns' handles");
+    assert_eq!(rows, 4, "the rows' handles");
+    assert_eq!(app.contents, heights, "they make the table no higher");
+}
+
+/// The same, of a table far below the viewport, which has made only its
+/// first cells: its handles add no row to it, and nothing to the height of
+/// the document.
+#[test]
+fn the_handles_of_a_table_far_below_take_no_room() {
+    let long = "wrapping words ".repeat(120);
+    let mut content =
+        vec![json!({"type": "paragraph", "content": [{"type": "text", "text": long}]}); 12];
+    content.push(table(&[&["a", "b", "c", "d"][..]; 20]));
+    let mut app = Culled::open(
+        session_with_content(Value::Array(content)),
+        Os::MacOs,
+        Idiom::Desktop,
+    );
+    let editable = app.content().1;
+    assert!(editable > 2000.0, "the table is far below: {editable}");
+    app.toggle_editable();
+    assert_eq!(app.content().1, editable);
 }
