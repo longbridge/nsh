@@ -173,6 +173,12 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn take_relations_dirty(&mut self) -> bool {
+        // Most apps name nothing, and every commit comes here. A flag a ref
+        // leaves on the executor meanwhile costs the first relation one pass.
+        if self.relators.is_empty() {
+            self.relations_dirty = false;
+            return false;
+        }
         let watched = std::mem::take(
             &mut self
                 .components
@@ -181,10 +187,6 @@ impl<M: TextEngine> Core<M> {
                 .borrow_mut()
                 .relations_dirty,
         );
-        if self.relators.is_empty() {
-            self.relations_dirty = false;
-            return false;
-        }
         std::mem::replace(&mut self.relations_dirty, false) || watched
     }
 
