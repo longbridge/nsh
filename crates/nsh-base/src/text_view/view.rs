@@ -1,6 +1,6 @@
 //! The `TextView` component: a [`Document`] shown with the primitives.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use nsh_core::{
     PayloadValue, ResizeMode, TouchEvent,
@@ -518,9 +518,15 @@ pub(super) struct RowsShown {
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
+    /// [`TextScale`], once a picture in a line asked for it.
+    text_scale: std::cell::OnceCell<Signal<f32>>,
 }
 
 impl RowsShown {
+    fn text_scale(&self) -> Signal<f32> {
+        *(self.text_scale).get_or_init(|| untracked(|| global::<TextScale>().with(|s| s.0)))
+    }
+
     fn text_of(&self, index: usize) -> Option<ElementRef> {
         self.found.borrow().get(index).copied().flatten()
     }
@@ -802,6 +808,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         lists: Default::default(),
         roots: Default::default(),
         links: Default::default(),
+        text_scale: Default::default(),
     });
     let row_blocks = blocks.clone();
     let (touch, links) = (is_touch(os), blocks.clone());
@@ -3442,7 +3449,10 @@ impl Cx {
     /// `flow` says.
     fn image(&self, image: &Image, link: Option<LinkTo>, flow: ImageFlow, key: &str) -> AnyElement {
         let scope = self.scope;
-        let pressed = image.clone();
+        // Shared by all that keeps them: a `data:` URL is as long as its file.
+        let src = SharedString::from(Arc::<str>::from(image.src.as_str()));
+        let alt = SharedString::from(Arc::<str>::from(image.alt.as_str()));
+        let (width, height) = (image.width, image.height);
         let is_link = link.is_some();
         let context = TextViewImageContext {
             link: link
@@ -3462,9 +3472,19 @@ impl Cx {
         let link_url = link.as_ref().map(|(url, _)| url.clone());
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
-        let press = Some(move |e: &PressEvent| match &link {
-            Some(press) => press(e),
-            None => scope.emit(TextViewEvent::ImagePress(pressed.clone())),
+        let press = Some({
+            let (src, alt) = (src.clone(), alt.clone());
+            let title = image.title.clone();
+            move |e: &PressEvent| match &link {
+                Some(press) => press(e),
+                None => scope.emit(TextViewEvent::ImagePress(Image {
+                    src: src.to_string(),
+                    alt: alt.to_string(),
+                    title: title.clone(),
+                    width,
+                    height,
+                })),
+            }
         });
         let role = if is_link {
             AccessibilityRole::Link
@@ -3510,12 +3530,11 @@ impl Cx {
         // A source no image loads from (an email's `cid:` part the app
         // did not resolve) shows its alt text, not a blank box its size.
         if !loadable(&image.src) {
-            return alt_text(image.alt.clone());
+            return alt_text(&image.alt);
         }
         // A terminal draws the picture as the desktops do (in half
         // blocks or with kitty graphics); one that cannot shows its alt text
         // in brackets in its box instead.
-        let (width, height) = (image.width, image.height);
         let in_line = matches!(flow, ImageFlow::Inline(_));
         // It failed to load: it takes no room, and its alt text shows.
         let failed = signal(false);
@@ -3544,7 +3563,7 @@ impl Cx {
         // for; in a line most of the line, or as tall as the line.
         let blank_line = match flow {
             ImageFlow::Block => 0.0,
-            ImageFlow::Inline(line) => untracked(|| scaled(line)),
+            ImageFlow::Inline(line) => line * self.rows.text_scale().get_untracked(),
         };
         let (blank, blank_ratio) = match (flow, width) {
             (ImageFlow::Block, _) => (px(0.0), 1.0),
@@ -3566,10 +3585,10 @@ impl Cx {
                 (None, _) => natural().map_or(blank, |s| s.width).into(),
             }
         };
-        let el = nsh_core::element::image(image.src.clone())
+        let el = nsh_core::element::image(src)
             .on_error(move |_: &str| failed.set(true))
             .object_fit(ResizeMode::Contain)
-            .label(SharedString::from(image.alt.clone()))
+            .label(alt.clone())
             .when_some(image.title.clone(), |el, title| el.hint(title));
         let el = match (width, height) {
             (Some(ImageLength::Points(w)), Some(ImageLength::Points(h)))
@@ -3600,7 +3619,8 @@ impl Cx {
                 // How far it moves down follows from the height it asks for.
                 // One narrowed to the text's width is lower than that and
                 // sits nearer to the bottom of its line, which is all its own.
-                let shift = move |height| inline_image_shift(height, scaled(line));
+                let scale = self.rows.text_scale();
+                let shift = move |height| inline_image_shift(height, line * scale.get());
                 let el = match (width, height) {
                     (_, Some(ImageLength::Points(h))) => el.translate_y(move || shift(h)),
                     (Some(ImageLength::Points(w)), _) => {
@@ -3613,7 +3633,7 @@ impl Cx {
                     (Some(ImageLength::Fraction(_)), _) => {
                         let tall = signal(px(blank_line));
                         el.on_layout(move |b: &Bounds<Points>| {
-                            let line = untracked(|| scaled(line));
+                            let line = line * scale.get_untracked();
                             tall.set(b.size.height.min(px(line)));
                         })
                         .translate_y(move || shift(tall.get()))
@@ -3622,8 +3642,22 @@ impl Cx {
                 (el, around.flex_row())
             }
         };
-        let (el, around) = match width {
-            None | Some(ImageLength::Points(_)) if in_line => {
+        let (el, around) = match (flow, width, height) {
+            (ImageFlow::Inline(_), Some(ImageLength::Points(w)), _) => {
+                let el = el.max_w(relative(1.0)).w(move || match failed.get() {
+                    true => px(0.0),
+                    false => w,
+                });
+                (el, around)
+            }
+            (ImageFlow::Inline(_), None, Some(ImageLength::Points(h))) => {
+                let el = el.max_w(relative(1.0)).w(move || match failed.get() {
+                    true => px(0.0),
+                    false => h * aspect(),
+                });
+                (el, around)
+            }
+            (ImageFlow::Inline(_), None, _) => {
                 let el = el.max_w(relative(1.0)).w(move || match failed.get() {
                     true => px(0.0).into(),
                     false => asked(),
@@ -3646,10 +3680,9 @@ impl Cx {
                 }),
             ),
         };
-        let alt = image.alt.clone();
         around
             .child(self.part(el, Part::Image))
-            .child(when(failed, move || alt_text(alt.clone())))
+            .child(when(failed, move || alt_text(&alt)))
             .into_element()
     }
 }
@@ -3664,10 +3697,10 @@ fn loadable(src: &str) -> bool {
 
 /// An image's alt text, in its place when the image cannot show: as much
 /// room as its text, none when it has none.
-fn alt_text(alt: String) -> AnyElement {
+fn alt_text(alt: &str) -> AnyElement {
     match alt.trim().is_empty() {
         true => view().into_element(),
-        false => text(alt)
+        false => text(alt.to_owned())
             .text_color(move || theme().muted_foreground)
             .into_element(),
     }
@@ -3923,24 +3956,23 @@ fn rem(points: f32) -> Rems {
     rems(points / REM_SIZE.0)
 }
 
-/// `points` at the default base font size as they are at the theme's, for
-/// what is worked out in points (reading it subscribes). A terminal takes
-/// no base font size.
-fn scaled(points: f32) -> f32 {
-    if is_terminal() {
-        return points;
-    }
-    let scale = untracked(|| global::<TextScale>().with(|scale| scale.0));
-    points * scale.get()
-}
-
-/// The theme's base font size over the default one: a memo of its own, so
-/// what reads it does not run again when only other tokens change.
-struct TextScale(Memo<f32>);
+/// The theme's base font size over the default one, for what is worked out
+/// in points: a signal written only when the size changes, so that a picture
+/// that reads it costs nothing when other tokens do. A terminal takes no base
+/// font size.
+struct TextScale(Signal<f32>);
 
 impl Default for TextScale {
     fn default() -> Self {
-        Self(computed(|| theme().font_size / REM_SIZE))
+        fn now() -> f32 {
+            match is_terminal() {
+                true => 1.0,
+                false => theme().font_size / REM_SIZE,
+            }
+        }
+        let scale = signal(untracked(now));
+        effect(move || scale.set(now()));
+        Self(scale)
     }
 }
 
