@@ -310,9 +310,15 @@ define_class!(
                     .environment
                     .get()
                     .map(|env| (env.safe_area, env.reserved_regions));
-                if published.is_some_and(|(safe, reserved)| {
+                let regions_moved = published.is_some_and(|(safe, reserved)| {
                     safe != self.safe_area() || reserved != self.reserved_regions()
-                }) {
+                });
+                // UIKit moves the docked keyboard's layout guide with the
+                // finger during an interactive drag, without a resize or a
+                // notification until the drag ends: follow the guide whenever
+                // the view lays out.
+                let keyboard_moved = self.reconcile_keyboard();
+                if regions_moved && !keyboard_moved {
                     self.publish_environment();
                 }
                 return;
