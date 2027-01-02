@@ -511,6 +511,10 @@ impl<M: TextEngine> Core<M> {
         {
             self.positional_parents.remove(&parent);
         }
+        if !in_place && self.nodes[key as usize].fixed_view {
+            self.nodes[key as usize].created = false;
+            self.unfix_view(key);
+        }
         self.invalidate_parent_column(key);
         self.anchor_path_changed(key);
         // The kind's own state and layout.
@@ -558,6 +562,9 @@ impl<M: TextEngine> Core<M> {
         // What a terminal's layout takes from its kind (a scroll view's
         // unbounded content), as if it had been made one.
         self.sync_grid_role(key);
+        if !in_place {
+            self.fix_or_unfix(key);
+        }
         if in_place {
             if let Some(parent_layout) = self.nodes[parent as usize].layout
                 && self.layout.is_boundary(layout)

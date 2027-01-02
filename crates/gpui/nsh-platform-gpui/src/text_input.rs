@@ -815,13 +815,19 @@ const HOLD: f64 = 3.0;
 /// this runs, or while the queue is armed, is given to the field that ends
 /// up focused, ahead of text it receives later.
 fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
+    set_focus_with(surface, view, true);
+}
+
+/// [`set_focus`], the scroll views around `view` bringing it into view only
+/// with `reveal`.
+fn set_focus_with(surface: &Rc<Surface>, view: Option<&NshView>, reveal: bool) {
     let old = focused(surface);
     // Drop a queue whose wait already ended. The `arm` below starts a new
     // wait, and `armed` skips the deadline while `changing` is set.
     armed(surface);
     set_changing(surface, true);
     if old.as_ref() != view {
-        move_focus(surface, view, old.as_ref());
+        move_focus(surface, view, old.as_ref(), reveal);
         if let Some(view) = view {
             select_on_focus(surface, view);
         }
@@ -860,7 +866,7 @@ fn set_changing(surface: &Surface, changing: bool) {
     });
 }
 
-fn move_focus(surface: &Rc<Surface>, view: Option<&NshView>, old: Option<&NshView>) {
+fn move_focus(surface: &Rc<Surface>, view: Option<&NshView>, old: Option<&NshView>, reveal: bool) {
     if let Some(old) = old {
         if let Some(input) = input_of(old) {
             input.focused.set(false);
@@ -889,7 +895,9 @@ fn move_focus(surface: &Rc<Surface>, view: Option<&NshView>, old: Option<&NshVie
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
-        crate::scroll::reveal(surface, view);
+        if reveal {
+            crate::scroll::reveal(surface, view);
+        }
         crate::access::focus_changed(surface, view);
         view.changed();
     }
@@ -1914,6 +1922,14 @@ pub(crate) fn focus(view: &NshView) {
     }
 }
 
+/// `Command::FocusInPlace`: [`focus`], leaving the scroll views around the
+/// field where they are.
+pub(crate) fn focus_in_place(view: &NshView) {
+    if let Some(surface) = surface_of(view) {
+        set_focus_with(&surface, Some(view), false);
+    }
+}
+
 /// `blur()`.
 pub(crate) fn blur(view: &NshView) {
     if let Some(surface) = surface_of(view)
@@ -2801,6 +2817,35 @@ mod tests {
             ]
         );
         assert_eq!(paste.files[0].data, svg);
+    }
+
+    /// A focus in place leaves the scroll view around the field where it is;
+    /// `focus()` brings the field clear of the viewport's edge.
+    #[test]
+    fn a_focus_in_place_leaves_the_scroll_view_around_where_it_is() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let scroll = NshView::new(2, nsh_core::ViewKind::Scroll);
+        {
+            let mut state = scroll.state_mut();
+            state.frame = crate::geom::rect(0.0, 0.0, 300.0, 200.0);
+            let s = state.scroll.as_mut().unwrap();
+            s.content = nsh_core::geometry::size(Points(300.0), Points(900.0));
+            s.behavior.enabled = true;
+        }
+        scroll.insert_before(&surface.root, None);
+        // Wholly in view, 8 points above the bottom edge.
+        let field = NshView::new(4, nsh_core::ViewKind::Input);
+        field.state_mut().frame = crate::geom::rect(0.0, 160.0, 200.0, 32.0);
+        field.insert_before(&scroll, None);
+        create(&surface, &field);
+
+        focus_in_place(&field);
+        assert_eq!(focused(&surface).as_ref(), Some(&field));
+        assert_eq!(crate::scroll::settle(&surface, &scroll), Points(0.0));
+
+        blur(&field);
+        focus(&field);
+        assert_eq!(crate::scroll::settle(&surface, &scroll), Points(8.0));
     }
 
     #[test]
