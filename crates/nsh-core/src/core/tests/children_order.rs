@@ -279,7 +279,7 @@ fn many_views_in_a_slot_come_and_go() {
         ("slot in a row", Root::of::<FillsRowSlot>(), ""),
         (
             "slot passed on",
-            Root::of::<FillsPassedSlot>(),
+            Root::of::<FillsSlotPassedOn>(),
             "previous page-0 page-1 ",
         ),
     ];
@@ -336,13 +336,13 @@ fn PassesSlot(props: LabeledProps) -> impl IntoElement {
 
 /// Fills a slot that is passed on.
 #[component]
-fn FillsPassedSlot() -> impl IntoElement {
+fn FillsSlotPassedOn() -> impl IntoElement {
     view().child(PassesSlot::element(LabeledProps::default()).fill("label", kids()))
 }
 
 #[test]
 fn a_region_stays_before_a_slot_passed_on() {
-    stays_before_what_rust_passes(Root::of::<FillsPassedSlot>);
+    stays_before_what_rust_passes(Root::of::<FillsSlotPassedOn>);
 }
 
 /// What fills a slot passed on leaves with the region that passes it on.
@@ -352,7 +352,7 @@ fn a_slot_passed_on_leaves_and_comes_back() {
     for passed in [Passed::Dynamic, Passed::Each] {
         PASSED.with(|s| s.set(passed));
         let mut c = core();
-        c.mount_root(&Root::of::<FillsPassedSlot>());
+        c.mount_root(&Root::of::<FillsSlotPassedOn>());
         let _ = c.commit();
         let pass = |on: bool| PASSES.with(Cell::get).unwrap().set(on);
         let mut check = |c: &Core<FakeEngine>, step: &str, kids: &str| {
