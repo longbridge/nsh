@@ -279,7 +279,7 @@ events! {
     DetentChange = "onDetentChange": "The user moved an iOS sheet dialog to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader; payload: [`EventPayload::Json`], `{ detent }`, [`SheetDetent::change_payload`]).",
     FocusIn = "onFocusIn": "The keyboard focus came into the view: onto it or a view inside it, from outside (it entered `focus-within`; raised by the core). Moving between views inside it is no new coming in.",
     FocusOut = "onFocusOut": "The keyboard focus left the view: from it or a view inside it to one outside, or to none (it left `focus-within`; raised by the core).",
-    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS, Android).",
+    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go.",
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
@@ -296,7 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
-    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, iOS, Android and the Web).",
     MouseDown = "onMouseDown": "A mouse button went down over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the one pressed, with where and the modifiers), before the `onPressDown` or `onContextMenu` of the same press. The view hears that button's [`EventKind::MouseUp`] wherever it is released.",
 }
 
@@ -4457,7 +4457,8 @@ pub enum Prop {
     SheetScrollHandoff(bool),
     /// Internal (components): the view is `nsh-base`'s `ContextMenu`
     /// trigger. The web gives it the context menu of a link inside it,
-    /// which a plain view's `onContextMenu` leaves to the browser.
+    /// which a plain view's `onContextMenu` leaves to the browser. iOS opens
+    /// no menu of the link around it, a linked image of `TextView`.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
     /// Internal (components): scales a fitted canvas's natural size by

@@ -2216,6 +2216,7 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     if !takes_accessibility_press(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     if crate::access::perform_named(view, "activate") {
         return true;
     }
@@ -2266,6 +2267,7 @@ pub(crate) fn accessibility_span_press(
     let Some(events) = span_events(surface, view, node) else {
         return false;
     };
+    crate::popup::note_press(view.ns());
     activate(surface, node, events, "accessibility");
     true
 }
@@ -2289,6 +2291,7 @@ pub(crate) fn accessibility_show_menu(surface: &Surface, view: &NshView) -> bool
     if !takes_accessibility_show_menu(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     let rtl = surface.mounter.try_borrow().is_ok_and(|m| m.rtl);
     let (id, size) = {
         let s = view.state();
@@ -4734,6 +4737,7 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             surface.input.hosted_last.set(Some(MouseMark::of(raw)));
             let tracks_left = !e.modifierFlags().contains(NSEventModifierFlags::Control);
             surface.input.hosted_left_down.set(tracks_left);
+            crate::popup::note_press(root.ns());
             enter(surface, window_root);
             surface.measure(false, || event(surface, e));
         }
@@ -4807,6 +4811,7 @@ fn hosted_button(
             return;
         }
         input.hosted_buttons.set(others | bit);
+        crate::popup::note_press(root.ns());
         p
     } else {
         if input.hosted_buttons.replace(others) == others {
@@ -4898,6 +4903,7 @@ pub(crate) fn hosted_press_began(surface: &Rc<Surface>, view: &NshView, down: &N
     surface.input.hosted_last.set(Some(MouseMark::of(down)));
     let tracks_left = !down.modifierFlags().contains(NSEventModifierFlags::Control);
     surface.input.hosted_left_down.set(tracks_left);
+    crate::popup::note_press(view.ns());
     enter(surface, window_root);
     surface.measure(false, || event(surface, down));
 }
@@ -5752,18 +5758,53 @@ pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
     }
 }
 
-/// The closest file-drop listener under the pointer, within its modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&event_root(surface), x, y)?.view;
+/// What takes a drag let go somewhere.
+pub(crate) enum DropTarget {
+    Files(NshView),
+    Text(NshView),
+}
+
+impl DropTarget {
+    pub(crate) fn view(&self) -> &NshView {
+        match self {
+            DropTarget::Files(view) | DropTarget::Text(view) => view,
+        }
+    }
+}
+
+/// What takes a drag let go at `(x, y)` of `root` ([`event_root`]): the closest listener to file drops
+/// under the pointer, if it has `files` (or links), else the closest one to
+/// text drops, if it has `text` (`None` when it is known to have none),
+/// asked only where a view takes text. Both are within the modal under the
+/// pointer. None takes text on an input, whose text view takes what text it
+/// can itself.
+pub(crate) fn drop_target(
+    root: &NshView,
+    (x, y): (f32, f32),
+    files: bool,
+    text: Option<impl FnOnce() -> bool>,
+) -> Option<DropTarget> {
+    let mut view = pick(root, x, y)?.view;
+    let text = text.filter(|_| view.kind() != ViewKind::Input);
+    let mut takes_text = None;
     loop {
-        if view.state().events.contains(EventKind::FileDrop) {
-            return Some(view);
+        let events = view.state().events;
+        if files && events.contains(EventKind::FileDrop) {
+            return Some(DropTarget::Files(view));
+        }
+        if text.is_some() && takes_text.is_none() && events.contains(EventKind::TextDrop) {
+            takes_text = Some(view.clone());
         }
         if view.kind() == ViewKind::Modal || view.id() == ROOT_ID {
-            return None;
+            break;
         }
-        view = view.parent_view()?;
+        let Some(parent) = view.parent_view() else {
+            break;
+        };
+        view = parent;
     }
+    let (view, text) = (takes_text?, text?);
+    text().then_some(DropTarget::Text(view))
 }
 
 #[cfg(test)]

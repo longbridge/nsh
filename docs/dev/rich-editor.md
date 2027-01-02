@@ -31,7 +31,16 @@ paragraph before another block, the writer puts that block on the indented line 
 A blank line there would end the item.
 
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
-and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
+and `-` and `+` between adjacent bullet or task lists of the same type, also with empty paragraphs between them. A
+bullet list and a task list alternate too where empty paragraphs are between them. Each container starts its own
+sequence.
+
+Blocks are one blank line apart, so an empty paragraph is two more blank lines. The reader makes empty paragraphs of
+them by the lines the syntax tree's nodes are on: between the blocks of any container, and at the ends of the
+document, a quote and a `<details>` block. At the end of a list item they belong to what follows the item, so an empty
+paragraph there moves after the list, or is lost between two items. A schema without room for an empty paragraph
+somewhere (a document that is one heading and one paragraph) reads the text without any. A leaf block without
+Markdown syntax is left out with its blank lines.
 
 The Markdown reader takes its syntax tree from `TextView`'s (`text_view::markdown::read_tree`): emphasis beside
 Chinese, Japanese and Korean text follows the CJK-friendly rule, a bare URL ends where such text starts, and
@@ -336,7 +345,12 @@ of the text it deletes when the caret's textblock reads that text there (`sink_r
 text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
 take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
-a tap further along the line moves the caret, in the text the sink is set to for the new caret. iOS says what a
+a tap further along the line moves the caret, in the text the sink is set to for the new caret. Letters that are only
+added to a word go in after it as if typed there (`replacement`): they have the word's marks, and the space or the
+mention after the word stays as it is. The plugins are asked with what changed, so a correction does not complete a rule
+that stands after the word (`**wrd**` to `**word**`, `1, ` to `1. `); `. ` for two spaces is typed, and does. A
+correction an input method makes as a composition is drawn, and goes in, the same way: what it did not change is not part
+of what it typed (`Composition::kept`). iOS says what a
 correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
 against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
 "I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in

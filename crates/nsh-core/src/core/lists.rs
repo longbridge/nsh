@@ -329,6 +329,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.spare = spare;
         self.selected_texts_changed(key);
+        self.mark_relations_dirty();
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];
@@ -352,11 +353,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.left_behind = left_behind;
-        if !node.created || node.spare {
+        let skip = !node.created || node.spare;
+        self.mark_relations_dirty();
+        if skip {
             // Its new view gets them (`ensure_created`), or `set_spare`
             // sends them as it shows the cell again.
             return;
         }
+        let node = &self.nodes[key as usize];
         let (id, props) = (node.id, node.mounted_props());
         self.mount.push(MountItem::ViewProps { id, props });
     }
@@ -1111,10 +1115,10 @@ impl<M: TextEngine> Core<M> {
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
             if anchor != 0.0 {
-                self.ask_outer(o.view, None, anchor);
+                self.ask_outer(o.view, None, anchor * o.zoom);
             }
-            if outer_to.is_some() {
-                self.ask_outer(o.view, outer_to, 0.0);
+            if let Some((to, animated)) = outer_to {
+                self.ask_outer(o.view, Some((to * o.zoom, animated)), 0.0);
             }
             self.sync_spacer(key, false);
             return;

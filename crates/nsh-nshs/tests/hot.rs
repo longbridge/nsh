@@ -22,7 +22,7 @@ impl Hot {
         let dir = std::env::temp_dir().join(format!("nsh-nshs-hot-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
         for (file, source) in files {
             std::fs::write(dir.join(file), source).unwrap();
         }

@@ -7242,15 +7242,7 @@ fn bundled_linker_links_with_gcc_and_clang() {
     let _ = std::fs::remove_dir_all(&dir);
     let lld = dir.join("linker/bin/ld.lld");
     std::fs::create_dir_all(lld.parent().unwrap()).unwrap();
-    // A shell writes the script: were it open for writing here, a process that
-    // another test starts meanwhile would inherit it ("Text file busy").
-    let written = Command::new("sh")
-        .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(&lld)
-        .arg("#!/bin/sh\n: > \"$0.ran\"\nexec ld \"$@\"")
-        .status()
-        .unwrap();
-    assert!(written.success());
+    crate::test_program::write(&lld, "#!/bin/sh\n: > \"$0.ran\"\nexec ld \"$@\"\n");
     std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
 
     let config = super::fast_linker_config_linux("host", None, Some(&lld)).unwrap();

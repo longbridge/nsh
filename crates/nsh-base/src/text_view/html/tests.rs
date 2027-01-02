@@ -1194,6 +1194,78 @@ fn blocks_align_as_their_align_attribute_says() {
 }
 
 #[test]
+fn colons_are_found_from_the_last_to_the_first() {
+    // `;` and `\u{ba}` differ from a colon by one bit, and are beside one.
+    let long = "é".repeat(100);
+    let text = &format!(":a:;:\u{ba}:bcdefgh::é:;:ijklmnopqrstu:vw:{long}:{long}a::{long}xyz");
+    for start in (0..text.len()).filter(|&i| text.is_char_boundary(i)) {
+        let text = &text[start..];
+        let expected: Vec<_> = text.rmatch_indices(':').map(|(at, _)| at).collect();
+        assert_eq!(colons(text).collect::<Vec<_>>(), expected, "{text}");
+    }
+}
+
+/// A column has one alignment: its header's, else its first row's.
+#[test]
+fn later_rows_leave_the_alignment_of_a_column() {
+    let row = "<tr><td>1</td><td align=right>2</td><td>3</td></tr>";
+    let later = "<tr><td align=left>4</td><td align=left>5</td><td align=left>6</td></tr>";
+    let align = |head: &str| match &doc(&format!("<table>{head}{row}{later}{later}</table>"))[..] {
+        [Block::Table(table)] => table.align.clone(),
+        other => panic!("{other:?}"),
+    };
+    use ColumnAlign::{Center, None, Right};
+    assert_eq!(align(""), [None, Right, None]);
+    let head = "<tr><th align=center>A</th><th>B</th><th>C</th></tr>";
+    assert_eq!(align(head), [Center, Right, None]);
+}
+
+/// Colons in the value of another declaration, few or many, hide none.
+#[test]
+fn a_declaration_is_found_beside_one_with_many_colons() {
+    for n in 0..20 {
+        let urls = "url(https://example.com:80/a), ".repeat(n);
+        for style in [
+            format!("text-align: right; background: {urls}"),
+            format!("background: {urls}; text-align: right"),
+            format!("background: {urls}; text-align: right; background: {urls}"),
+            format!("text-align: right; background: {urls} text-align: center"),
+        ] {
+            let blocks = doc(&format!("<p style='{style}'>a</p>"));
+            assert_eq!(
+                aligns(&blocks),
+                [("a".to_owned(), ColumnAlign::Right)],
+                "{style}"
+            );
+        }
+    }
+}
+
+/// A browser takes the `align` attribute as a hint any style overrides.
+#[test]
+fn a_style_aligns_over_the_align_attribute() {
+    let blocks = doc(concat!(
+        "<p align=\"left\" style=\"text-align: right\">Right</p>",
+        "<div align=\"justify\" style=\"text-align: center\">Center</div>",
+        "<p align=\"center\" style=\"color: red\">Attribute</p>",
+        "<table><tr><td align=\"left\" style=\"text-align: right\">9.50</td>",
+        "<td align=\"center\">1</td></tr></table>",
+    ));
+    assert_eq!(
+        aligns(&blocks),
+        [
+            ("Right".to_owned(), ColumnAlign::Right),
+            ("Center".to_owned(), ColumnAlign::Center),
+            ("Attribute".to_owned(), ColumnAlign::Center),
+        ]
+    );
+    let Some(Block::Table(table)) = blocks.last() else {
+        panic!("no table: {blocks:?}");
+    };
+    assert_eq!(table.align, [ColumnAlign::Right, ColumnAlign::Center]);
+}
+
+#[test]
 fn an_aligned_paragraph_serializes_its_alignment() {
     let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
     assert_eq!(json[0]["align"], "center");

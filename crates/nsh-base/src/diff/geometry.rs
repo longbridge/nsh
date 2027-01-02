@@ -242,7 +242,7 @@ pub(crate) fn wrap_spans(spans: Vec<Span>, starts: &[usize]) -> Vec<Vec<Span>> {
             let line = starts.partition_point(|s| *s <= from).saturating_sub(1);
             let to = starts.get(line + 1).copied().unwrap_or(usize::MAX).min(end);
             lines[line].push(Span {
-                text: span.text[from - at..to - at].to_string(),
+                text: span.text[from - at..to - at].to_string().into(),
                 token: span.token,
                 changed: span.changed,
                 look: span.look.clone(),
@@ -307,7 +307,7 @@ impl Wraps {
             let range = start.saturating_sub(at)..end.min(self.ends[i]) - at;
             if !range.is_empty() {
                 spans.push(Span {
-                    text: span.text[range].to_string(),
+                    text: span.text[range].to_string().into(),
                     token: span.token,
                     changed: span.changed,
                     look: span.look.clone(),
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn spans_follow_the_wrapped_lines() {
         let span = |text: &str, changed| Span {
-            text: text.into(),
+            text: text.to_string().into(),
             changed,
             ..Default::default()
         };

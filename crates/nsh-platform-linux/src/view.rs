@@ -2096,6 +2096,26 @@ impl NshView {
         self.visible_part(true)
     }
 
+    /// Its frame in `ancestor`'s coordinates, placed by the live
+    /// `ViewState`s ([`ViewState::place_in`]) rather than GTK's allocation,
+    /// so a batch just applied counts before GTK lays it out.
+    pub(crate) fn bounds_in(&self, ancestor: &NshView) -> Option<graphene::Rect> {
+        let size = self.state().frame.size;
+        let rect = graphene::Rect::new(0.0, 0.0, size.width.0, size.height.0);
+        let mut at = (0.0f32, 0.0f32);
+        let mut turned: Option<gsk::Transform> = None;
+        let mut view = self.clone();
+        while view != *ancestor {
+            let parent = view.parent_view()?;
+            placed_step(&view, &parent, false, &mut at, &mut turned);
+            view = parent;
+        }
+        Some(match turned {
+            Some(t) => t.transform_bounds(&rect),
+            None => graphene::Rect::new(at.0, at.1, size.width.0, size.height.0),
+        })
+    }
+
     fn visible_part(&self, rest: bool) -> Bounds<Points> {
         let frame_size = self.state().size_at(rest);
         let full = Bounds::new(Point::default(), frame_size);
@@ -2107,22 +2127,7 @@ impl NshView {
         let mut turned: Option<gsk::Transform> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            let ((x, y), zoom, own) = view.state().place_in(&parent.state(), rest);
-            if turned.is_none() && own.is_none() && zoom == 1.0 {
-                at = (at.0 + x, at.1 + y);
-            } else {
-                let inner = turned.take().unwrap_or_else(|| {
-                    gsk::Transform::new().translate(&graphene::Point::new(at.0, at.1))
-                });
-                let mut local = gsk::Transform::new().translate(&graphene::Point::new(x, y));
-                if zoom != 1.0 {
-                    local = local.scale(zoom, zoom);
-                }
-                if let Some(own) = own {
-                    local = local.transform(Some(&own));
-                }
-                turned = Some(local.transform(Some(&inner)));
-            }
+            placed_step(&view, &parent, rest, &mut at, &mut turned);
             let clip = {
                 let p = parent.state();
                 p.clips_at(rest).then(|| p.size_at(rest))
@@ -2241,6 +2246,35 @@ impl NshView {
     /// Calls `f` with the size GTK gives the view on every allocation.
     pub(crate) fn on_resize(&self, f: impl Fn(f32, f32) + 'static) {
         *self.imp().resized.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+/// Maps a view's coordinates into its parent's as the live `ViewState`s
+/// place them: `at` alone while the views around are only placed, `turned`
+/// from the first with a transform or zoom. What [`NshView::visible_part`]
+/// and [`NshView::bounds_in`] walk up the tree with.
+fn placed_step(
+    view: &NshView,
+    parent: &NshView,
+    rest: bool,
+    at: &mut (f32, f32),
+    turned: &mut Option<gsk::Transform>,
+) {
+    let ((x, y), zoom, own) = view.state().place_in(&parent.state(), rest);
+    if turned.is_none() && own.is_none() && zoom == 1.0 {
+        *at = (at.0 + x, at.1 + y);
+    } else {
+        let inner = turned
+            .take()
+            .unwrap_or_else(|| gsk::Transform::new().translate(&graphene::Point::new(at.0, at.1)));
+        let mut local = gsk::Transform::new().translate(&graphene::Point::new(x, y));
+        if zoom != 1.0 {
+            local = local.scale(zoom, zoom);
+        }
+        if let Some(own) = own {
+            local = local.transform(Some(&own));
+        }
+        *turned = Some(local.transform(Some(&inner)));
     }
 }
 

@@ -104,6 +104,92 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
     );
 }
 
+/// New inputs share the sample their width comes from while they look alike,
+/// with the hash it would be given on its own.
+#[test]
+fn new_inputs_of_one_style_share_their_width_sample() {
+    fn sample(c: &mut Core<crate::ApproxTextEngine>, id: NodeId) -> Arc<AttributedText> {
+        let key = c.key(id).unwrap();
+        let layout = c.nodes[key as usize].layout.unwrap();
+        let field = c.text_cx(layout).field.as_ref().unwrap();
+        assert_eq!(field.layout_hash, field.text.layout_hash_for(false));
+        field.text.clone()
+    }
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    let inputs = [
+        ("text-sm", false),
+        ("text-sm", false),
+        ("text-lg", false),
+        ("text-lg", true),
+        ("text-lg", true),
+        ("text-lg text-red-500", true),
+        // In another language.
+        ("text-lg text-red-500", true),
+    ];
+    let samples: Vec<_> = (2..)
+        .zip(inputs)
+        .map(|(id, (class, multiline))| {
+            if id == 8 {
+                let locale = crate::platform::Locale::parse("ja-JP").unwrap();
+                let mut env = crate::element::Environment {
+                    locale,
+                    ..Default::default()
+                };
+                env.locale_settings.languages = crate::platform::Languages::one(locale);
+                c.set_environment(env);
+            }
+            c.apply(Op::Create {
+                id,
+                tag: Tag::Input,
+            })
+            .unwrap();
+            for prop in [Prop::Class(class.into()), Prop::Multiline(multiline)] {
+                c.apply(Op::SetProp { id, prop }).unwrap();
+            }
+            c.apply(Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+            c.commit();
+            let sample = sample(&mut c, id);
+            assert_eq!(sample.max_lines, u32::from(!multiline));
+            sample
+        })
+        .collect();
+    let shared: Vec<_> = samples
+        .windows(2)
+        .map(|pair| Arc::ptr_eq(&pair[0], &pair[1]))
+        .collect();
+    assert_eq!(shared, [true, false, false, true, false, false]);
+
+    // Another style of one leaves the sample of the other.
+    let (first, second) = (sample(&mut c, 2), sample(&mut c, 3));
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Class("text-2xl".into()),
+    })
+    .unwrap();
+    c.commit();
+    assert_ne!(sample(&mut c, 2).spans, first.spans);
+    assert!(Arc::ptr_eq(&sample(&mut c, 3), &second));
+}
+
+/// The hash kept beside the shared empty text is the one it would be given.
+#[test]
+fn a_new_leaf_has_the_layout_hash_of_its_empty_text() {
+    for merge in [false, true] {
+        for kind in [Kind::Text, Kind::Input] {
+            let Some(LeafContext::Text(cx)) = leaf_context::<()>(kind, merge) else {
+                panic!("a text leaf");
+            };
+            assert_eq!(*cx.text, AttributedText::default());
+            assert_eq!(cx.layout_hash, cx.text.layout_hash_for(merge));
+        }
+    }
+}
+
 #[test]
 fn input_font_features_follow_the_native_editor_capability() {
     let features = crate::FontFeatureSettings::parse("'pnum' 1").unwrap();

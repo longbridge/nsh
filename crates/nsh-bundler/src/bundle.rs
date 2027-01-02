@@ -754,12 +754,13 @@ fn bundle_blocking(
 /// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
 /// `BundlerOptions.cwd`, and file-path aliases). Keeps NSH's own paths
 /// canonical for filesystem ownership checks (`asset_root`, `strip_prefix`),
-/// while avoiding verbatim UNC (`\\?\UNC\...`) spellings whose `?` prefix
+/// while avoiding verbatim spellings (`\\?\UNC\...`, and `\\?\C:\...`, which
+/// canonical paths of more than 260 characters keep) whose `?` prefix
 /// Rolldown and `oxc_resolver` misparse as a query separator once proven to
 /// name the same native filesystem target.
 fn bundler_path(path: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
-    if let Some(candidate) = ordinary_unc_candidate(path)
+    if let Some(candidate) = ordinary_candidate(path)
         && let (Ok(actual), Ok(expected)) = (
             std::fs::canonicalize(&candidate),
             std::fs::canonicalize(path),
@@ -772,7 +773,7 @@ fn bundler_path(path: &std::path::Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
+fn ordinary_candidate(path: &std::path::Path) -> Option<PathBuf> {
     use std::{
         ffi::OsString,
         path::{Component, Prefix},
@@ -782,14 +783,17 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
     let Component::Prefix(prefix) = components.next()? else {
         return None;
     };
-    let Prefix::VerbatimUNC(server, share) = prefix.kind() else {
-        return None;
+    let mut candidate = match prefix.kind() {
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            PathBuf::from(root)
+        }
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!(r"{}:\", char::from(drive))),
+        _ => return None,
     };
-    let mut root = OsString::from(r"\\");
-    root.push(server);
-    root.push(r"\");
-    root.push(share);
-    let mut candidate = PathBuf::from(root);
     for component in components {
         match component {
             Component::RootDir => {}
@@ -2914,17 +2918,21 @@ mod windows_bundler_path_tests {
     use super::*;
 
     #[test]
-    fn ordinary_unc_candidate_preserves_components_without_unicode_conversion() {
+    fn ordinary_candidate_preserves_components_without_unicode_conversion() {
         assert_eq!(
-            ordinary_unc_candidate(Path::new(r"\\?\UNC\server\share\目录\App.tsx")),
+            ordinary_candidate(Path::new(r"\\?\UNC\server\share\目录\App.tsx")),
             Some(PathBuf::from(r"\\server\share\目录\App.tsx"))
+        );
+        assert_eq!(
+            ordinary_candidate(Path::new(r"\\?\C:\目录\App.tsx")),
+            Some(PathBuf::from(r"C:\目录\App.tsx"))
         );
         let name = OsString::from_wide(&[0xd800, b'.' as u16, b't' as u16, b's' as u16]);
         let mut verbatim = PathBuf::from(r"\\?\UNC\server\share\");
         verbatim.push(&name);
         let mut ordinary = PathBuf::from(r"\\server\share\");
         ordinary.push(name);
-        let candidate = ordinary_unc_candidate(&verbatim).unwrap();
+        let candidate = ordinary_candidate(&verbatim).unwrap();
         assert_eq!(
             candidate.as_os_str().encode_wide().collect::<Vec<_>>(),
             ordinary.as_os_str().encode_wide().collect::<Vec<_>>()
@@ -2935,13 +2943,38 @@ mod windows_bundler_path_tests {
     fn other_path_namespaces_are_not_rewritten() {
         for path in [
             r"C:\app\App.tsx",
-            r"\\?\C:\app\App.tsx",
+            r"\\?\Volume{1}\App.tsx",
             r"\\server\share\App.tsx",
             r"\\.\pipe\fixture",
             "/tmp/App.tsx",
         ] {
-            assert!(ordinary_unc_candidate(Path::new(path)).is_none(), "{path}");
+            assert!(ordinary_candidate(Path::new(path)).is_none(), "{path}");
         }
+    }
+
+    /// Canonical paths of more than 260 characters keep the prefix.
+    #[test]
+    fn an_app_on_a_long_path_is_bundled() {
+        let root = std::env::temp_dir().join(format!("nsh-long-path-{}", std::process::id()));
+        let dir = (0..5).fold(root.clone(), |dir, _| dir.join("d".repeat(60)));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { a } from './lib/a';\nconsole.log(a);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("lib/a.ts"), "export const a = 'from a';\n").unwrap();
+        let entry = dunce::canonicalize(dir.join("App.tsx")).unwrap();
+        assert!(entry.to_string_lossy().starts_with(r"\\?\"), "{entry:?}");
+        let bundled = bundle(&BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: Vec::new(),
+            ..Default::default()
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(bundled.unwrap().code.contains("from a"));
     }
 
     #[test]

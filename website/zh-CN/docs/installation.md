@@ -200,9 +200,10 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 | `version` | `stable` | `stable`、`nightly`、部分版本（`0.10`）或精确标签（`v0.10.0`）；使用 `native-shell/setup-nsh@nightly` 会直接选择 `nightly`，无需指定 `version` |
 | `components` | 空 | 预安装的[组件](#组件)，用逗号或空格分隔 |
 | `cache` | `true` | 通过 `RUNNER_TOOL_CACHE` 和 `actions/cache` 缓存发行版与已安装组件 |
+| `nsh-setup` | `auto` | 制作 Windows 安装程序的 [NSH Setup](./packaging.md#nsh-setup)：`latest`、精确版本（`0.1.1`）或 `false`。`auto` 在 Windows runner 上安装最新版，在其他 runner 上不安装 |
 | `token` | `github.token` | 解析部分版本号使用的 GitHub Token |
 
-输出值：`version`、`nsh-version`、`tag`、`channel`、`cachekey`、`cache-hit`。
+输出值：`version`、`nsh-version`、`tag`、`channel`、`cachekey`、`cache-hit`、`nsh-setup-version`。
 
 ## 从源码构建
 

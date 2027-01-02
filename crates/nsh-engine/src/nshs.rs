@@ -96,10 +96,11 @@ fn read_entry(entry: &Path) -> Result<(PathBuf, String, String), String> {
     let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let shown = path.display().to_string();
     let shown = if cfg!(windows) {
-        shown
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&shown)
-            .replace('\\', "/")
+        match shown.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!("//{share}"),
+            None => shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned(),
+        }
+        .replace('\\', "/")
     } else {
         shown
     };

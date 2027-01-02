@@ -4,6 +4,41 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
+ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
+positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.
+Measure watches track runs by id. The core resolves relations again when a target, tree or relevant property
+changes, including labels read through an ancestor.
+
+Medians of 30 alternating pairs on one pinned CPU, against `3cdce3c6d` with the `old_parent` build fix
+from #9855 applied to both builds. Release without LTO, 16 codegen units, `bench_watch_lookups` and
+`bench_relations_dirty_gate`. Brackets give zero-based child positions in watch order.
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `tree_paths` (1 of 4) | 0.0303 µs | 0.0209 µs | 1.45× |
+| `tree_paths` (3 of 3) | 0.0549 µs | 0.0495 µs | 1.11× |
+| `tree_paths` (8 of 8) | 0.1193 µs | 0.1149 µs | 1.04× |
+| `tree_paths` (16 of 16) | 0.2453 µs | 0.2209 µs | 1.11× |
+| `tree_paths` (100 of 100) | 3.46 µs | 2.22 µs | 1.56× |
+| `tree_paths` (1 of 2,000, first) | 0.0301 µs | 0.0211 µs | 1.43× |
+| `tree_paths` (3 of 2,000, last) | 1.22 µs | 0.81 µs | 1.51× |
+| `tree_paths` ([2, 0, 1] of 2,000) | 0.0548 µs | 0.0491 µs | 1.12× |
+| `tree_paths` ([4, 2, 0] of 2,000) | 0.0543 µs | 0.0510 µs | 1.07× |
+| `tree_paths` ([0, 4, 2] of 2,000) | 0.0546 µs | 0.0502 µs | 1.09× |
+| `tree_paths` ([6, 4, 2, 0] of 2,000) | 0.0669 µs | 0.0670 µs | 1.00× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.3468 µs | 0.3499 µs | 0.99× |
+| `tree_paths` (100 rows × 4, depth 6) | 12.01 µs | 11.62 µs | 1.03× |
+| `tree_paths` (2,000 in order) | 452.4 µs | 47.9 µs | 9.45× |
+| `tree_paths` (2,000 reverse) | 441.3 µs | 52.3 µs | 8.43× |
+| `tree_paths` (2,000 shuffled) | 443.0 µs | 68.8 µs | 6.44× |
+| `measure_watches(400)` | 545.4 µs | 456.4 µs | 1.20× |
+| `remove_measure(400, FIFO)` | 55.52 µs | 55.58 µs | 1.00× |
+| `relations: 500 unrelated commits w/ 400 relators` | 32170.3 µs | 512.2 µs | 62.80× |
+
+Debug `nsh test examples/counter/App.tsx --trace` (30 alternating pairs). The median commit took 720.5 → 716.5 µs
+and the first frame 4745 → 4764.5 µs. Both builds sent 50 ops and 50 mount items for 15 nodes.
+
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
 release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
 8 links in the range one by one, and pre-indexes the hrefs of more and sweeps `each_shown` monotonically with a
