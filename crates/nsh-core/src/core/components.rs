@@ -9001,9 +9001,10 @@ impl<M: TextEngine> Core<M> {
     /// ([`crate::ops::Prop::ContextMenuFallback`]) goes to the app's listener
     /// around it, a JS handler as a Rust one (the engine hands JS the events
     /// no component took, on the node it names). An edit or a Return in an
-    /// input whose text the app had replaced is one of the app's text, and a
-    /// composition is noted for the values set during it. Any other event
-    /// stays, and need not come here.
+    /// input whose text the app had replaced is one of the app's text, and an
+    /// edit in an input it had replaced goes to the one in its place
+    /// ([`Self::input_changed`]). A composition is noted for the values set
+    /// during it. Any other event stays, and need not come here.
     pub fn event_target(
         &mut self,
         id: NodeId,
@@ -9011,8 +9012,7 @@ impl<M: TextEngine> Core<M> {
         payload: &mut EventPayload,
     ) -> NodeId {
         if kind != EventKind::ContextMenu {
-            self.input_event(id, kind, payload);
-            return id;
+            return self.input_event(id, kind, payload);
         }
         self.context_menu_target(id, payload)
     }

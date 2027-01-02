@@ -2825,14 +2825,9 @@ pub struct Core<M: TextEngine> {
     /// The view with the keyboard focus, by key and id (keys are reused),
     /// as the platform reports it (`classes::focus_reported`).
     focus: Option<(Key, NodeId)>,
-    /// The window `focus` is in, when it is an input.
-    focus_window: NodeId,
     /// Inputs released with the focus, until the ones made in their place
-    /// have it (`input::Replacement`).
-    replacements: Vec<input::Replacement>,
-    /// A focus was reported since: they are forgotten where they are read
-    /// next, so that a focus move costs no more.
-    replacements_over: bool,
+    /// have it: made with the first, as most apps have none.
+    replaced_inputs: Option<Box<input::ReplacedInputs>>,
     /// The focus and the views around it, innermost first: the views in
     /// `focus-within` (`classes::update_focus_within`).
     focus_chain: Vec<(Key, NodeId)>,

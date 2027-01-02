@@ -49,8 +49,29 @@ fn count(values: u32, edits: u32) -> u32 {
     values << 24 | edits
 }
 
+/// An edit of an input, as the engine hands it on: the input the app hears it
+/// of, the text and the count; `None` when it is what was reported.
+fn heard(
+    c: &mut Core<FakeEngine>,
+    id: NodeId,
+    text: &str,
+    count: u32,
+) -> Option<(NodeId, String, u32)> {
+    c.input_changed(id, text, count);
+    let reported = text.to_owned();
+    let mut payload = EventPayload::Text {
+        text: reported,
+        count,
+    };
+    let to = c.event_target(id, EventKind::ChangeText, &mut payload);
+    let EventPayload::Text { text: heard, count } = payload else {
+        unreachable!()
+    };
+    ((to, heard.as_str()) != (id, text)).then_some((to, heard, count))
+}
+
 fn late(c: &mut Core<FakeEngine>, text: &str) -> Option<String> {
-    let (id, text, edits) = c.replaced_input_changed(2, text, count(1, 1))?;
+    let (id, text, edits) = heard(c, 2, text, count(1, 1))?;
     assert_eq!((id, edits), (3, 0));
     Some(text)
 }
@@ -74,8 +95,8 @@ fn a_late_edit_goes_to_the_input_in_its_place() {
     assert_eq!(late(&mut c, "123"), None);
     // A key typed in the new one before it shows that goes after it.
     assert_eq!(
-        c.input_changed(3, "14", count(1, 1)).as_deref(),
-        Some("1234")
+        heard(&mut c, 3, "14", count(1, 1)),
+        Some((3, "1234".into(), count(1, 1)))
     );
 
     // Once the focus is elsewhere, nothing is typed in the old one.
@@ -169,13 +190,13 @@ fn a_late_edit_is_of_the_text_the_old_input_shows() {
     .unwrap();
     c.commit().unwrap();
     assert_eq!(
-        c.input_changed(2, "hellox", count(1, 2)).as_deref(),
-        Some("x")
+        heard(&mut c, 2, "hellox", count(1, 2)),
+        Some((2, "x".into(), count(1, 2)))
     );
     c.apply(Op::Release { id: 2 }).unwrap();
     make(&mut c, 3, ROOT_ID, vec![value("x"), Prop::AutoFocus(true)]);
     c.commit().unwrap();
-    let edit = c.replaced_input_changed(2, "helloxy", count(1, 3));
+    let edit = heard(&mut c, 2, "helloxy", count(1, 3));
     assert_eq!(edit.map(|(_, text, _)| text).as_deref(), Some("xy"));
 }
 
@@ -209,7 +230,7 @@ fn a_late_edit_goes_where_the_focus_ends() {
             c.apply(Op::Command { id, command }).unwrap();
         }
         c.commit().unwrap();
-        let edit = c.replaced_input_changed(2, "12", count(1, 1));
+        let edit = heard(&mut c, 2, "12", count(1, 1));
         assert_eq!(edit, Some((to, "2".into(), 0)), "{focus:?}");
     }
 }
@@ -265,5 +286,51 @@ fn a_late_edit_stays_in_its_window() {
     for reported_before in [true, false] {
         assert_eq!(stays(true, reported_before).as_deref(), Some("12"));
         assert_eq!(stays(false, reported_before), None);
+    }
+}
+
+#[test]
+fn a_late_edit_stays_in_its_window_when_a_view_around_goes() {
+    let insert = |c: &mut Core<FakeEngine>, parent, child| {
+        let before = None;
+        c.apply(Op::Insert {
+            parent,
+            child,
+            before,
+        })
+        .unwrap();
+    };
+    // Window 4 with view 5, and input 2 in it: `taken` goes, out of its
+    // parent first, and the new input comes in `to`.
+    let stays = |taken: (NodeId, NodeId), to: NodeId, reported_before: bool| {
+        let mut c = core();
+        for (id, tag) in [(4, Tag::Modal), (5, Tag::View)] {
+            c.apply(Op::Create { id, tag }).unwrap();
+        }
+        insert(&mut c, ROOT_ID, 4);
+        insert(&mut c, 4, 5);
+        c.window_ids.insert("other".into(), (4, true));
+        make(&mut c, 2, 5, vec![value("1")]);
+        c.commit().unwrap();
+        c.set_states(2, FOCUSED);
+        // Else the focus and the replacement come in one turn.
+        if reported_before {
+            c.commit();
+        }
+        let (parent, child) = taken;
+        c.apply(Op::Remove { parent, child }).unwrap();
+        make(&mut c, 3, to, vec![value("1"), Prop::AutoFocus(true)]);
+        for id in [child, 2] {
+            c.apply(Op::Release { id }).unwrap();
+        }
+        c.commit().unwrap();
+        late(&mut c, "12")
+    };
+    for reported_before in [true, false] {
+        // The view around it, and the window itself.
+        let wrapper = (4, 5);
+        assert_eq!(stays(wrapper, 4, reported_before).as_deref(), Some("12"));
+        assert_eq!(stays(wrapper, ROOT_ID, reported_before), None);
+        assert_eq!(stays((ROOT_ID, 4), ROOT_ID, reported_before), None);
     }
 }

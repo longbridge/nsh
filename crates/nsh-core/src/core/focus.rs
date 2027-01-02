@@ -494,13 +494,10 @@ impl<M: TextEngine> Core<M> {
     /// hidden or out of the tree does not: Android keeps the focus where it
     /// is until the view shows, and it may never.
     pub(super) fn shows_now(&self, mut key: Key) -> bool {
-        if self.out_of_window(key) {
-            return false;
-        }
         // A popup or a dialog is not in the view the app put it in, so
         // `visibility: hidden` there leaves it shown.
         let mut inside = true;
-        while key != NO_KEY {
+        loop {
             let node = &self.nodes[key as usize];
             if (inside && node.view_style.hidden)
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
@@ -508,9 +505,11 @@ impl<M: TextEngine> Core<M> {
                 return false;
             }
             inside &= !matches!(node.kind, Kind::Modal | Kind::Overlay);
+            if node.parent == NO_KEY {
+                return !self.out_of_window(key);
+            }
             key = node.parent;
         }
-        true
     }
 
     /// Whether `key` is an input that takes no focus, as it is disabled.
