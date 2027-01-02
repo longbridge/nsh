@@ -708,7 +708,7 @@ final class TouchTracker {
     }
 
     /** Takes ({@code x}, {@code y}) of {@code g} into its child {@code c} ({@code pt}); returns whether it is in it. */
-    private static boolean inChild(ViewGroup g, View c, float x, float y, float[] pt) {
+    static boolean inChild(ViewGroup g, View c, float x, float y, float[] pt) {
         pt[0] = x + g.getScrollX() - c.getLeft();
         pt[1] = y + g.getScrollY() - c.getTop();
         Matrix m = Skew.matrix(c);

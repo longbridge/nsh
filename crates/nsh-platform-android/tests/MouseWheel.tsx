@@ -37,16 +37,26 @@ mount(() => (
         style={{ height: 80, backgroundColor: "#e2e8f0" }}
       />
       <View testID="plain" style={{ height: 80, backgroundColor: "#f1f5f9" }} />
-      <View onWheel={say("around")}>
-        <Scroll
-          testID="strip"
-          scrollable={fixed() !== "strip"}
-          horizontal
-          onScroll={(e) => across.set(e.offset.x)}
-          style={{ height: 60 }}
-        >
-          <View style={{ width: 2000, height: 60, backgroundColor: "#cbd5e1" }} />
-        </Scroll>
+      <View>
+        <View onWheel={say("around")}>
+          <Scroll
+            testID="strip"
+            scrollable={fixed() !== "strip"}
+            horizontal
+            onScroll={(e) => across.set(e.offset.x)}
+            style={{ height: 60 }}
+          >
+            <View style={{ width: 2000, height: 60, backgroundColor: "#cbd5e1" }} />
+          </Scroll>
+        </View>
+        <View
+          testID="cover"
+          style={{ position: "absolute", left: 0, top: 0, width: 60, height: 60, backgroundColor: "#94a3b8" }}
+        />
+        <View
+          testID="pass"
+          style={{ position: "absolute", right: 0, top: 0, width: 60, height: 60, pointerEvents: "none", backgroundColor: "#e2e8f0" }}
+        />
       </View>
       <View style={{ height: 2000 }} />
     </Scroll>
