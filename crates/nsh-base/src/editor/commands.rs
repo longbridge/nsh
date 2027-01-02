@@ -831,7 +831,6 @@ impl Editing<'_> {
     }
 
     fn select_all_occurrences(&mut self) -> Outcome {
-        let words = self.finds_words();
         let primary = self.selections.primary();
         let Some(target) = self
             .word_at(primary)
@@ -841,11 +840,18 @@ impl Editing<'_> {
         };
         let needle = self.buffer.slice(target.range());
         let text = self.buffer.text();
+        let words = self.finds_words(&text);
         let all: Vec<Selection> = text
             .match_indices(&needle)
             .map(|(i, _)| Selection::new(i, i + needle.len()))
             .filter(|s| {
-                !words || movement::is_whole_run(self.buffer, s.range(), self.language.word_chars)
+                !words
+                    || movement::is_whole_run(
+                        self.buffer,
+                        &text,
+                        s.range(),
+                        self.language.word_chars,
+                    )
             })
             .collect();
         let primary = all

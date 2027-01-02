@@ -240,12 +240,32 @@ pub(crate) fn word_range(buffer: &Buffer, offset: usize, word_chars: &str) -> Ra
     run_start(buffer, offset, class, word_chars)..run_end(buffer, offset, class, word_chars)
 }
 
-/// Whether `range`, which holds the text of a run [`word_range`] gave, is a
-/// whole run too: what is around it on its line is of another class.
-pub(crate) fn is_whole_run(buffer: &Buffer, range: Range<usize>, word_chars: &str) -> bool {
-    let Some(class) = class_at(buffer, range.start, word_chars) else {
+/// Whether `range` of `text` (`buffer`'s), which holds the text of a run
+/// [`word_range`] gave, is a whole run too: what is around it on its line is
+/// of another class.
+pub(crate) fn is_whole_run(
+    buffer: &Buffer,
+    text: &str,
+    range: Range<usize>,
+    word_chars: &str,
+) -> bool {
+    let Some(class) = text[range.clone()]
+        .chars()
+        .next()
+        .map(|c| class_of(c, word_chars))
+    else {
         return false;
     };
+    // A command asks this of every match in the text. ASCII beside one is a
+    // grapheme of its own; finding any other takes longer.
+    let bytes = text.as_bytes();
+    let before = range.start.checked_sub(1).map_or(b'\n', |at| bytes[at]);
+    let after = bytes.get(range.end).copied().unwrap_or(b'\n');
+    if before.is_ascii() && after.is_ascii() {
+        return [before, after]
+            .iter()
+            .all(|&b| b == b'\n' || class_of(char::from(b), word_chars) != class);
+    }
     class_before(buffer, range.start, word_chars).is_none_or(|(before, _)| before != class)
         && run_end(buffer, range.start, class, word_chars) == range.end
 }

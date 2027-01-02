@@ -13,11 +13,16 @@ impl Editing<'_> {
     /// Whether an occurrence has to be a whole word: of a caret's word, and
     /// of the words the occurrence commands selected from one. Any other
     /// selection is a text, which words can hold.
-    pub(super) fn finds_words(&self) -> bool {
+    pub(super) fn finds_words(&self, text: &str) -> bool {
         let primary = self.selections.primary();
         primary.is_empty()
             || (self.word_occurrences.as_ref() == Some(&*self.selections)
-                && movement::is_whole_run(self.buffer, primary.range(), self.language.word_chars))
+                && movement::is_whole_run(
+                    self.buffer,
+                    text,
+                    primary.range(),
+                    self.language.word_chars,
+                ))
     }
 
     /// Selects the occurrences `selections`, remembered when they are
@@ -33,7 +38,6 @@ impl Editing<'_> {
     /// Adds the next or previous occurrence as the primary selection,
     /// wrapping at the ends of the text. A caret selects its word first.
     pub(super) fn select_occurrence(&mut self, forward: bool) -> Outcome {
-        let words = self.finds_words();
         let primary = self.selections.primary();
         if primary.is_empty() {
             let Some(word) = self.word_at(primary) else {
@@ -49,9 +53,10 @@ impl Editing<'_> {
                 .collect();
             let index = self.selections.primary_index();
             all[index] = word;
-            return self.set_occurrences(Selections::new(all, index), words);
+            return self.set_occurrences(Selections::new(all, index), true);
         }
         let text = self.buffer.text();
+        let words = self.finds_words(&text);
         let needle = &text[primary.range()];
         let all = self.selections.all();
         let index = self.selections.primary_index();
@@ -72,7 +77,7 @@ impl Editing<'_> {
             .filter(|(_, gap)| gap.len() >= needle.len());
         let fits = |at: &usize| {
             let range = *at..*at + needle.len();
-            !words || movement::is_whole_run(self.buffer, range, self.language.word_chars)
+            !words || movement::is_whole_run(self.buffer, &text, range, self.language.word_chars)
         };
         let found = if forward {
             gaps.find_map(|(at, gap)| gap.match_indices(needle).map(|(i, _)| at + i).find(fits))
