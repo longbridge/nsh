@@ -475,6 +475,16 @@ pub(super) fn rust_app_platform(platform: &str, app: &AppFeatures) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
+/// Every part of `nsh-base`, as the CLI's own headless runner has them
+/// (`crates/nsh-cli/Cargo.toml`, which runs a TSX app's tests): the
+/// headless runner of an app with crates of its own
+/// ([`RustApp::write_test`]) and its nshs compiler
+/// ([`RustApp::write_nshs_compiler`]) name them too, so `nsh test` shows
+/// the same with or without the app's crates. Neither follows `nsh.json`'s
+/// `"features"`: they have every part already, and only `nsh package`
+/// leaves out what it sets to `false`.
+pub(super) const ALL_BASE_FEATURES: &str = ", features = [\"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\"]";
+
 /// The keys of a Rust app's runner's dependency on `nsh-base` when the app's
 /// crates do not name it: its defaults and highlighting, or its other
 /// defaults when `nsh.json` leaves that out (`app`).

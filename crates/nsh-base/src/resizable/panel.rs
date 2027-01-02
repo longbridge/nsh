@@ -17,8 +17,8 @@ use nsh_core::{
 
 use super::{
     resize_handle::{
-        Drag, HANDLE_PADDING, HANDLE_SIZE, ResizeHandleContext, ResizeHandleState, band,
-        handle_thumb, straddle, terminal_cell,
+        Drag, HANDLE_PADDING, HANDLE_SIZE, HandleEdge, ResizeHandleContext, ResizeHandleState,
+        band, handle_thumb, straddle, terminal_cell,
     },
     state::{PANEL_MAX_SIZE, PANEL_MIN_SIZE, ResizableState, normalize_range},
 };
@@ -152,7 +152,7 @@ pub fn ResizablePanelGroup(
     // points) beside each other, a row (24 points, the least a terminal
     // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
-    let desktop_keys = is_desktop() && os() != Os::MacOs && !terminal;
+    let desktop_keys = has_divider_keys(terminal);
     let (column, row) = match (shows_handles, terminal) {
         (false, _) => (px(0.0), px(0.0)),
         (true, false) => (HANDLE_SIZE, HANDLE_SIZE),
@@ -235,37 +235,7 @@ pub fn ResizablePanelGroup(
                     }
                 })
                 .when(desktop_keys, |band| {
-                    let focused = signal(false);
-                    let handle_ref = element_ref();
-                    let keys = match axis {
-                        Axis::Horizontal => HORIZONTAL_KEYS,
-                        Axis::Vertical => VERTICAL_KEYS,
-                    };
-                    effect(move || {
-                        if props.disabled.get() {
-                            untracked(|| {
-                                if focused.get_untracked() {
-                                    focused.set(false);
-                                    handle_ref.blur();
-                                }
-                            });
-                        }
-                    });
-                    crate::keys::bind_while(
-                        move || focused.get() && !props.disabled.get() && !state.get().is_active(),
-                        keys,
-                        step.clone(),
-                    );
-                    band.element_ref(&handle_ref)
-                        .focusable(move || !props.disabled.get())
-                        .on_focus(move || {
-                            if props.disabled.get_untracked() {
-                                handle_ref.blur();
-                                return;
-                            }
-                            focused.set(true);
-                        })
-                        .on_blur(move || focused.set(false))
+                    divider_keys(band, axis, None, state, props.disabled, step.clone())
                 })
                 .optional_label(props.handle_accessibility_label)
                 // Screen readers adjust it a step at a time, and read the
@@ -274,24 +244,7 @@ pub fn ResizablePanelGroup(
                     read.tick.get();
                     read.model.borrow().handle_value(index)
                 })
-                .accessibility_actions(vec![
-                    AccessibilityActionDef {
-                        name: "increment".into(),
-                        label: None,
-                    },
-                    AccessibilityActionDef {
-                        name: "decrement".into(),
-                        label: None,
-                    },
-                ])
-                .on_accessibility_action(move |action: &str| {
-                    let by = match action {
-                        "increment" => px(RESIZE_STEP),
-                        "decrement" => px(-RESIZE_STEP),
-                        _ => return,
-                    };
-                    step(by);
-                })
+                .map(|band| screen_reader_steps(band, step))
                 .absolute()
                 .style_with(move |s| {
                     // The spot is where a band of `HANDLE_PADDING` either
@@ -560,7 +513,19 @@ struct Entry {
     /// The size the user gave it (a drag, a screen reader's step), until
     /// the app gives it another `size`.
     dragged: Option<Points>,
+    /// Where a drag of its neighbors left it, when it did not move itself.
+    pinned: Option<Pin>,
     emit: Rc<dyn Fn(Points)>,
+}
+
+/// The size a panel showed at while a drag moved only others. The layout
+/// may have stretched or shrunk it from the size it wants, and would
+/// again, by another share, once the panels beside it want other sizes.
+#[derive(Debug, Clone, Copy)]
+struct Pin {
+    size: Points,
+    /// The group's length then.
+    length: Points,
 }
 
 impl Entry {
@@ -598,9 +563,9 @@ struct DragState {
     from: Points,
     /// Every panel's then.
     before: Vec<Points>,
-    /// Every panel's user size then, given back to a panel the drag
-    /// brings back to its size at the press.
-    held: Vec<Option<Points>>,
+    /// Every panel's user size and pin then, given back to the panels the
+    /// drag brings back to their sizes at the press.
+    held: Vec<(Option<Points>, Option<Pin>)>,
     /// Drag-start snapshot of panel sizes and bounds; each move evaluates from
     /// this immutable snapshot so cumulative pointer offsets never compound
     /// and reversing direction unwinds cleanly.
@@ -715,6 +680,7 @@ impl Model {
             props,
             frame: None,
             dragged: None,
+            pinned: None,
             emit,
         });
         self.sync();
@@ -726,7 +692,9 @@ impl Model {
     }
 
     /// The app's props of panel `id`: a new `size` is what it wants from
-    /// then on, over the size the user gave it. Returns whether anything
+    /// then on, over the size the user gave it. One that is not the size a
+    /// drag left it at (passed back from `onResize`) rearranges the group,
+    /// so no panel stays where that drag left it. Returns whether anything
     /// changed.
     fn set_props(&mut self, id: u64, props: PanelProps) -> bool {
         let Some(entry) = self.entry_mut(id) else {
@@ -735,10 +703,17 @@ impl Model {
         if entry.props == props {
             return false;
         }
+        let mut rearranged = false;
         if entry.props.size != props.size {
+            let left_at = entry.pinned.map(|pin| pin.size).or(entry.dragged);
+            rearranged = props.size.is_none() || props.size != left_at;
             entry.dragged = None;
+            entry.pinned = None;
         }
         entry.props = props;
+        if rearranged {
+            self.unpin();
+        }
         self.pending_reset = None;
         self.sync();
         true
@@ -761,8 +736,28 @@ impl Model {
         // The captured offsets and expected sizes belong to the old main-axis extent.
         self.expected = None;
         self.pending_reset = None;
-        let notify = ended.is_some() || min_scale_changed || had_expected || had_pending_reset;
+        // A pinned panel beside one without a size follows the group's length.
+        let pins_follow =
+            !self.summary.all_sized && self.entries.iter().any(|entry| entry.pinned.is_some());
+        let notify = ended.is_some()
+            || min_scale_changed
+            || had_expected
+            || had_pending_reset
+            || pins_follow;
         (ended, notify)
+    }
+
+    /// The group's length along the axis, as last laid out.
+    fn length(&self) -> Points {
+        self.container
+            .map_or(Points::ZERO, |frame| frame.size.along(self.axis))
+    }
+
+    /// Lets every panel go back to the size it wants.
+    fn unpin(&mut self) {
+        for entry in &mut self.entries {
+            entry.pinned = None;
+        }
     }
 
     fn refresh_layout_summary(&mut self) {
@@ -862,6 +857,9 @@ impl Model {
             self.expected = None;
             self.drag = None;
             self.pending_reset = None;
+            // The room a panel leaves or takes is shared between the sizes
+            // the others want, not those a drag among it left them at.
+            self.unpin();
         }
         changed
     }
@@ -899,7 +897,10 @@ impl Model {
     /// a panel without one takes its share of the rest (basis 0, so its
     /// content does not skew the shares). When every panel has a size, the
     /// room left over goes to them in proportion (each grows by its
-    /// basis), as `gpui-base`'s panels share a group that grows.
+    /// basis), as `gpui-base`'s panels share a group that grows. A pinned
+    /// panel has the size it was left at as its basis; one left smaller
+    /// than it wants, beside a panel without a size, takes the room the
+    /// group gains since until it is back at what it wants.
     fn flex(&self, id: u64) -> PanelFlex {
         let Some(entry) = self.entry(id) else {
             return PanelFlex::default();
@@ -916,6 +917,14 @@ impl Model {
             return flex;
         }
         if let Some(wanted) = entry.wanted() {
+            let wanted = match entry.pinned {
+                Some(pin) if self.summary.all_sized => pin.size,
+                Some(pin) => {
+                    let gained = (self.length() - pin.length).max(Points::ZERO);
+                    wanted.min(pin.size + gained)
+                }
+                None => wanted,
+            };
             let basis = self.clamp(entry, wanted);
             flex.basis = Some(basis);
             flex.grow = if self.summary.all_sized { basis.0 } else { 0.0 };
@@ -977,9 +986,10 @@ impl Model {
         })
     }
 
-    /// Forget the two neighboring panels' overrides. Flex lays them out
-    /// from their declared sizes, including the case where both share space.
-    /// Returns whether a deferred post-layout resize report was armed.
+    /// Forget the two neighboring panels' overrides, and the pins of the
+    /// others. Flex lays them out from their declared sizes, including the
+    /// case where both share space. Returns whether a deferred post-layout
+    /// resize report was armed.
     ///
     /// The double-click's own press went down on the handle, which began a
     /// drag there, and its release may come after the reset has been laid
@@ -1014,6 +1024,7 @@ impl Model {
         };
         before.dragged = None;
         after.dragged = None;
+        self.unpin();
         self.expected = None;
         self.refresh_layout_summary();
         armed
@@ -1079,7 +1090,7 @@ impl Model {
                 flexible_count += 1;
                 flexible = Some(entry.id);
             }
-            held.push(entry.dragged);
+            held.push((entry.dragged, entry.pinned));
         }
         state.start_resizing(ix);
         self.drag = Some(DragState {
@@ -1094,19 +1105,23 @@ impl Model {
     }
 
     /// The drag moved by `by`: the panels it resizes want their new
-    /// sizes, evaluated from the drag-start snapshot.
+    /// sizes, evaluated from the drag-start snapshot, and the others are
+    /// pinned where they show, so that the sizes add up to the group's and
+    /// the layout neither stretches nor shrinks them again.
     fn drag(&mut self, by: Points) {
         if !by.is_finite() {
             return;
         }
+        let length = self.length();
         let Some(drag) = &self.drag else {
             return;
         };
         let expected = self.expected.get_or_insert_default();
         drag.state
             .sizes_at_handle(drag.ix, drag.from + by, expected);
+        let moved = *expected != drag.before;
         let mut all_sized = true;
-        for (((entry, &now), &was), &held) in self.entries[..self.summary.visible]
+        for (((entry, &now), &was), &(held, pinned)) in self.entries[..self.summary.visible]
             .iter_mut()
             .zip(expected.iter())
             .zip(&drag.before)
@@ -1116,6 +1131,11 @@ impl Model {
                 // Back at its size at the press: it wants what it wanted
                 // then, not the size an earlier move of this drag gave it.
                 entry.dragged = if now == was { held } else { Some(now) };
+                entry.pinned = match moved {
+                    true => (now == was && entry.wanted().is_some())
+                        .then_some(Pin { size: now, length }),
+                    false => pinned,
+                };
             }
             all_sized &= entry.wanted().is_some();
         }
@@ -1147,6 +1167,66 @@ impl Model {
             report,
         })
     }
+}
+
+pub(crate) fn has_divider_keys(terminal: bool) -> bool {
+    is_desktop() && os() != Os::MacOs && !terminal
+}
+
+pub(crate) fn divider_keys(
+    band: View,
+    axis: Axis,
+    edge: Option<HandleEdge>,
+    state: Signal<ResizeHandleState>,
+    disabled: Prop<bool>,
+    step: impl Fn(Points) + 'static,
+) -> View {
+    let focused = signal(false);
+    let handle_ref = element_ref();
+    let keys = match axis {
+        Axis::Horizontal => HORIZONTAL_KEYS,
+        Axis::Vertical => VERTICAL_KEYS,
+    };
+    effect(move || {
+        if disabled.get() && focused.get_untracked() {
+            focused.set(false);
+            handle_ref.blur();
+        }
+    });
+    let active = move || focused.get() && !disabled.get() && !state.get().is_active();
+    if edge.is_some() && axis == Axis::Horizontal {
+        crate::keys::bind_while_directed_in(active, handle_ref.layout_rtl(), keys, step);
+    } else {
+        crate::keys::bind_while(active, keys, step);
+    }
+    band.element_ref(&handle_ref)
+        .focusable(move || !disabled.get())
+        .on_focus(move || {
+            if disabled.get_untracked() {
+                handle_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
+        .on_blur(move || focused.set(false))
+}
+
+pub(crate) fn screen_reader_steps(band: View, step: impl Fn(Points) + 'static) -> View {
+    band.accessibility_actions(vec![
+        AccessibilityActionDef {
+            name: "increment".into(),
+            label: None,
+        },
+        AccessibilityActionDef {
+            name: "decrement".into(),
+            label: None,
+        },
+    ])
+    .on_accessibility_action(move |action: &str| match action {
+        "increment" => step(px(RESIZE_STEP)),
+        "decrement" => step(px(-RESIZE_STEP)),
+        _ => {}
+    })
 }
 
 /// How far a keyboard or screen reader step moves a handle.
@@ -1922,5 +2002,102 @@ mod tests {
         // Reordering panels during a drag interrupts it and notifies.
         assert!(m.set_frame(0, rect(360.0, 0.0, 240.0, 100.0)));
         assert!(m.drag.is_none());
+    }
+
+    fn bases(m: &Model) -> [Option<Points>; 3] {
+        [0, 1, 2].map(|id| m.flex(id).basis)
+    }
+
+    /// Three panels that want 200 each, stretched over a group 1200 wide.
+    fn stretched() -> Model {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 1200.0, 100.0));
+        for id in 0..3 {
+            add(&mut m, id, Some(200.0), 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 400.0), (1, 400.0, 400.0), (2, 800.0, 400.0)],
+        );
+        m
+    }
+
+    #[test]
+    fn a_stretched_panel_beside_a_drag_stays_where_it_shows() {
+        let mut m = stretched();
+        m.start_drag(0, None);
+        m.drag(px(50.0));
+        assert_eq!(bases(&m), [450.0, 350.0, 400.0].map(|s| Some(px(s))));
+        // Back at the press, they share the group as they did.
+        m.drag(px(0.0));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+        assert!(m.end_drag().is_none());
+
+        m.step(0, px(50.0)).expect("step resized");
+        // The sizes passed back keep the third where the drag left it.
+        m.set_props(0, panel(Some(450.0), 100.0, None, true));
+        m.set_props(1, panel(Some(350.0), 100.0, None, true));
+        assert_eq!(bases(&m), [450.0, 350.0, 400.0].map(|s| Some(px(s))));
+        // The app's own sizes are shared with what the third wants.
+        m.set_props(0, panel(Some(200.0), 100.0, None, true));
+        m.set_props(1, panel(Some(200.0), 100.0, None, true));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+
+        // So are the sizes a double-click restores.
+        let mut m = stretched();
+        m.step(0, px(50.0)).expect("step resized");
+        assert!(m.reset_at(0));
+        assert_eq!(bases(&m), [Some(px(200.0)); 3]);
+    }
+
+    #[test]
+    fn a_squeezed_panel_beside_a_drag_comes_back_to_its_size_with_the_room() {
+        // A sidebar and an inspector that want 300, and an editor between
+        // them at its minimum, in a group 500 wide.
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        for (id, size) in [(0, Some(300.0)), (1, None), (2, Some(300.0))] {
+            add(&mut m, id, size, 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 100.0), (2, 300.0, 200.0)],
+        );
+        m.step(0, px(-30.0)).expect("step resized");
+        assert_eq!(bases(&m), [Some(px(170.0)), None, Some(px(200.0))]);
+
+        // The inspector takes the room the group gains until it has its
+        // 300 again, and gives it back.
+        for (length, inspector) in [(560.0, 260.0), (900.0, 300.0), (500.0, 200.0)] {
+            // Nothing else tells the panels to read their sizes again once
+            // the step is laid out.
+            m.expected = None;
+            let (_, notify) = m.set_container(rect(0.0, 0.0, length, 100.0));
+            assert!(notify, "a group {length} wide");
+            assert_eq!(
+                bases(&m),
+                [Some(px(170.0)), None, Some(px(inspector))],
+                "a group {length} wide"
+            );
+        }
+    }
+
+    #[test]
+    fn a_squeezed_panel_comes_back_to_its_size_as_a_panel_is_hidden_after_a_drag() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        for (id, size) in [(0, Some(300.0)), (1, None), (2, Some(300.0))] {
+            add(&mut m, id, size, 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 100.0), (2, 300.0, 200.0)],
+        );
+        m.step(0, px(-30.0)).expect("step resized");
+        assert_eq!(bases(&m), [Some(px(170.0)), None, Some(px(200.0))]);
+
+        // The sidebar leaves the inspector the room for its 300.
+        m.set_props(0, panel(Some(300.0), 100.0, None, false));
+        assert_eq!(bases(&m), [None, None, Some(px(300.0))]);
     }
 }

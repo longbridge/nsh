@@ -45,6 +45,9 @@ public final class DevActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // Made again (a configuration change, its process killed), it is the one that runs the app, whatever opened it.
+        if (state == null && AppTask.leavesToFirst(this)) return;
+        setIntent(AppTask.opened(getIntent()));
         edgeToEdge(this);
         // Made again for a configuration change (as AppActivity): the app keeps running.
         Object last = getLastNonConfigurationInstance();
@@ -124,8 +127,9 @@ public final class DevActivity extends Activity {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         if (view != null) {
-            view.handleNotificationIntent(intent);
-            view.handleUrlSchemeIntent(intent);
+            android.content.Intent opened = AppTask.opened(intent);
+            view.handleNotificationIntent(opened);
+            view.handleUrlSchemeIntent(opened);
         }
     }
 
@@ -144,9 +148,9 @@ public final class DevActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (isChangingConfigurations() && view.canMove()) {
+        if (view != null && isChangingConfigurations() && view.canMove()) {
             view.leaveActivity();
-        } else {
+        } else if (view != null) {
             view.destroy();
             if (trust != null) trust.close();
         }

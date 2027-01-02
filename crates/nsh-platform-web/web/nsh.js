@@ -3265,7 +3265,7 @@ class Player {
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
     for (const name of Object.keys(instance.exports)) {
-      if (name === "nsh_feature_gpu") continue;
+      if (name.startsWith("nsh_feature_gpu")) continue;
       if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
     }
     // An app's own runtime (Rust components: nsh.json "rust") registers
@@ -4214,6 +4214,17 @@ class Player {
     this.overlayCloses = false;
     for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
+    for (const el of [...(this.shaderViews ?? [])]) {
+      if (el._shader?.nav) {
+        if (el.parentNode?._navOverlay === el) el.parentNode._navOverlay = null;
+        el.remove?.();
+      }
+      this.dropShader(el);
+    }
+    if (this.root?._navOverlay) this.root._navOverlay = null;
+    this.shaderFrameQueued = false;
+    clearTimeout(this.stillPicturesTimer);
+    this.stillPicturesTimer = null;
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
@@ -4221,8 +4232,8 @@ class Player {
     clearTimeout(this.canvasStills?.timer);
     if (this.canvasStills?.frame != null) cancelAnimationFrame(this.canvasStills.frame);
     this.canvasStills = null;
-    // Shaders that wait for the same callback still draw in it. The motions
-    // that do are of this app's views, whose ids the next one uses again.
+    // Motions that wait for the frame callback are of this app's views, whose
+    // ids the next one uses again.
     this.frame = false;
     this.frameSteps?.clear();
     clearTimeout(this.keeper?.timer);
@@ -7687,7 +7698,7 @@ class Player {
 
   /**
    * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
-   * a WebGPU canvas first among its children, inheriting its corners, which
+   * a canvas first among its children, inheriting its corners, which
    * the renderer draws into (`nsh-gpu`, `memory.__nshGpuCanvases`). Its
    * size in device pixels (`devicePixelContentBoxSize` where there is one,
    * times zoom) and whether it is in sight go back to the runtime, which
@@ -7702,13 +7713,8 @@ class Player {
     }
     // A web package defers the backend, not registration or prop updates.
     // A whole module has the gate already and checks WebGPU in Rust.
-    const gate = "nsh_feature_gpu";
-    if (this.options.sides?.[gate]) {
-      if (!navigator.gpu) {
-        if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
-        this.warnedGpu = true;
-        return;
-      }
+    const load = (gate) => {
+      if (!this.options.sides?.[gate]) return this.wasm[gate]?.();
       // One shared request, one failure notification for all waiting views.
       const first = !this.sideLoads.has(gate);
       const load = this.loadSide(gate, this.options.sides);
@@ -7716,7 +7722,22 @@ class Player {
         console.warn("[nsh]", err);
         this.wasm.nsh_gpu_load_failed();
       });
-    } else this.wasm[gate]?.();
+    };
+    // Without WebGL 2 either there is nothing to load.
+    if (this.options.sides?.nsh_feature_gpu && !navigator.gpu && !this.webgl2()) {
+      if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
+      this.warnedGpu = true;
+      return;
+    }
+    // The runtime asks for it when WebGPU gives no device.
+    this.wasm.memory.__nshGpuWebgl ??= () => {
+      if (!this.webgl2()) return this.wasm.nsh_gpu_unavailable();
+      this.gpuWebgl = true;
+      load("nsh_feature_gpu_webgl");
+    };
+    load("nsh_feature_gpu");
+    // A download of it that failed is tried again for a new renderer.
+    if (this.gpuWebgl) load("nsh_feature_gpu_webgl");
     // A replacement renderer can retry a failed download on the same canvas.
     if (el._gpuCanvas) return;
     const canvas = document.createElement("canvas");
@@ -7781,7 +7802,7 @@ class Player {
 
   /** The element a shader view's pictures and output are of: the view, or the root for a screen's. */
   shaderHost(el) {
-    return el._shader && el._shader.layer.role >= 3 ? this.root : el;
+    return el._shader?.layer?.role >= 3 ? this.root : el;
   }
 
   /** Takes a shader view's layer, canvas and watchers away. */
@@ -7791,7 +7812,7 @@ class Player {
     const host = this.shaderHost(el);
     if (this.screenShader === el) this.screenShader = null;
     // The root keeps it while a screen effect is on it.
-    if (host !== this.root || !this.screenShader) host.classList.remove("nsh-fx");
+    if (host !== this.root || !this.screenShader) host?.classList?.remove("nsh-fx");
     el._shaderCanvas?.remove();
     el._shaderCanvas = null;
     el._shaderObserver?.disconnect();
@@ -7803,6 +7824,8 @@ class Player {
       host.removeEventListener("load", el._contentMark, true);
       el._contentMark = null;
     }
+    clearTimeout(s.timer);
+    s.timer = 0;
     this.freeTextures(s);
     el._shader = null;
     this.shaderViews.delete(el);
@@ -7943,7 +7966,9 @@ class Player {
     // Its frames end it (`shaderFrame`); without them (a hidden tab) this
     // does, and the change is reported on time all the same.
     const running = o._shader.running;
-    setTimeout(() => { if (o._shader.running === running) this.endTransition(o); }, running.ms + LATE_MS);
+    o._shader.timer = setTimeout(() => {
+      if (o._shader?.running === running) this.endTransition(o);
+    }, running.ms + LATE_MS);
     return true;
   }
 
@@ -9293,6 +9318,8 @@ class Player {
     const s = el._shader;
     const run = s.running;
     s.running = null;
+    clearTimeout(s.timer);
+    s.timer = 0;
     if (s.nav) {
       // The overlay goes for good, and its pictures' textures with it:
       // GPU memory the garbage collector does not see.
@@ -9317,6 +9344,17 @@ class Player {
       if (t && gl) gl.deleteTexture(t);
       s.textures[input] = null;
     }
+  }
+
+  // Whether this browser draws WebGL 2, asked once and only without WebGPU.
+  webgl2() {
+    if (this._webgl2 === undefined) {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      this._webgl2 = !!gl;
+      // A page has only a few contexts.
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+    return this._webgl2;
   }
 
   /** The shared WebGL 2 context; `null` where there is none (said once). */
@@ -13461,6 +13499,8 @@ class Player {
     this.endNavShader(this.root);
     const motion = this.modalMotion(el);
     el._leaving = false;
+    clearTimeout(el._dismissTimer);
+    el._dismissTimer = 0;
     el.style.pointerEvents = "";
     this.dropLeftWith(el);
     el._closed = false;
@@ -13542,12 +13582,11 @@ class Player {
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
     const shader = el._navShader && !this.viewportDialogs && this.shaderNav(this.root, el, el._navShader, true, () => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     });
     if (shader) {
@@ -13566,13 +13605,13 @@ class Player {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
-    setTimeout(() => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+    el._dismissTimer = setTimeout(() => {
+      el._dismissTimer = 0;
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     }, motion === "none" ? 0 : 350);
   }
@@ -18520,7 +18559,7 @@ class Player {
   }
 
   /** A click moves no keyboard focus to what it presses and selects
-   * nothing, as in native apps, but ends a field's editing; fields, selectable text and hosted
+   * nothing, as in native apps, but ends a field's editing, as on a page; fields, selectable text and hosted
    * pages and videos take it as usual. A touch moves the focus as the
    * browser does (a tap outside a field leaves it, and the keyboard
    * closes), unless its own press put the focus in a field (an editor's
@@ -18566,9 +18605,8 @@ class Player {
     }
     if (this.lastPointer === "touch" && !(this.pressFocus && this.pressFocus === document.activeElement)) return;
     e.preventDefault();
-    // A click anywhere else ends a field's editing, as on the desktops and
-    // on a web page: a list's keys then reach the list, not the field. A
-    // click in a `focusable={false}` view (a completion list, a format
+    // A click anywhere else ends a field's editing, as on a web page (the
+    // desktops leave it editing, as their own windows do). A click in a `focusable={false}` view (a completion list, a format
     // toolbar) keeps it.
     const focus = document.activeElement;
     const view = this.viewOf(e.target);
