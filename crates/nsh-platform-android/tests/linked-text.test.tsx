@@ -3,12 +3,14 @@
 // long press of a view closer to it.
 import { expect, open, test } from "nsh/test";
 
-test("a hold on a linked image opens the menu of its link", async () => {
-  const app = await open("./LinkedText.tsx");
-  await app.longPress("id:plain");
-  await app.chooseMenuItem("Share link");
-  await app.waitFor("text:Heard: share");
-});
+for (const id of ["plain", "inert"]) {
+  test(`a hold on a linked image opens the menu of its link (${id})`, async () => {
+    const app = await open("./LinkedText.tsx");
+    await app.longPress(`id:${id}`);
+    await app.chooseMenuItem("Share link");
+    await app.waitFor("text:Heard: share");
+  });
+}
 
 for (const id of ["own", "both"]) {
   test(`a hold on a view that listens to long presses is its own (${id})`, async () => {
@@ -21,8 +23,10 @@ for (const id of ["own", "both"]) {
   });
 }
 
-test("a tap on a view that only listens to long presses opens the link", async () => {
-  const app = await open("./LinkedText.tsx");
-  await app.press("id:own");
-  await app.waitFor("text:Heard: link");
-});
+for (const id of ["own", "inert"]) {
+  test(`a tap on a view that takes none opens the link (${id})`, async () => {
+    const app = await open("./LinkedText.tsx");
+    await app.press(`id:${id}`);
+    await app.waitFor("text:Heard: link");
+  });
+}

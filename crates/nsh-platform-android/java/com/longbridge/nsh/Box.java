@@ -2988,7 +2988,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 target = null;
                 if (taps) return;
                 for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
-                    if (!(p instanceof Box)) continue;
+                    // A box-none box takes no touch itself.
+                    if (!(p instanceof Box) || ((Box) p).pointerEvents == 2) continue;
                     int id = ((Box) p).id;
                     if (holds ? mounter.handlesPress(id) : mounter.handlesTap(id)) {
                         target = (Box) p;
