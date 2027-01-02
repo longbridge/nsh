@@ -550,7 +550,10 @@ const KEYFRAMES = `
    outline-width transitions starting from zero and transparent instead of
    CSS's initial medium (3px) currentColor. */
 .nsh-v:focus { outline: 0 solid transparent; }
-.nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+/* nsh-core drives scroll anchoring via ScrollBy (op_sb); reading
+   scrollLeft / scrollTop in scrollAim after op_f mutations would otherwise
+   flush browser CSS scroll anchoring first and double-scroll. */
+.nsh-scroll { overflow: auto; overflow-anchor: none; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
 /* The core places a scroll view's content and its offsets from the left in a right-to-left app too, but the browser
    scrolls a right-to-left box from its right end back, out of reach of what is placed past its right edge, and lines a

@@ -4,7 +4,7 @@ import test from 'node:test';
 
 // Exercise the production player without starting its WebAssembly engine.
 const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-const { Player } = await import('data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64'));
+const { Player, KEYFRAMES } = await import('data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64'));
 const player = Object.create(Player.prototype);
 player.idiom = "desktop";
 const shown = [];
@@ -1673,4 +1673,13 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   p.op_sticky(['sticky', 0, []]);
   assert.equal(p.barred.has(el), false);
   assert.equal(cell(1).parentNode, el);
+});
+
+test('scroll views disable browser scroll anchoring so ScrollBy shifts once', () => {
+  assert.match(KEYFRAMES, /\.nsh-scroll\s*\{[^}]*\boverflow-anchor:\s*none\b/);
+  const { p, el } = scroller();
+  el.scrollTop = 250;
+  p.op_sb(['sb', 1, 0, 170]);
+  assert.equal(el.scrollTop, 420);
+  assert.deepEqual(el._aim, [0, 420]);
 });

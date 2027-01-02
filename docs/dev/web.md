@@ -1470,6 +1470,10 @@ The stationary check uses exact clamped offsets: fractional movement can reach a
 fractional target instead rounds back to the current offset, a 200 ms quiet-period fallback ends the scroll;
 scroll events postpone it, and the browser's `scrollend` cancels it.
 
+Scroll containers set `overflow-anchor: none` (`.nsh-scroll`) because `nsh-core` drives scroll anchoring via
+`ScrollBy` (`op_sb`); without it, reading `scrollLeft` / `scrollTop` in `scrollAim` after `op_f` mutations flushes
+the browser's own CSS scroll anchoring first and double-scrolls.
+
 ## Platform services
 
 - **Storage** (`nsh`'s `Storage`, `src/storage.rs`): `localStorage`, each entry under `nsh:<app id>:<key>`

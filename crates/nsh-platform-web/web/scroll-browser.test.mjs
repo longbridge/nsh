@@ -784,3 +784,45 @@ test('a built-in bar stays on its view\'s edge as the views around it slide, zoo
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+test('scroll containers disable browser scroll anchoring so ScrollBy does not double-scroll', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-scroll-anchor-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const list=document.createElement('div'), spacer=document.createElement('div');
+        list.className='nsh-v nsh-scroll'; list.style.cssText='left:0;top:0;width:300px;height:200px;';
+        list._id=1; list._kind='scroll'; list._applied=0;
+        spacer.className='nsh-spacer'; list._spacer=spacer; list.append(spacer);
+        const header=document.createElement('div'), body=document.createElement('div');
+        header._id=2; body._id=3; body.style.height='800px'; body.textContent='visible content';
+        list.append(header,body); document.body.append(list);
+        const computed=getComputedStyle(list).overflowAnchor;
+        if (computed!=='none') throw Error('overflow-anchor: '+computed);
+        const player=Object.create(Player.prototype);
+        player.views=new Map([[1,list],[2,header],[3,body]]);
+        player.scrolledInFrame=()=>{};
+        // Content above the viewport grows by 170px, followed by ScrollBy(0, 170):
+        // reading scrollTop in scrollAim must not trigger browser scroll anchoring first.
+        player.op_f(['f',2,0,0,300,200]);
+        list.scrollTop=250;
+        list.getBoundingClientRect();
+        player.op_f(['f',2,0,0,300,370]);
+        player.op_sb(['sb',1,0,170]);
+        if (list.scrollTop!==420) throw Error('scrollTop: '+list.scrollTop+' (expected 420)');
+        list.remove();
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
